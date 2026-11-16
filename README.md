@@ -31,6 +31,7 @@ JSON line per (engine, workload) to `results/` and prints a Markdown summary.
 | `lance` | LanceDB native inverted index | yes | yes | yes | fetches all matches (no count API) |
 | `paradedb` | Postgres + `pg_search` `bm25` index, `|||` / `&&&` / `###` operators | yes | yes | yes | yes |
 | `gin` | Postgres built-in `tsvector` + GIN | ranks with `ts_rank_cd`, not BM25 | yes | yes | yes |
+| `bitbm25` | Experimental kernel, separate repo, installed with `uv pip install ../bitbm25`. In-memory. | yes | yes | no | yes |
 
 Planned: ClickHouse text index (filter and count only, it does not rank), pg_textsearch, and the
 experimental index this benchmark exists to evaluate.

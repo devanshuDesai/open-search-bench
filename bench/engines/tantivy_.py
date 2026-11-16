@@ -12,7 +12,7 @@ from . import dir_size
 class Tantivy:
     def build(self, docs, workdir):
         sb = tantivy.SchemaBuilder()
-        sb.add_integer_field("id", stored=True, indexed=False)
+        sb.add_integer_field("id", stored=False, indexed=False, fast=True)  # columnar lookup, no doc-store fetch
         sb.add_text_field("body", stored=False, tokenizer_name="default", index_option="position")
         self.schema = sb.build()
         self.dir = workdir
@@ -35,7 +35,7 @@ class Tantivy:
 
     def top10(self, kind, terms):
         hits = self.searcher.search(self._query(kind, terms), 10, count=False).hits
-        return [self.searcher.doc(addr)["id"][0] for _, addr in hits]
+        return self.searcher.fast_field_values("id", [addr for _, addr in hits])
 
     def count(self, kind, terms):
         return self.searcher.search(self._query(kind, terms), 1, count=True).count

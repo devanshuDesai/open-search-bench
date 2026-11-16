@@ -19,6 +19,7 @@ ENGINES = {
     "lance": "bench.engines.lance_:Lance",
     "paradedb": "bench.engines.postgres:ParadeDB",
     "gin": "bench.engines.postgres:Gin",
+    "bitbm25": "bench.engines.bitbm25_:BitBM25",
 }
 
 
