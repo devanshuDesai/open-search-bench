@@ -1,0 +1,10 @@
+services:
+  paradedb:  # serves both the `paradedb` and `gin` engines
+    image: paradedb/paradedb:${PARADEDB_TAG:-latest}
+    environment:
+      POSTGRES_USER: bench
+      POSTGRES_PASSWORD: bench
+      POSTGRES_DB: bench
+    ports: ["5433:5432"]
+    shm_size: 2gb
+    command: postgres -c shared_buffers=2GB -c work_mem=64MB -c maintenance_work_mem=1GB

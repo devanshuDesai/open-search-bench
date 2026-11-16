@@ -1,0 +1,163 @@
+"""CLI.
+
+    bench prepare synthetic --docs 50000          generate corpus + queries with exact ground truth
+    bench prepare stackexchange:cooking.stackexchange.com
+    bench run synthetic-50000 --engines tantivy,duckdb,lance,paradedb,gin
+"""
+
+import argparse
+import datetime as dt
+import json
+import pathlib
+import platform
+import shutil
+import time
+
+import numpy as np
+
+from . import corpus, engines
+from .oracle import Oracle
+from .queries import generate
+
+RESULTS = pathlib.Path("results")
+INDEXES = pathlib.Path("indexes")
+K = 10
+
+
+def prepare(args):
+    t0 = time.perf_counter()
+    if args.source == "synthetic":
+        name, docs = f"synthetic-{args.docs}", corpus.synthetic(args.docs, args.seed)
+    elif args.source.startswith("stackexchange:"):
+        site = args.source.split(":", 1)[1]
+        name, docs = site, corpus.stackexchange(site)
+    else:
+        raise SystemExit(f"unknown source {args.source!r}")
+    corpus.save(name, docs)
+    o = Oracle(docs)
+    qs = generate(o, args.queries, args.seed, K)
+    with open(corpus.DATA / name / "queries.jsonl", "w") as f:
+        for q in qs:
+            f.write(json.dumps(q) + "\n")
+    print(
+        f"{name}: {o.n:,} docs, {len(o.postings):,} terms, avg {o.avgdl:.0f} tokens/doc, "
+        f"{len(qs)} queries, {time.perf_counter() - t0:.1f}s"
+    )
+
+
+def correctness(mode, q, got):
+    """top10: share of the expected results returned (ties honored). count: 1 if exact."""
+    if mode == "count":
+        return float(got == q["count"])
+    want = min(K, q["count"])
+    if want == 0:
+        return float(not got)
+    return len(set(got) & set(q["acceptable"])) / want
+
+
+def run_workload(engine, mode, kind, qs, warmup):
+    call = engine.top10 if mode == "top10" else engine.count
+    try:
+        for _ in range(warmup):
+            for q in qs:
+                call(kind, q["terms"])
+    except NotImplementedError as e:
+        return {"status": "unsupported", "note": str(e)}
+    lat, ok, errors = [], [], 0
+    for q in qs:
+        t0 = time.perf_counter_ns()
+        try:
+            got = call(kind, q["terms"])
+        except Exception as e:  # timeouts, engine errors: count them, keep going
+            errors += 1
+            last_error = repr(e)[:200]
+            continue
+        lat.append((time.perf_counter_ns() - t0) / 1e6)
+        ok.append(correctness(mode, q, got))
+    if not lat:
+        return {"status": "error", "errors": errors, "note": last_error}
+    a = np.array(lat)
+    return {
+        "status": "ok",
+        "queries": len(lat),
+        "errors": errors,
+        "qps": len(a) / (a.sum() / 1e3),
+        "p50_ms": float(np.percentile(a, 50)),
+        "p95_ms": float(np.percentile(a, 95)),
+        "p99_ms": float(np.percentile(a, 99)),
+        "correct": float(np.mean(ok)),
+    }
+
+
+def run(args):
+    docs = corpus.load(args.dataset)
+    qs = [json.loads(line) for line in open(corpus.DATA / args.dataset / "queries.jsonl")]
+    stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
+    RESULTS.mkdir(exist_ok=True)
+    out = RESULTS / f"{stamp}-{args.dataset}.jsonl"
+    env = {"machine": platform.platform(), "python": platform.python_version(), "docs": len(docs)}
+    rows = []
+    for name in args.engines.split(","):
+        workdir = INDEXES / args.dataset / name
+        shutil.rmtree(workdir, ignore_errors=True)
+        workdir.mkdir(parents=True)
+        e = engines.get(name)
+        print(f"[{name}] building index on {len(docs):,} docs ...", flush=True)
+        build_s = e.build(docs, workdir)
+        base = {"engine": name, "version": e.version(), "dataset": args.dataset, **env}
+        rows.append({**base, "workload": "build", "build_s": build_s, "size_mb": e.size_bytes() / 2**20})
+        for mode in ("top10", "count"):
+            for kind in ("or", "and", "phrase"):
+                subset = [q for q in qs if q["kind"] == kind]
+                r = run_workload(e, mode, kind, subset, args.warmup)
+                rows.append({**base, "workload": f"{mode}:{kind}", **r})
+                print(f"  {mode}:{kind:<6} {_fmt(r)}", flush=True)
+        e.close()
+    with open(out, "w") as f:
+        for r in rows:
+            f.write(json.dumps(r) + "\n")
+    print(f"\n{report(rows)}\nresults: {out}")
+
+
+def _fmt(r):
+    if r["status"] != "ok":
+        return f"{r['status']}: {r.get('note', '')}"
+    err = f"  errors={r['errors']}" if r["errors"] else ""
+    return f"{r['qps']:9.1f} qps  p50 {r['p50_ms']:8.2f} ms  p99 {r['p99_ms']:8.2f} ms  correct {r['correct']:.3f}{err}"
+
+
+def report(rows):
+    lines = ["| engine | index s | size MB | version |", "|---|---:|---:|---|"]
+    for r in rows:
+        if r["workload"] == "build":
+            lines.append(f"| {r['engine']} | {r['build_s']:.1f} | {r['size_mb']:.1f} | {r['version']} |")
+    lines += ["", "| engine | workload | qps | p50 ms | p99 ms | correct |", "|---|---|---:|---:|---:|---:|"]
+    for r in rows:
+        if r["workload"] == "build":
+            continue
+        if r["status"] == "ok":
+            lines.append(
+                f"| {r['engine']} | {r['workload']} | {r['qps']:.1f} | {r['p50_ms']:.2f} | "
+                f"{r['p99_ms']:.2f} | {r['correct']:.3f} |"
+            )
+        else:
+            lines.append(f"| {r['engine']} | {r['workload']} | {r['status']} | | | |")
+    return "\n".join(lines)
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="bench")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    p = sub.add_parser("prepare", help="build a corpus and its query set with ground truth")
+    p.add_argument("source", help="synthetic | stackexchange:<site>, e.g. stackexchange:cooking.stackexchange.com")
+    p.add_argument("--docs", type=int, default=50_000, help="synthetic only")
+    p.add_argument("--queries", type=int, default=100, help="per query kind")
+    p.add_argument("--seed", type=int, default=0)
+    p.set_defaults(func=prepare)
+    r = sub.add_parser("run", help="index the corpus in each engine and run every workload")
+    r.add_argument("dataset", help="a folder under data/, e.g. synthetic-50000")
+    r.add_argument("--engines", default="tantivy,duckdb,lance")
+    r.add_argument("--warmup", type=int, default=1, help="untimed passes over each workload first")
+    r.set_defaults(func=run)
+    args = ap.parse_args()
+    args.func(args)
