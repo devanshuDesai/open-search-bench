@@ -12,12 +12,14 @@ import pathlib
 import platform
 import shutil
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 
 from . import corpus, engines
 from .oracle import Oracle
-from .queries import generate
+from .oracle_sql import SqlOracle
+from .queries import from_texts, generate
 
 RESULTS = pathlib.Path("results")
 INDEXES = pathlib.Path("indexes")
@@ -26,36 +28,52 @@ K = 10
 
 def prepare(args):
     t0 = time.perf_counter()
+    real = fixed = None
     if args.source == "synthetic":
         name, docs = f"synthetic-{args.docs}", corpus.synthetic(args.docs, args.seed)
     elif args.source.startswith("stackexchange:"):
         site = args.source.split(":", 1)[1]
         name, docs = site, corpus.stackexchange(site)
+    elif args.source == "msmarco":
+        name, (docs, real) = f"msmarco-{args.docs}", corpus.msmarco(args.docs)
+    elif args.source.startswith("paradedb:"):
+        ds = args.source.split(":", 1)[1]
+        name, (docs, fixed) = f"paradedb-{ds}", corpus.paradedb(ds)
     else:
         raise SystemExit(f"unknown source {args.source!r}")
     corpus.save(name, docs)
-    o = Oracle(docs)
-    qs = generate(o, args.queries, args.seed, K)
+    if len(docs) > 1_000_000:  # the in-memory oracle needs several GB per million docs
+        n_docs = len(docs)
+        del docs
+        o = SqlOracle(corpus.DATA / name / "corpus.parquet", corpus.DATA / name / "oracle.duckdb")
+        assert o.n == n_docs
+    else:
+        o = Oracle(docs)
+    print(f"oracle ready after {time.perf_counter() - t0:.0f}s", flush=True)
+    qs = from_texts(o, fixed, K) if fixed else generate(o, args.queries, args.seed, K, real)
     with open(corpus.DATA / name / "queries.jsonl", "w") as f:
         for q in qs:
             f.write(json.dumps(q) + "\n")
     print(
-        f"{name}: {o.n:,} docs, {len(o.postings):,} terms, avg {o.avgdl:.0f} tokens/doc, "
+        f"{name}: {o.n:,} docs, {len(o.vocab()[0]):,} terms, avg {o.avgdl:.0f} tokens/doc, "
         f"{len(qs)} queries, {time.perf_counter() - t0:.1f}s"
     )
 
 
-def correctness(mode, q, got):
+def correctness(mode, q, got, docs=None):
     """top10: share of the expected results returned (ties honored). count: 1 if exact."""
     if mode == "count":
         return float(got == q["count"])
     want = min(K, q["count"])
     if want == 0:
         return float(not got)
+    if q["acceptable"] is None:  # phrase with too many matches to store: check each returned doc
+        phrase = f" {' '.join(q['terms'])} "
+        return sum(0 <= i < len(docs) and phrase in f" {docs[i]} " for i in set(got)) / want
     return len(set(got) & set(q["acceptable"])) / want
 
 
-def run_workload(engine, mode, kind, qs, warmup):
+def run_workload(engine, mode, kind, qs, warmup, clients=1, docs=None):
     call = engine.top10 if mode == "top10" else engine.count
     try:
         for _ in range(warmup):
@@ -63,29 +81,38 @@ def run_workload(engine, mode, kind, qs, warmup):
                 call(kind, q["terms"])
     except NotImplementedError as e:
         return {"status": "unsupported", "note": str(e)}
-    lat, ok, errors = [], [], 0
-    for q in qs:
+
+    def timed(q):
         t0 = time.perf_counter_ns()
         try:
             got = call(kind, q["terms"])
         except Exception as e:  # timeouts, engine errors: count them, keep going
-            errors += 1
-            last_error = repr(e)[:200]
-            continue
-        lat.append((time.perf_counter_ns() - t0) / 1e6)
-        ok.append(correctness(mode, q, got))
-    if not lat:
-        return {"status": "error", "errors": errors, "note": last_error}
-    a = np.array(lat)
+            return None, repr(e)[:200]
+        return (time.perf_counter_ns() - t0) / 1e6, correctness(mode, q, got, docs)
+
+    # Threads only add throughput for engines that release the GIL while searching.
+    t0 = time.perf_counter()
+    if clients > 1:
+        with ThreadPoolExecutor(clients) as ex:
+            res = list(ex.map(timed, qs))
+    else:
+        res = [timed(q) for q in qs]
+    wall = time.perf_counter() - t0
+    done = [(ms, ok) for ms, ok in res if ms is not None]
+    errors = [ok for ms, ok in res if ms is None]
+    if not done:
+        return {"status": "error", "errors": len(errors), "note": errors[-1]}
+    a = np.array([ms for ms, _ in done])
     return {
         "status": "ok",
-        "queries": len(lat),
-        "errors": errors,
-        "qps": len(a) / (a.sum() / 1e3),
+        "queries": len(done),
+        "errors": len(errors),
+        "clients": clients,
+        "qps": len(done) / wall,
         "p50_ms": float(np.percentile(a, 50)),
         "p95_ms": float(np.percentile(a, 95)),
         "p99_ms": float(np.percentile(a, 99)),
-        "correct": float(np.mean(ok)),
+        "correct": float(np.mean([ok for _, ok in done])),
     }
 
 
@@ -105,13 +132,15 @@ def run(args):
         print(f"[{name}] building index on {len(docs):,} docs ...", flush=True)
         build_s = e.build(docs, workdir)
         base = {"engine": name, "version": e.version(), "dataset": args.dataset, **env}
-        rows.append({**base, "workload": "build", "build_s": build_s, "size_mb": e.size_bytes() / 2**20})
-        for mode in ("top10", "count"):
-            for kind in ("or", "and", "phrase"):
-                subset = [q for q in qs if q["kind"] == kind]
-                r = run_workload(e, mode, kind, subset, args.warmup)
-                rows.append({**base, "workload": f"{mode}:{kind}", **r})
-                print(f"  {mode}:{kind:<6} {_fmt(r)}", flush=True)
+        size = e.size_bytes()
+        rows.append({**base, "workload": "build", "build_s": build_s, "size_mb": size and size / 2**20})
+        for clients in map(int, str(args.clients).split(",")):
+            for mode in ("top10", "count"):
+                for kind in ("or", "and", "phrase"):
+                    subset = [q for q in qs if q["kind"] == kind]
+                    r = run_workload(e, mode, kind, subset, args.warmup, clients, docs)
+                    rows.append({**base, "workload": f"{mode}:{kind}", **r})
+                    print(f"  c={clients} {mode}:{kind:<6} {_fmt(r)}", flush=True)
         e.close()
     with open(out, "w") as f:
         for r in rows:
@@ -130,18 +159,19 @@ def report(rows):
     lines = ["| engine | index s | size MB | version |", "|---|---:|---:|---|"]
     for r in rows:
         if r["workload"] == "build":
-            lines.append(f"| {r['engine']} | {r['build_s']:.1f} | {r['size_mb']:.1f} | {r['version']} |")
-    lines += ["", "| engine | workload | qps | p50 ms | p99 ms | correct |", "|---|---|---:|---:|---:|---:|"]
+            size = "n/a" if r["size_mb"] is None else f"{r['size_mb']:.1f}"
+            lines.append(f"| {r['engine']} | {r['build_s']:.1f} | {size} | {r['version']} |")
+    lines += ["", "| engine | clients | workload | qps | p50 ms | p99 ms | correct |", "|---|---:|---|---:|---:|---:|---:|"]
     for r in rows:
         if r["workload"] == "build":
             continue
         if r["status"] == "ok":
             lines.append(
-                f"| {r['engine']} | {r['workload']} | {r['qps']:.1f} | {r['p50_ms']:.2f} | "
+                f"| {r['engine']} | {r['clients']} | {r['workload']} | {r['qps']:.1f} | {r['p50_ms']:.2f} | "
                 f"{r['p99_ms']:.2f} | {r['correct']:.3f} |"
             )
         else:
-            lines.append(f"| {r['engine']} | {r['workload']} | {r['status']} | | | |")
+            lines.append(f"| {r['engine']} | | {r['workload']} | {r['status']} | | | |")
     return "\n".join(lines)
 
 
@@ -149,8 +179,11 @@ def main():
     ap = argparse.ArgumentParser(prog="bench")
     sub = ap.add_subparsers(dest="cmd", required=True)
     p = sub.add_parser("prepare", help="build a corpus and its query set with ground truth")
-    p.add_argument("source", help="synthetic | stackexchange:<site>, e.g. stackexchange:cooking.stackexchange.com")
-    p.add_argument("--docs", type=int, default=50_000, help="synthetic only")
+    p.add_argument(
+        "source",
+        help="synthetic | msmarco | paradedb:wikipedia | stackexchange:<site>, e.g. stackexchange:cooking.stackexchange.com",
+    )
+    p.add_argument("--docs", type=int, default=50_000, help="synthetic: docs to generate; msmarco: first N passages")
     p.add_argument("--queries", type=int, default=100, help="per query kind")
     p.add_argument("--seed", type=int, default=0)
     p.set_defaults(func=prepare)
@@ -158,6 +191,7 @@ def main():
     r.add_argument("dataset", help="a folder under data/, e.g. synthetic-50000")
     r.add_argument("--engines", default="tantivy,duckdb,lance")
     r.add_argument("--warmup", type=int, default=1, help="untimed passes over each workload first")
+    r.add_argument("--clients", default="1", help="concurrent client threads; a list such as 1,8 runs each")
     r.set_defaults(func=run)
     args = ap.parse_args()
     args.func(args)

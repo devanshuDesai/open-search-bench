@@ -30,6 +30,18 @@ class Oracle:
     def df(self, t: str) -> int:
         return len(self.postings[t][0]) if t in self.postings else 0
 
+    # Interface shared with SqlOracle, used by query generation.
+    def vocab(self) -> tuple[list[str], np.ndarray]:
+        terms = list(self.postings)
+        return terms, np.array([self.df(t) for t in terms])
+
+    def doc(self, i: int) -> str:
+        return self.docs[i]
+
+    def answer(self, terms: list[str], mode: str, k: int) -> tuple[list[int], list[int], int]:
+        top, ok = self.topk(terms, mode, k)
+        return top, ok, len(self.matches(terms, mode))
+
     def idf(self, t: str) -> float:
         df = self.df(t)
         return math.log(1 + (self.n - df + 0.5) / (df + 0.5))  # Lucene/Tantivy form, never negative
@@ -43,7 +55,7 @@ class Oracle:
             out = combine(out, s)
         return out
 
-    def phrase_matches(self, terms: list[str]) -> np.ndarray:
+    def phrase_matches(self, terms: list[str], limit: int | None = None) -> np.ndarray:
         cand = self.matches(terms, "and")
         return np.array([d for d in cand if has_phrase(self.docs[d].split(), terms)], np.int64)
 

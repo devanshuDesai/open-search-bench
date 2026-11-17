@@ -1,10 +1,12 @@
 """Postgres engines, both served by the ParadeDB container from docker-compose.yml.
 
-ParadeDB: pg_search BM25 index.  Gin: built-in tsvector + GIN, ranked with ts_rank_cd (not BM25).
+ParadeDB: pg_search BM25 index, configured as in ParadeDB's own benchmarker.
+Gin: built-in tsvector + GIN, ranked with ts_rank_cd (not BM25).
 Latencies include the client round trip into the Docker VM.
 """
 
 import os
+import threading
 import time
 
 import psycopg
@@ -17,9 +19,19 @@ TSOP = {"or": " | ", "and": " & ", "phrase": " <-> "}
 class _Postgres:
     table = index = ""
 
+    @property
+    def con(self):
+        """One connection per client thread; a shared connection would serialize concurrent clients."""
+        local = self.__dict__.setdefault("_local", threading.local())
+        if not hasattr(local, "con"):
+            local.con = psycopg.connect(DSN, autocommit=True)
+            local.con.execute("SET statement_timeout = '60s'")
+            self.__dict__.setdefault("_all", []).append(local.con)
+        return local.con
+
     def build(self, docs, workdir):
-        self.con = psycopg.connect(DSN, autocommit=True)
         c = self.con
+        c.execute("SET statement_timeout = 0")
         c.execute(f"DROP TABLE IF EXISTS {self.table}")
         c.execute(f"CREATE TABLE {self.table} (id bigint PRIMARY KEY, body text NOT NULL)")
         with c.cursor().copy(f"COPY {self.table} (id, body) FROM STDIN") as cp:
@@ -30,6 +42,7 @@ class _Postgres:
         self.create_index()
         c.execute(f"VACUUM ANALYZE {self.table}")
         took = time.perf_counter() - t0
+        c.execute("CHECKPOINT")
         c.execute("SET statement_timeout = '60s'")
         return took
 
@@ -37,7 +50,8 @@ class _Postgres:
         return self.con.execute("SELECT pg_relation_size(%s::regclass)", [self.index]).fetchone()[0]
 
     def close(self):
-        self.con.close()
+        for c in self.__dict__.get("_all", []):
+            c.close()
 
 
 class ParadeDB(_Postgres):
@@ -45,7 +59,13 @@ class ParadeDB(_Postgres):
 
     def create_index(self):
         self.con.execute("CREATE EXTENSION IF NOT EXISTS pg_search")
-        self.con.execute(f"CREATE INDEX {self.index} ON {self.table} USING bm25 (id, body) WITH (key_field='id')")
+        # The index settings from ParadeDB's own benchmarker (datasets/*/paradedb/post.sql): posting-list
+        # norms for faster top-k, and segments partitioned by heap position for faster counts.
+        self.con.execute(
+            f"CREATE INDEX {self.index} ON {self.table} USING bm25 "
+            "(id, (body::pdb.unicode_words('pnorms=true'))) "
+            "WITH (key_field='id', target_segment_count=8, partition_by='ctid')"
+        )
 
     def top10(self, kind, terms):
         sql = f"SELECT id FROM {self.table} WHERE body {OPS[kind]} %s ORDER BY pdb.score(id) DESC LIMIT 10"

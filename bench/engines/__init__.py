@@ -3,7 +3,7 @@
     build(docs, workdir) -> float      seconds spent creating the index (data loading excluded)
     top10(kind, terms) -> list[int]    doc ids, best first; kind is "or" | "and" | "phrase"
     count(kind, terms) -> int          number of matching docs
-    size_bytes() -> int                on-disk index size
+    size_bytes() -> int | None         on-disk index size (None if not meaningful)
     version() -> str
     close()
 
@@ -15,6 +15,8 @@ import pathlib
 
 ENGINES = {
     "tantivy": "bench.engines.tantivy_:Tantivy",
+    "tantivy-ram": "bench.engines.tantivy_:TantivyRam",
+    "null": "bench.engines:Null",
     "duckdb": "bench.engines.duckdb_:DuckDB",
     "lance": "bench.engines.lance_:Lance",
     "paradedb": "bench.engines.postgres:ParadeDB",
@@ -30,3 +32,25 @@ def get(name: str):
 
 def dir_size(path: pathlib.Path) -> int:
     return sum(f.stat().st_size for f in pathlib.Path(path).rglob("*") if f.is_file())
+
+
+class Null:
+    """No-op engine: the floor set by the harness and the Python call itself."""
+
+    def build(self, docs, workdir):
+        return 0.0
+
+    def top10(self, kind, terms):
+        return []
+
+    def count(self, kind, terms):
+        return 0
+
+    def size_bytes(self):
+        return None
+
+    def version(self):
+        return "no-op"
+
+    def close(self):
+        pass

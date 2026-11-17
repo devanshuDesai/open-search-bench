@@ -28,6 +28,27 @@ def test_and_or_phrase():
     assert o.phrase_matches(["banana", "cherry"]).tolist() == [2]
 
 
+def test_sql_oracle_agrees(tmp_path):
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    from bench.corpus import synthetic
+    from bench.oracle_sql import SqlOracle
+
+    docs = synthetic(3_000, seed=1, vocab=500)
+    pq.write_table(pa.table({"body": docs}), tmp_path / "c.parquet")
+    py, sql = Oracle(docs), SqlOracle(tmp_path / "c.parquet", tmp_path / "o.duckdb")
+    assert sql.n == py.n and math.isclose(sql.avgdl, py.avgdl)
+    terms, df = sql.vocab()
+    assert dict(zip(terms, df.tolist())) == {t: py.df(t) for t in py.postings}
+    for q in (["w0"], ["w0", "w7"], ["w3", "w40", "w300"], ["w2", "w5"], ["w1", "nope"]):
+        for mode in ("or", "and"):
+            a, b = py.answer(q, mode, 10), sql.answer(q, mode, 10)
+            assert a[2] == b[2] and sorted(a[1]) == sorted(b[1]), (q, mode)
+    for q in (["w0", "w1"], ["w5", "w0", "w2"]):
+        assert py.phrase_matches(q).tolist() == sql.phrase_matches(q).tolist()
+
+
 def test_ties_are_acceptable():
     o = Oracle(["x y", "x y", "x y", "z"])
     top, ok = o.topk(["x"], "or", k=2)

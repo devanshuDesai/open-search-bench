@@ -11,9 +11,12 @@ class DuckDB:
     def build(self, docs, workdir):
         workdir.mkdir(parents=True, exist_ok=True)
         self.path = workdir / "db.duckdb"
-        self.con = duckdb.connect(str(self.path))
+        # Keep extension downloads under XDG_DATA_HOME when set, instead of ~/.duckdb
+        xdg = os.environ.get("XDG_DATA_HOME")
+        config = {"extension_directory": f"{xdg}/duckdb/extensions"} if xdg else {}
+        self.con = duckdb.connect(str(self.path), config=config)
         self.con.execute("INSTALL fts; LOAD fts")
-        self.con.register("src", pa.table({"id": pa.array(range(len(docs)), pa.int64()), "body": docs}))
+        self.con.register("src", pa.table({"id": pa.array(range(len(docs)), pa.int64()), "body": list(docs)}))
         self.con.execute("CREATE TABLE docs AS SELECT * FROM src; CHECKPOINT")
         self.base = os.path.getsize(self.path)
         t0 = time.perf_counter()

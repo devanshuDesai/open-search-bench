@@ -15,7 +15,7 @@ class Lance:
     def build(self, docs, workdir):
         self.dir, self.n = workdir, len(docs)
         db = lancedb.connect(str(workdir))
-        self.t = db.create_table("docs", pa.table({"id": pa.array(range(len(docs)), pa.int64()), "body": docs}))
+        self.t = db.create_table("docs", pa.table({"id": pa.array(range(len(docs)), pa.int64()), "body": list(docs)}))
         self.base = dir_size(workdir)
         t0 = time.perf_counter()
         self.t.create_fts_index(
