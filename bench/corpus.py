@@ -123,6 +123,20 @@ def paradedb(name: str) -> tuple[list[str], list[list[str]]]:
     return docs, [t for t in texts if t]
 
 
+def subset(name: str, limit: int) -> tuple[list[str], list[list[str]]]:
+    """The first `limit` docs of a prepared dataset, and its query texts (the phrase queries keep the words
+    in order), so one large download gives corpora of several sizes for scaling runs."""
+    import json
+
+    docs = []
+    for batch in pq.ParquetFile(DATA / name / "corpus.parquet").iter_batches(batch_size=65_536, columns=["body"]):
+        docs.extend(batch.column(0).to_pylist()[: limit - len(docs)])
+        if len(docs) == limit:
+            break
+    queries = (json.loads(line) for line in open(DATA / name / "queries.jsonl"))
+    return docs, [q["terms"] for q in queries if q["kind"] == "phrase"]
+
+
 def save(name: str, docs: list[str]) -> None:
     (DATA / name).mkdir(parents=True, exist_ok=True)
     pq.write_table(pa.table({"body": docs}), DATA / name / "corpus.parquet")

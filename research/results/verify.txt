@@ -1,0 +1,68 @@
+== wiki-1m.v6.idx
+1806 queries over 1704 distinct terms
+pass 1: 1000000 rows, 319247745 tokens, 9 s
+pass 2: 25 s
+segment 0: 1000000 rows, 0 excluded
+and          302 queries: 0 count mismatches, 0 top-k mismatches (of 1510 top-k lists)
+or           302 queries: 0 count mismatches, 0 top-k mismatches (of 1510 top-k lists)
+phrase       302 queries: 0 count mismatches, 0 top-k mismatches (of 1510 top-k lists)
+span-and     300 queries: 0 count mismatches, 0 top-k mismatches (of 1500 top-k lists)
+span-or      300 queries: 0 count mismatches, 0 top-k mismatches (of 1500 top-k lists)
+span-phr     300 queries: 0 count mismatches, 0 top-k mismatches (of 1500 top-k lists)
+9030 top-k lists and 1806 counts checked; 0 mismatches
+       38.58 real        35.57 user         0.55 sys
+           340164608  maximum resident set size
+                   0  average shared memory size
+                   0  average unshared data size
+                   0  average unshared stack size
+== wiki-2m.v6.idx
+1806 queries over 1704 distinct terms
+pass 1: 2000000 rows, 625972000 tokens, 17 s
+pass 2: 48 s
+segment 0: 2000000 rows, 0 excluded
+and          302 queries: 0 count mismatches, 0 top-k mismatches (of 1510 top-k lists)
+or           302 queries: 0 count mismatches, 0 top-k mismatches (of 1510 top-k lists)
+phrase       302 queries: 0 count mismatches, 0 top-k mismatches (of 1510 top-k lists)
+span-and     300 queries: 0 count mismatches, 0 top-k mismatches (of 1500 top-k lists)
+span-or      300 queries: 0 count mismatches, 0 top-k mismatches (of 1500 top-k lists)
+span-phr     300 queries: 0 count mismatches, 0 top-k mismatches (of 1500 top-k lists)
+9030 top-k lists and 1806 counts checked; 0 mismatches
+       73.55 real        68.17 user         1.08 sys
+           588791808  maximum resident set size
+                   0  average shared memory size
+                   0  average unshared data size
+                   0  average unshared stack size
+== wiki-4640k.v6.idx
+1806 queries over 1704 distinct terms
+pass 1: 4640493 rows, 1330790989 tokens, 37 s
+pass 2: 125 s
+segment 0: 4640493 rows, 0 excluded
+and          302 queries: 0 count mismatches, 0 top-k mismatches (of 1510 top-k lists)
+or           302 queries: 0 count mismatches, 0 top-k mismatches (of 1510 top-k lists)
+phrase       302 queries: 0 count mismatches, 0 top-k mismatches (of 1510 top-k lists)
+span-and     300 queries: 0 count mismatches, 0 top-k mismatches (of 1500 top-k lists)
+span-or      300 queries: 0 count mismatches, 0 top-k mismatches (of 1500 top-k lists)
+span-phr     300 queries: 0 count mismatches, 0 top-k mismatches (of 1500 top-k lists)
+9030 top-k lists and 1806 counts checked; 0 mismatches
+      195.46 real       150.05 user         2.92 sys
+          1002799104  maximum resident set size
+                   0  average shared memory size
+                   0  average unshared data size
+                   0  average unshared stack size
+== msm-5m.v6.idx
+2400 queries over 3251 distinct terms
+pass 1: 5000000 rows, 287852881 tokens, 11 s
+pass 2: 101 s
+segment 0: 5000000 rows, 0 excluded
+and          500 queries: 0 count mismatches, 0 top-k mismatches (of 2500 top-k lists)
+or           500 queries: 0 count mismatches, 0 top-k mismatches (of 2500 top-k lists)
+phrase       500 queries: 0 count mismatches, 0 top-k mismatches (of 2500 top-k lists)
+span-and     300 queries: 0 count mismatches, 0 top-k mismatches (of 1500 top-k lists)
+span-or      300 queries: 0 count mismatches, 0 top-k mismatches (of 1500 top-k lists)
+span-phr     300 queries: 0 count mismatches, 0 top-k mismatches (of 1500 top-k lists)
+12000 top-k lists and 2400 counts checked; 0 mismatches
+      136.32 real       120.11 user         0.81 sys
+           527679488  maximum resident set size
+                   0  average shared memory size
+                   0  average unshared data size
+                   0  average unshared stack size

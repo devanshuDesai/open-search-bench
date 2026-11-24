@@ -5,3 +5,13 @@ data/
 indexes/
 results/*.jsonl
 !results/.gitkeep
+
+# bitbm25 engine worktree for this branch (its own git repo)
+/engine/
+/research/scratch/
+/engine-lex/
+/engine-hl/
+/engine-review-*/
+/baselines/*/target/
+/engine-exp/
+/engine-merge/

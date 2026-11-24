@@ -39,10 +39,14 @@ def prepare(args):
     elif args.source.startswith("paradedb:"):
         ds = args.source.split(":", 1)[1]
         name, (docs, fixed) = f"paradedb-{ds}", corpus.paradedb(ds)
+    elif args.source.startswith("subset:"):  # the first --docs docs of a prepared dataset, with its query texts
+        src = args.source.split(":", 1)[1]
+        name, (docs, fixed) = f"{src}-{args.docs}", corpus.subset(src, args.docs)
     else:
         raise SystemExit(f"unknown source {args.source!r}")
     corpus.save(name, docs)
-    if len(docs) > 1_000_000:  # the in-memory oracle needs several GB per million docs
+    # The in-memory oracle needs several GB per million short docs, so large corpora (by docs or by text) use SQL.
+    if len(docs) > 1_000_000 or sum(map(len, docs)) > 400_000_000:
         n_docs = len(docs)
         del docs
         o = SqlOracle(corpus.DATA / name / "corpus.parquet", corpus.DATA / name / "oracle.duckdb")
@@ -88,7 +92,7 @@ def run_workload(engine, mode, kind, qs, warmup, clients=1, docs=None):
             got = call(kind, q["terms"])
         except Exception as e:  # timeouts, engine errors: count them, keep going
             return None, repr(e)[:200]
-        return (time.perf_counter_ns() - t0) / 1e6, correctness(mode, q, got, docs)
+        return (time.perf_counter_ns() - t0) / 1e6, got
 
     # Threads only add throughput for engines that release the GIL while searching.
     t0 = time.perf_counter()
@@ -98,8 +102,9 @@ def run_workload(engine, mode, kind, qs, warmup, clients=1, docs=None):
     else:
         res = [timed(q) for q in qs]
     wall = time.perf_counter() - t0
-    done = [(ms, ok) for ms, ok in res if ms is not None]
-    errors = [ok for ms, ok in res if ms is None]
+    # Results are checked after the clock stops: checking can read documents back, which isn't the engine's time.
+    done = [(ms, correctness(mode, q, got, docs)) for q, (ms, got) in zip(qs, res) if ms is not None]
+    errors = [got for ms, got in res if ms is None]
     if not done:
         return {"status": "error", "errors": len(errors), "note": errors[-1]}
     a = np.array([ms for ms, _ in done])
@@ -181,9 +186,9 @@ def main():
     p = sub.add_parser("prepare", help="build a corpus and its query set with ground truth")
     p.add_argument(
         "source",
-        help="synthetic | msmarco | paradedb:wikipedia | stackexchange:<site>, e.g. stackexchange:cooking.stackexchange.com",
+        help="synthetic | msmarco | paradedb:wikipedia | stackexchange:<site> | subset:<prepared dataset> (with --docs)",
     )
-    p.add_argument("--docs", type=int, default=50_000, help="synthetic: docs to generate; msmarco: first N passages")
+    p.add_argument("--docs", type=int, default=50_000, help="synthetic: docs to generate; msmarco, subset: first N docs")
     p.add_argument("--queries", type=int, default=100, help="per query kind")
     p.add_argument("--seed", type=int, default=0)
     p.set_defaults(func=prepare)

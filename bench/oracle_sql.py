@@ -16,7 +16,7 @@ TOP_ROWS = 1000  # rows fetched per ranked query; enough to resolve ties at the 
 class SqlOracle:
     def __init__(self, parquet: pathlib.Path, db: pathlib.Path):
         self.con = duckdb.connect(str(db))
-        self.con.execute("SET memory_limit = '6GB'; SET preserve_insertion_order = false; SET threads = 4")
+        self.con.execute("SET memory_limit = '4GB'; SET preserve_insertion_order = false; SET threads = 4")
         if not self.con.execute("SELECT count(*) FROM duckdb_tables() WHERE table_name = 'df'").fetchone()[0]:
             # Term frequencies are counted per document (list histogram), so nothing is grouped globally
             # and only the final sort by term has to spill to disk on large corpora.
