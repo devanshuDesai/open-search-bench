@@ -1,6 +1,13 @@
 services:
-  paradedb:  # serves both the `paradedb` and `gin` engines
-    image: paradedb/paradedb:${PARADEDB_TAG:-latest}
+  paradedb:  # serves the `paradedb`, `gin` and `bitbm25-pg` engines
+    # ParadeDB's image with pg_bitbm25 added (docker/pg_bitbm25.Dockerfile); the pin is the
+    # pg_search release the published comparisons ran (0.26.6 on Postgres 18)
+    image: bench-paradedb-bitbm25:${PARADEDB_TAG:-0.26.6-pg18}
+    build:
+      context: docker
+      dockerfile: pg_bitbm25.Dockerfile
+      args: {PARADEDB_TAG: "${PARADEDB_TAG:-0.26.6-pg18}"}
+      additional_contexts: {engine: "${BITBM25_DIR:-../bitbm25-pg}"}
     environment:
       POSTGRES_USER: bench
       POSTGRES_PASSWORD: bench

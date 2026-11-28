@@ -2,6 +2,7 @@
 
 ParadeDB: pg_search BM25 index, configured as in ParadeDB's own benchmarker.
 Gin: built-in tsvector + GIN, ranked with ts_rank_cd (not BM25).
+BitBm25Pg: pg_bitbm25, added to the same image (docker/pg_bitbm25.Dockerfile).
 Latencies include the client round trip into the Docker VM.
 """
 
@@ -102,3 +103,37 @@ class Gin(_Postgres):
 
     def version(self):
         return self.con.execute("SHOW server_version").fetchone()[0].split()[0]
+
+
+class BitBm25Pg(_Postgres):
+    """pg_bitbm25: the bitbm25 engine as a Postgres index access method, exact BM25, TIN query text."""
+
+    table, index = "docs_bb", "docs_bb_idx"
+
+    def create_index(self):
+        self.con.execute("CREATE EXTENSION IF NOT EXISTS pg_bitbm25")
+        # the corpus is normalized already (lowercase words): whitespace analysis gives the oracle's terms
+        self.con.execute(f"CREATE INDEX {self.index} ON {self.table} USING bitbm25 (body) WITH (tokenizer = 'whitespace')")
+
+    @staticmethod
+    def _text(kind, terms):
+        if kind == "phrase":
+            raise NotImplementedError("pg_bitbm25 has no phrases yet")
+        return (" OR " if kind == "or" else " ").join(terms)
+
+    def top10(self, kind, terms):
+        sql = f"SELECT id FROM {self.table} WHERE body ==> %s ORDER BY bitbm25.score(ctid) DESC LIMIT 10"
+        return [r[0] for r in self.con.execute(sql, [self._text(kind, terms)]).fetchall()]
+
+    def count(self, kind, terms):
+        sql = f"SELECT count(*) FROM {self.table} WHERE body ==> %s"
+        return self.con.execute(sql, [self._text(kind, terms)]).fetchone()[0]
+
+    def size_bytes(self):
+        """The index's pages and its cache files (the segments mapped from the data directory)."""
+        sql = "SELECT pg_relation_size(%s::regclass) + bitbm25.cache_bytes(%s::regclass)"
+        return self.con.execute(sql, [self.index, self.index]).fetchone()[0]
+
+    def version(self):
+        v = self.con.execute("SELECT extversion FROM pg_extension WHERE extname = 'pg_bitbm25'").fetchone()[0]
+        return f"pg_bitbm25 {v}"

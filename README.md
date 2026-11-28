@@ -14,8 +14,8 @@ uv sync
 uv run bench prepare synthetic --docs 50000            # corpus + queries + exact ground truth
 uv run bench run synthetic-50000                        # tantivy, duckdb, lance (in-process)
 
-docker compose up -d                                    # Postgres with pg_search (ParadeDB)
-uv run bench run synthetic-50000 --engines paradedb,gin
+docker compose up -d --build                            # Postgres with pg_search (ParadeDB) and pg_bitbm25
+uv run bench run synthetic-50000 --engines paradedb,gin,bitbm25-pg
 ```
 
 Real data:
@@ -29,6 +29,8 @@ Real data:
   text runs as OR, AND and phrase, as in their benchmark; ParadeDB is indexed with their settings.
 
 Each run writes one JSON line per (engine, workload) to `results/` and prints a Markdown summary.
+A workload that loses any query to an error (a timeout, an engine error) is marked failed, and the run
+exits non-zero: its numbers measured a different workload.
 `--clients N` (or a list such as `1,8`) runs each workload from N threads (only engines that release the GIL gain from it).
 
 ## Engines
@@ -42,6 +44,7 @@ Each run writes one JSON line per (engine, workload) to `results/` and prints a 
 | `lance` | LanceDB native inverted index | yes | yes | yes | fetches all matches (no count API) |
 | `paradedb` | Postgres + `pg_search` `bm25` index, `|||` / `&&&` / `###` operators | yes | yes | yes | yes |
 | `gin` | Postgres built-in `tsvector` + GIN | ranks with `ts_rank_cd`, not BM25 | yes | yes | yes |
+| `bitbm25-pg` | Postgres + `pg_bitbm25`, the bitbm25 engine as an index access method (`==>` with TIN query text), built into the same ParadeDB image from a checkout at `$BITBM25_DIR` (default `../bitbm25-pg`). Size is index pages plus its cache files. | yes | yes | no | yes |
 | `bitbm25` | Experimental kernel, separate repo, installed with `uv pip install ../bitbm25`. In-memory. | yes | yes | no | yes |
 
 Planned: ClickHouse text index (filter and count only, it does not rank), pg_textsearch, and the

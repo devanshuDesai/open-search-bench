@@ -11,6 +11,7 @@ import json
 import pathlib
 import platform
 import shutil
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 
@@ -73,12 +74,27 @@ def correctness(mode, q, got, docs=None):
     return len(set(got) & set(q["acceptable"])) / want
 
 
+_pools = {}  # clients -> executor: its threads, and the connections they hold, outlast a workload
+
+
 def run_workload(engine, mode, kind, qs, warmup, clients=1, docs=None):
     call = engine.top10 if mode == "top10" else engine.count
-    try:
+    if clients > 1 and clients not in _pools:
+        _pools[clients] = ThreadPoolExecutor(clients)
+    pool = _pools.get(clients) if clients > 1 else None
+
+    def warm(i, barrier=None):
+        if barrier:
+            barrier.wait()  # so each client thread warms up (its connection, its backend) on its share
         for _ in range(warmup):
-            for q in qs:
+            for q in qs[i::clients]:
                 call(kind, q["terms"])
+
+    try:
+        if pool:
+            list(pool.map(warm, range(clients), [threading.Barrier(clients)] * clients))
+        else:
+            warm(0)
     except NotImplementedError as e:
         return {"status": "unsupported", "note": str(e)}
 
@@ -86,17 +102,21 @@ def run_workload(engine, mode, kind, qs, warmup, clients=1, docs=None):
         t0 = time.perf_counter_ns()
         try:
             got = call(kind, q["terms"])
+        except NotImplementedError:
+            raise  # unsupported, not an error (also when there is no warmup to find it)
         except Exception as e:  # timeouts, engine errors: count them, keep going
             return None, repr(e)[:200]
         return (time.perf_counter_ns() - t0) / 1e6, correctness(mode, q, got, docs)
 
     # Threads only add throughput for engines that release the GIL while searching.
     t0 = time.perf_counter()
-    if clients > 1:
-        with ThreadPoolExecutor(clients) as ex:
-            res = list(ex.map(timed, qs))
-    else:
-        res = [timed(q) for q in qs]
+    try:
+        if pool:
+            res = list(pool.map(timed, qs))
+        else:
+            res = [timed(q) for q in qs]
+    except NotImplementedError as e:
+        return {"status": "unsupported", "note": str(e)}
     wall = time.perf_counter() - t0
     done = [(ms, ok) for ms, ok in res if ms is not None]
     errors = [ok for ms, ok in res if ms is None]
@@ -104,7 +124,8 @@ def run_workload(engine, mode, kind, qs, warmup, clients=1, docs=None):
         return {"status": "error", "errors": len(errors), "note": errors[-1]}
     a = np.array([ms for ms, _ in done])
     return {
-        "status": "ok",
+        # a run that lost queries to errors measured a different workload: it fails (spec "Gate")
+        "status": "failed" if errors else "ok",
         "queries": len(done),
         "errors": len(errors),
         "clients": clients,
@@ -113,6 +134,7 @@ def run_workload(engine, mode, kind, qs, warmup, clients=1, docs=None):
         "p95_ms": float(np.percentile(a, 95)),
         "p99_ms": float(np.percentile(a, 99)),
         "correct": float(np.mean([ok for _, ok in done])),
+        **({"note": errors[-1]} if errors else {}),
     }
 
 
@@ -146,12 +168,15 @@ def run(args):
         for r in rows:
             f.write(json.dumps(r) + "\n")
     print(f"\n{report(rows)}\nresults: {out}")
+    failed = [f"{r['engine']} {r['workload']} c={r['clients']}" for r in rows if r.get("status") in ("failed", "error")]
+    if failed:
+        raise SystemExit(f"failed (queries lost to errors): {', '.join(failed)}")
 
 
 def _fmt(r):
-    if r["status"] != "ok":
+    if r["status"] not in ("ok", "failed"):
         return f"{r['status']}: {r.get('note', '')}"
-    err = f"  errors={r['errors']}" if r["errors"] else ""
+    err = f"  errors={r['errors']} FAILED: {r['note']}" if r["errors"] else ""
     return f"{r['qps']:9.1f} qps  p50 {r['p50_ms']:8.2f} ms  p99 {r['p99_ms']:8.2f} ms  correct {r['correct']:.3f}{err}"
 
 
@@ -165,9 +190,10 @@ def report(rows):
     for r in rows:
         if r["workload"] == "build":
             continue
-        if r["status"] == "ok":
+        if r["status"] in ("ok", "failed"):
+            mark = f" (FAILED: {r['errors']} errors)" if r["status"] == "failed" else ""
             lines.append(
-                f"| {r['engine']} | {r['clients']} | {r['workload']} | {r['qps']:.1f} | {r['p50_ms']:.2f} | "
+                f"| {r['engine']} | {r['clients']} | {r['workload']} | {r['qps']:.1f}{mark} | {r['p50_ms']:.2f} | "
                 f"{r['p99_ms']:.2f} | {r['correct']:.3f} |"
             )
         else:
