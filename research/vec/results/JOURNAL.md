@@ -1,0 +1,1375 @@
+# Vector lab journal
+
+One entry per experiment: the hypothesis, what was measured, the verdict. Raw rows are in `log.tsv`.
+All timings are one thread on a shared Apple M4 laptop; "exact" means the returned ids equal the
+float64 ground truth for every query run.
+
+## Where the surveys left us (2026-11-27)
+
+Five literature notes are in `../notes/`. What they changed:
+
+- Every Postgres vector index is approximate with unmeasured recall; "exact" always means a
+  sequential scan. Nobody ships indexed exact kNN or a per-query certificate (01, 03).
+- The exact-pruning core we had in mind (PCA basis, prefix + Cauchy-Schwarz tail bound, nearest
+  lists first) is Faiss's Panorama. It works on float32 levels and reads 6-8% of coordinates (03).
+- Certified bounds from *quantized compact codes* at embedding dimensionality were listed as open
+  by two surveys independently (02, 03); so was one stream serving exact and approximate search.
+- Bound-driven skipping of whole lists does not work at these dimensions (05); guarantees across
+  lists have to be statistical.
+- In Postgres the biggest unfilled gaps are filtered search and a recall you can ask for (01).
+
+## E01: how much of a vector must be read to prove it is not a neighbour?
+
+Hypothesis: after PCA, a prefix plus the tail-norm bound dismisses most rows once it holds about
+half of the energy.
+
+Cohere 100k, k=10, true k-th distance as threshold, float prefix of m coordinates. Rows still
+undecided: m=64 60%, m=96 24%, m=128 7.5%, m=192 0.7%, m=256 0.09%. Without the rotation: 100%
+until m=256, 13% at m=512. The mean vector alone is 70% of |x|^2, so centring is not optional.
+
+Verdict: keep PCA + centring. "Half the energy" was optimistic: it takes 71-83% of the energy
+(128-192 coordinates) because centred Cohere vectors have low contrast (typical distance^2 0.61
+against a k-th distance^2 of 0.32).
+
+## E02: how many bits does the proof need?
+
+Hypothesis: a quantized prefix certifies as well as a float prefix at a fraction of the bits, and
+reverse water-filling is the best allocation.
+
+Same setup; rows undecided after B bits per row:
+
+| bits | float32 prefix | 1-bit | 2-bit | 4-bit | 8-bit | water-filled |
+|---|---|---|---|---|---|---|
+| 512 | 99.0% | 91.2% | 30.7% | 21.0% | 61.7% | 26.7% |
+| 1024 | 94.3% | 90.9% | 17.5% | 1.06% | 8.4% | 1.48% |
+| 2048 | 60.2% | 90.9% | 16.7% | 0.23% | 0.11% | 0.11% |
+
+Verdict: first half confirmed, second half refuted. int8 loses nothing against float32 (0.11% at
+2048 bits against 0.09% for 8192 float bits). 1-bit codes certify nothing, as theory says. But the
+MSE-optimal allocation is *not* the best certifier: the bound charges coded and uncoded coordinates
+separately, and uniform 4-bit beat water-filling at 512 and 1024 bits.
+
+## K01-K05: a compiled kernel (lab/vec/kernel)
+
+int8 codes per level, per-row error norms, lists visited nearest first, survivors of the last
+level scored exactly from the original vectors.
+
+| step | Cohere 100k exact, median |
+|---|---|
+| K01 first version | 1.03 ms |
+| K02 explicit NEON, no per-list sort | 0.93 ms |
+| K03 level 0 batched per list, bounds vectorized across rows | 0.80 ms |
+| K04 deeper levels packed per row + prefetch; wider level 0 (192) | 0.57 ms |
+| K05 vectorized centroid ranking and exact distances, reused buffers | 0.455 ms |
+
+Level layout matters in opposite directions at the two sizes: at 100k a wide first level (192) is
+fastest because survivors cost random access; at 1M memory traffic dominates and 96-128 is best.
+
+Baselines, same machine, same queries, one thread:
+
+| | Cohere 100k | Cohere 1M |
+|---|---|---|
+| Faiss flat (exact) | 8.5 ms | 65.7 ms |
+| Faiss Panorama flat, 16 levels (exact) | 2.05 ms | 16.9 ms |
+| this kernel (exact, ids identical to ground truth) | 0.455 ms | 4.1 ms |
+| Faiss HNSW M=32 at recall 0.985 / 0.995 | 0.66 / 2.19 ms | see below |
+| this kernel, nearest lists only, recall 0.9875 / 0.998 | 0.20 / 0.46 ms | 0.84 ms (0.9895) / 1.27 ms (0.997) |
+
+Verdict: keep. Exact search at 4x Faiss Panorama and 16x brute force on 1M.
+
+## K06: nibble planes (read the high half of each code first)
+
+Hypothesis: at 1M the scan is bound by memory traffic, so reading 4 bits a coordinate first and the
+other 4 only for survivors is faster.
+
+Cohere 1M, exact: int8 `128,128,256,256` reads 149 bytes a row, 4.09 ms. High/low nibbles
+`h192,l192,192,384` read 115 bytes a row, 4.30 ms. A separate 4-bit code with its own cell size
+(`d192,...`) prunes about the same as the high nibble and costs 96 more bytes a row of index.
+
+Verdict: discard for now. 22% fewer bytes read, no faster: unpacking nibbles doubles the
+instructions of the first level and the scan is not purely memory-bound on this CPU (2.6
+instructions a cycle). Worth revisiting when the index does not fit in memory. The code stays in
+the lab kernel.
+
+## K07: the kernel never sees a full vector
+
+Hypothesis: returning lower bounds and letting the host score the survivors costs few fetches.
+
+The kernel keeps the k smallest *upper* bounds and returns every row whose lower bound is at or
+below the k-th. First attempt: 141 rows returned for k=10. The allowance was dominated (65%) by
+rounding the query's weights to int8, which the first level needs for speed and nobody else does.
+Recomputing the estimate with unrounded weights for the rows that outlast every level: 17 rows
+returned for k=10, at 100k and at 1M. Every returned lower bound was checked against the true
+distance; the top-10 after scoring equals the ground truth for every query.
+
+Verdict: keep. This is the shape Postgres's ordered index scans already support (an index may
+return a lower bound of the ORDER BY value and ask for a recheck), so the index needs no copy of
+the vectors.
+
+## Baselines at 1M (Cohere, one thread)
+
+| | recall@10 | median |
+|---|---|---|
+| Faiss HNSW M=32 (build 444 s on 8 threads) | 0.9765 / 0.993 / 0.997 / 0.998 | 0.34 / 0.64 / 1.23 / 2.41 ms |
+| Faiss IVF4000 + RaBitQ FastScan + refine (build 80 s) | 0.943 / 0.9755 | 0.77 / 1.25 ms |
+| this kernel, nearest lists only | 0.956 / 0.9895 / 0.997 | 0.65 / 0.84 / 1.27 ms |
+| this kernel, exact | 1.000 | 4.1 ms |
+
+HNSW is 2-3x faster below 0.99 recall, level at 0.997, and stops at 0.998. The kernel is ahead of
+the IVF + RaBitQ recipe at every recall measured.
+
+## P01: the engine as a library and as a Postgres index (engine/, engine/pg/)
+
+The lab kernel became a crate (`proven`): its own build (PCA by eigendecomposition of a sampled
+covariance, k-means on the leading 128 rotated coordinates, int8 level codes), a one-buffer segment
+a host can store and map, and a search that returns bounds instead of vectors. The bound is now
+rigorous rather than guarded by a constant: rotation in f64 against the basis as stored, the
+basis's distance from orthonormal measured at build and charged per query, every stored number
+rounded the safe way. Tests check, against brute force, that every returned bound contains the
+true distance and that scoring the returned rows gives exactly the true top k (L2 and cosine, unit
+and far-from-unit scales, a dimension that needs padding, 5 to 3,000 rows).
+
+Cohere 1M from raw vectors: build 25 s on all cores (Faiss HNSW: 444 s; Faiss IVF-RaBitQ: 80 s),
+843 bytes a row (raw vectors: 3,072), exact top-10 in about 5 ms with 17 rows handed to the host.
+
+`pg_proven` is an index access method over pgvector's `vector` type. The segment is stored in the
+index's pages (logged like any index) and mapped from a cache file for searching. A scan returns
+ctids with *lower bounds* as inexact ORDER BY values (`xs_recheckorderby`), the protocol Postgres
+already has for lossy nearest-neighbour indexes: the executor computes each row's distance with the
+query's own operator and reorders. The index's bounds are widened by what pgvector's float4 sums can
+be off by, so they hold for the value the executor computes.
+
+Cohere 100k in Postgres 18, one client, same table and queries, recall against exact ground truth:
+
+| | recall@10 | median | build | index |
+|---|---|---|---|---|
+| sequential scan | 1.000 | 89.7 ms | - | - |
+| proven, all lists (exact) | 1.000 | 0.78 ms | 7 s | 82 MB |
+| proven, 80 / 160 of 316 lists | 0.9895 / 0.998 | 0.47 / 0.64 ms | | |
+| pgvector 0.8.7 HNSW m=16 efc=200, ef_search 80 / 160 / 320 / 1000 | 0.9765 / 0.989 / 0.996 / 0.998 | 0.99 / 1.80 / 3.11 / 7.6 ms | 113 s | 390 MB |
+| VectorChord vchordrq lists=316, probes 40 / 80 / 160 (epsilon 1.9) | 0.9735 / 0.9865 / 0.994 | 0.44 / 0.70 / 1.22 ms | 9.5 s | 415 MB |
+
+Verdict: keep. At this size the exact answer costs less than either competitor's 0.99. Not yet
+measured at 1M, where the exact scan grows linearly and theirs do not. The index is read-only so
+far: inserts are refused (an error, not a wrong answer).
+
+## P02: Cohere 1M in Postgres
+
+Same table, same 200 queries, one client, each engine's index prewarmed. The machine was under
+memory pressure for all of this (other projects' jobs; swap in use), so the timings moved by 20-30%
+between runs; the latest run of each is quoted.
+
+| | recall@10 | median | build | index |
+|---|---|---|---|---|
+| sequential scan | 1.000 | 1,035 ms | - | - |
+| proven, all lists (exact) | 1.000 | 5.7-6.9 ms | 41-49 s | 821 MB |
+| proven, 40 / 80 / 160 of 1,000 lists | 0.9505 / 0.9825 / 0.996 | 0.64 / 0.94 / 1.28 ms | | |
+| pgvector HNSW m=16 efc=200, ef_search 40 / 80 / 160 / 320 / 640 / 1000 | 0.942 / 0.9745 / 0.9865 / 0.994 / 0.997 / 0.998 | 0.79 / 1.33 / 2.35 / 4.25 / 7.8 / 11.5 ms | 616 s | 3,905 MB |
+| VectorChord vchordrq lists=1000, probes 40 / 80 / 160 (epsilon 1.9) | 0.949 / 0.980 / 0.994 | 1.59 / 3.32 / 6.54 ms | 151 s | 4,081 MB |
+
+Verdict: keep. The exact answer costs about what HNSW charges for 0.996 and VectorChord for
+0.994. In the library (no Postgres) Faiss HNSW is 2-3x faster than this kernel below 0.99 recall;
+inside Postgres the order reverses, because pgvector's HNSW pays the buffer manager per hop and
+this index reads a mapped file. That is an advantage of the hosting, not of the algorithm.
+VectorChord ran with its documented cosine recipe and lists = sqrt(n); its docs suggest 2,000
+lists at this size, not tried yet.
+
+## P03: filters answered in the index
+
+Index columns after the vector (int4, int8; here two expressions, `id % 100` and `id % 10`) are
+stored beside the codes; a scan turns their quals into a bitmap and the search considers only
+those rows. `WHERE id % N = 7 ORDER BY embedding <=> $1 LIMIT 10` on Cohere 1M, ground truth by
+brute force over the rows that pass:
+
+| | 1 row in 100 passes | 1 in 10 |
+|---|---|---|
+| filter, then sort (no vector index) | 1.000, 49.8 ms | 1.000, 202.6 ms |
+| proven (exact) | 1.000, 1.44 ms | 1.000, 3.68 ms |
+| pgvector HNSW, iterative scan, ef_search 200 | 0.950, 13.9 ms | 0.955, 3.13 ms |
+| VectorChord, prefilter, probes 80 / 320 | 0.915, 5.5 ms / 0.989, 13.3 ms | 0.964, 4.3 ms / 0.993, 10.6 ms |
+
+Verdict: keep, with two cautions. The filter here is uncorrelated with the vectors, and the other
+two engines have no way to index it, so this compares designs more than tuning. And pg_pinecone
+(October 2026) does store a filter column beside its codes; it was not run.
+
+## P04: a row's whole life
+
+Rows added after the build go to a delta in the index's pages (generic WAL); scans score it
+exactly and merge. Vacuum sets a bit per dead segment row and marks dead delta records, so a
+reused ctid is never returned for its old row. `engine/pg/sql/check.sql` compares index scans with
+sequential scans after build, inserts, updates, deletes, vacuum, inserts into freed space, and
+reindex, for both operators, unfiltered and with two filters: 0 of about 120 queries differ at
+every step.
+
+## P05: asking for a recall
+
+At build, 200 indexed rows are used as queries; for 1, 2, 4, ... lists the index records the share
+of the true 10 nearest found (the truth coming from its own exact mode). `SET proven.recall = r`
+searches the fewest lists that reached r. On Cohere 1M's test queries: asked 0.90 / 0.95 / 0.99,
+got 0.9295 / 0.974 / 0.9975 at 0.60 / 0.79 / 1.71 ms.
+
+Verdict: keep, described as what it is: a measurement on the index's own rows, not a guarantee.
+Queries unlike the rows, and rows added later, can do worse.
+
+## C01: what the novelty critic took away (critics/01-novelty.md)
+
+- Exact indexed kNN exists in Postgres for low dimensions (cube, PostGIS, mtree_gist), and
+  pgvector's IVFFlat with every list probed is exact through an index at about a scan's cost. The
+  claim that survives: the same top k as a sequential scan, for high-dimensional embeddings, at a
+  fraction of its cost, from deterministic bounds.
+- The pruning inequality is Faiss Panorama's (and FEXIPRO's before it). New here: int8 codes
+  rather than float levels, two-sided bounds, rounding handled, and the hosting.
+- The executor's recheck of inexact ORDER BY values is GiST's protocol (PostGIS, since 9.5).
+  pg_turbovec sets the same flag for vectors but reports minus infinity and reorders an approximate
+  candidate set; pg_pinecone's source considers the mechanism and declines it for want of a sound
+  lower bound. This index is the one that supplies the bound.
+- pg_pinecone stores one equality filter column beside its codes and is exact for narrow filters
+  by rescoring every match. What is left to claim: exact at any selectivity, ranges, several columns.
+- "One stream for exact and approximate" is not new (VA-file era onwards).
+- A real inefficiency it predicted from reading the code: the executor releases the k-th row only
+  after the index reports a bound at or above its distance, so a candidate list that ends too soon
+  forces a second, larger search. Fixed by returning one row that was ruled out, with the k-th
+  upper bound as its lower bound.
+- A Postgres quirk to document: rows that pass through the reorder queue project an invalid
+  `ctid`, so `SELECT ctid ... ORDER BY ... LIMIT` cannot be trusted with any recheck-ordered index.
+
+## C02: what the method critic found (critics/02-soundness-and-fairness.md)
+
+It could not break the bound's algebra. It did find:
+
+- **A wrong-order bug** (also caught by `check.sql` the moment it existed): the scan kept one row
+  past the k-th bound to let the executor stop, and reported that row's own bound. Rows a later,
+  larger search returns are clamped up to the last value handed out, so a row could be handed out
+  above its true distance and Postgres raised "index returned tuples in wrong order". Fixed: the
+  closing row is given the k-th upper bound itself, which every row left out exceeds.
+  `tests/exact.rs` now replays the read-on protocol and checks every value handed out.
+- **A crash hole in the delta:** a page added by an insert whose WAL record never made it stayed
+  behind as a zero page and every later insert failed. Fixed: an existing block past the delta's
+  length is reused.
+- **"Rigorous" was too strong.** `rho` was computed by cancellation, `half.next_up()` was not an
+  upper bound, and one asserted constant (4e-6) covered all the f32 arithmetic, with a pessimistic
+  count of about that size. Fixed: tail norms are summed from the far end, the upper bound takes
+  two steps up, the constant is derived (2.9e-6 for eight levels) and set to 1e-5.
+- **No magnitude domain.** Fixed: a build refuses data whose spread is outside 1e-12..1e12, a query
+  too far for f32 bounds gets every row back unbounded, cosine indexes refuse vectors whose length
+  pgvector's float4 arithmetic cannot handle, and the L2 tolerance has an absolute part for
+  float4 underflow.
+- `check.sql` never checked that the index was used (it does now), and the recall table scored a
+  cosine index by raw L2 (it uses the index's metric now).
+
+On the benchmarks: quoted numbers were single runs on a laptop in swap, proven was re-measured
+more often than its competitors, the 100k HNSW build was serial (TOAST makes the heap look too
+small for parallel workers), VectorChord had half its suggested list count at 1M, the filter
+benchmark gave proven its predicates as index columns and the others no partial index, and the
+index is stored twice (pages and cache file). The runs after this entry use one method for every
+engine (the query set once untimed, three timed passes, the middle one quoted with all three
+medians), parallel builds, VectorChord at 2,000 lists, and a filter comparison on real columns
+that adds pg_pinecone, a b-tree, and a partial HNSW index.
+
+## P06: the comparison as it stands (REPORT.md has the tables)
+
+One method for every engine (the query set once untimed, three timed passes, the middle median),
+parallel builds, VectorChord at 2,000 lists, pg_pinecone 0.13 added.
+
+- Cohere 1M: proven exact 4.78 ms; 0.9825 / 0.996 in 0.85 / 1.28 ms. HNSW 0.9865 / 0.994 in 2.47 /
+  4.69 ms. VectorChord 0.9905 / 0.997 in 3.56 / 6.89 ms. pg_pinecone 0.945 as calibrated in 1.06 ms,
+  0.992 in 3.22 ms.
+- OpenAI 500k x 1536 d: proven exact 4.66 ms (12.8 ms before the closing row and the LIMIT hint);
+  0.987 / 0.996 in 1.35 / 1.84 ms. HNSW 0.9825 / 0.995 in 1.71 / 5.40 ms. VectorChord 0.982 /
+  0.9905 in 2.38 / 4.75 ms. Below 0.97 the other two are level or ahead.
+- Filters on real columns, 1M: one row in 100, proven exact 0.63 ms, pg_pinecone exact 31.8 ms,
+  b-tree and sort 29.8 ms, a partial HNSW index 0.996 in 0.76 ms. One in 10: 2.68 ms, 110 ms,
+  202 ms, 0.986 in 1.55 ms.
+- LIMIT 100: proven exact 6.79 ms; HNSW 0.9904 in 7.91 ms; VectorChord 0.9906 in 8.31 ms.
+- A filter the index has no column for: proven exact 15.0 ms; HNSW iterative 0.974 in 2.99 ms.
+  Its worst case.
+- Eight clients: proven at 0.9825 serves 3,385 queries a second (3.1x one client), HNSW at 0.9865
+  1,636 (5.0x), VectorChord at 0.9905 1,254 (4.5x).
+- In the library the engine crate is exact in 4.30 ms on Cohere 1M and reaches 0.9825 / 0.996 in
+  0.67 / 0.99 ms; Faiss HNSW reaches 0.9765 / 0.993 / 0.997 in 0.34 / 0.64 / 1.23 ms.
+
+Verdict: the exact mode and the in-index filters are what this has that the others do not, and
+both hold up at 1M. Everything else is an inverted-file index with a good code, helped by not
+paying the buffer manager.
+
+## C03: the report against its log (critics/03-report-check.md)
+
+Every latency and recall in the report's tables matched a log row. What did not: a build range
+that left out the slowest build (117 s), a filter comparison that mixed two runs, "serves the most
+queries" at unequal recall, VectorChord's size taken from the wrong index, pruning counts from one
+mode beside a count from another, test coverage described more widely than the tests reach (none
+runs at 768 or 1,536 dimensions), and in-process numbers with no log row. All corrected in
+REPORT.md and engine/README.md; the engine crate's in-process numbers are now in log.tsv.
+
+# Round 2
+
+## E03: do queries need different numbers of lists?
+
+Hypothesis: stopping per query, on what the scan has found so far, reaches a mean recall with
+fewer rows than a fixed number of lists. Replayed exactly from the ground truth and the partition
+(Cohere 1M, 1,000 lists; thresholds set on 500 queries, scored on the other 500).
+
+- One-feature rules (next centroid against the nearest; against the k-th distance found; the
+  bisector distance of the next list against the k-th distance) all scan *more* rows than a fixed
+  count at equal mean recall, 1.2x to 2.2x: they keep going on hard queries, which lifts the worst
+  decile's recall and costs the mean.
+- The rule that should be optimal for a mean (stop when the expected recall gain per row, from a
+  table over lists-so-far and bisector ratio, drops below a common level): 0.83x to 1.06x of fixed.
+- The bisector bound is a certificate (every row of a list is on its side of every bisector). It
+  lets an exact search skip 0.00% of lists.
+
+Verdict: discard adaptive stopping; about 10% at best. And whole lists cannot be skipped with this
+proof at 768 dimensions: measured, not just argued.
+
+## C04: does the hill's score track wall time? (the proxy has to earn its keep)
+
+Hypothesis: byte-equivalents read per row rank designs the way the compiled kernel's time does.
+Test: seven level layouts scored on the hill and timed in `provenlab` (100k and 1M Cohere).
+
+| first level | hill v1 (bytes) | 100k ms | 1M ms |
+|---|---|---|---|
+| 128,128,256,256 (default) | 181.8 | 0.62 | 4.72 |
+| 96,96,192,384 | 168.3 | 0.87 | 4.91 |
+| 192,192,384 | | | 5.27 |
+| 256,256,256 | 297.8 | 0.65 | 6.82 |
+| 64,64,128,256,256 | 168.0 | 1.40 | 8.58 |
+| 384,384 | 425.5 | 0.76 | 9.40 |
+| 32,32,64,... | 181.5 | 1.87 | |
+| 16,16,32,... | 197.1 | 1.88 | |
+
+Refuted. Bytes alone said a 64-wide first level beats the default by 8%; it is 2.3x slower at
+100k and 1.8x at 1M. Fitting the times: a stage costs per-row work that does not depend on its
+width (about 2 ns when it sweeps every row, 7-12 ns when it runs only on survivors: a cache miss
+and a mispredicted branch), and a byte costs 0.0086 ns when the table fits in cache (100k) and
+0.020 ns when it does not (1M). So survivors are the expensive thing, and bytes matter 2.3x more
+at 1M than at 100k.
+
+The scorer was repriced before any scout ran: each stage is charged
+min(all rows x (bytes + DENSE), alive rows x (bytes + SPARSE)), under two price lists: cache
+(240 / 1000 / 200,000 a fetch) and ram (60 / 350 / 75,000). Baseline: 506.24 and 255.64. Against
+the kernel's order the cache list misplaces one adjacent pair of seven, the ram list two of six
+(one inside timing noise; the other because the kernel cannot yet run a second level densely).
+Every run now logs its raw components, so scores can be re-priced without re-running.
+
+Verdict: keep the two-list scorer; an idea counts when it wins on both. Side finding for the
+kernel: about half the time at 100k is per-row work around the dot product, not the dot product.
+Timings were taken on a loaded machine (single runs at 1M); the ranks are what was used.
+
+## Second reading (notes 06, 07)
+
+- Closer prior work than the first critics found: Puello Fuentes & Namrud, "Calibrated, Certified
+  Pruning for Partitioned Vector Search" (Zenodo, Nov 2026): int8 PCA head, per-level error and
+  tail norms, a deterministic bound, a Lean proof. Exact mode 83.8 ms at 1M x 1536 on one thread.
+  The bound's shape is no longer ours to claim; the speed and the Postgres integration are.
+- PQR-Search (arXiv 2611.07579): exact with probability 0.99 per query from 1-bit codes, 1.49 ms
+  on 1.34M x 768 (one Zen 5 thread, AVX-512), union bound over the k neighbours rather than the n
+  rows. The price of determinism measured by someone else: about 4x.
+- Certified skipping of whole groups: three 2026 sources tried and failed at 768-1536 dimensions,
+  and PQR-Search proves a deterministic exact rule must probe every cell in its model.
+- Approximate mode: the readers' ranked list is more lists with int8 centroid ranking, a
+  calibrated one-feature stop, direction-aware second assignment (SOAR/RAIRS), sorted rows with a
+  calibrated window. None is measured on our data yet.
+
+## E04: what does proving cost in approximate mode? (lab/vec/e04_calibrated_tail.py)
+
+Seen first in the kernel: exact search costs 4.8 ns a row at 100k, but the first 64 lists cost
+9.7 ns a row. Hypothesis: the rows of the nearest lists are the ones most like the query, so the
+proof bound dismisses fewer of them, and survivors are what is expensive.
+
+Confirmed. In the 64 nearest lists (22,000 rows) 22.4% survive the first level, against 8.4% over
+the table. Scaling the tail term by lam (no longer a proof: `lam * |A_rest| * rho`):
+
+| lam | alive after level 1 | true neighbours kept |
+|---|---|---|
+| 1.0 (proof) | 22.4% | 1.0000 |
+| 0.8 | 9.4% | 1.0000 |
+| 0.6 | 2.9% | 1.0000 |
+| 0.5 | 1.4% | 1.0000 |
+| 0.4 | 0.65% | 0.9980 |
+| 0.3 | 0.28% | 0.9775 |
+
+(200 train queries.) Tail cosines between a row and its own 10 neighbours: median 0.21, 99th
+percentile 0.54, 99.9th 0.67; yet nothing is lost at 0.5, because a neighbour is dismissed only if
+its tail is that aligned *and* its head left it near the threshold.
+
+On the hill (`--probes 64`, cost per row in play, cache and ram): proof 723 and 351; lam = 0.5
+(`ideas/k_lam.py`) 517 and 255, kept 1.0000 on train and on test queries.
+
+Verdict: keep, as the approximate mode's scan. One index, two readings of the same bytes: lam = 1
+proves, lam < 1 is calibrated. A fitted lam with a stated miss rate is the next step (scout
+`k_`). Not new as an idea: the Zenodo preprint of note 06 calibrates the same quantity.
+
+## The machine went down (2026-11-27 23:30) and what changed
+
+Nine scouts ran their own scripts side by side, outside the two-at-a-time limit that only the
+scorer enforced, on top of another project's benchmark (a Docker VM holding 8 GB resident and
+15 GB compressed). Swap filled the system disk and the laptop restarted. No results were lost
+(nothing had been scored yet); the scouts' scratch files in /tmp were.
+
+Since then every lab process goes through `lab/vec/job.py`: two jobs machine-wide, each killed
+over 2.5 GB or 10 minutes or when the system disk drops under 4 GB free, none started under 8 GB
+free. The scorers route themselves through it. Scouts run three at a time.
+
+## K08-K12: the kernel, counted in instructions (engine/src/scan.rs, lab driver `provenlab`)
+
+Wall time on this machine now swings 2x with the other project's load, so the lab driver reports
+instructions retired per query (`proc_pid_rusage`, deterministic to 0.1%) and three counters from
+the kernel itself: rows swept, rows that outlasted the first level, rows that outlasted all.
+Cohere 100k, 316 lists, k = 10, instructions per query in thousands:
+
+| step | exact | 64 lists (recall 0.980) | 64 lists, tail 0.5 |
+|---|---|---|---|
+| start of day | 8,678 | 4,504 | |
+| K08 calibrated tail (`search_with(.., tail)`): the unread part weighed at `tail` x worst case | | | 3,003 |
+| K09 rotate the query in f32 (16 running sums, FMA), rounding paid for in the guard | 7,761 | 3,566 | 2,205 |
+| K10 pruning bar cached; last pass in f32 SIMD; rotation four rows at a time (NEON) | 6,604 | 2,763 | 1,583 |
+| K11 first level four rows at a time: dots folded to one vector, `ld4` of the row numbers, one compare | 5,546 | 2,602 | 1,280 |
+| K12 second level for all of a list's survivors in one branch-free loop | 4,257 | 1,914 | 1,224 |
+
+What the counters showed, in order of surprise:
+- Before reading a row a query spent 1.9M instructions, 40% of an approximate search: the
+  768 x 768 rotation in f64. Now 0.6M. (f32 rounding bound: sqrt(dp) * gamma(d/16 + 18) * |a|,
+  1.1e-4 |a| at 768-d, added to the guard: the price is 0.2 more rows handed to the host per
+  query, 17.9 -> 18.1 on the same 500 queries.)
+- LLVM would not vectorize the blocked rotation written three different portable ways (one was
+  5x slower than the plain loop). Written with NEON intrinsics it is 1.7x faster than the plain
+  loop. Explicit SIMD where it matters; portable fallbacks elsewhere.
+- A row that outlasts the first level cost 200 instructions against 35 for a row that does not;
+  now 108 against 22. In exact search 13.8% of rows outlast it (the hill's oracle threshold says
+  8.4%: the real bar is loose while the first lists are read), 34.6% in the 64 nearest lists.
+- With tail = 0.5 only 5.4% outlast it in the nearest lists, recall is unchanged (0.9803 on 300
+  queries, 0.9804 on 500), and a search of 64 lists costs 1.22M instructions against 4.50M this
+  morning: 3.7x.
+
+Tests: the engine's six pass natively and, cross-compiled, on x86-64 (baseline and AVX2 level)
+under Rosetta. x86 runs the portable fallbacks; their speed is not measured (no x86 machine).
+Wall time, for what it is worth under load: exact 0.48 ms (0.58 before), 64 lists 0.13 ms at
+tail 0.5 (0.30 before).
+
+Verdict: keep all five. Not yet in the Postgres extension; 1M-row timings wait for a quiet machine.
+
+## S5 (scout): certificates that fail only like a hash collision (notes/15-probabilistic.md)
+
+Hypothesis: a tail certified with probability 1 - 2^-64 per pair (signs of a randomly rotated
+block of coordinates, RaBitQ-style, exact Beta law) is much cheaper than the worst-case tail.
+Result on the hill: 440.2 / 232.1 against the baseline's 506.2 / 255.6, and against the best
+deterministic layout of the same family (481.4 / 255.4) only 9% better. At 2^-32: 421.6 / 206.7;
+at PQR-Search's 0.01 per query: 388.1 / 183.0.
+
+Verdict: discard as a default. In this design the head is deterministic and int8, and the price of
+proving the tail is about 10%, not the 4x PQR-Search pays against one-bit codes. Kept as a note:
+rotate a block, never the whole vector; the exact Beta law, not the sub-Gaussian bound.
+
+## A1 (scout): how many lists, and how to find them (notes/16-routing.md)
+
+Hypothesis: with cheap routing the best partition is much finer than sqrt(n).
+Result on the second hill (rows-equivalent at recall 0.95 / 0.98 / 0.99; baseline 57,880 /
+106,981 / 147,994): 16,000 lists 10,247 / 28,094 / 48,667; 64,000 lists with a graph over int8
+centres 7,749 / 19,410 / 36,086. Rows scanned fall as lists^-0.5 at 0.98 with no saturation.
+Ranked by distance on the 128 leading coordinates alone, 98% of true neighbours are among the
+nearest 58 rows of the million: everything scanned beyond that is cell-boundary loss.
+
+Verdict: keep, at the conservative end (see K15: real prices for a probe and a comparison are
+several times the hill's, so 64 rows a list, not 16; a graph router only if ranking shows up).
+
+## K13-K17: short lists in the kernel (format PROVEN02)
+
+| step | what | effect (instructions per query, thousands) |
+|---|---|---|
+| K13 | sweep several short lists per call; a run's last rows folded into its last group of four | 1,600 lists at 100k: 1,564 -> 1,538 at 256 lists |
+| K14 | exact search: nearest eighth of the lists first to set the bar, the rest in stored order as one sweep | survivors unchanged (14,560 vs 14,453); meant for memory-bound tables, to be timed at 1M when the machine is quiet |
+| K15 | a list for every 64 rows; centres as int8 codes read by the row kernel; two-level k-means, then Lloyd's steps with each row compared against the centres of the 24 nearest groups | below |
+| K16 | list ranking as its own four-at-a-time sweep, lists chosen by threshold instead of sorting pairs | 1M, 512 lists: 2,813 -> 2,277 |
+| K17 | exact range search (`within`): fixed bar, every list in stored order | tested against brute force |
+
+Cohere 1M in the kernel now (15,623 lists, tail 0.5, 300 queries, a loaded machine):
+recall 0.968 from 256 lists (20,200 rows, 1.79M instructions), 0.985 from 512 (40,000 rows,
+2.25M), 0.995 from 1,024 (81,000 rows, 3.25M); exact 29.6M instructions, 3.65 ms. This morning's
+kernel needed 81,000 rows for 0.9818 and about 11M instructions.
+
+What the counts say about prices: a centre compared costs about as much as a row read (18-20
+instructions), a list probed about 250 on top of its rows (11 rows' worth), a survivor 108. The
+hill charged 0.75, 2 and nothing. At 16 rows a list the ranking alone would cost 1.2M
+instructions per query, more than the rows; hence 64.
+
+Ranking the lists with unrounded query weights instead of int8 ones changes nothing (0.9683 /
+0.9847 against 0.9680 / 0.9847): the int8 router is not what limits recall.
+
+Build memory: rows are now encoded straight into the segment's bytes, so the build holds one copy
+of the index (it held two: 2.7 GB at 1M).
+
+Verdict: keep. Still to do: time at 1M on a quiet machine; the routing screen or graph (ranking
+is 0.5M of 2.25M instructions at 0.98); the Postgres side.
+
+## S3, S6, A2 (scouts): codes, the calibrated scan, second copies (notes 13, 19, 17)
+
+- **Codes** (exact search; hill 440.6 / 222.0 against 506.2 / 255.6, -13%). The certifying slack is
+  linear in a coordinate's relative error where MSE is quadratic, so the right allocation is one
+  bit per doubling of variance: int8 for the first 16-32 coordinates, 4 bits after. A row's four
+  numbers fit in 4 bytes instead of 16 (-13 on both scores, on its own). A row-scaled last byte
+  takes host fetches from 15.1 to 10.3, for 264 bytes a row. Nothing else on the code side moved
+  survivors by more than 10% (triangle form, orthogonal-part bound, box-and-sphere, sign bits,
+  list residuals): the tail is 76% of the slack. Verdict: keep the 4-byte row numbers and the
+  allocation as the next exact-mode change; the mixed 4-bit level needs timing first (by
+  instruction count a nibble byte costs 2.5 int8 bytes).
+- **Calibrated scan** (approximate search; hill at 64 lists 406.5 / 153.2 against 516.9 / 255.1
+  for tail 0.5 and 723.3 / 351.4 for the proof; kept 0.9990). A first level of 160 sign bits of
+  the row's residual to its list centre, 24 bytes a row, then int8 for the 2% that survive. That
+  layout is MRQ's (PVLDB 2026); what is new is the calibration: rows stand in for queries, and
+  conformal risk control sets one knob so the whole cascade loses at most a stated share of
+  neighbours (0.001 asked, 0.0005-0.00125 seen on held-out queries). Verdict: keep as the next
+  approximate-mode change; it is a kernel stage of its own (bits, not int8).
+- **Second copies** (rows-equivalent at 0.95 / 0.98 / 0.99, 16,000 lists): one copy 10,247 /
+  28,094 / 48,667; a quarter of the rows also stored in a second list (SOAR's rule, the rows that
+  gain most) 7,686 / 18,004 / 32,611. 5% of copies give most of it (-27% at 0.98). Only one
+  scanned copy in ten is a second sighting. Verdict: keep, at 5-10% copies, stored apart from the
+  lists so an exact search never reads them.
+
+## P07: the rebuilt index in Postgres, 100k rows (pgbench.py, same hour, a loaded machine)
+
+Cohere 100k, one client, LIMIT 10, 200 queries, median ms. Index: 1,561 lists, build 4.4 s, 84 MB.
+
+| recall | proven | pgvector HNSW (m=16, efc=200) |
+|---|---|---|
+| ~0.94 | 0.9375 at 0.33 | 0.9455 at 0.58 |
+| ~0.975 | 0.9775 at 0.39 | 0.9735 at 0.93 |
+| ~0.99 | 0.9910 at 0.47 | 0.9870 at 1.61 |
+| ~0.997 | 0.9975 at 0.68 | 0.9950 at 2.77; 0.9985 at 6.78 |
+| exact | 1.0000 at 0.62 | sequential scan 97.4 |
+
+A later run on a quieter machine gave 0.987 at 0.21 ms from 128 lists. A single query repeated
+takes 0.10-0.13 ms end to end, so on varied queries most of the time is no longer the index: it is
+the executor fetching and detoasting the 18 candidate rows. Fewer candidates (the codes scout's
+last byte; or, in approximate mode, handing over only the k best by the centre of their bounds)
+is now worth more in Postgres than a faster scan.
+
+`engine/pg/sql/check.sql`: 0 of 114-120 queries differ at every step of a row's life, both operators.
+The proven indexes on the 1M and OpenAI tables were dropped with the old format and are not
+rebuilt yet; the 1M comparison waits for a quiet machine.
+
+## Q01: TIN-like queries over vectors (`==>`, engine/pg/src/vquery.rs)
+
+The user's idea: "Person A AND Person B" over embeddings. The model is a text index's with vectors
+for words: a row holds a vector or a set (`vector[]`), a term is a named vector, and a row has the
+term when one of its vectors is within the query's radius of it. Terms combine as in TIN (AND and
+juxtaposition, OR, AND NOT, `[a, b]`, ALL OF, AT LEAST n OF); TIN's other constructs are refused
+by name. `faces ==> vquery('alice AND bob', 'people', 0.4)`; `vquery_l2` for Euclidean radii (the
+measure is in the type, so the planner can only pair a query with an index that measures the same
+way). Sets also order by their nearest member: `ORDER BY faces <=> $1`.
+
+Each term is an exact range search in the kernel (`within`); rows whose upper bound is inside the
+radius are returned as sure and skip the heap check, the rest are checked by the same function a
+sequential scan runs. Answered as an index scan or as a bitmap Postgres can combine with others.
+
+Checked (`check.sql`): 20 queries x 2 measures on 4,000 photos of 1-4 faces, after build, after
+inserts and deletes, after vacuum: 0 differ from the heap's answer. On Cohere 100k: `a OR b`
+(282 rows) 4.9 ms against 515 ms sequentially; with `AND id % 10 = 7` 2.7 ms; a query matching
+19,522 rows 153 ms against 406 ms; one matching 92% of the table 969 ms against 681 ms (the
+planner cannot yet tell: the operator's selectivity is a constant).
+
+Verdict: keep. Known ceilings (marked in the code): with an ORDER BY the query is only checked
+row by row on the heap; no selectivity estimate; a query built from a lookup table is a STABLE
+function, so a sequential scan re-evaluates it per row unless it is bound once.
+
+## S2 (scout): the basis and the centre (notes/12-transforms.md)
+
+Hypothesis: PCA of the data on the data mean is not the best transform for certifying.
+Refuted, globally: queries are distributed as rows, and the best non-orthogonal pair (balanced
+truncation, which contains weighted Cauchy-Schwarz) reduces to PCA. A rotation trained on 400
+queries memorises them (3.4% survivors on them, 14.3% held out). A query-aware head, a separate
+query centre, block tail norms, per-query coordinate order: nothing (the tail is Gaussian with the
+same energy profile in every row). List centring shortens the tail by about 1/rows-per-list and
+never pays for its inner product.
+
+What did help: choosing the first level's width per query (96 to 192 coordinates) from the
+query's own tail norm, 466.7 / 246.4 against 506.2 / 255.6; and a 16-coordinate head local to one
+of 32 classes, 495.1 / 252.7 (the class work is charged per query, so it pays more on larger tables).
+
+Verdict: discard new bases. Keep one idea for the kernel: a query whose tail is heavy should read
+its second level for every row in the sweep rather than for survivors one list at a time (the
+kernel already knows the share that survive after its first lists). With this the bounds scout's
+seeds (weighted Cauchy-Schwarz, block tail norms, box-and-sphere, triangle form) are all answered
+by the codes and bases scouts, in the negative; that scout is not restarted.
+
+## K18: in approximate mode, hand the host only the rows worth a visit
+
+P07 showed that in Postgres most of a query's time is the executor fetching candidate rows, 18 of
+them for 10 results. In a search that already drops rows without proof, a candidate is kept only
+if its bounds, narrowed to a share of their width around their centre, still overlap the k-th
+row's; the result closes with a row that was dropped with proof, under its own true bound.
+
+Cohere 100k, 256 lists, tail 0.5, 1,000 queries:
+
+| share of the bounds' width | recall | rows handed to the host |
+|---|---|---|
+| 1 (all that overlap) | 0.9894 | 18.3 |
+| 0.5 | 0.9894 | 14.1 |
+| 0.2 | 0.9894 | 12.1 |
+| 0.1 | 0.9888 | 11.6 |
+| 0 (the k nearest centres) | 0.9804 | 11.0 |
+
+Verdict: keep, at 0.25. Every value handed out is still a true lower bound of its row, so the
+executor's ordering never breaks; exact searches are untouched. Not yet timed in Postgres (the
+machine had 7 GB of system disk left; the launcher refused to start jobs).
+
+## A3 (scout): what the partition should optimise (notes/18-partition-objective.md)
+
+Hypothesis: k-means' objective (rows near their centre) is not what a query pays for.
+Headroom, measured: a query's true top 10 sit in 4.5 k-means lists on average; a router that knew
+which would read 402 rows at recall 0.98, where ranking by centre reads 25,327. Partitioning the
+exact 10-nearest-neighbour graph with METIS (100k rows) cuts fewer edges (54% against 65%) and
+costs 49% *more* rows: parts stop being round, and a centre no longer finds them. Moving rows to
+the list most of their neighbours are in: nothing.
+
+What worked: k-means on each row *averaged with the rows that count it among their 10 nearest*
+(three Lloyd rounds starting from plain k-means; queries and inserts still go to the nearest
+centre). Rows-equivalent at 0.95 / 0.98 / 0.99 with 16,129 lists: 6,361 / 20,907 / 40,398 against
+k-means' 10,497 / about 29,500 / 48,250. It stacks with second copies: 5,956 / 14,112 / 26,451 at
+1.25 copies. The side matters: averaging a row with the rows *it* wants makes things worse (hubs).
+With 20% of rows inserted after the build, three quarters of the gain survives (100k rows).
+
+Verdict: keep, with second copies, as the next change to the build. Both halve the rows read at
+0.98; in the kernel rows are now about 40% of an approximate query at 1M (rotation and ranking
+the lists are the rest), so expect about a fifth off the whole.
+
+All nine scouts launched in round 2 are accounted for: five kept (routing, codes, calibrated scan,
+second copies, partition objective), two discarded (probabilistic certificates, new bases), and
+two (tighter inequalities, group skipping) answered in the negative by the others' side
+experiments and the second reading rather than run to the end.
+
+## K19: the partition objective in the engine (engine/src/build.rs)
+
+A3's rule, built into `partition`: after k-means, each row's 10 nearest rows on the 128 leading
+coordinates (looked for in the 32 lists nearest its own), each row replaced by its mean with the
+rows that count it among theirs, three weighted Lloyd's steps, rows placed by that mean.
+
+Cohere 100k, 1,561 lists, kernel, 1,000 queries (tail 0.5):
+
+| lists read | recall before | recall after |
+|---|---|---|
+| 64 | 0.9238 to 0.9324 | 0.9364 |
+| 128 | 0.9677 | 0.9708 |
+| 256 | 0.9894 | 0.9899 |
+
+In rows at equal recall: about 15-20% fewer at 0.95, about 5% fewer at 0.98, nothing at 0.99.
+22% of rows end up in a list that is not their nearest centre's (the scout saw 25%). Build 2.9 s
+-> 4.8 s. Comparing rows with every centre instead of 24 of 40 groups' changes nothing (0.9407 vs
+0.9401 at 64 lists), and searching 64 lists for a row's neighbours instead of 32 adds 0.4% at 64
+lists for 3 s more.
+
+This is less than the scout measured: on its 100k lab it had 25% fewer rows at 0.98 and 0.99
+too, and on 1M (the hill's reading, through a graph router) 27% at 0.98. The reference code and
+mine do the same thing step for step, so the difference is in how the result is read, not yet
+found. Verdict: keep provisionally (it never loses, and helps most where lists are few); to be
+re-read on 1M in the kernel when the machine allows, and removed if it is flat there, since it
+costs build time.
+
+## P08: Postgres again at 100k, with K18 and K19 installed (pgbench.py, 500 queries, back to back)
+
+`check.sql` passes on the installed build (17 steps, 0 differing, both operators, sets and ==>).
+Cohere 100k, one client, LIMIT 10, median ms; pgvector HNSW's numbers are within 2% of P07's, so
+the machine was in the same state.
+
+| recall | proven | pgvector HNSW | ratio |
+|---|---|---|---|
+| ~0.88 | 0.8822 at 0.149 | 0.8870 at 0.381 | 2.6x |
+| ~0.94 | 0.9364 at 0.162 | 0.9446 at 0.586 | 3.6x |
+| ~0.97 | 0.9696 at 0.177 | 0.9750 at 0.947 | 5.3x |
+| 0.9896 | 0.9896 at 0.196 | 0.9896 at 1.612 | 8.2x |
+| ~0.997 | 0.9976 at 0.237 | 0.9952 at 2.785 | 11.7x |
+| exact | 1.0000 at 0.610 | | |
+
+Against P07 an hour earlier, proven went from 0.39 to 0.18 ms at 128 lists while HNSW did not
+move: handing the executor 12 rows instead of 18 (K18) was worth more than anything done to the
+scan, as the single-query floor measurement said it would be. Exact search (0.61 ms) is now
+faster than HNSW at recall 0.975. Build 6.5 s, 84 MB.
+
+## P09: what inserting does (lab/vec/scratch/main/inserts.py; Cohere 100k: 90,000 built, 10,000 inserted one by one)
+
+| | proven | pgvector HNSW |
+|---|---|---|
+| build on 90,000 rows | 10.3 s | 93.8 s |
+| insert, per row | 0.048 ms | 2.99 ms |
+| query before the inserts | 0.25 ms | 1.57 ms |
+| query after the inserts (recall 0.994 / 0.991) | **10.2 ms** | 1.63 ms |
+
+Inserting is 60x cheaper here and then costs it all back: the 10,000 new rows sit in a log that
+every query scores row by row, in float. A tenth more rows makes a query 40x slower. This is the
+scorecard's worst row; nothing else in it is a loss. Next: encode a row when it is inserted and
+file it under its list, so a scan reads it as it reads any other row.
+
+## K20 / P10: rows are encoded when they are inserted
+
+P09's loss, fixed. `Segment::encode` gives an added row what the build would have given it: its
+int8 codes and numbers in the segment's basis, and the list whose centre is nearest. (The row is
+rotated in f32, as a query is; what that rounding can move it by is added to each level's error
+and tail norm, so the numbers still bound it from the right side.) The delta's records hold that
+instead of the vector (880 bytes instead of 3,090 at 768 dimensions), each backend lays them out
+as the segment lays out its rows (`Extra`), and the scan reads both stores list by list with one
+bar, one heap and the same proof. An index built empty has no basis yet and keeps vectors, as
+before. Engine test: rows added after the build are found exactly, by top-k and by radius, under
+L2 and cosine, with a row twice as far out as anything built. `check.sql`: 17 steps, 0 differing.
+
+Cohere 100k: 90,000 built, 10,000 inserted one by one.
+
+| | proven | pgvector HNSW | |
+|---|---|---|---|
+| build on 90,000 rows | 5.6 s | 93.8 s | 17x |
+| insert, per row | 0.083 ms | 2.99 ms | 36x |
+| query before the inserts | 0.238 ms | 1.57 ms | |
+| query after (recall 0.993 / 0.991) | 0.222 ms | 1.63 ms | 7.3x |
+
+(An insert was 0.048 ms when it only logged the vector, and 0.58 ms with the build's f64
+rotation.) Known ceiling, marked in the code: a backend lays the delta out afresh whenever it has
+grown, so a workload that queries between single inserts pays for that each time.
+
+## E05: can whole groups of rows be proven out? (lab/vec/e05_group_skip.py)
+
+Tested directly instead of resting on the literature. Rows grouped by k-means on the 128 leading
+coordinates; a group's summary is its centre there with a radius (140 bytes) or a per-coordinate
+box (264 bytes), its largest tail norm and its smallest |row|^2; the bar is each query's true
+10th-nearest distance, the best a scan could ever have. Cohere 100k, 200 queries:
+
+| rows a group | summary | groups skipped | rows skipped | median bound / bar (1.0 would skip) |
+|---|---|---|---|---|
+| 16 | ball | 4.6% | 0.32% | -0.09 |
+| 16 | box | 6.4% | 0.58% | -0.22 |
+| 64 | ball | 0.6% | 0.01% | -0.40 |
+| 64 | box | 0.9% | 0.02% | -1.00 |
+| 256 | ball | 0.6% | 0.00% | -0.62 |
+| 256 | box | 0.8% | 0.00% | -1.63 |
+
+The typical group's bound is not even positive: its radius on the leading coordinates and its
+worst tail together allow an inner product larger than any row has. The few groups skipped are
+near-empty ones. Verdict: discard, now on our own numbers; an exact search at these dimensions
+reads something of every row.
+
+## B02: in-process, against Faiss, 100k rows (baselines.py and provenlab, same hour, one thread)
+
+Cohere 100k x 768 d, 500 queries, median ms. Faiss HNSW M = 32, efConstruction = 200 (build
+22.3 s); IVF-RaBitQ FastScan with refinement, 1,264 lists; Panorama (the exact method nearest
+ours). proven: 1,561 lists, build 4.8 s.
+
+| recall | proven kernel | Faiss HNSW | Faiss IVF-RaBitQ + refine | Faiss IVF-Panorama |
+|---|---|---|---|---|
+| ~0.88 | 0.8822 at 0.071 | 0.8602 at 0.099 | 0.8940 at 0.272 | 0.8476 at 0.164 |
+| ~0.93 | 0.9364 at 0.077 | 0.9244 at 0.170 | 0.9448 at 0.461 | |
+| ~0.97 | 0.9696 at 0.089 | 0.9642 at 0.295 | 0.9712 at 0.852 | 0.9604 at 0.363 |
+| ~0.99 | 0.9896 at 0.115 | 0.9880 at 0.528 | 0.9800 at 0.864 | |
+| ~0.997 | 0.9976 at 0.165 | 0.9946 at 0.957; 0.9976 at 1.802 | | 0.9958 at 0.953 |
+| exact | 0.498 | | | Panorama flat 1.377; IVF-Panorama 2.633 |
+
+At this size the kernel is 2-3x faster than Faiss's HNSW below 0.97 recall, 4.6x at 0.99 and
+11x at 0.9976, and its exact search (0.50 ms) is faster than HNSW at 0.988 (0.53 ms). This is
+100k rows: a graph's cost grows with the logarithm of the table and a scan's faster, and at 1M
+the last kernel measurement (before K18 and K19, on a loaded machine) was level with Faiss HNSW
+at 0.98-0.995 rather than ahead. The 1M rerun is the open question.
+
+## K21: second copies in the engine (format PROVEN03)
+
+A2's rule, built: the rows that SOAR's loss says a second list serves best are stored again
+under that list, laid out as rows are; a search of some lists reads a list's copies after its
+rows (a row met twice is kept once), a search of every list never reads them. A copy shares its
+row's bits (filters, vacuum) by way of the row it is a copy of.
+
+Cohere 100k, 1,561 lists, kernel, 1,000 queries, tail 0.5 (recall / rows read / thousand instructions):
+
+| lists read | no copies | 5% | 10% | 25% |
+|---|---|---|---|---|
+| 64 | 0.9364 / 4,749 / 747 | 0.9414 / 5,039 / 775 | 0.9443 / 5,336 / 795 | 0.9524 / 6,239 / 825 |
+| 128 | 0.9708 / 9,435 / 889 | 0.9738 / 10,007 / 931 | 0.9749 / 10,589 / 951 | 0.9797 / 12,367 / 1,011 |
+| 256 | 0.9899 / 18,786 / 1,144 | 0.9915 / 19,906 / 1,212 | 0.9918 / 21,045 / 1,245 | 0.9937 / 24,530 / 1,346 |
+
+At equal recall the copies save about 7-10% of the rows and none of the instructions: reading
+more lists reaches the same recall for the same work, without the 5-25% of extra index. The scout
+measured 27-36% fewer rows at 0.98 (1M rows, 16,000 lists, a graph router).
+
+Verdict: built, off by default (`BuildOptions::copies = 0`). Two of the three partition ideas
+from the second hill (this and K19) give a third or less in the kernel of what the hill showed;
+the one that reproduced fully is the plain one, more and shorter lists. Being re-read on 1M.
+
+## K22: the partition ideas on 1M rows, in the kernel
+
+Cohere 1M, 15,623 lists, 500 queries, tail 0.5, in-process (recall / rows read / thousand
+instructions / median ms on a loaded machine):
+
+| lists read | K19 partition, no copies | K19 partition, 10% copies |
+|---|---|---|
+| 128 | 0.9444 / 10,479 / 1,496 / 0.151 | 0.9516 / 12,173 / 1,569 / 0.168 |
+| 256 | 0.9672 / 20,736 / 1,775 / 0.196 | 0.9720 / 23,996 / 1,898 / 0.235 |
+| 512 | 0.9836 / 41,051 / 2,309 / 0.321 | 0.9864 / 47,325 / 2,525 / 0.358 |
+| 1,024 | 0.9938 / 81,070 / 3,341 / 0.509 | 0.9952 / 93,096 / 3,737 / 0.628 |
+
+Before K19 (300 queries): 0.9680 from 256 lists, 0.9847 from 512. So on 1M the partition
+objective does nothing, and at equal recall the copies save 2-3% of the instructions for 10%
+more index. Neither of the two ideas that looked best on the second hill survives the kernel at
+the size they were measured at. (The hill read both through a graph router whose cost falls with
+the number of lists returned; the kernel ranks every centre whatever is read.)
+
+Where the time goes at 1M (512 lists, 0.32 ms): 1.26M cycles for 2.31M instructions. A list read
+costs about 1,750 cycles for its 64 rows, 27 a row for 22 instructions: the scan is waiting for
+memory. The 512 lists are 4.7 MB scattered over 144 MB, and nothing tells the machine where the
+scan goes next. So at this size the levers are bytes a row and telling the machine in advance,
+not rows or instructions.
+
+Against Faiss HNSW in-process on 1M (measured in round 1 on a quieter machine): 0.9765 at 0.34 ms,
+0.993 at 0.64 ms. The kernel now: 0.9836 at 0.32 ms, 0.9938 at 0.51 ms.
+
+## K23: 1M in the kernel: what was removed, what was added
+
+Same 500 queries, same build otherwise (recall / rows read; build time):
+
+| lists read | with K19's partition step | without it |
+|---|---|---|
+| 128 | 0.9444 / 10,479 | 0.9422 / 10,183 |
+| 256 | 0.9672 / 20,736 | 0.9676 / 20,123 |
+| 512 | 0.9836 / 41,051 | 0.9824 / 39,871 |
+| 1,024 | 0.9938 / 81,070 | 0.9924 / 78,801 |
+| build | 78.5 s | 32.1 s |
+
+K19 is discarded and its code removed: a tenth of a point of recall for 3% more rows and a build
+2.4x as long. (At 100k it had looked like 15-20% fewer rows at 0.95; part of that was the
+two-level k-means catching up with flat k-means at low recall.)
+
+Choosing the lists to read by a cut from a sample of the centres' scores, made exact among the
+few that pass: 2,309k -> 2,180k instructions at 512 lists. Kept.
+
+Reading ahead. Back to back on 1M (median ms at 256 / 512 / 1,024 lists):
+
+| | 256 | 512 | 1,024 |
+|---|---|---|---|
+| no read-ahead | 0.193 | 0.308 | 0.493 |
+| next batch's rows asked for, into the first-level cache | slower than none (0.228 / 0.362 / 0.647 in an earlier run) | | |
+| the head of the run after next only, second-level cache | 0.191 | 0.288 | 0.480 |
+| next batch's rows, second-level cache | 0.182 | 0.256 | 0.427 |
+
+Kept: the last, for segments whose first level is over 32 MB (on 100k rows it only adds
+instructions). 18% more instructions, 13-17% less time: at this size the scan waits for memory,
+as the cycle counts said. The machine's own read-ahead does not catch on within runs of 64 rows.
+
+Exact search on 1M (before the read-ahead, which it does not use): 3.97 ms, 31.1M instructions,
+3.5% of rows past the first level, 17.5 rows to the host.
+
+Cohere 1M in the kernel now, tail 0.5, a loaded machine: 0.9676 at 0.18 ms, 0.9824 at 0.26 ms,
+0.9924 at 0.43 ms; build 32-41 s. Faiss HNSW in round 1 on a quieter machine: 0.9765 at 0.34 ms,
+0.993 at 0.64 ms, 0.997 at 1.23 ms (not rerun: it needs 4 GB the machine does not have now).
+
+## P11: the final build installed (format PROVEN03), 100k
+
+`check.sql`: 17 steps, 0 differing. Cohere 100k, 500 queries, median ms: 0.8652 at 0.152,
+0.9290 at 0.165, 0.9688 at 0.185, 0.9896 at 0.213, 0.9980 at 0.273, exact 0.617; build 4.2 s.
+Without K19's partition step the low-recall points are 1-2 points lower than P08's at the same
+number of lists (0.8822, 0.9364), the high ones unchanged: that step helped small tables at low
+recall only, and was removed for doing nothing on 1M.
+
+## K24: where a query's time goes on 1M rows (timers in the scan, then removed)
+
+Cohere 1M, 512 of 15,623 lists, tail 0.5, mean of 500 queries, before any of the changes below
+(0.29 ms a query):
+
+| part | us | share |
+|---|---|---|
+| rotating the query (768 x 768, float32) | 28 | 10% |
+| ranking 15,623 centres (2.25 MB of int8) | 22 | 8% |
+| choosing the lists and ordering them | 30 | 10% |
+| the rows (39,871 of them, first level and on) | 208 | 72% |
+
+So at this size a third of a query is spent before a row is read, and a row costs 5.2 ns: 21
+cycles for 28 instructions, which is a scan waiting for memory (144 bytes a row).
+
+## K25: sketches. One sign bit a coordinate, read before the first level (kept)
+
+Hypothesis (the calibrated-scan scout's, note 19, and MRQ's layout): in approximate mode the
+first thing read for a row does not have to prove anything, so it should be the fewest bytes that
+estimate the row's distance well, and one sign bit a coordinate does that better per byte than
+int8.
+
+Built: for every row, the signs of its 192 leading rotated coordinates taken about its list's
+centre (as the scan decodes the centre), and four 16-bit numbers; sixteen rows to a 512-byte
+block, the bits transposed so one `tbl` instruction looks up four coordinates for sixteen rows
+(Faiss FastScan's and RaBitQ's layout). 32 bytes a row plus padding to whole blocks per list: the
+index grows from 845 to 881 bytes a row. The estimate is
+`<A, centre> - |centre|^2/2 + kappa <A, s> + base`: the first two are what ranking the lists
+computed, `<A, s>` is 48 table lookups, and `base` holds everything about the row that no query
+changes (which is why the query's tables are built once a query and not once a list, although
+the signs are about each list's own centre). Rows whose estimate plus an allowance reaches the
+bar have their first level read (asked for when found, read after the batch's sketches); the
+rest of the scan is unchanged, and a search that proves never reads a sketch.
+
+Two things had to be found out with a numpy replica (`lab/vec/scratch/main/sk_check.py`, 200
+queries, 256 lists, the true bar):
+
+1. **The scale has to be the unbiased one.** My first kappa was the regression of the offset on
+   its signs (least error over all queries). It reads true neighbours low by 2.3 of its own
+   standard deviations: for a query sitting where the row is, kappa <r, s> must be |r|^2, and the
+   regression gives |r|^2 cos^2. With kappa = |r|^2 / |r|_1 (RaBitQ's choice) the neighbours'
+   error is centred (+0.2 sd) and half as many rows pass at equal kept: 1.6% of rows at kept
+   0.998 against 2.75% at 0.9957.
+2. **Per-coordinate weights do not help** (1.86% against 1.61% passed at kept 0.998), so the
+   sketch is plain signs. 128 bits pass twice as many rows (3.5%), 256 bits 20% fewer (1.29%).
+
+The allowance. Two unknowns: the sketch's own error, sd = eps x (the query's distance from the
+list's centre), and the inner product past coordinate 192, which for true neighbours is
+0.19 +- 0.12 of its bound T. First rule: 1.5 sd + 0.5 T. A new test on 64-dimension data made me
+look again: there the sketch covers every coordinate, T is zero, and 1.5 sd is all a row gets
+(the test turned out not to lose anything to it, but the rule had no reason to be right there).
+Final rule: `0.2 T + 2 sqrt(sd^2 + (0.125 T)^2)`, two deviations of the two errors together,
+scaled by `tail` like the levels' rule. On 100k rows at 64 / 256 / 512 lists: 2.5 deviations lose
+nothing and pass 871 / 1,391 / 1,620 rows a query; 2 lose 2 neighbours in 10,000 and pass
+596 / 848 / 939; 1.5 lose 8 to 14 in 10,000 and pass 457 / 604 / 650.
+
+Result, kernel, same binary with and without sketches, each query's best of 7 passes (the machine
+was shared and single passes moved by 30%; `provenlab --passes 7`), median ms (kcycles):
+
+| Cohere 1M, lists read | recall | first level only | sketches first |
+|---|---|---|---|
+| 128 | 0.9422 | 0.120 (509) | 0.104 (449) |
+| 256 | 0.9676 | 0.160 (683) | 0.127 (556) |
+| 512 | 0.9824 | 0.240 (1,009) | 0.165 (720) |
+| 1,024 | 0.9924 | 0.392 (1,609) | 0.243 (1,047) |
+| 2,048 | 0.9970 | 0.694 (2,800) | 0.397 (1,660) |
+
+Recall is the same to four digits. On 100k rows it is a wash (0.065 / 0.073 / 0.084 / 0.102 /
+0.132 ms at 32 to 512 lists against 0.065 / 0.073 / 0.084 / 0.103 / 0.138; recall lower by 0.0002
+at three of the five points): the first level fits in cache there, and the sketch kernel costs as
+many instructions a row as the int8 one (about 28: 15 for the lookups, 6 for the four numbers and
+the comparison, the rest padding and per-list work). At 1M the sweep costs 1.8 ns a row against
+5.2, and what is left of a 512-list query is: sketches 73 us, rotation 26, ranking centres 20,
+choosing lists 14, later levels 20, the rows that pass 6.
+
+Faiss HNSW on the same data (round 1, a quieter machine, one pass): 0.9765 at 0.34 ms, 0.993 at
+0.64, 0.997 at 1.23. So at 1M the kernel is now 2 to 3 times faster than Faiss's HNSW at equal
+recall, where a day ago it was level at 0.98.
+
+Not done: sketches for rows added after the build and for second copies (they are read at the
+first level); an x86 kernel (pshufb); the sweep is not used there.
+
+## K26: tried beside it
+
+| change | result | verdict |
+|---|---|---|
+| Choosing lists: one pass that keeps `order` in stored order, selection on bare integer keys, no sort but the seeds', the sampled cut up to a quarter of the lists | 30 -> 14 us at 512 lists, 49 -> 20 at 1,024 | kept |
+| Ranking only the lists of the groups nearest the query (the two-level k-means' groups, enough to hold 4 lists per list read, at least an eighth of all) | recall 0.9174 / 0.9392 / 0.9532 / 0.9862 at 128 / 256 / 512 / 1,024 lists against 0.9420 / 0.9674 / 0.9824 / 0.9924; ranking 22 -> 11 us | discarded and removed: the nearest lists are not in the nearest groups (the same thing that kept whole lists from being ruled out) |
+| Four running sums instead of one in the sketch kernel | no change: the kernel is bound by its instruction count, not by that chain | kept (harmless) |
+| Batches of 256 / 2,048 / 8,192 rows instead of 512 | 770 / 765 / 901 kcycles against 717 at 512 lists | 512 stays |
+| A half-float basis, widened on the fly (half the bytes to pull through the cache; micro-benchmark, not built) | rotation 23.9 -> 19.5 us at 768 d, 98 -> 79 at 1,536 | discarded: 4 us is not worth a certificate ten times looser (the stored basis would be orthonormal to 1e-3, not 1e-6) |
+| Rotating 1, 2 or 8 rows of the basis at a time, or asking ahead for them | 31, 31, 28 us against 23 for four rows; no gain from asking ahead | four rows stay |
+| Sketch of 256 bits | 2.4x fewer rows pass, recall lower by 0.001 at the same allowance, 8% more instructions | 192 stays (not settled: a noisy machine) |
+
+## P12: sketches in Postgres (format PROVEN04), and the 1M comparison at last
+
+The build no longer holds the vectors: `ambuild` writes them to a temporary file of Postgres's
+(`OpenTemporaryFile`: its temporary tablespace, its `temp_file_limit`, removed at the end of the
+transaction however it ends) and maps it for the engine, and the two extra copies of the finished
+segment are gone (one made to align it, one to append the filter columns). A 1M x 768 build held
+3.1 GB of vectors and up to three copies of a 0.9 GB segment; now it holds the segment once and
+0.5 GB of leading coordinates. That is what let the 1M tables be indexed on this machine.
+
+`check.sql`: 17 steps, 0 differing, three true checks.
+
+Cohere 100k, 500 queries, median ms, same hour (pgvector 0.8.7 HNSW m 16, ef_construction 200):
+
+| | recall in ms |
+|---|---|
+| proven, 32 / 64 / 128 / 256 / 512 / 1,024 lists | 0.8652 in 0.149, 0.9288 in 0.163, 0.9686 in 0.183, 0.9894 in 0.195, 0.9978 in 0.228, 0.9996 in 0.315 |
+| proven, exact | 0.647 |
+| HNSW, ef_search 20 / 40 / 80 / 160 / 320 / 640 / 1,000 | 0.8870 in 0.408, 0.9446 in 0.615, 0.9750 in 0.985, 0.9896 in 1.688, 0.9952 in 2.895, 0.9984 in 5.159, 0.9992 in 7.097 |
+
+(P11, the build before: 0.9896 in 0.213, 0.9980 in 0.273.) Build 4.0 to 8.5 s over three builds,
+87 MB.
+
+Cohere 1M, one session, each index prewarmed, one untimed pass and the median of three timed
+ones (pass medians within 3% of each other for every row but HNSW's first):
+
+| | recall in ms |
+|---|---|
+| proven, 32 / 64 / 128 / 256 / 512 / 1,024 lists | 0.8502 in 0.175, 0.9030 in 0.183, 0.9410 in 0.202, 0.9674 in 0.253, 0.9826 in 0.292, 0.9926 in 0.381 |
+| proven, exact | 3.56 |
+| proven, `proven.recall` 0.90 / 0.95 / 0.99 asked | 0.9410 in 0.229, 0.9674 in 0.257, 0.9926 in 0.377 |
+| pgvector HNSW, ef_search 10 / 20 / 40 / 80 / 160 / 320 / 640 / 1,000 | 0.8162 in 0.355, 0.8958 in 0.478, 0.9474 in 0.706, 0.9754 in 1.198, 0.9882 in 2.114, 0.9964 in 3.823, 0.9978 in 7.02, 0.9992 in 10.4 |
+| VectorChord (2,000 lists, epsilon 1.9), probes 10 / 20 / 40 / 80 / 160 / 320 | 0.8200 in 0.350, 0.8862 in 0.523, 0.9344 in 0.877, 0.9664 in 1.684, 0.9868 in 2.982, 0.9954 in 5.837 |
+| pg_pinecone, calibrated / 0.05 / 0.1 / 0.2 / 0.5 of the index | 0.9488 in 0.975, 0.9678 in 1.376, 0.9894 in 2.939, 0.9986 in 6.212, 1.0000 in 13.06 |
+
+HNSW's numbers are a little better than round 1's on the same index (0.9745 in 1.33 then), so
+the machine was not holding it back. proven's build: 146.8 s in Postgres (the kernel's part is
+about 45 s; the rest is reading 1M toasted vectors), 858 MB. Its first run, before the others,
+gave 0.186 / 0.204 / 0.225 / 0.252 / 0.294 / 0.400 ms and 3.56 exact.
+
+Eight clients, 300 queries each: proven at 1,024 lists (recall 0.9947) 8,025 queries a second,
+HNSW at ef_search 160 (0.9893) 1,999, proven exact 600.
+
+The system disk went from 9 GB free to 6 during the 1M build and back to 7: a watchdog stood
+ready to stop Postgres under 5.
+
+OpenAI 500k x 1,536 d, same procedure (proven and VectorChord in one run; HNSW in that run and
+again on its own):
+
+| | recall in ms |
+|---|---|
+| proven, 32 / 64 / 128 / 256 / 512 / 1,024 lists | 0.8580 in 0.386, 0.9152 in 0.428, 0.9572 in 0.487, 0.9788 in 0.562, 0.9932 in 0.672, 0.9990 in 0.816 |
+| proven, exact | 3.38 |
+| VectorChord, probes 10 / 20 / 40 / 80 / 160 / 320 | 0.8502 in 0.335, 0.9054 in 0.449, 0.9438 in 0.689, 0.9702 in 1.172, 0.9832 in 2.110, 0.9912 in 4.141 |
+| pgvector HNSW, ef_search 40 / 80 / 160, today (pass medians) | 0.9512 in 0.84-1.86, 0.9794 in 1.76-5.01, 0.9920 in 3.25-9.31 |
+| pgvector HNSW, round 1 (a quieter machine) | 0.959 in 0.93, 0.9825 in 1.71, 0.992 in 2.63, 0.995 in 5.40 |
+
+Build 103.5 s, 804 MB. HNSW's passes did not settle today in either run (its 3.9 GB index and the
+table's pages share a 4 GB buffer pool, and the machine was short of memory): round 1's numbers
+are the fair ones for it. Below recall 0.9 VectorChord is level with proven or a little ahead
+(0.8502 in 0.335 ms against 0.8580 in 0.386): at 1,536 dimensions a proven query costs about
+0.33 ms before it reads a row (rotating the query alone is 0.1 ms in the kernel, and the executor
+detoasts a dozen 6 KB vectors to check the candidates). Above 0.94 proven is 1.4 to 6 times
+faster than VectorChord and 2 to 6 times faster than HNSW's round-1 numbers.
+
+x86-64 under Rosetta: 9 tests pass (the sketches are built and parsed there but not read).
+
+## P13: what had not been remeasured with sketches (Cohere 1M unless said)
+
+Filters, an expression of the row's id kept in the index (proven) or checked by the other
+engines' own means (HNSW: iterative scan; VectorChord: prefilter), 200 queries:
+
+| one row in 10 passes | recall in ms |
+|---|---|
+| proven, 256 / 512 / 1,024 / 2,048 / 4,096 lists | 0.9220 in 0.388, 0.9620 in 0.462, 0.9870 in 0.581, 0.9965 in 0.803, 0.9990 in 1.190 |
+| proven, exact | 3.84 |
+| pgvector HNSW, ef_search 40 / 200, iterative | 0.9245 in 1.73, 0.9565 in 2.92 |
+| VectorChord, probes 20 / 80 / 320, prefilter | 0.8085 in 0.675, 0.9410 in 1.829, 0.9870 in 6.730 |
+
+| one row in 100 passes | recall in ms |
+|---|---|
+| proven, 256 / 512 / 1,024 / 2,048 / 4,096 lists | 0.7515 in 0.336, 0.8565 in 0.352, 0.9385 in 0.389, 0.9810 in 0.447, 0.9975 in 0.526 |
+| proven, exact | 0.90 |
+| pgvector HNSW, ef_search 40 / 200, iterative (best of the two scan limits) | 0.9480 in 19.8, 0.9530 in 14.3 |
+| VectorChord, probes 20 / 80 / 320, prefilter | 0.5865 in 1.215, 0.8355 in 2.612, 0.9670 in 7.348 |
+
+A bug found on the way: with one row in 100 passing, 4,096 lists took 6.2 ms where exact took
+1.1. The read-ahead (K-series) asked for every row of the next lists, 47 MB a query, when a
+sparse filter reads a row or two of each. It is off under a sparse filter now; the numbers above
+are after that.
+
+LIMIT 100, 300 queries: proven 0.9215 in 0.912 ms, 0.9604 in 0.999, 0.9845 in 1.134, exact 6.06;
+pgvector HNSW 0.9511 in 4.03 (passes 2.9 to 7.7), 0.9792 in 13.6, 0.9909 in 26.3.
+
+Inserts, 10,000 rows one at a time into an index built on the rest:
+
+| | build | a row | query after (256 lists / ef_search 160) |
+|---|---|---|---|
+| proven, 100k | 3.6 s | 0.086 ms | 0.9933 in 0.212 ms |
+| pgvector HNSW, 100k | 95.6 s | 3.48 ms | 0.9917 in 1.950 ms |
+| proven, 1M | 160.6 s | 0.133 ms | 0.9693 in 0.257 ms (0.9674 in 0.253 on a fresh build) |
+
+HNSW on 990,000 rows was not built for this (ten minutes and several GB the machine did not
+have); its 1M insert cost is not measured.
+
+Eight clients on 100k rows at recall 0.990: proven 18,218 queries a second, HNSW 2,387.
+
+## K27: an x86 kernel for the sketches, and their width chosen by the spectrum
+
+The sketch sweep on pshufb (the same sixteen-entry table lookup), compiled into builds for
+x86-64-v2 and up, with `fma` matching the plain code's rounding in that build. As x86-64-v3 under
+Rosetta: the kernel keeps exactly the rows the plain loop keeps, and the guessing searches of the
+test go through it. Nothing is timed there; Rosetta's timings would say nothing.
+
+OpenAI's 1,536-dimension embeddings showed the sketch's width cannot be a constant. Variance past
+a coordinate (a 50k-row sample):
+
+| past coordinate | 128 | 192 | 256 | 384 | 512 | 768 | 1,024 | 1,280 |
+|---|---|---|---|---|---|---|---|---|
+| Cohere 768 | 28.7% | 16.5% | 8.3% | 1.6% | 0.5% | | | |
+| OpenAI 1,536 | 42.5% | 31.7% | 24.4% | 15.3% | 10.0% | 4.1% | 1.5% | 0.4% |
+
+With 192 bits on OpenAI 500k a third of the variance is out of the sketch's sight and its
+allowance lets most rows through: 58% pass at 32 lists, 14% at 512. Kernel, best of 5:
+
+| lists | 192 bits | 384 bits | 512 bits |
+|---|---|---|---|
+| 32 | 0.8586 in 0.209 ms | 0.8586 in 0.180 | 0.8582 in 0.171 |
+| 128 | 0.9568 in 0.285 | 0.9568 in 0.210 | 0.9556 in 0.199 |
+| 512 | 0.9932 in 0.407 | 0.9930 in 0.311 | 0.9914 in 0.293 |
+
+Kept: the build takes the fewest coordinates (in 64s) that leave at most 18% of the variance
+past them: 192 on Cohere (unchanged), 384 on OpenAI (56 bytes a row; the index grows from 1,665
+to 1,692 bytes a row).
+
+Also seen, not acted on: of the kernel's 0.138 ms before a row is read at 1,536 dimensions, 0.1
+is rotating the query; and Cohere's last 256 coordinates hold 0.5% of the variance (OpenAI's
+last 256, 0.4%). Not storing codes for them, and not rotating into them, would take 29% off
+Cohere's index and a third off its rotation for bounds wider by about (0.04)^2; the certificate
+for a basis that is not square needs writing first.
+
+OpenAI 500k in Postgres with the 384-bit sketch (rebuilt: 139.5 s, 817 MB), VectorChord in the
+same run:
+
+| | recall in ms |
+|---|---|
+| proven, 32 / 64 / 128 / 256 / 512 / 1,024 lists | 0.8580 in 0.365, 0.9152 in 0.384, 0.9572 in 0.419, 0.9786 in 0.513, 0.9928 in 0.556, 0.9986 in 0.722 |
+| proven, exact | 3.46 |
+| VectorChord, probes 10 / 20 / 40 / 80 / 160 / 320 | 0.8502 in 0.356, 0.9054 in 0.496, 0.9438 in 0.786, 0.9702 in 1.351, 0.9832 in 2.220, 0.9912 in 4.343 |
+
+(With 192 bits: 0.9572 in 0.487, 0.9932 in 0.672.) Level with VectorChord at 0.85, ahead from 0.9
+up. Cohere 100k rerun on this build: 0.9894 in 0.187 ms, 0.9978 in 0.218, exact 0.626;
+`check.sql` 17 steps, 0 differing.
+
+Checked while writing up: scoring per-list residual sign codes from one table a query, with the
+centre folded into numbers kept per row, is what the RaBitQ library does too (Faiss's
+IndexIVFRaBitQFastScan builds a table for every list it probes). Not ours.
+
+## P14: HNSW on OpenAI settled; TOAST measured; the machine at its limit
+
+pgvector HNSW on OpenAI 500k, run first on a freshly started server, passes within 5% of each
+other from ef_search 40 up:
+
+| ef_search | 10 | 20 | 40 | 80 | 160 | 320 | 640 | 1,000 |
+|---|---|---|---|---|---|---|---|---|
+| recall | 0.8164 | 0.9010 | 0.9512 | 0.9794 | 0.9920 | 0.9960 | 0.9984 | 0.9988 |
+| median ms | 0.442 | 0.542 | 0.892 | 1.396 | 2.297 | 4.400 | 7.465 | 10.683 |
+
+Better than round 1's (0.9825 in 1.71, 0.992 in 2.63), so these replace them. proven on the same
+table (P13/K27): 0.8580 in 0.365, 0.9152 in 0.384, 0.9572 in 0.419, 0.9786 in 0.513, 0.9928 in
+0.556, 0.9986 in 0.722: ahead of HNSW at every point, by 2.1x at 0.95, 2.7x at 0.98, 4.1x at
+0.992, 10x at 0.998.
+
+What TOAST costs (`lab/vec/storage.py`): the executor checks a dozen candidates a query against
+the heap, and a 768-float vector is TOASTed by default, so each check is a lookup in the TOAST
+index and two chunk fetches. Cohere 100k copied into two fresh tables, each with only a proven
+index, 500 queries, median of three passes:
+
+| vector column | 32 lists (recall 0.8652) | 256 lists (0.9894) | exact |
+|---|---|---|---|
+| TOASTed (the default) | 0.154 ms | 0.192 ms | 0.596 ms |
+| inline (`SET STORAGE PLAIN`) | 0.121 ms | 0.160 ms | 0.573 ms |
+
+32 us a query, a fifth of an approximate query's time, for one ALTER TABLE before loading; the
+table is no larger (390 MB against 400). pg_vectorsearch's README gives the same advice for the
+same reason. Not measured at 1,536 dimensions, where a vector is four chunks and still fits a
+page inline: that needs a 3 GB copy of the OpenAI table and a rebuild the machine had no room for.
+
+Not run: pgvector's partial indexes and pg_pinecone's filter modes against the new build (they
+need a proven index on the 1M table with real columns), and HNSW's insert cost on 1M (a
+990,000-row HNSW build). The watchdog stopped Postgres at 4 GB free while the first of these was
+building; the script then restarted the server for the next step without a watchdog (its loop
+had exited), which I caught and stopped by hand. Every heavy job today has left about 1 GB more
+in swap that does not come back while the other processes sit idle: the system disk went from
+11 GB free to 5 over the day. Nothing heavy should run until that is freed.
+
+A prior-art search on the system's claims is in the report ("What is new, and what is not"). It
+found certified exclusion on GPUs (CertEx, Lychee, Zarc: October and November 2026) and a
+Postgres competitor not yet measured (pg_vectorsearch).
+
+## P15: inline storage at 1,536 dimensions (a 100k-row subset of OpenAI 500k)
+
+`lab/vec/storage.py openai-500k 100000`, recall against the index's own exact search of the
+subset, a 1 GB buffer pool (the machine had no room for more):
+
+| vector column | 32 lists (recall 0.8954) | 256 lists (0.9918) | exact |
+|---|---|---|---|
+| TOASTed | 0.334 ms | 0.392 ms | 1.121 ms |
+| inline | 0.293 ms | 0.342 ms | 1.074 ms |
+
+41 to 50 us a query. On the 500k table that would put the 32-list point near 0.32 ms against
+VectorChord's 0.356; not run there.
+
+pg_vectorsearch: cloned to `/Volumes/ExternalData/repos/_ext/pg_vectorsearch` (commit b7cef3d)
+and configured with meson; the install step was refused by the session's permission check,
+rightly, since I had asked the user about it and not had an answer. Not built, not loaded.
+
+## K28: no codes for coordinates that hold no variance (kept)
+
+Hypothesis: Cohere's last 256 rotated coordinates hold 0.5% of the variance (K27's table). Coding
+them costs a third of the index and a third of every query's rotation, to tighten bounds by
+about (0.04)^2.
+
+The certificate for a basis that is not square. With B the stored rows, y = B b and
+b_out = b - B'y, the identity <a, b> = <B a, y> + <a, b_out> is exact for any B. If
+|B B' - I| <= kappa then |b_out|^2 <= |b|^2 - (1 - kappa)|y|^2, the same for the query, and
+|<a, b_out>| <= |a_out| |b_out| + kappa |B a| |y|. So a row's rho for each level takes in
+|b_out|, the query's length past a level takes in |a_out| (with the f32 rotation's rounding
+counted against what was seen), the final bounds get |a_out| times the last level's rho, and
+kappa is now |I - B B'| over the stored rows (the same number as before when B is square). A row
+encoded at insert time gets the same treatment. Nothing else in the scan changed.
+
+The build leaves out trailing coordinates holding under 0.6% of the variance (`BuildOptions::rest`),
+never inside the first level: Cohere keeps 512 of 768, three levels instead of four. Test: codes
+for half the coordinates of the test data, both metrics, every bound holds and the search is
+exact; the rest of the suite runs with the default cut. As x86-64 too.
+
+Cohere 100k, kernel, best of 5:
+
+| | all 768 coded | 512 coded |
+|---|---|---|
+| bytes a row | 902 | 622 |
+| 32 / 128 / 512 lists, ms (recall 0.8652 / 0.9686 / 0.9978 both) | 0.064 / 0.084 / 0.130 | 0.053 / 0.072 / 0.119 |
+| rows to the host, approximate | 12.3 | 13.1 |
+| exact, ms | 0.431 | 0.432 |
+| rows to the host, exact | 18.1 | 24.3 |
+
+In Postgres (a 1 GB buffer pool): index 61 MB (was 87; HNSW 391), 0.8652 in 0.137 ms, 0.9288 in
+0.147, 0.9686 in 0.157, 0.9894 in 0.177, 0.9978 in 0.205, 0.9996 in 0.287, exact 0.596 (was
+0.150 / 0.160 / 0.171 / 0.187 / 0.218 / 0.312 and 0.626). `check.sql`: 17 steps, 0 differing.
+
+Kept as the default. The cost is in exact search: six more rows a query for the executor to
+check, which the shorter rotation pays for at 768 dimensions. Not rebuilt on the 1M or OpenAI
+tables (no room on the machine today); indexes built before this are read correctly as they are.
+
+## P16: the current build beside the others on 100k rows (what fits the machine)
+
+Cohere 100k, one run, a 1 GB buffer pool (every index here is under 420 MB), 500 queries, median
+of three timed passes, all within 3% of each other.
+
+| | recall in ms |
+|---|---|
+| proven, 32 / 64 / 128 / 256 / 512 / 1,024 lists | 0.8652 in 0.130, 0.9288 in 0.138, 0.9686 in 0.151, 0.9894 in 0.167, 0.9978 in 0.196, 0.9996 in 0.248 |
+| proven, exact | 0.590 |
+| pgvector HNSW, ef_search 10 / 20 / 40 / 80 / 160 / 320 / 640 / 1,000 | 0.7980 in 0.264, 0.8870 in 0.361, 0.9446 in 0.537, 0.9750 in 0.877, 0.9896 in 1.527, 0.9952 in 2.608, 0.9984 in 4.632, 0.9992 in 6.462 |
+| VectorChord, probes 10 / 20 / 40 / 80 / 160 / 320 | 0.8472 in 0.174, 0.9202 in 0.229, 0.9656 in 0.395, 0.9858 in 0.654, 0.9944 in 1.120, 0.9962 in 1.969 |
+
+With a filter on a real column that one row in 100 passes (200 queries):
+
+| | recall in ms |
+|---|---|
+| proven (the same index, the column in it), 512 / 1,024 lists / exact | 0.9660 in 0.129, 0.9965 in 0.142, 1.0000 in 0.160 |
+| pgvector HNSW, a partial index built for this one value, ef_search 40 / 100 | 0.9990 in 0.137, 1.0000 in 0.190 |
+| pg_pinecone, its filter column, default | 1.0000 in 3.307 |
+| b-tree on the column, then sort | 1.0000 in 1.325 |
+
+proven is ahead of HNSW and VectorChord at every recall measured. Under the filter it is level
+with a partial HNSW index, which serves that one value and nothing else (a value per index), and
+8 and 20 times faster than the two that, like it, serve any value. The 1M versions of the filter
+comparison against the current build were not run (no room on the machine).
+
+pg_vectorsearch's published 1M numbers (Tiger Data's announcement), for the record since it
+could not be built here: index 280 MB, built in about 3 minutes; p50 3 ms at recall 0.95 and
+9 ms at 0.99 on a 4 GiB, 2-vCPU instance; 9 and 15 ms on 2 GiB. Dataset and dimension not
+stated; the table does not fit those machines' memory. Not comparable with a laptop that has
+everything cached. Its index is smaller than ours (one bit a coordinate, the rest read from the
+heap).
+
+## P17: the 1M and OpenAI tables on the current build, and the 1M filter comparison
+
+Run with a 1 GB buffer pool under `lab/vec/scratch/main/guarded.sh`, whose guard ends the script
+if the system disk loses 400 MB or swap use grows by 400 MB. It never fired: free disk went from
+5.7 to 6.6 GB over the four steps. So the day's swap growth came from the 4 GB buffer pool being
+filled, not from the 1M jobs (a build now holds about 1.2 GB), and these runs were safe all along
+with a smaller pool. proven reads its index through its own mapped file, so the pool's size does
+not touch its numbers; the partial HNSW indexes (391 and 39 MB) and pg_pinecone's (130 MB) fit.
+
+Cohere 1M, rebuilt: 92.7 s (was 146.8), 597 MB (was 858).
+
+| lists | 32 | 64 | 128 | 256 | 512 | 1,024 | exact |
+|---|---|---|---|---|---|---|---|
+| recall | 0.8502 | 0.9030 | 0.9410 | 0.9674 | 0.9826 | 0.9926 | 1 |
+| median ms | 0.169 | 0.179 | 0.208 | 0.250 | 0.297 | 0.378 | 3.71 |
+
+Recall identical to the build with every coordinate coded, times within 3% of it (0.175 / 0.183 /
+0.202 / 0.253 / 0.292 / 0.381, exact 3.56): at 1M the shorter rotation is a smaller share of a
+query than at 100k, and exact search pays 4% for the extra rows it hands over.
+
+Cohere 1M with a real filter column (table `cohere_1m_f`), 200 queries:
+
+| one row in 10 passes | recall in ms |
+|---|---|
+| proven, 256 / 512 / 1,024 / 2,048 / 4,096 lists, exact | 0.9220 in 0.405, 0.9620 in 0.461, 0.9870 in 0.582, 0.9965 in 0.777, 0.9990 in 1.158, 1 in 3.61 |
+| pgvector HNSW, a partial index for the one value (100k rows), ef_search 40 / 100 / 400 | 0.9570 in 0.618, 0.9860 in 1.192, 0.9985 in 3.559 |
+| pg_pinecone, filter column | 1.0000 in 93.3 |
+| b-tree, then sort | 1.0000 in 166.7 |
+
+| one row in 100 passes | recall in ms |
+|---|---|
+| proven, 1,024 / 2,048 / 4,096 lists, exact | 0.9385 in 0.374, 0.9810 in 0.426, 0.9975 in 0.505, 1 in 0.990 |
+| pgvector HNSW, a partial index for the one value (10k rows), ef_search 40 / 100 / 400 | 0.9775 in 0.350, 0.9950 in 0.613, 0.9995 in 1.785 |
+| pg_pinecone, filter column | 1.0000 in 26.1 |
+| b-tree, then sort | 1.0000 in 23.4 |
+
+Against an index built for that one value: ahead at one in 10 (1.3x at 0.96, 2x at 0.987, 3x at
+0.999), and about level at one in 100 (the partial index is 18% faster at recall 0.98, proven
+faster from 0.995 up and exact in 0.99 ms where the partial index needs 1.79 for 0.9995).
+
+OpenAI 500k, rebuilt: 83.0 s (was 139.5), 669 MB (was 817).
+
+| lists | 32 | 64 | 128 | 256 | 512 | 1,024 | exact |
+|---|---|---|---|---|---|---|---|
+| recall | 0.8580 | 0.9152 | 0.9572 | 0.9788 | 0.9932 | 0.9988 | 1 |
+| median ms | 0.331 | 0.351 | 0.376 | 0.414 | 0.493 | 0.644 | 3.54 |
+
+10-19% faster than the build before (0.365 / 0.384 / 0.419 / 0.513 / 0.556 / 0.722): at 1,536
+dimensions the rotation the cut removes is a large share of a query. The 32-list point is now
+ahead of VectorChord's nearest (0.8502 in 0.356, measured earlier the same day with a 4 GB pool,
+which its 4.1 GB index needs).
+
+Still not measured: HNSW's insert cost on 1M (its build needs about 4 GB of memory at once).
+
+The rest of the 1M table on the current build (same guard, 1 GB pool; free disk unchanged):
+eight clients at 1,024 lists (recall 0.9947) 8,983 queries a second (8,025 on the build before;
+HNSW 1,999 at 0.9893); LIMIT 100: 0.9215 in 0.847 ms, 0.9604 in 0.940, 0.9845 in 1.072, exact
+5.81; 10,000 single-row inserts into an index built on 990,000 rows: 0.139 ms a row, and a
+256-list query after them 0.283 ms at recall 0.9697 (0.264 before them).
+
+## P18: OpenAI 500k, proven and VectorChord in one run (1 GB pool, guarded)
+
+| | recall in ms (pass medians) |
+|---|---|
+| proven, 32 / 64 / 128 / 256 / 512 / 1,024 lists | 0.8580 in 0.331 (0.33 / 0.33 / 0.34), 0.9152 in 0.346, 0.9572 in 0.368, 0.9788 in 0.412, 0.9932 in 0.498, 0.9988 in 0.666 |
+| VectorChord, probes 10 / 20 / 40 / 80 / 160 / 320 | 0.8502 in 0.442 (0.30 / 0.44 / 0.45), 0.9054 in 0.423, 0.9438 in 0.651, 0.9702 in 1.314, 0.9832 in 1.729, 0.9912 in 3.357 |
+
+VectorChord was faster here than in the 4 GB session at 20 probes and up (0.496 / 0.786 / 1.351
+/ 2.220 / 4.343 then) and slower at 10 (0.356 then), where its passes disagree. Taking its better
+median at each setting (0.356, 0.423, 0.651, 1.172, 1.729, 3.357): at recall 0.85 the two are
+within noise of each other (proven 0.331 at 0.8 points more recall; one VectorChord pass was
+0.30), and proven is ahead from 0.9 up: 1.2x at 0.91, 1.8x at 0.95, 4.2x at 0.98, 6.7x at 0.992.
+The other project's container was running on one core throughout.
+
+Not run: HNSW's insert cost on 1M. A fair measurement needs its 3.9 GB index in a 4 GB buffer
+pool, which is the configuration that grew swap, and the machine had about 5 GB reclaimable with
+another session at work.
+
+## P19: inline storage on the full OpenAI 500k table (partly measured)
+
+`lab/vec/storage.py openai-500k`, 1 GB pool, guarded. The inline copy: 0.283 ms at 32 lists
+(recall 0.8580), 0.380 at 256 (0.9788), exact 3.31. The original, TOASTed table an hour earlier
+with the same pool: 0.331, 0.412, 3.48. So 48 and 32 us a query, in line with the 100k subset
+(41-50), and at recall 0.858 the index on an inline table is at 0.283 ms where VectorChord's
+medians were 0.356 and 0.442.
+
+What is missing is the control. The TOASTed copy made in the same run read three times slower
+than the original (0.93 ms at 32 lists, 6.2 exact): autovacuum was working through the freshly
+loaded 4 GB table while it was timed. I added a VACUUM before timing and reran; that run was
+ended by the guard when swap use grew 490 MB (another session was busy on the machine), so there
+is no clean copy-against-copy pair at 500k. The copies were dropped.
+
+## P20: skipping the executor's recheck for rows already in their place (discarded)
+
+Hypothesis: every row the index returns carries proven bounds on both sides, and Postgres takes
+`xs_recheckorderby` per row. A row whose bounds overlap no other returned row's is in its final
+position whatever its exact distance is, so the executor need not compute it, which at 1,536
+dimensions is a 6 KB TOAST fetch a row.
+
+Built in the extension (bounds compared in the operator's units, rounded outwards; not for
+sets or `==>`). `check.sql` passed all 17 steps with it. But counting in the kernel on Cohere
+100k: 0.7 of the 13.2 rows a 256-list search returns qualify, and 0.7 of 24.3 in an exact
+search. The bounds (about +-0.009 on the squared distance) are wider than the gaps between
+neighbours, so nearly every interval overlaps another. No measurable change in query time.
+
+Discarded and removed: under 3 us a query for a rule in the hand-off that would be easy to get
+wrong later. It would pay only with bounds several times tighter (a finer last level), which
+costs index bytes.
+
+## P21: a second prior-art search, and pgvector IVFFlat on 100k
+
+Three more searches (the executor's lossy-ordering protocol used by vector indexes; exact search
+on CPUs from compressed codes; one index for exact and approximate). What they changed in the
+report's account of what is ours:
+- `proven.tail` is Panorama's epsilon (1 is the exact Cauchy-Schwarz bound, less prunes more).
+- Choosing widths from the eigenvalue curve is in Chiang's September 2026 preprint.
+- pg_turbovec already runs a quantized Postgres index with no vectors in it through
+  `xs_recheckorderby`; it hands the executor minus infinity instead of a bound.
+- pgvector's documentation confirms its exact search is never an index scan (with every list
+  probed "the planner won't use the index").
+What is left as not found: a proven-exact index scan in Postgres, estimate-then-prove in one
+index, and boolean queries over vector sets.
+
+pgvector IVFFlat (316 lists), Cohere 100k, 1 GB pool: 0.7356 in 0.405 ms, 0.8418 in 0.692,
+0.9238 in 1.204, 0.9678 in 2.190 (passes within 3% for these four); 0.9912 in 3.99 and 0.9992
+in 15.4 with passes that disagree. Index 392 MB, built in 9.7 s. The machine was disturbed from
+about the fifth setting on: proven, run after it, read 0.39-0.72 ms where every other run that
+day gave 0.13-0.25, so that run's proven rows are not used and IVFFlat's last two points are
+not either. On its four clean points IVFFlat is slower than HNSW at equal recall and 14 times
+slower than proven at 0.968 (0.151 ms).

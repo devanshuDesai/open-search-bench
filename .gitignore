@@ -5,3 +5,5 @@ data/
 indexes/
 results/*.jsonl
 !results/.gitkeep
+/data
+/lab/vec/scratch

@@ -1,0 +1,265 @@
+"""Vector indexes inside Postgres: same table, same queries, scored against exact ground truth.
+
+  load:  python -I lab/vec/pgbench.py load cohere-100k
+  run:   python -I lab/vec/pgbench.py run cohere-100k proven hnsw vchordrq pinecone seqscan [--nq 200]
+
+  --keep N     add a filter one row in N passes (`id % N = 7`), scored against the exact nearest of
+               the rows that pass; engines then include btree and hnsw_partial
+  --columns    filter on real columns of a copy of the table (pg_pinecone takes no expression)
+  --k K        LIMIT K instead of 10
+  --clients C  after the one-client sweep, queries a second from C connections at once
+  --only TEXT  only the settings whose label contains TEXT
+  --lists L    VectorChord's list count (default: 2,000 from 400k rows, else sqrt(rows))
+
+Every engine indexes the same table (`<dataset>` with id int, embedding vector(d)). An index is
+built once and kept; a run hides the other engines' indexes by dropping them inside a transaction
+it rolls back. Queries are prepared and sent in binary, so parsing 768 floats of text is not timed.
+For each setting the whole query set runs once untimed (so every engine's index and heap pages are
+in memory), then three times timed; the row logged is the middle pass, with the three medians.
+"""
+import argparse, multiprocessing, sys, time
+
+import numpy as np
+import psycopg
+from pgvector.psycopg import register_vector
+
+sys.path.insert(0, __file__.rsplit("/", 1)[0])
+from common import Dataset, log, recall
+
+DSN = "host=localhost port=28900 user=bench dbname=postgres"
+LISTS = 0  # --lists: vchordrq's list count, when not its default here
+COLUMNS = False  # --columns: filter on real columns of a copy of the table (`<dataset>_f`: cat = id % 100, bucket = id % 10)
+
+
+def col(keep):
+    """What a filter that keeps one row in `keep` compares: an expression, or a column of the `_f` copy."""
+    return {100: "cat", 10: "bucket"}[keep] if COLUMNS else f"(id % {keep})"
+
+# name -> (CREATE INDEX ... USING, session settings to sweep as (label, [SET statements]))
+ENGINES = {
+    # The proven index carries two filter columns; the others have no way to.
+    "proven": ("proven (embedding vector_cosine_ops, {col100}, {col10})", [(f"probes={p}", [f"SET proven.probes = {p}"]) for p in (0, 32, 64, 128, 256, 512, 1024)] + [(f"recall={r}", ["SET proven.probes = 0", f"SET proven.recall = {r}"]) for r in (0.9, 0.95, 0.99)]),
+    "hnsw": ("hnsw (embedding vector_cosine_ops) WITH (m = 16, ef_construction = 200)", [(f"ef_search={e}", [f"SET hnsw.ef_search = {e}"]) for e in (10, 20, 40, 80, 160, 320, 640, 1000)]),
+    "vchordrq": (
+        "vchordrq (embedding vector_cosine_ops) WITH (options = $$\nresidual_quantization = true\n[build.internal]\nlists = [{lists}]\nspherical_centroids = true\nbuild_threads = 8\n$$)",
+        [(f"probes={p},epsilon={e}", [f"SET vchordrq.probes = '{p}'", f"SET vchordrq.epsilon = {e}"]) for p in (10, 20, 40, 80, 160, 320) for e in (1.9,)],
+    ),
+    # pgvector's list index: every probed list's vectors are scored in full.
+    "ivfflat": ("ivfflat (embedding vector_cosine_ops) WITH (lists = {lists})", [(f"probes={p}", [f"SET ivfflat.probes = {p}"]) for p in (4, 8, 16, 32, 64, 128)]),
+    # pg_pinecone's native engine. It picks its own probe count and rescore pool at build (target recall 0.95).
+    "pinecone": ("pinecone (embedding vector_cosine_ops{filter}) WITH (mode = 'local')",
+                 [("calibrated", [])] + [(f"scan_fraction={f},pool={m}00", [f"SET pinecone.scan_fraction = {f}", f"SET pinecone.rescore_multiplier = {m}"]) for f, m in ((0.05, 2), (0.1, 5), (0.2, 10), (0.5, 20))]),
+    # No vector index: a b-tree finds the rows that pass the filter, then they are sorted by distance.
+    "btree": ("btree ({col})", [("filter, then sort", ["SET max_parallel_workers_per_gather = 0"])]),
+    # pgvector's own answer to a filter known in advance: an HNSW index over just the rows that pass it.
+    "hnsw_partial": ("hnsw (embedding vector_cosine_ops) WITH (m = 16, ef_construction = 200) WHERE {col} = {residue}", []),
+    "seqscan": (None, [("exact", ["SET enable_indexscan = off", "SET enable_bitmapscan = off", "SET max_parallel_workers_per_gather = 0"])]),
+}
+def residue(keep):
+    """The filter is `id % keep = residue(keep)`: one row in `keep` passes."""
+    return 7 if keep > 7 else 3
+
+
+# With a WHERE clause: what each engine offers for it.
+FILTERED = {
+    "proven": [(f"probes={p}", [f"SET proven.probes = {p}"]) for p in (0, 256, 512, 1024, 2048, 4096)],
+    "hnsw": [(f"ef_search={e},iterative,max_scan={m}", [f"SET hnsw.ef_search = {e}", "SET hnsw.iterative_scan = relaxed_order", f"SET hnsw.max_scan_tuples = {m}"]) for e in (40, 200) for m in (20000, 1000000)],
+    "vchordrq": [(f"probes={p},prefilter", [f"SET vchordrq.probes = '{p}'", "SET vchordrq.epsilon = 1.9", "SET vchordrq.prefilter = on"]) for p in (20, 80, 320)],
+    "pinecone": [("default", [])] + [(f"scan_fraction={f}", [f"SET pinecone.scan_fraction = {f}"]) for f in (0.75, 1.0)],
+    "btree": ENGINES["btree"][1],
+    "hnsw_partial": [(f"ef_search={e}", [f"SET hnsw.ef_search = {e}"]) for e in (40, 100, 400)],
+    "seqscan": ENGINES["seqscan"][1],
+}
+
+
+def table(ds):
+    return ds.name.replace("-", "_") + ("_f" if COLUMNS else "")
+
+
+def copy_with_columns(c, ds):
+    """pg_pinecone only takes a plain column as its filter key, so the filtered comparison with it runs on a copy."""
+    if c.execute("SELECT 1 FROM pg_class WHERE relname = %s", (table(ds),)).fetchone():
+        return
+    c.execute(f"CREATE TABLE {table(ds)} AS SELECT id, id % 100 AS cat, id % 10 AS bucket, embedding FROM {table(ds)[:-2]}")
+    c.execute(f"VACUUM (ANALYZE) {table(ds)}")
+
+
+def load(ds):
+    t = table(ds)
+    with psycopg.connect(DSN, autocommit=True) as c:
+        c.execute("CREATE EXTENSION IF NOT EXISTS vector")
+        c.execute(f"DROP TABLE IF EXISTS {t}")
+        c.execute(f"CREATE TABLE {t} (id int, embedding vector({ds.d}))")
+        start = time.perf_counter()
+        # Binary COPY: per row a field count, then (length, value) for the int and for the vector,
+        # whose value is (int16 dim, int16 0, float4[dim]), all big-endian.
+        with c.cursor().copy(f"COPY {t} (id, embedding) FROM STDIN WITH (FORMAT BINARY)") as copy:
+            copy.write(b"PGCOPY\n\xff\r\n\x00" + bytes(8))
+            row = np.dtype([("n", ">i2"), ("l1", ">i4"), ("id", ">i4"), ("l2", ">i4"), ("dim", ">i2"), ("z", ">i2"), ("v", ">f4", ds.d)])
+            for s in range(0, ds.n, 20_000):
+                x = ds.base[s : s + 20_000]
+                buf = np.empty(len(x), dtype=row)
+                buf["n"], buf["l1"], buf["id"], buf["l2"], buf["dim"], buf["z"], buf["v"] = 2, 4, np.arange(s, s + len(x)), 4 + 4 * ds.d, ds.d, 0, x
+                copy.write(buf.tobytes())
+            copy.write(b"\xff\xff")
+        c.execute(f"VACUUM (ANALYZE) {t}")
+        size = c.execute(f"SELECT pg_total_relation_size('{t}')").fetchone()[0]
+        log("pg_load", ds.name, rows=ds.n, seconds=f"{time.perf_counter() - start:.1f}", table_mb=size >> 20)
+
+
+def index_name(ds, engine, keep=0):
+    # pg_pinecone takes one filter column and a b-tree indexes one expression, so those are per filter
+    return f"{table(ds)}_{engine}" + (f"_{keep}" if keep and engine in ("pinecone", "btree", "hnsw_partial") else "")
+
+
+def index_names(c, ds):
+    """Every index of the dataset's table (as str: the benchmark database is SQL_ASCII, so names arrive as bytes)."""
+    rows = c.execute("SELECT indexname::text FROM pg_indexes WHERE tablename = %s", (table(ds),)).fetchall()
+    return [r[0].decode() if isinstance(r[0], bytes) else r[0] for r in rows]
+
+
+def ensure_index(c, ds, engine, keep=0):
+    using = ENGINES[engine][0]
+    name = index_name(ds, engine, keep)
+    if engine in ("btree", "hnsw_partial") and not keep:
+        return
+    if using is None or c.execute("SELECT 1 FROM pg_class WHERE relname = %s", (name,)).fetchone():
+        return
+    for ext in ("vector", "pg_proven", "vchord") + (("pg_pinecone",) if engine == "pinecone" else ()):
+        c.execute(f"CREATE EXTENSION IF NOT EXISTS {ext} CASCADE")
+    c.execute("SET maintenance_work_mem = '6GB'")
+    c.execute("SET max_parallel_maintenance_workers = 7")
+    # the vector column is TOASTed, so the heap looks tiny and the planner would build serially
+    c.execute(f"ALTER TABLE {table(ds)} SET (parallel_workers = 7)")
+    start = time.perf_counter()
+    lists = LISTS or (2000 if ds.n >= 400_000 else max(1, int(ds.n ** 0.5)))
+    c.execute(f"CREATE INDEX {name} ON {table(ds)} USING {using.format(lists=lists, residue=residue(keep), col=col(keep) if keep else '', col100=col(100), col10=col(10), filter=f', {col(keep)}' if keep else '')}")
+    seconds = time.perf_counter() - start
+    size = c.execute("SELECT pg_relation_size(%s::regclass)", (name,)).fetchone()[0]
+    log("pg_build", ds.name + ("/columns" if COLUMNS else ""), engine=engine + (f"_{keep}" if name.endswith(f"_{keep}") else ""), seconds=f"{seconds:.1f}", index_mb=size >> 20, lists=lists if "{lists}" in using else "")
+
+
+def filtered_truth(ds, Q, keep, k):
+    """Exact top k among the rows that pass the filter (the vectors are unit length)."""
+    ids = np.arange(residue(keep), ds.n, keep)
+    sims = Q.astype(np.float64) @ np.asarray(ds.base[ids], dtype=np.float64).T
+    return ids[np.argsort(-sims, axis=1, kind="stable")[:, :k]]
+
+
+def client(sql, settings, Q, ready, go, out):
+    """One connection of a throughput run, in its own process: the query set once, timed from `go`."""
+    with psycopg.connect(DSN, autocommit=True) as c:
+        register_vector(c)
+        for s in settings:
+            c.execute(s)
+        cur = c.cursor(binary=True)
+        for q in Q[:10]:
+            cur.execute(sql, (q,), prepare=True).fetchall()
+        ready.release()
+        go.wait()
+        start = time.perf_counter()
+        for q in Q:
+            cur.execute(sql, (q,), prepare=True).fetchall()
+        out.put((start, time.perf_counter()))
+
+
+def throughput(c, ds, own, sql, settings, Q, clients):
+    """Queries a second from `clients` connections, each in its own process, running the query set at once.
+
+    Several connections cannot each hide the other indexes in a transaction (DROP INDEX locks the
+    table), so for the length of the run the others are marked invalid in the catalog, which makes
+    the planner ignore them, and marked valid again afterwards. A throwaway benchmark database only.
+    """
+    others = [n for n in index_names(c, ds) if n != own]
+    flip = "UPDATE pg_index SET indisvalid = %s WHERE indexrelid = ANY(%s::regclass[])"
+    c.execute(flip, (False, others))
+    try:
+        ctx = multiprocessing.get_context("spawn")
+        ready, go, out = ctx.Semaphore(0), ctx.Event(), ctx.Queue()
+        procs = [ctx.Process(target=client, args=(sql, settings, Q, ready, go, out)) for _ in range(clients)]
+        for p in procs:
+            p.start()
+        for _ in procs:
+            ready.acquire()
+        go.set()
+        spans = [out.get() for _ in procs]
+        for p in procs:
+            p.join()
+    finally:
+        c.execute(flip, (True, others))
+    return clients * len(Q) / (max(e for _, e in spans) - min(s for s, _ in spans))
+
+
+def run(ds, engines, nq, keep=0, k=10, clients=1):
+    Q = ds.queries[:nq]
+    gt = filtered_truth(ds, Q, keep, k) if keep else ds.gt
+    with psycopg.connect(DSN, autocommit=True) as c:
+        register_vector(c)
+        if COLUMNS:
+            copy_with_columns(c, ds)
+        for e in engines:
+            ensure_index(c, ds, e, keep)
+        where = f"WHERE {col(keep).replace('%', '%%')} = {residue(keep)} " if keep else ""
+        sql = f"SELECT id FROM {table(ds)} {where}ORDER BY embedding <=> %s LIMIT {k}"
+        for e in engines:
+            many = []
+            with c.transaction(force_rollback=True):
+                # hide every other index of the table (rolled back at the end)
+                for other in index_names(c, ds):
+                    if other != index_name(ds, e, keep):
+                        c.execute(f"DROP INDEX {other}")
+                if ENGINES[e][0] and (keep or e != "btree"):  # every engine starts with its index in memory
+                    c.execute("CREATE EXTENSION IF NOT EXISTS pg_prewarm")
+                    c.execute(f"SELECT {'proven_prewarm' if e == 'proven' else 'pg_prewarm'}('{index_name(ds, e, keep)}'::regclass)")
+                for label, settings in (FILTERED if keep else {n: v[1] for n, v in ENGINES.items()})[e]:
+                    for s in settings:
+                        c.execute(s.replace("SET ", "SET LOCAL ", 1))
+                    cur = c.cursor(binary=True)
+                    slow = e in ("seqscan", "btree")
+                    n = min(nq, 20) if slow else nq
+                    passes = []
+                    for timed in ([True] if slow else [False, True, True, True]):
+                        ids, ms = [], np.empty(n)
+                        for i in range(n):
+                            t = time.perf_counter()
+                            rows = cur.execute(sql, (Q[i],), prepare=True).fetchall()
+                            ms[i] = (time.perf_counter() - t) * 1e3
+                            ids.append([r[0] for r in rows])
+                        if timed:
+                            passes.append(ms)
+                    passes.sort(key=np.median)
+                    ms = passes[len(passes) // 2]
+                    log("pg_run", ds.name + ("/columns" if COLUMNS else ""), engine=e, setting=label, keep_one_in=keep or 1, k=k, recall=f"{recall(ids, gt[:n], k):.4f}", ms_median=f"{np.median(ms):.3f}",
+                        ms_mean=f"{ms.mean():.3f}", ms_p95=f"{np.quantile(ms, .95):.3f}", qps=f"{1e3 / ms.mean():.0f}",
+                        pass_medians="/".join(f"{np.median(p):.2f}" for p in passes), nq=n)
+                    many.append((label, settings))
+            for label, settings in many if clients > 1 and e != "seqscan" else []:
+                log("pg_clients", ds.name, engine=e, setting=label, keep_one_in=keep or 1, k=k, clients=clients, qps=f"{throughput(c, ds, index_name(ds, e, keep), sql, settings, Q, clients):.0f}")
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("what", choices=["load", "run"])
+    ap.add_argument("dataset")
+    ap.add_argument("engines", nargs="*", default=["proven", "hnsw", "vchordrq", "seqscan"])
+    ap.add_argument("--nq", type=int, default=200)
+    ap.add_argument("--keep", type=int, default=0)
+    ap.add_argument("--k", type=int, default=10)
+    ap.add_argument("--clients", type=int, default=1)
+    ap.add_argument("--only", help="run only the settings whose label contains this")
+    ap.add_argument("--lists", type=int, default=0)
+    ap.add_argument("--columns", action="store_true")
+    a = ap.parse_args()
+    ds = Dataset(a.dataset)
+    global LISTS, COLUMNS
+    LISTS, COLUMNS = a.lists, a.columns
+    if a.only:
+        for table_ in (ENGINES, FILTERED):
+            for name in list(table_):
+                kept = [x for x in (table_[name][1] if table_ is ENGINES else table_[name]) if a.only in x[0]]
+                table_[name] = (table_[name][0], kept) if table_ is ENGINES else kept
+    load(ds) if a.what == "load" else run(ds, a.engines, a.nq, a.keep, a.k, a.clients)
+
+
+if __name__ == "__main__":
+    main()
