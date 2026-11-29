@@ -1,12 +1,12 @@
 # proven: an exact nearest-neighbour index for pgvector columns
 
-Status: a working kernel and Postgres extension with a benchmark harness, November 2026. Local
-only, uncommitted. Measured on one shared laptop (Apple M4, 16 GB); see "What these numbers are
+Status: a working kernel and Postgres extension with a benchmark harness, November 2026. Committed
+on a branch, not pushed. Measured on one shared laptop (Apple M4, 16 GB); see "What these numbers are
 worth".
 
 **This report has two parts.** "Round 2" below is the index as it is now (2026-11-28), measured
 in Postgres on 100k and 1M Cohere embeddings and 500k OpenAI embeddings against pgvector HNSW,
-VectorChord and pg_pinecone. Everything from "Round 1" on describes the index as it was a day
+VectorChord and pg_pinecone, and (2026-11-29) pg_vectorsearch's PRISM. Everything from "Round 1" on describes the index as it was a day
 earlier; it is kept for the tables that have not been rerun (filters, LIMIT 100 and pg_pinecone's
 filtered modes at 1M) and for the description of the bounds, which has not changed. Where the
 two parts disagree, round 2 is current.
@@ -276,7 +276,12 @@ What we did not find anywhere, in Postgres or out of it:
 - **Boolean queries over sets of vectors** (`faces ==> 'ann AND NOT bob'`, `AT LEAST 2 OF [...]`)
   answered by an index with the rows a sequential scan would give: each name is a proved range
   search that separates rows surely inside the radius from rows to check. Multi-vector support
-  elsewhere is an aggregate score (MaxSim), not a predicate.
+  elsewhere is an aggregate score (MaxSim), not a predicate. The idea of combining radius searches
+  by name is older: SimSeQL (Budikova et al., arXiv 1204.1185, 2012) finds "videos where Obama
+  and Bush appear" as a join of two range queries, and Facebook's Unicorn (arXiv 2006.11632)
+  puts an approximate `(nn :radius)` operator inside its boolean query language. What a third
+  search (2026-11-29) did not find is the operator over a set column, in Postgres, with proved
+  dismissal so the answer is the sequential scan's.
 
 What that amounts to: every technique in the kernel is published, most within the last two
 years and several within the last ten weeks, and this report should not be read as claiming
@@ -286,28 +291,58 @@ same bytes that on this laptop is several times faster than the approximate inde
 at the recalls where they were measured. "Not found" is what a search can show; it is not proof
 that nobody has built it.
 
-**A competitor not yet measured:** pg_vectorsearch (Tiger Data's PRISM index, alpha, announced
-in 2026): a partitioned index for Postgres with RaBitQ codes of about one bit a coordinate,
-second copies of boundary rows (SOAR) and reranking from the heap, built on existing pgvector
-columns. It is the closest design to this one's approximate mode and belongs in the 1M table.
-Its source is cloned here but not built or loaded, pending the user's word.
+### pg_vectorsearch (Tiger Data's PRISM), measured (2026-11-29)
 
-What its vendor publishes for 1M vectors (their announcement; the dataset and dimension are not
-stated, the machines are 2-vCPU cloud instances with 2 and 4 GiB of RAM, so the table does not
-fit in memory and reranking reads disk): index 280 MB, built in about 3 minutes; p50 of 3 ms at
-recall 0.95 and 9 ms at 0.99 on 4 GiB, 9 and 15 ms on 2 GiB. Those are not comparable with the
-numbers above (a laptop with everything cached: 0.25 ms at 0.967, 0.38 ms at 0.993) and say
-nothing about which is faster on equal terms. Two things they do say: its index is smaller than
-this one (280 MB against 600-860 MB at 1M, because it keeps one bit a coordinate and leaves the
-rest to the heap), and its announcement lists no exact mode, filters applied after the scan
-(streaming filters planned), and recall that drifts under inserts until a rebalance.
+PRISM is a partitioned index with RaBitQ codes of about one bit a coordinate, second copies of
+boundary rows (SOAR) and an exact rerank from the heap, built on pgvector columns. Built from
+source (commit b7cef3d, release, `-Dnative=true`), default index options, `prism.nprobe` swept;
+the auto setting is 10 lists of 400 at 100k and the `nprobe=0` row below at 1M. Each table is one
+session with proven, 1 GB buffer pool, every index prewarmed, 500 queries, median of three
+passes (each pass within 3% of the others). Other work was using two to three cores of the
+laptop throughout; proven's numbers match its earlier quiet runs within 5%.
+
+Cohere 1M x 768 d (TOASTed vectors, as in every table above):
+
+| recall | proven | PRISM | PRISM / proven |
+|---|---|---|---|
+| ~0.85-0.86 | 0.8502 in 0.178 ms | 0.8620 in 0.306 ms | 1.7 |
+| ~0.90-0.91 | 0.9030 in 0.186 ms | 0.9108 in 0.427 ms | 2.3 |
+| ~0.94-0.95 | 0.9410 in 0.200 ms | 0.9422 in 0.554 ms (its auto), 0.9542 in 0.625 | 2.8 |
+| ~0.97-0.98 | 0.9674 in 0.225 ms, 0.9826 in 0.271 | 0.9792 in 1.002 ms | about 4 |
+| ~0.993 | 0.9926 in 0.381 ms | 0.9928 in 1.718 ms | 4.5 |
+| ~0.998-0.999 | 1.0000 (exact) in 4.44 ms | 0.9980 in 3.11 ms, 0.9992 in 5.69 | |
+| index | 597 MB of pages (and a cache file as large) | 240 MB | |
+| build | 93 s | 55 s | |
+
+Cohere 100k, the same rows in a TOASTed and an inline (`STORAGE PLAIN`) copy, each index timed
+with the other dropped (`lab/vec/storage.py cohere-100k 0 prism proven`):
+
+| | proven, TOASTed | PRISM, TOASTed | proven, inline | PRISM, inline |
+|---|---|---|---|---|
+| recall ~0.87-0.91 | 0.8652 in 0.143 ms | 0.9052 in 0.266 ms | 0.8652 in 0.110 ms | 0.9100 in 0.165 ms |
+| recall ~0.99 | 0.9894 in 0.185 ms | 0.9864 in 0.505 ms | 0.9894 in 0.148 ms | 0.9864 in 0.434 ms |
+| recall ~0.995-0.997 | | 0.9974 in 0.798 ms | | 0.9954 in 0.759 ms |
+| exact | 0.626 ms | not offered | 0.563 ms | not offered |
+| index | 61 MB (and the cache file) | 24 MB, built in 2.7 s | | |
+
+What this says: at equal recall proven is 1.7 times faster than PRISM at 0.85 and 4.5 times at
+0.993 on 1M rows, and about 3 times at 0.99 on 100k whether the vectors are inline or not
+(inline storage helps PRISM more at low recall, where it reranks more rows than it scans). PRISM
+is the fastest of the other engines measured here (against HNSW's 1M rows from another session:
+1.1 times faster at 0.95, about 1.7 at 0.993)
+and wins on what it was built for: its index is 2.5 times smaller than proven's pages and 5 times
+smaller than proven on disk, and it builds in 60% of the time. It has no exact mode; at
+`nprobe = 640` it reaches 0.9992 in 5.7 ms, slower than proven's exact answer (4.4 ms). Its own
+announcement (1M vectors on 2-vCPU cloud machines with the table on disk: 3 ms at 0.95, 9 ms at
+0.99) measures a different situation and is not comparable with either.
 
 ### Not done
 
-- **pg_vectorsearch** (above) has not been measured. Its source is cloned and configured; it has
-  not been built or loaded, pending the user's word.
+- PRISM on OpenAI 1,536 d, with filters, and under inserts; its 8-client throughput (the machine
+  was shared when it was measured).
 - pgvector HNSW's cost of inserting into a 1M-row index (3.48 ms a row on 100k): its build on
-  990,000 rows needs about 4 GB of memory at once, which this laptop did not have to give.
+  990,000 rows needs about 4 GB of memory at once; a guarded attempt on 2026-11-29 grew swap by
+  3 GB during the build and was stopped.
 - A clean copy-against-copy measurement of inline storage on the OpenAI 500k and 1M tables.
 - x86: the sketch sweep exists there (pshufb) and the tests pass as x86-64-v3 under Rosetta, but
   nothing has been timed on an x86 machine and the int8 levels have no hand-written kernel there.

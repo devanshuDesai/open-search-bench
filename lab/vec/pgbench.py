@@ -49,6 +49,8 @@ ENGINES = {
     # pg_pinecone's native engine. It picks its own probe count and rescore pool at build (target recall 0.95).
     "pinecone": ("pinecone (embedding vector_cosine_ops{filter}) WITH (mode = 'local')",
                  [("calibrated", [])] + [(f"scan_fraction={f},pool={m}00", [f"SET pinecone.scan_fraction = {f}", f"SET pinecone.rescore_multiplier = {m}"]) for f, m in ((0.05, 2), (0.1, 5), (0.2, 10), (0.5, 20))]),
+    # pg_vectorsearch's PRISM (Tiger Data): RaBitQ-coded lists, exact rerank from the heap. nprobe 0 is its auto (~0.95).
+    "prism": ("prism (embedding vec32_cosine_ops)", [(f"nprobe={p}", [f"SET prism.nprobe = {p}"]) for p in (0, 5, 10, 20, 40, 80, 160, 320, 640)]),
     # No vector index: a b-tree finds the rows that pass the filter, then they are sorted by distance.
     "btree": ("btree ({col})", [("filter, then sort", ["SET max_parallel_workers_per_gather = 0"])]),
     # pgvector's own answer to a filter known in advance: an HNSW index over just the rows that pass it.
@@ -125,7 +127,7 @@ def ensure_index(c, ds, engine, keep=0):
         return
     if using is None or c.execute("SELECT 1 FROM pg_class WHERE relname = %s", (name,)).fetchone():
         return
-    for ext in ("vector", "pg_proven", "vchord") + (("pg_pinecone",) if engine == "pinecone" else ()):
+    for ext in ("vector", "pg_proven", "vchord") + (("pg_pinecone",) if engine == "pinecone" else ()) + (("pg_vectorsearch",) if engine == "prism" else ()):
         c.execute(f"CREATE EXTENSION IF NOT EXISTS {ext} CASCADE")
     c.execute("SET maintenance_work_mem = '6GB'")
     c.execute("SET max_parallel_maintenance_workers = 7")

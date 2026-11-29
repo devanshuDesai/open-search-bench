@@ -1385,3 +1385,24 @@ A review of the committed code found two faults, both fixed: the `vquery` parser
 parenthesis with no limit, so a query of 100,000 nested parentheses would overflow the backend's
 stack (now an error past 64 levels); and `proven_recall` / `proven_prewarm` opened any index for
 any caller (they now require SELECT on the index's table). `check.sql` checks both and passes.
+
+## P23. pg_vectorsearch (PRISM) measured; a third prior-art search
+
+Built from source (b7cef3d, release, native), installed in the benchmark Postgres, added to
+`pgbench.py` as `prism` (`vec32_cosine_ops` on the pgvector column, `prism.nprobe` swept) and to
+`storage.py`. One session each with proven, 1 GB pool, other work using 2-3 cores throughout.
+Cohere 1M: build 55 s, 240 MB; 0.8620 in 0.306 ms, 0.9108 in 0.427, 0.9422 in 0.554 (auto),
+0.9542 in 0.625, 0.9792 in 1.002, 0.9928 in 1.718, 0.9980 in 3.112, 0.9992 in 5.686. proven in
+the same session: 0.8502 in 0.178, 0.9030 in 0.186, 0.9410 in 0.200, 0.9674 in 0.225, 0.9826 in
+0.271, 0.9926 in 0.381, exact 4.435. So 1.7x at 0.85 to 4.5x at 0.993 in proven's favour; PRISM's
+index is 2.5x smaller than proven's pages and its build 40% shorter. Cohere 100k: 400 lists, auto
+nprobe 10, 24 MB in 2.7 s; inline storage takes PRISM from 0.266 to 0.165 ms at 0.91 and from
+0.505 to 0.434 at 0.986 (proven 0.185 -> 0.148 at 0.989), so TOAST does not explain the gap.
+
+The third search (exact index scan in Postgres; boolean queries over named vectors; certified
+bounds under float32 bases) found SimSeQL (2012, "videos where Obama and Bush appear" as a join of
+range queries) and Facebook Unicorn's `(nn :radius)` inside a boolean query language (2020): the
+`==>` claim in REPORT.md is narrowed to a set column in Postgres with proved dismissal. Also new
+to the notes: Errpedia (arXiv 2611.22474), which finds every tested "exact" k-NN library returns a
+wrong top 10 on some float edge case; proven's exactness is the sequential scan's answer under
+pgvector's own float4 arithmetic, not exact rational arithmetic, and has not been run on Errpedia.
