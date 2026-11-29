@@ -1373,3 +1373,15 @@ about the fifth setting on: proven, run after it, read 0.39-0.72 ms where every 
 day gave 0.13-0.25, so that run's proven rows are not used and IVFFlat's last two points are
 not either. On its four clean points IVFFlat is slower than HNSW at equal recall and 14 times
 slower than proven at 0.968 (0.151 ms).
+
+## P22. HNSW's insert cost at 1M, tried again; two security fixes
+
+After a restart the machine had 16 GB free and 1.5 GB of swap, so `inserts.py hnsw 10000
+cohere-1m` was run with a 4 GB pool and 4 GB of maintenance memory under a guard. Swap grew 3 GB
+during the build of the 990,000-row graph and the guard stopped it (disk 14.3 GB free). The
+number is still not measured: the build does not fit beside the rest of what this laptop runs.
+
+A review of the committed code found two faults, both fixed: the `vquery` parser recursed once per
+parenthesis with no limit, so a query of 100,000 nested parentheses would overflow the backend's
+stack (now an error past 64 levels); and `proven_recall` / `proven_prewarm` opened any index for
+any caller (they now require SELECT on the index's table). `check.sql` checks both and passes.
