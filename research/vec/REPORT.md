@@ -1,7 +1,7 @@
 # proven: an exact nearest-neighbour index for pgvector columns
 
-Status: a working kernel and Postgres extension with a benchmark harness, November 2026. Committed
-on a branch, not pushed. Measured on one shared laptop (Apple M4, 16 GB); see "What these numbers are
+Status: a working kernel and Postgres extension with a benchmark harness, November 2026. On `main`
+since 2026-11-29. Measured on one shared laptop (Apple M4, 16 GB); see "What these numbers are
 worth".
 
 **This report has two parts.** "Round 2" below is the index as it is now (2026-11-28), measured

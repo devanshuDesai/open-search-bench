@@ -71,8 +71,8 @@ experimental index this benchmark exists to evaluate.
 The same method, pointed at embeddings: `engine/` is `proven`, a nearest-neighbour kernel whose
 results come with bounds, and `engine/pg/` hosts it in Postgres as an index for pgvector columns
 that returns exactly what a sequential scan would. `lab/vec/` prepares the datasets (exact ground
-truth first) and runs it against pgvector HNSW, VectorChord, pg_pinecone and the sequential scan
-in one Postgres. What was measured, and what it does worse, is in
+truth first) and runs it against pgvector HNSW and IVFFlat, VectorChord, pg_pinecone,
+pg_vectorsearch and the sequential scan in one Postgres. What was measured, and what it does worse, is in
 [`research/vec/REPORT.md`](research/vec/REPORT.md); how it works is in
 [`engine/README.md`](engine/README.md).
 
