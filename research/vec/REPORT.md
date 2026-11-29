@@ -6,7 +6,7 @@ worth".
 
 **This report has two parts.** "Round 2" below is the index as it is now (2026-11-28), measured
 in Postgres on 100k and 1M Cohere embeddings and 500k OpenAI embeddings against pgvector HNSW,
-VectorChord and pg_pinecone, and (2026-11-29) pg_vectorsearch's PRISM. Everything from "Round 1" on describes the index as it was a day
+VectorChord and pg_pinecone, and (2026-11-29) pg_vectorsearch's PRISM and pgvectorscale. Everything from "Round 1" on describes the index as it was a day
 earlier; it is kept for the tables that have not been rerun (filters, LIMIT 100 and pg_pinecone's
 filtered modes at 1M) and for the description of the bounds, which has not changed. Where the
 two parts disagree, round 2 is current.
@@ -335,6 +335,40 @@ smaller than proven on disk, and it builds in 60% of the time. It has no exact m
 `nprobe = 640` it reaches 0.9992 in 5.7 ms, slower than proven's exact answer (4.4 ms). Its own
 announcement (1M vectors on 2-vCPU cloud machines with the table on disk: 3 ms at 0.95, 9 ms at
 0.99) measures a different situation and is not comparable with either.
+
+### pgvectorscale (Timescale's StreamingDiskANN), measured (2026-11-29)
+
+Built from source (main at 3ae6fcc, version 0.9.2-dev, pgrx 0.16.1, `-C target-cpu=native`; its
+NEON distance kernels are used on this machine), default index options (SBQ codes, 50
+neighbours, build search list 100), swept over `diskann.query_search_list_size` and
+`diskann.query_rescore` as its README suggests. Built serially: at 100k its parallel build (7
+workers) gave a worse graph, recall 0.891 against 0.954 at the default setting. One session with
+proven, 1 GB buffer pool, every index prewarmed, 500 queries, median of three passes.
+
+Cohere 1M x 768 d:
+
+| recall | proven | pgvectorscale | pgvectorscale / proven |
+|---|---|---|---|
+| ~0.94 | 0.9410 in 0.187 ms | 0.9386 in 1.77 ms (list 50, rescore 25) | 9.5 |
+| ~0.97 | 0.9674 in 0.209 ms | 0.9708 in 3.00 ms (the defaults) | about 13 |
+| ~0.988 | 0.9826 in 0.285, 0.9926 in 0.364 ms | 0.9880 in 4.16 ms | about 13 |
+| ~0.994 | 0.9926 in 0.364 ms | 0.9942 in 6.45 ms | about 17 |
+| ~0.999-1 | 1.0000 (exact) in 3.55 ms | 0.9988 in 14.3 ms, 0.9998 in 28.0 | |
+| index | 597 MB of pages (and a cache file as large) | 651 MB | |
+| build | 93 s | 1,440 s (serial) | |
+
+At 100k (serial build, 84.5 s, 65 MB): 0.9536 in 2.20 ms, 0.9836 in 2.87, 0.9942 in 4.08,
+0.9982 in 7.40; proven 0.9894 in 0.188 ms. Storing the vectors inline changed little (2.10 against
+2.14 ms at rescore 50; 3.82 against 4.62 at rescore 200). One query's plan shows where the time goes:
+about 4,000 shared-buffer hits for the graph walk, 3.2 ms in the scan, of which rescoring 50 rows is
+about 1 ms.
+
+Against the other engines (their 1M rows are from another session): pgvectorscale is the slowest
+graph or list index measured here in memory, about 2.5 times HNSW's time at 0.94 and twice at
+0.988. That is the regime it was not designed for: StreamingDiskANN is meant for an index larger
+than memory, where a graph walk reads few pages from disk, and this laptop keeps everything
+cached. Its vendor's published comparison is 50M Cohere vectors on a cloud server; nothing here
+says how it fares there.
 
 ### Not done
 

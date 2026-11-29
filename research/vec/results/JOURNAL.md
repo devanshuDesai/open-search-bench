@@ -1406,3 +1406,15 @@ range queries) and Facebook Unicorn's `(nn :radius)` inside a boolean query lang
 to the notes: Errpedia (arXiv 2611.22474), which finds every tested "exact" k-NN library returns a
 wrong top 10 on some float edge case; proven's exactness is the sequential scan's answer under
 pgvector's own float4 arithmetic, not exact rational arithmetic, and has not been run on Errpedia.
+
+## P24. pgvectorscale (StreamingDiskANN) measured
+
+Built from source (3ae6fcc, pgrx 0.16.1 installed beside 0.20.1 under `XDG/pgrx-0.16`; macOS
+needs `-C link-arg=-undefined -C link-arg=dynamic_lookup`), added to `pgbench.py` and
+`storage.py` as `diskann`. Its parallel build at 100k gave recall 0.891 at the defaults against
+0.954 built serially, so pgbench builds it serially. Cohere 1M, one session with proven: build
+1,440 s, 651 MB; 0.9386 in 1.77 ms, 0.9708 in 3.00 (defaults), 0.9880 in 4.16, 0.9942 in 6.45,
+0.9978 in 11.8, 0.9998 in 28.0. proven in the same session 0.9410 in 0.187 ... 0.9926 in 0.364,
+exact 3.55: 9.5x at 0.94 to 17x at 0.994. Inline storage does not change it much; the graph walk
+(about 4,000 buffer hits a query) is the cost. In memory it is slower than pgvector HNSW; the
+larger-than-memory regime it was designed for is not tested here.

@@ -15,7 +15,8 @@ ds = Dataset(sys.argv[1] if len(sys.argv) > 1 else "cohere-100k")
 src = ds.name.replace("-", "_")
 rows = int(sys.argv[2]) if len(sys.argv) > 2 else 0
 INDEXES = {"proven": ("proven (embedding vector_cosine_ops)", [f"SET proven.probes = {p}" for p in (0, 32, 256)]),
-           "prism": ("prism (embedding vec32_cosine_ops)", [f"SET prism.nprobe = {p}" for p in (10, 20, 40, 80)])}
+           "prism": ("prism (embedding vec32_cosine_ops)", [f"SET prism.nprobe = {p}" for p in (10, 20, 40, 80)]),
+           "diskann": ("diskann (embedding vector_cosine_ops)", [f"SET diskann.query_rescore = {r}" for r in (50, 100, 200, 400)])}
 engines = sys.argv[3:] or ["proven"]
 truth = ds.gt[:500]
 conn = psycopg.connect("host=localhost port=28900 user=bench dbname=postgres", autocommit=True)

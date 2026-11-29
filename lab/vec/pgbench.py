@@ -51,6 +51,9 @@ ENGINES = {
                  [("calibrated", [])] + [(f"scan_fraction={f},pool={m}00", [f"SET pinecone.scan_fraction = {f}", f"SET pinecone.rescore_multiplier = {m}"]) for f, m in ((0.05, 2), (0.1, 5), (0.2, 10), (0.5, 20))]),
     # pg_vectorsearch's PRISM (Tiger Data): RaBitQ-coded lists, exact rerank from the heap. nprobe 0 is its auto (~0.95).
     "prism": ("prism (embedding vec32_cosine_ops)", [(f"nprobe={p}", [f"SET prism.nprobe = {p}"]) for p in (0, 5, 10, 20, 40, 80, 160, 320, 640)]),
+    # pgvectorscale's StreamingDiskANN (Timescale), default build (SBQ codes, 50 neighbours); its README tunes rescore first.
+    "diskann": ("diskann (embedding vector_cosine_ops)", [(f"list={s},rescore={r}", [f"SET diskann.query_search_list_size = {s}", f"SET diskann.query_rescore = {r}"])
+                                                          for s, r in ((50, 25), (100, 50), (100, 100), (100, 200), (200, 200), (200, 400), (400, 400), (800, 800))]),
     # No vector index: a b-tree finds the rows that pass the filter, then they are sorted by distance.
     "btree": ("btree ({col})", [("filter, then sort", ["SET max_parallel_workers_per_gather = 0"])]),
     # pgvector's own answer to a filter known in advance: an HNSW index over just the rows that pass it.
@@ -127,12 +130,14 @@ def ensure_index(c, ds, engine, keep=0):
         return
     if using is None or c.execute("SELECT 1 FROM pg_class WHERE relname = %s", (name,)).fetchone():
         return
-    for ext in ("vector", "pg_proven", "vchord") + (("pg_pinecone",) if engine == "pinecone" else ()) + (("pg_vectorsearch",) if engine == "prism" else ()):
+    for ext in ("vector", "pg_proven", "vchord") + (("pg_pinecone",) if engine == "pinecone" else ()) + (("pg_vectorsearch",) if engine == "prism" else ()) + (("vectorscale",) if engine == "diskann" else ()):
         c.execute(f"CREATE EXTENSION IF NOT EXISTS {ext} CASCADE")
     c.execute("SET maintenance_work_mem = '6GB'")
     c.execute("SET max_parallel_maintenance_workers = 7")
     # the vector column is TOASTed, so the heap looks tiny and the planner would build serially
     c.execute(f"ALTER TABLE {table(ds)} SET (parallel_workers = 7)")
+    if engine == "diskann":  # its parallel build gave a worse graph (recall 0.891 against 0.954 at the default setting, 100k)
+        c.execute("SET diskann.min_vectors_for_parallel_build = 2000000000")
     start = time.perf_counter()
     lists = LISTS or (2000 if ds.n >= 400_000 else max(1, int(ds.n ** 0.5)))
     c.execute(f"CREATE INDEX {name} ON {table(ds)} USING {using.format(lists=lists, residue=residue(keep), col=col(keep) if keep else '', col100=col(100), col10=col(10), filter=f', {col(keep)}' if keep else '')}")
