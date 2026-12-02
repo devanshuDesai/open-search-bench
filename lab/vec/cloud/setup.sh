@@ -22,11 +22,11 @@ JOBS=${JOBS:-$(nproc)}
 SUDO=$([ "$(id -u)" = 0 ] && echo "" || echo sudo)
 mkdir -p "$VECBENCH/src"
 
-# The engines as measured (REPORT.md): repository and commit.
-PGVECTOR="https://github.com/pgvector/pgvector.git 26b1afd"              # 0.8.7
-VCHORD="https://github.com/tensorchord/VectorChord.git 0768657"
-PRISM="https://github.com/timescale/pg_vectorsearch.git b7cef3d"        # pg_vectorsearch 0.3.0-dev
-SCALE="https://github.com/timescale/pgvectorscale.git 3ae6fcc"          # 0.9.2-dev
+# The engines as measured (REPORT.md): repository and full commit (a fetch by name needs all 40 digits).
+PGVECTOR="https://github.com/pgvector/pgvector.git 26b1afd09e6c571820b7538451f5e21477bf700a"              # 0.8.7
+VCHORD="https://github.com/tensorchord/VectorChord.git 0768657e5738ac8d33a0c4b01117281d8a3ac76a"
+PRISM="https://github.com/timescale/pg_vectorsearch.git b7cef3d4dc05589eb3ace40722e1c5ea23521689"        # pg_vectorsearch 0.3.0-dev
+SCALE="https://github.com/timescale/pgvectorscale.git 3ae6fccff8fe451f55825752e46a60b42dfdfa0d"          # 0.9.2-dev
 # proven and its Postgres extension, in their own repositories
 PROVEN="https://github.com/devanshuDesai/proven.git 475a5a16c2e6f531bff5f34f8388f99575f66421"
 PG_PROVEN="https://github.com/devanshuDesai/pg_proven.git b26d97fc7cb7249ef03e53f002374601a92905a1"
@@ -41,13 +41,15 @@ deps() {
   $SUDO apt-get install -y -q build-essential git curl ca-certificates pkg-config bison flex \
     libreadline-dev zlib1g-dev libicu-dev libssl-dev libxml2-dev clang libclang-dev \
     meson ninja-build python3 python3-venv
-  command -v uv >/dev/null || curl -LsSf https://astral.sh/uv/install.sh | sh
+  command -v uv >/dev/null || curl -LsSf https://astral.sh/uv/install.sh | sh || pip install --user uv
 }
 
 postgres() {
   [ -x "$PG_CONFIG" ] && return
   cd "$VECBENCH/src"
-  [ -d postgresql-$PGV ] || curl -fsSL https://ftp.postgresql.org/pub/source/v$PGV/postgresql-$PGV.tar.bz2 | tar xj
+  # the release tarball; where ftp.postgresql.org is not reachable, the same release from GitHub's mirror
+  [ -d postgresql-$PGV ] || curl -fsSL https://ftp.postgresql.org/pub/source/v$PGV/postgresql-$PGV.tar.bz2 | tar xj \
+    || { rm -rf postgresql-$PGV; checkout https://github.com/postgres/postgres.git REL_${PGV/./_} postgresql-$PGV; }
   cd postgresql-$PGV
   # a release build: no assertions, no debug allocation
   ./configure -q --prefix="$PG/$PGV" --with-icu CFLAGS="-O2"
@@ -59,8 +61,10 @@ postgres() {
 }
 
 rust() {
-  command -v rustup >/dev/null || curl -sSf https://sh.rustup.rs | sh -s -- -y --no-modify-path --default-toolchain stable
-  rustup default stable
+  # rustup-init straight from static.rust-lang.org (sh.rustup.rs serves the same installer)
+  command -v rustup >/dev/null || { curl -sSf -o /tmp/rustup-init https://static.rust-lang.org/rustup/dist/$(uname -m)-unknown-linux-gnu/rustup-init \
+    && chmod +x /tmp/rustup-init && /tmp/rustup-init -y --no-modify-path --default-toolchain stable; }
+  rustup update --no-self-update stable && rustup default stable  # a toolchain already installed may be older than cargo-pgrx needs
   # pg_proven builds with cargo-pgrx 0.20.1; pgvectorscale with 0.16.1, kept apart with its own home
   [ "$(cargo pgrx --version 2>/dev/null)" = "cargo-pgrx 0.20.1" ] || cargo install -q --locked cargo-pgrx --version 0.20.1
   PGRX_HOME=$VECBENCH/pgrx cargo pgrx init --pg18 "$PG_CONFIG"
