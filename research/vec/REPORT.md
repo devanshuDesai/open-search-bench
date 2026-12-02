@@ -6,7 +6,8 @@ worth".
 
 **This report has two parts.** "Round 2" below is the index as it is now (2026-11-28), measured
 in Postgres on 100k and 1M Cohere embeddings and 500k OpenAI embeddings against pgvector HNSW,
-VectorChord and pg_pinecone, and (2026-11-29) pg_vectorsearch's PRISM and pgvectorscale. Everything from "Round 1" on describes the index as it was a day
+VectorChord and pg_pinecone, (2026-11-29) pg_vectorsearch's PRISM and pgvectorscale, and
+(2026-12-01) live writes and the build's memory. Everything from "Round 1" on describes the index as it was a day
 earlier; it is kept for the tables that have not been rerun (filters, LIMIT 100 and pg_pinecone's
 filtered modes at 1M) and for the description of the bounds, which has not changed. Where the
 two parts disagree, round 2 is current.
@@ -370,6 +371,56 @@ than memory, where a graph walk reads few pages from disk, and this laptop keeps
 cached. Its vendor's published comparison is 50M Cohere vectors on a cloud server; nothing here
 says how it fares there.
 
+### Live writes and the build's memory (2026-12-01)
+
+Rows inserted after the build used to stay in a delta that each backend copied and laid out again
+whenever it grew, until a `REINDEX`. Now they are *folded*: a new cache file holds each list's rows
+followed by the rows added to it, with sketches, and without the rows vacuum removed. The basis
+and lists stay the build's, so nothing is encoded again and every bound is unchanged. Vacuum
+folds; so does an insert that leaves more than 10,000 rows (and a sixteenth of the index)
+unfolded, and `proven_fold('idx'::regclass)`. The pages stay the durable record (built segment,
+dead bits, delta log), and a node without the cache makes it again from them. `check.sql` (now
+with folds by hand, by an insert and by vacuum) has 0 differing queries at every step.
+
+A query after every 10 single-row inserts (`lab/vec/livewrites.py`; the index built on half the
+rows, the other half inserted):
+
+| | before | now |
+|---|---|---|
+| Cohere 100k, query while 34,000 rows arrive | 0.57 ms, rising to 5.3 ms | 0.27 to 0.40 ms |
+| Cohere 100k afterwards, recall 0.960 | 0.277 ms | 0.151 ms |
+| insert, one row | 0.064 to 0.10 ms | 0.063 to 0.069 ms |
+| eight clients inserting | 16,400 rows/s | 13,500 to 14,800 rows/s |
+| Cohere 400k (200k built), query while 184,000 rows arrive | | 0.54 to 0.61 ms at 256 lists |
+
+What growing in place costs against rebuilding, Cohere 1M's first 400,000 rows:
+
+| lists | built on 200k, grown to 400k | the same rows reindexed (36.8 s) |
+|---|---|---|
+| 128 | 0.9613 in 0.237 ms | 0.9440 in 0.191 ms |
+| 256 | 0.9853 in 0.306 ms | 0.9727 in 0.240 ms |
+| 512 | 0.9957 in 0.448 ms | 0.9920 in 0.309 ms |
+| exact | 2.21 ms | 2.52 ms |
+
+7 to 8% slower at equal recall after doubling, with no REINDEX. pgvector HNSW inserts a row in
+3.48 ms on 100k (P09); its insert cost at 1M is still not measured on this laptop.
+
+The build now writes the segment straight into its cache file (a map, so page cache rather than
+memory), keeps the rows' leading coordinates as int8 for the partition (they were f32), and caps
+the partition's score matrices. The build's own memory, measured outside Postgres (a backend's
+footprint counts the shared buffers it touches): Cohere 100k 667 MB before, 287 MB now; Cohere 1M
+772 MB now, of which 579 MB are the segment's dirty pages in its file, so about 170 bytes a row
+and some 200 MB of buffers are the build's own. Recall and the kernel's instructions a query are
+unchanged (0.9704 at 128 lists against 0.9686; 974 against 975 thousand instructions), and the
+old and new extensions run alternately on Cohere 100k were within 2% of each other at every
+setting (both 15 to 30% above the scorecard above, measured on a quieter machine).
+
+Not settled: queries between inserts take about twice what they take afterwards, and the share
+due to the unfolded rows (no sketches yet) is not separated from the inserts' effect on caches.
+The insert that crosses the line waits for the fold, which writes the whole cache (0.1 s at 50k
+rows; more at 1M, not measured). The full 1M run (500k built, 484k inserted) was stopped by the
+guard both times, before its build finished, while other work on the laptop was filling swap.
+
 ### Not done
 
 - PRISM on OpenAI 1,536 d, with filters, and under inserts; its 8-client throughput (the machine
@@ -380,11 +431,12 @@ says how it fares there.
 - A clean copy-against-copy measurement of inline storage on the OpenAI 500k and 1M tables.
 - x86: the sketch sweep exists there (pshufb) and the tests pass as x86-64-v3 under Rosetta, but
   nothing has been timed on an x86 machine and the int8 levels have no hand-written kernel there.
-- Rows added after the build have no sketch (they are read at the first level until a REINDEX).
+- Rows not yet folded have no sketch (they are read at the first level until the next fold).
+- Folding in the background instead of in the insert that crosses the line.
 - The 4-byte row numbers for exact search.
 - `==>`: a selectivity estimate; narrowing an ORDER BY scan to the rows that match.
-- The index is still stored twice on disk (pages and a cache file), and a build's memory is not
-  tied to `maintenance_work_mem`.
+- The index is still stored twice on disk (pages and a cache file), and a build's memory (about
+  170 bytes a row, plus the segment's pages in its file) is not tied to `maintenance_work_mem`.
 - Nothing above 1M rows, and every number is from one laptop that other work was sharing.
 
 ## Round 1 (2026-11-27): the index as first built (kept for its filter, LIMIT 100 and pg_pinecone tables)

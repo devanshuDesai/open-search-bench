@@ -1418,3 +1418,94 @@ needs `-C link-arg=-undefined -C link-arg=dynamic_lookup`), added to `pgbench.py
 exact 3.55: 9.5x at 0.94 to 17x at 0.994. Inline storage does not change it much; the graph walk
 (about 4,000 buffer hits a query) is the cost. In memory it is slower than pgvector HNSW; the
 larger-than-memory regime it was designed for is not tested here.
+
+## P25. Live writes: rows added later are folded into the index; the build's memory
+
+The question was what stops a team switching to proven from what they run. The first answer was
+writes. Rows inserted after the build were encoded and filed under their lists (P10), but each
+backend kept its own copy of every one of them and laid the whole copy out again whenever it had
+grown, and only a REINDEX merged them into the segment. `lab/vec/livewrites.py` (index on the
+first half of the rows, the second half inserted one at a time with a query after every 10, then
+eight clients inserting at once) showed it on Cohere 100k: a query between inserts took 0.57 ms
+with 6,800 rows added and 5.3 ms with 34,000, growing with the delta.
+
+Now:
+
+- `Segment::encode` also gives the row its sketch. `Extra` keeps the sketches. A scan reads any
+  number of batches of added rows (`search_also` takes a slice).
+- `Segment::fold` plans a segment with the same basis, steps, centres and lists: each list's
+  rows that are kept, then each batch's. Its rows get sketches; nothing is encoded again, so every
+  bound is the one the rows already had. Test: two batches, a fifth of the built rows and a
+  quarter of the added ones left out, L2 and cosine: exact top 10 over the rows kept, every bound
+  holds, the folded rows' sketches are read by a guessing search.
+- In Postgres the cache file becomes the built segment with the delta's first `folded` bytes
+  folded in and every row vacuum removed left out, named by (generation, folds). The pages stay
+  as they were (built segment, dead bits, delta log), so a node without the cache makes it again
+  from them. Vacuum folds whenever it removes rows (so no cache holds a removed row and backends
+  no longer need the dead bits at all), and in its cleanup. An insert folds when the unfolded rows
+  pass both 10,000 and a sixteenth of the folded ones (GIN's pending list is flushed the same
+  way), and `proven_fold(regclass)` folds on demand (needs MAINTAIN). Folds take turns on a lock
+  on block 0, as GIN's cleanup does. Each backend keeps the unfolded records in batches, each at
+  most half the size of the one before, so it lays out only the newest rows again.
+- `check.sql` adds an explicit fold, an insert that folds, and vacuum removing folded rows: 0
+  differ at every step. A folded cache deleted from disk and made again from the pages answers as
+  the sequential scan does (21 queries, with and without a filter column).
+
+Cohere 100k (50,000 built, a query after every 10 inserts, 64 lists):
+
+| delta | query between inserts, before | after |
+|---|---|---|
+| 6,800 | 0.567 ms | 0.268 ms |
+| 13,600 | 1.782 | 0.352 |
+| 20,400 | 3.019 | 0.392 |
+| 27,200 | 4.280 | 0.367 |
+| 34,000 | 5.312 | 0.395 |
+
+Afterwards (no inserts between queries) 0.151 ms against 0.277 at recall 0.9597, exact 0.727
+against 1.023. Eight clients insert 13,500 to 14,800 rows a second (16,400 before; a fold costs
+the insert that does it about 0.1 s at this size). One run gave 2,770 rows a second; repeated with
+less other load on the machine it gave 13,475, and a separate eight-client test 14,700.
+
+Cohere 1M's first 400,000 rows (200,000 built, 184,000 inserted with a query after every 10, then
+16,000 by eight clients; 256 lists): insert 0.10 ms, query between inserts 0.54 to 0.61 ms
+throughout (p99 1.3 to 1.9 ms), eight clients 10,500 rows a second. The grown index against the
+same rows indexed afresh (REINDEX, 36.8 s):
+
+| lists | grown | reindexed |
+|---|---|---|
+| 128 | 0.9613 in 0.237 ms | 0.9440 in 0.191 ms |
+| 256 | 0.9853 in 0.306 | 0.9727 in 0.240 |
+| 512 | 0.9957 in 0.448 | 0.9920 in 0.309 |
+| exact | 2.211 ms | 2.519 ms |
+
+At equal recall the grown index is 7 to 8% slower (0.306 against about 0.285 ms at 0.985); its
+lists hold twice the rows the build gave them, so the same number of lists finds more. Queries
+between inserts take about twice what the same queries take afterwards; not separated here is how
+much of that is the up to 25,000 unfolded rows (no sketches) and how much the inserts' effect on
+the caches. The full 1M run (500,000 built, 484,000 inserted) was stopped twice by the guard
+before its build finished: once for swap, once for the system disk, with swap at 9.3 GB and still
+growing from other work after Postgres had stopped.
+
+The build's memory. A Postgres backend's footprint counts the shared buffers it touches, so it
+was measured outside Postgres (`lab/vec/kernel` `buildmem`, the vectors a read-only map as in the
+extension, the footprint read every 50 ms). Cohere 100k: the build as it was peaked at 667 MB;
+with the leading coordinates kept as int8 on the rows' steps (as the first level codes them;
+they were f32 for the partition) and the assignment's score matrix held to about a million
+floats (it was 4,096 rows by every candidate list, in each of up to ten threads), 390 MB; built
+into a map of a file, as the extension now does, 287 MB. Cohere 1M into a file: 772 MB, of which
+579 MB is the segment's own dirty pages in the file (which the system can write out rather than
+swap); about 170 bytes a row and some 200 MB of buffers are the build's own. The old build was
+not run on 1M (it would have pushed this machine into swap); by the same parts it holds the
+segment (579 MB), the f32 coordinates (512 MB) and up to 490 MB of scores. The extension also no
+longer keeps a hash map of rows by id (a sort, 4 bytes a row) and no longer copies the built
+bytes into a second file. Recall is unchanged: the kernel on Cohere 100k at 64 / 128 / 256 / 512
+lists gives 0.9258 / 0.9704 / 0.9896 / 0.9980 against 0.9288 / 0.9686 / 0.9894 / 0.9978 before,
+with the same instructions a query (769 against 774 thousand at 64 lists, 1,339 against 1,334 at
+256).
+
+Postgres, old extension against new, alternately (old, new, old, new; Cohere 100k, 500 queries,
+1 GB pool, the same loaded machine): at 64 / 128 / 256 / 512 lists 0.177 / 0.195 / 0.220 / 0.257
+and 0.177 / 0.194 / 0.219 / 0.252 ms old, 0.176 / 0.196 / 0.218 / 0.260 and 0.181 / 0.200 /
+0.222 / 0.257 ms new; exact 0.812 and 0.786 old, 0.811 and 0.800 new. No change beyond the runs'
+own spread. All of them are 15 to 30% above the scorecard's (0.151 ms at 0.969 then), which was
+measured with less other work on the machine.

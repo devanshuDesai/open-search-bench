@@ -1335,3 +1335,94 @@ levels=128,128,256,256	clip=4	k=10	probe=316/316	recall=1.0000	identical=20/20	m
 2026-11-29T15:08:42	pg_run	cohere-1m	engine=proven	setting=recall=0.9	keep_one_in=1	k=10	recall=0.9410	ms_median=0.214	ms_mean=0.223	ms_p95=0.290	qps=4489	pass_medians=0.21/0.21/0.22	nq=500
 2026-11-29T15:08:43	pg_run	cohere-1m	engine=proven	setting=recall=0.95	keep_one_in=1	k=10	recall=0.9674	ms_median=0.242	ms_mean=0.255	ms_p95=0.344	qps=3915	pass_medians=0.24/0.24/0.24	nq=500
 2026-11-29T15:08:44	pg_run	cohere-1m	engine=proven	setting=recall=0.99	keep_one_in=1	k=10	recall=0.9926	ms_median=0.368	ms_mean=0.390	ms_p95=0.532	qps=2566	pass_medians=0.37/0.37/0.37	nq=500
+2026-12-01T00:14:26	pg_live	cohere-100k/100000	step=build	rows=50000	seconds=6.4
+2026-12-01T00:14:27	pg_live	cohere-100k/100000	step=mixed	delta=6800	insert_ms=0.064	query_ms=0.567	query_p99_ms=1.489	backend_mb=784
+2026-12-01T00:14:29	pg_live	cohere-100k/100000	step=mixed	delta=13600	insert_ms=0.095	query_ms=1.782	query_p99_ms=2.876	backend_mb=871
+2026-12-01T00:14:32	pg_live	cohere-100k/100000	step=mixed	delta=20400	insert_ms=0.099	query_ms=3.019	query_p99_ms=4.802	backend_mb=928
+2026-12-01T00:14:36	pg_live	cohere-100k/100000	step=mixed	delta=27200	insert_ms=0.098	query_ms=4.280	query_p99_ms=6.022	backend_mb=881
+2026-12-01T00:14:41	pg_live	cohere-100k/100000	step=mixed	delta=34000	insert_ms=0.102	query_ms=5.312	query_p99_ms=9.619	backend_mb=867
+2026-12-01T00:14:42	pg_live	cohere-100k/100000	step=8 clients insert	rows=16000	rows_per_s=16396
+2026-12-01T00:14:42	pg_live	cohere-100k/100000	step=after	probes=64	recall=0.9597	ms_median=0.277	exact_ms=1.023	backend_mb=556
+2026-12-01T00:32:03	pg_live	cohere-100k/100000	step=build	rows=50000	seconds=6.5
+2026-12-01T00:32:04	pg_live	cohere-100k/100000	step=mixed	delta=6800	insert_ms=0.066	query_ms=0.289	query_p99_ms=1.223	backend_mb=812
+2026-12-01T00:32:05	pg_live	cohere-100k/100000	step=mixed	delta=13600	insert_ms=0.063	query_ms=0.369	query_p99_ms=0.940	backend_mb=521
+2026-12-01T00:32:06	pg_live	cohere-100k/100000	step=mixed	delta=20400	insert_ms=0.067	query_ms=0.426	query_p99_ms=2.794	backend_mb=660
+2026-12-01T00:32:07	pg_live	cohere-100k/100000	step=mixed	delta=27200	insert_ms=0.088	query_ms=0.494	query_p99_ms=2.325	backend_mb=561
+2026-12-01T00:32:09	pg_live	cohere-100k/100000	step=mixed	delta=34000	insert_ms=0.090	query_ms=0.481	query_p99_ms=1.617	backend_mb=478
+2026-12-01T00:32:15	pg_live	cohere-100k/100000	step=8 clients insert	rows=16000	rows_per_s=2766
+2026-12-01T00:32:15	pg_live	cohere-100k/100000	step=after	probes=64	recall=0.9597	ms_median=0.166	exact_ms=0.857	backend_mb=252
+2026-12-01T00:33:14	pg_live	cohere-100k/100000	step=build	rows=50000	seconds=2.3
+2026-12-01T00:33:15	pg_live	cohere-100k/100000	step=mixed	delta=6800	insert_ms=0.063	query_ms=0.268	query_p99_ms=0.675	backend_mb=850
+2026-12-01T00:33:16	pg_live	cohere-100k/100000	step=mixed	delta=13600	insert_ms=0.063	query_ms=0.352	query_p99_ms=0.777	backend_mb=692
+2026-12-01T00:33:21	pg_live	cohere-100k/100000	step=mixed	delta=20400	insert_ms=0.068	query_ms=0.392	query_p99_ms=0.944	backend_mb=619
+2026-12-01T00:33:22	pg_live	cohere-100k/100000	step=mixed	delta=27200	insert_ms=0.068	query_ms=0.367	query_p99_ms=0.829	backend_mb=872
+2026-12-01T00:33:23	pg_live	cohere-100k/100000	step=mixed	delta=34000	insert_ms=0.069	query_ms=0.395	query_p99_ms=0.891	backend_mb=787
+2026-12-01T00:33:25	pg_live	cohere-100k/100000	step=8 clients insert	rows=16000	rows_per_s=13475
+2026-12-01T00:33:25	pg_live	cohere-100k/100000	step=after	probes=64	recall=0.9597	ms_median=0.151	exact_ms=0.727	backend_mb=773
+2026-12-01T00:42:57	pg_buildmem	cohere_100k	seconds=8.5	footprint_peak_mb=723	footprint_before_mb=6	index_mb=59	recall=b'1:0.345 2:0.454 4:0.586 8:0.696 16:0.785 32:0.873 64:0.937 128:0.973 256:0.991 512:0.999 1024:1.000'
+2026-12-01T00:43:19	pg_buildmem	cohere_100k	seconds=4.0	footprint_peak_mb=723	footprint_before_mb=6	index_mb=59	recall=b'1:0.345 2:0.454 4:0.586 8:0.696 16:0.785 32:0.873 64:0.937 128:0.973 256:0.991 512:0.999 1024:1.000'
+2026-12-01T00:49:45	pg_live	cohere-1m/400000	step=build	rows=200000	seconds=20.5
+2026-12-01T00:49:53	pg_live	cohere-1m/400000	step=mixed	delta=36800	insert_ms=0.098	query_ms=0.521	query_p99_ms=1.635	backend_mb=1454
+2026-12-01T00:50:10	pg_live	cohere-1m/400000	step=mixed	delta=73600	insert_ms=0.103	query_ms=0.614	query_p99_ms=1.880	backend_mb=1026
+2026-12-01T00:50:24	pg_live	cohere-1m/400000	step=mixed	delta=110400	insert_ms=0.099	query_ms=0.560	query_p99_ms=1.523	backend_mb=902
+2026-12-01T00:50:44	pg_live	cohere-1m/400000	step=mixed	delta=147200	insert_ms=0.099	query_ms=0.600	query_p99_ms=1.306	backend_mb=1155
+2026-12-01T00:50:56	pg_live	cohere-1m/400000	step=mixed	delta=184000	insert_ms=0.102	query_ms=0.598	query_p99_ms=1.534	backend_mb=1502
+2026-12-01T00:50:58	pg_live	cohere-1m/400000	step=8 clients insert	rows=16000	rows_per_s=10362
+2026-12-01T00:51:01	pg_live	cohere-1m/400000	step=after	probes=256	recall=0.9853	ms_median=0.285	exact_ms=2.111	backend_mb=1416
+2026-12-01T00:52:01	pg_live	cohere-1m/400000	step=build	rows=200000	seconds=16.6
+2026-12-01T00:52:14	pg_live	cohere-1m/400000	step=mixed	delta=36800	insert_ms=0.097	query_ms=0.578	query_p99_ms=1.670
+2026-12-01T00:52:25	pg_live	cohere-1m/400000	step=mixed	delta=73600	insert_ms=0.099	query_ms=0.541	query_p99_ms=1.526
+2026-12-01T00:52:44	pg_live	cohere-1m/400000	step=mixed	delta=110400	insert_ms=0.103	query_ms=0.603	query_p99_ms=1.602
+2026-12-01T00:52:57	pg_live	cohere-1m/400000	step=mixed	delta=147200	insert_ms=0.102	query_ms=0.609	query_p99_ms=1.316
+2026-12-01T00:53:12	pg_live	cohere-1m/400000	step=mixed	delta=184000	insert_ms=0.107	query_ms=0.609	query_p99_ms=1.924
+2026-12-01T00:53:13	pg_live	cohere-1m/400000	step=8 clients insert	rows=16000	rows_per_s=10517
+2026-12-01T00:53:15	pg_live	cohere-1m/400000	step=grown	probes=128	recall=0.9613	ms_median=0.237	exact_ms=2.211
+2026-12-01T00:53:15	pg_live	cohere-1m/400000	step=grown	probes=256	recall=0.9853	ms_median=0.306	exact_ms=2.211
+2026-12-01T00:53:15	pg_live	cohere-1m/400000	step=grown	probes=512	recall=0.9957	ms_median=0.448	exact_ms=2.211
+2026-12-01T00:53:52	pg_live	cohere-1m/400000	step=reindex	seconds=36.8
+2026-12-01T00:53:54	pg_live	cohere-1m/400000	step=reindexed	probes=128	recall=0.9440	ms_median=0.191	exact_ms=2.519
+2026-12-01T00:53:54	pg_live	cohere-1m/400000	step=reindexed	probes=256	recall=0.9727	ms_median=0.240	exact_ms=2.519
+2026-12-01T00:53:54	pg_live	cohere-1m/400000	step=reindexed	probes=512	recall=0.9920	ms_median=0.309	exact_ms=2.519
+2026-12-01T00:54:26	pg_build	cohere-100k	engine=proven	seconds=8.6	index_mb=61	lists=
+2026-12-01T00:54:28	pg_run	cohere-100k	engine=proven	setting=probes=0	keep_one_in=1	k=10	recall=1.0000	ms_median=0.794	ms_mean=0.828	ms_p95=1.259	qps=1207	pass_medians=0.78/0.79/0.82	nq=500
+2026-12-01T00:54:29	pg_run	cohere-100k	engine=proven	setting=probes=32	keep_one_in=1	k=10	recall=0.8600	ms_median=0.260	ms_mean=0.307	ms_p95=0.610	qps=3254	pass_medians=0.25/0.26/0.28	nq=500
+2026-12-01T00:54:29	pg_run	cohere-100k	engine=proven	setting=probes=64	keep_one_in=1	k=10	recall=0.9258	ms_median=0.210	ms_mean=0.238	ms_p95=0.441	qps=4202	pass_medians=0.21/0.21/0.21	nq=500
+2026-12-01T00:54:30	pg_run	cohere-100k	engine=proven	setting=probes=128	keep_one_in=1	k=10	recall=0.9704	ms_median=0.226	ms_mean=0.261	ms_p95=0.507	qps=3839	pass_medians=0.22/0.23/0.23	nq=500
+2026-12-01T00:54:30	pg_run	cohere-100k	engine=proven	setting=probes=256	keep_one_in=1	k=10	recall=0.9896	ms_median=0.347	ms_mean=0.393	ms_p95=0.750	qps=2548	pass_medians=0.31/0.35/0.37	nq=500
+2026-12-01T00:54:31	pg_run	cohere-100k	engine=proven	setting=probes=512	keep_one_in=1	k=10	recall=0.9980	ms_median=0.430	ms_mean=0.495	ms_p95=0.959	qps=2019	pass_medians=0.42/0.43/0.43	nq=500
+2026-12-01T00:54:32	pg_run	cohere-100k	engine=proven	setting=probes=1024	keep_one_in=1	k=10	recall=0.9998	ms_median=0.436	ms_mean=0.496	ms_p95=0.905	qps=2017	pass_medians=0.41/0.44/0.47	nq=500
+2026-12-01T00:54:33	pg_run	cohere-100k	engine=proven	setting=recall=0.9	keep_one_in=1	k=10	recall=0.9258	ms_median=0.226	ms_mean=0.257	ms_p95=0.496	qps=3888	pass_medians=0.22/0.23/0.23	nq=500
+2026-12-01T00:54:34	pg_run	cohere-100k	engine=proven	setting=recall=0.95	keep_one_in=1	k=10	recall=0.9704	ms_median=0.263	ms_mean=0.308	ms_p95=0.574	qps=3244	pass_medians=0.25/0.26/0.28	nq=500
+2026-12-01T00:54:34	pg_run	cohere-100k	engine=proven	setting=recall=0.99	keep_one_in=1	k=10	recall=0.9896	ms_median=0.311	ms_mean=0.356	ms_p95=0.614	qps=2811	pass_medians=0.29/0.31/0.37	nq=500
+2026-12-01T00:58:16	pg_build	cohere-100k	engine=proven	seconds=7.4	index_mb=61	lists=
+2026-12-01T00:58:18	pg_run	cohere-100k	engine=proven	setting=probes=0	keep_one_in=1	k=10	recall=1.0000	ms_median=0.812	ms_mean=0.847	ms_p95=1.303	qps=1180	pass_medians=0.78/0.81/0.81	nq=500
+2026-12-01T00:58:18	pg_run	cohere-100k	engine=proven	setting=probes=32	keep_one_in=1	k=10	recall=0.8652	ms_median=0.164	ms_mean=0.169	ms_p95=0.218	qps=5933	pass_medians=0.16/0.16/0.17	nq=500
+2026-12-01T00:58:19	pg_run	cohere-100k	engine=proven	setting=probes=64	keep_one_in=1	k=10	recall=0.9288	ms_median=0.177	ms_mean=0.183	ms_p95=0.245	qps=5470	pass_medians=0.18/0.18/0.18	nq=500
+2026-12-01T00:58:19	pg_run	cohere-100k	engine=proven	setting=probes=128	keep_one_in=1	k=10	recall=0.9686	ms_median=0.195	ms_mean=0.204	ms_p95=0.281	qps=4906	pass_medians=0.19/0.20/0.20	nq=500
+2026-12-01T00:58:20	pg_run	cohere-100k	engine=proven	setting=probes=256	keep_one_in=1	k=10	recall=0.9894	ms_median=0.220	ms_mean=0.232	ms_p95=0.333	qps=4303	pass_medians=0.22/0.22/0.22	nq=500
+2026-12-01T00:58:20	pg_run	cohere-100k	engine=proven	setting=probes=512	keep_one_in=1	k=10	recall=0.9978	ms_median=0.257	ms_mean=0.270	ms_p95=0.381	qps=3701	pass_medians=0.26/0.26/0.26	nq=500
+2026-12-01T00:58:21	pg_run	cohere-100k	engine=proven	setting=probes=1024	keep_one_in=1	k=10	recall=0.9996	ms_median=0.339	ms_mean=0.353	ms_p95=0.485	qps=2832	pass_medians=0.34/0.34/0.34	nq=500
+2026-12-01T00:58:37	pg_build	cohere-100k	engine=proven	seconds=15.2	index_mb=61	lists=
+2026-12-01T00:58:39	pg_run	cohere-100k	engine=proven	setting=probes=0	keep_one_in=1	k=10	recall=1.0000	ms_median=0.811	ms_mean=0.849	ms_p95=1.284	qps=1177	pass_medians=0.79/0.81/0.83	nq=500
+2026-12-01T00:58:39	pg_run	cohere-100k	engine=proven	setting=probes=32	keep_one_in=1	k=10	recall=0.8600	ms_median=0.165	ms_mean=0.169	ms_p95=0.222	qps=5916	pass_medians=0.16/0.16/0.16	nq=500
+2026-12-01T00:58:40	pg_run	cohere-100k	engine=proven	setting=probes=64	keep_one_in=1	k=10	recall=0.9258	ms_median=0.176	ms_mean=0.181	ms_p95=0.242	qps=5534	pass_medians=0.18/0.18/0.18	nq=500
+2026-12-01T00:58:40	pg_run	cohere-100k	engine=proven	setting=probes=128	keep_one_in=1	k=10	recall=0.9704	ms_median=0.196	ms_mean=0.203	ms_p95=0.267	qps=4927	pass_medians=0.19/0.20/0.20	nq=500
+2026-12-01T00:58:40	pg_run	cohere-100k	engine=proven	setting=probes=256	keep_one_in=1	k=10	recall=0.9896	ms_median=0.218	ms_mean=0.229	ms_p95=0.322	qps=4373	pass_medians=0.22/0.22/0.22	nq=500
+2026-12-01T00:58:41	pg_run	cohere-100k	engine=proven	setting=probes=512	keep_one_in=1	k=10	recall=0.9980	ms_median=0.260	ms_mean=0.282	ms_p95=0.413	qps=3550	pass_medians=0.26/0.26/0.27	nq=500
+2026-12-01T00:58:42	pg_run	cohere-100k	engine=proven	setting=probes=1024	keep_one_in=1	k=10	recall=0.9998	ms_median=0.333	ms_mean=0.344	ms_p95=0.450	qps=2907	pass_medians=0.32/0.33/0.34	nq=500
+2026-12-01T00:58:50	pg_build	cohere-100k	engine=proven	seconds=8.3	index_mb=61	lists=
+2026-12-01T00:58:52	pg_run	cohere-100k	engine=proven	setting=probes=0	keep_one_in=1	k=10	recall=1.0000	ms_median=0.786	ms_mean=0.813	ms_p95=1.216	qps=1231	pass_medians=0.78/0.79/0.79	nq=500
+2026-12-01T00:58:53	pg_run	cohere-100k	engine=proven	setting=probes=32	keep_one_in=1	k=10	recall=0.8652	ms_median=0.163	ms_mean=0.167	ms_p95=0.216	qps=5978	pass_medians=0.16/0.16/0.16	nq=500
+2026-12-01T00:58:53	pg_run	cohere-100k	engine=proven	setting=probes=64	keep_one_in=1	k=10	recall=0.9288	ms_median=0.177	ms_mean=0.182	ms_p95=0.241	qps=5495	pass_medians=0.17/0.18/0.18	nq=500
+2026-12-01T00:58:53	pg_run	cohere-100k	engine=proven	setting=probes=128	keep_one_in=1	k=10	recall=0.9686	ms_median=0.194	ms_mean=0.200	ms_p95=0.267	qps=4988	pass_medians=0.19/0.19/0.20	nq=500
+2026-12-01T00:58:54	pg_run	cohere-100k	engine=proven	setting=probes=256	keep_one_in=1	k=10	recall=0.9894	ms_median=0.219	ms_mean=0.229	ms_p95=0.318	qps=4370	pass_medians=0.22/0.22/0.22	nq=500
+2026-12-01T00:58:54	pg_run	cohere-100k	engine=proven	setting=probes=512	keep_one_in=1	k=10	recall=0.9978	ms_median=0.252	ms_mean=0.265	ms_p95=0.378	qps=3778	pass_medians=0.25/0.25/0.25	nq=500
+2026-12-01T00:58:55	pg_run	cohere-100k	engine=proven	setting=probes=1024	keep_one_in=1	k=10	recall=0.9996	ms_median=0.334	ms_mean=0.346	ms_p95=0.456	qps=2893	pass_medians=0.32/0.33/0.34	nq=500
+2026-12-01T00:59:04	pg_build	cohere-100k	engine=proven	seconds=8.4	index_mb=61	lists=
+2026-12-01T00:59:06	pg_run	cohere-100k	engine=proven	setting=probes=0	keep_one_in=1	k=10	recall=1.0000	ms_median=0.800	ms_mean=0.834	ms_p95=1.226	qps=1199	pass_medians=0.77/0.80/0.81	nq=500
+2026-12-01T00:59:06	pg_run	cohere-100k	engine=proven	setting=probes=32	keep_one_in=1	k=10	recall=0.8600	ms_median=0.167	ms_mean=0.172	ms_p95=0.223	qps=5818	pass_medians=0.17/0.17/0.17	nq=500
+2026-12-01T00:59:06	pg_run	cohere-100k	engine=proven	setting=probes=64	keep_one_in=1	k=10	recall=0.9258	ms_median=0.181	ms_mean=0.186	ms_p95=0.244	qps=5379	pass_medians=0.18/0.18/0.18	nq=500
+2026-12-01T00:59:07	pg_run	cohere-100k	engine=proven	setting=probes=128	keep_one_in=1	k=10	recall=0.9704	ms_median=0.200	ms_mean=0.207	ms_p95=0.284	qps=4823	pass_medians=0.20/0.20/0.21	nq=500
+2026-12-01T00:59:07	pg_run	cohere-100k	engine=proven	setting=probes=256	keep_one_in=1	k=10	recall=0.9896	ms_median=0.222	ms_mean=0.232	ms_p95=0.330	qps=4305	pass_medians=0.22/0.22/0.22	nq=500
+2026-12-01T00:59:08	pg_run	cohere-100k	engine=proven	setting=probes=512	keep_one_in=1	k=10	recall=0.9980	ms_median=0.257	ms_mean=0.271	ms_p95=0.388	qps=3695	pass_medians=0.25/0.26/0.26	nq=500
+2026-12-01T00:59:08	pg_run	cohere-100k	engine=proven	setting=probes=1024	keep_one_in=1	k=10	recall=0.9998	ms_median=0.339	ms_mean=0.353	ms_p95=0.473	qps=2835	pass_medians=0.33/0.34/0.34	nq=500
