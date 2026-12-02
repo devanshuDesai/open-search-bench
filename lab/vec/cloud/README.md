@@ -21,7 +21,7 @@ It runs these steps in order; any one can be rerun alone (`lab/vec/cloud/setup.s
 | `postgres` | Postgres 18.7 from source, a release build, under `~/vecbench/pg-bench/18.7`; a data directory on loopback port 28900, user `bench` (`lab/vec/pg.sh init`), with VectorChord preloaded |
 | `rust` | rustup, cargo-pgrx 0.20.1 (pg_proven) and 0.16.1 (pgvectorscale, installed apart) |
 | `extensions` | pgvector 0.8.7, VectorChord, pg_vectorsearch (PRISM) and pgvectorscale, each at the commit measured |
-| `proven` | pg_proven from this checkout, the kernel's tests, and the lab harness `provenlab` (plain, and with the `pages` feature) |
+| `proven` | [pg_proven](https://github.com/devanshuDesai/pg_proven) and [proven](https://github.com/devanshuDesai/proven) at pinned commits: the extension installed, the kernel's tests, and its lab harness `provenlab` as `~/vecbench/provenlab-plain` and, with the `pages` feature, `~/vecbench/provenlab-pages` |
 | `python` | `.venv` with numpy, psycopg, pgvector and pyarrow at the versions used |
 | `data` | VectorDBBench's Cohere 1M from `assets.zilliz.com` (about 3.2 GB), prepared into `data/vec/cohere-1m` and `data/vec/cohere-100k` |
 | `load` | starts Postgres, creates the extensions, loads both tables |
@@ -43,11 +43,11 @@ size over those page sets. Three parts, one done:
 
 1. **proven's index pages** (done on the laptop, rerun here in two minutes). Its index is a mapped
    file, not a Postgres relation, so the kernel counts them (`provenlab` built with `--features
-   pages`):
+   pages`, from the proven repository):
 
    ```bash
    mkdir -p lab/vec/scratch/pages
-   lab/vec/kernel/target/release/provenlab data/vec/cohere-1m --cosine --probes 64,128,256,512,1024 \
+   ~/vecbench/provenlab-pages data/vec/cohere-1m --cosine --probes 64,128,256,512,1024 \
      --tail 0.5 --nq 500 --passes 1 --pages lab/vec/scratch/pages/proven-1m.txt
    ```
 

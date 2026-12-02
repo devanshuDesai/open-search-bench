@@ -1,7 +1,7 @@
 #!/bin/bash
 # Sets up the vector benchmark on a fresh Linux machine (Ubuntu/Debian): a release build of
 # Postgres 18.7 on loopback port 28900, the engines at the commits measured on the laptop,
-# pg_proven from this checkout, the Python environment, the Cohere datasets, and their tables.
+# pg_proven and the proven kernel's lab from their repositories, the Python environment, the Cohere datasets, and their tables.
 #
 #   lab/vec/cloud/setup.sh [step ...]      (from the repository root; no step = all of them, in order)
 #
@@ -27,6 +27,9 @@ PGVECTOR="https://github.com/pgvector/pgvector.git 26b1afd"              # 0.8.7
 VCHORD="https://github.com/tensorchord/VectorChord.git 0768657"
 PRISM="https://github.com/timescale/pg_vectorsearch.git b7cef3d"        # pg_vectorsearch 0.3.0-dev
 SCALE="https://github.com/timescale/pgvectorscale.git 3ae6fcc"          # 0.9.2-dev
+# proven and its Postgres extension, in their own repositories
+PROVEN="https://github.com/devanshuDesai/proven.git 475a5a16c2e6f531bff5f34f8388f99575f66421"
+PG_PROVEN="https://github.com/devanshuDesai/pg_proven.git b26d97fc7cb7249ef03e53f002374601a92905a1"
 
 checkout() {  # checkout <repo url> <commit> <dir>: just that commit, shallow
   [ -d "$3/.git" ] || { git init -q "$3" && git -C "$3" remote add origin "$1"; }
@@ -76,10 +79,12 @@ extensions() {
 }
 
 proven() {
-  (cd engine/pg && PGRX_HOME=$VECBENCH/pgrx cargo pgrx install --release --pg-config "$PG_CONFIG")
-  (cd engine && cargo test --release -q)
-  (cd lab/vec/kernel && cargo build --release -q --bin provenlab && cp target/release/provenlab "$VECBENCH/provenlab-plain" \
-    && cargo build --release -q --features pages --bin provenlab)
+  cd "$VECBENCH/src"
+  checkout $PG_PROVEN pg_proven && (cd pg_proven && PGRX_HOME=$VECBENCH/pgrx cargo pgrx install --release --pg-config "$PG_CONFIG")
+  checkout $PROVEN proven && (cd proven && cargo test --release -q)
+  (cd proven/lab && cargo build --release -q --bin provenlab && cp target/release/provenlab "$VECBENCH/provenlab-plain" \
+    && cargo build --release -q --features pages --bin provenlab && cp target/release/provenlab "$VECBENCH/provenlab-pages")
+  cd "$REPO"
 }
 
 python() {

@@ -1527,3 +1527,15 @@ ef_search 40 (recall 0.98) and 8,800 at 640; pgvectorscale 2,300 to 7,000 index 
 300 table pages for its rescoring; proven's table and TOAST pages about 40 a query. The 1M run of
 the other engines was stopped three times by the guard while other work grew the laptop's swap by
 3 GB in two minutes; the work moves to a cloud machine (`lab/vec/cloud/`).
+
+## P27. proven and pg_proven move to their own repositories (2026-12-02)
+
+The kernel (`engine/`) and its lab (`lab/vec/kernel/`) are now
+[devanshuDesai/proven](https://github.com/devanshuDesai/proven) (`lab/` there), and the Postgres
+extension (`engine/pg/`) is [devanshuDesai/pg_proven](https://github.com/devanshuDesai/pg_proven),
+which takes the kernel as a Git dependency pinned to a revision. Both public, both with their
+files' history (git filter-repo). This repository keeps the benchmarks against other indexes, the
+datasets' preparation, the research and the cloud setup, which now clones both at pinned commits.
+Checked: `proven`'s tests pass and its lab builds from the new repository; `pg_proven` built and
+installed from its repository passes `sql/check.sql` (0 differing queries at every step). Paths in
+the entries above are as they were.

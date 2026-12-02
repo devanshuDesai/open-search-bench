@@ -1,7 +1,10 @@
 # proven: an exact nearest-neighbour index for pgvector columns
 
 Status: a working kernel and Postgres extension with a benchmark harness, November 2026. On `main`
-since 2026-11-29. Measured on one shared laptop (Apple M4, 16 GB); see "What these numbers are
+since 2026-11-29. Since 2026-12-02 the kernel (was `engine/`, with its lab, was `lab/vec/kernel/`)
+is [devanshuDesai/proven](https://github.com/devanshuDesai/proven) and the extension (was
+`engine/pg/`) is [devanshuDesai/pg_proven](https://github.com/devanshuDesai/pg_proven); paths in
+this report and in the notes, critics and journal from before then are as they were. Measured on one shared laptop (Apple M4, 16 GB); see "What these numbers are
 worth".
 
 **This report has two parts.** "Round 2" below is the index as it is now (2026-11-28), measured
@@ -90,7 +93,7 @@ VectorChord, and 14 times faster than IVFFlat at 0.968. Under the filter it is l
 per index, and 8 and 20 times faster than the b-tree and pg_pinecone, which like it serve any
 value.
 
-`engine/pg/sql/check.sql` compares index scans with sequential scans through a row's whole life
+pg_proven's `sql/check.sql` compares index scans with sequential scans through a row's whole life
 (build, inserts, updates, deletes, vacuum, reindex; both operators; filters; sets and `==>`): 0
 of 114-120 queries differ at each of 17 steps, on the installed build.
 
@@ -494,7 +497,7 @@ report against its log, are in `critics/`.
 
 ## What exists
 
-**The kernel** (`engine/`, about 1,000 lines of Rust with tests): builds a segment from vectors and
+**The kernel** (now the `proven` repository, about 1,000 lines of Rust with tests): builds a segment from vectors and
 searches it. No files, locks or vectors of its own.
 
 - Build: centre, rotate to the PCA basis (eigendecomposition of a sampled covariance), k-means on
@@ -511,7 +514,7 @@ searches it. No files, locks or vectors of its own.
   widened tolerance Postgres uses; at those sizes the evidence is the benchmark's recall of 1.0000
   and `check.sql`.
 
-**The extension** (`engine/pg/`, `pg_proven`, about 1,300 lines, pgrx 0.20): an index access method
+**The extension** (now the `pg_proven` repository, about 1,300 lines, pgrx 0.20): an index access method
 for `vector` columns with `<->` and `<=>`.
 
 - A scan returns ctids with lower bounds as inexact ORDER BY values; the executor rechecks with
@@ -520,7 +523,7 @@ for `vector` columns with `<->` and `<=>`.
 - Inserts go to a WAL-logged delta that scans score exactly; vacuum marks dead rows; `REINDEX`
   folds the delta in.
 - `proven.recall` picks how many lists to search from a table measured at build.
-- `engine/pg/sql/check.sql`: index scans against sequential scans after build, inserts, updates,
+- `sql/check.sql`: index scans against sequential scans after build, inserts, updates,
   deletes, vacuum, inserts into freed space and reindex, for both operators, unfiltered and with
   two filters. 0 of about 120 queries differed at every step when last run (2026-11-27, against
   the build measured here); its output is not saved.
@@ -750,10 +753,11 @@ against the sequential scan, and filtered search.
 uv sync && uv pip install faiss-cpu hnswlib h5py pgvector
 lab/vec/fetch.sh https://assets.zilliz.com/benchmark/cohere_medium_1m/shuffle_train.parquet data/vec/raw/cohere_medium_1m/shuffle_train.parquet
 python -I lab/vec/prepare.py cohere_medium_1m --out cohere-1m     # flat files and exact ground truth
-(cd engine && cargo test --release)                               # the kernel against brute force
+git clone https://github.com/devanshuDesai/proven ../proven && (cd ../proven && cargo test --release)   # the kernel against brute force
 lab/vec/pg.sh init && lab/vec/pg.sh start                         # a release Postgres 18 on port 28900
-(cd engine/pg && cargo pgrx install --release --pg-config <pg_config>)
-lab/vec/pg.sh psql -f engine/pg/sql/check.sql                     # index scans against sequential scans
+git clone https://github.com/devanshuDesai/pg_proven ../pg_proven
+(cd ../pg_proven && cargo pgrx install --release --pg-config <pg_config>)
+lab/vec/pg.sh psql -f ../pg_proven/sql/check.sql                  # index scans against sequential scans
 python -I lab/vec/pgbench.py load cohere-1m
 python -I lab/vec/pgbench.py run cohere-1m proven hnsw vchordrq seqscan
 ```
