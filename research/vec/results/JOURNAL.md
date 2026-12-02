@@ -1509,3 +1509,21 @@ and 0.177 / 0.194 / 0.219 / 0.252 ms old, 0.176 / 0.196 / 0.218 / 0.260 and 0.18
 0.222 / 0.257 ms new; exact 0.812 and 0.786 old, 0.811 and 0.800 new. No change beyond the runs'
 own spread. All of them are 15 to 30% above the scorecard's (0.151 ms at 0.969 then), which was
 measured with less other work on the machine.
+
+## P26. A page-count model of an index that does not fit in memory (started)
+
+The question: with the indexes on disk rather than in memory, does proven keep its lead? Rather
+than download Cohere 10M (about 47 GB of training files), count the 8 KiB pages each query reads
+on 1M rows and model a cache of a given size over them. The kernel gained a `pages` feature
+(`touched()`: the bytes a search read; nothing at all without the feature, and the plain build's
+instructions a query are unchanged: 765 thousand at 64 lists, 1,321 at 256, on Cohere 100k).
+`provenlab --pages` writes them out; `lab/vec/pages.py` gets the other engines' pages from
+Postgres's buffers (`pg_buffercache_evict_all` before each query, the buffers it filled after).
+
+proven, Cohere 1M, pages a query: 613 at 64 lists (recall 0.907), 780 at 128 (0.945), 1,023 at
+256 (0.969), 1,377 at 512 (0.986), 1,890 at 1,024 (0.994); about 275 of each are the list
+centres. A 20-query trial of `pages.py` on Cohere 100k: HNSW about 1,000 index pages a query at
+ef_search 40 (recall 0.98) and 8,800 at 640; pgvectorscale 2,300 to 7,000 index pages and 30 to
+300 table pages for its rescoring; proven's table and TOAST pages about 40 a query. The 1M run of
+the other engines was stopped three times by the guard while other work grew the laptop's swap by
+3 GB in two minutes; the work moves to a cloud machine (`lab/vec/cloud/`).

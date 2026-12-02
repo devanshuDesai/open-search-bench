@@ -1426,3 +1426,31 @@ levels=128,128,256,256	clip=4	k=10	probe=316/316	recall=1.0000	identical=20/20	m
 2026-12-01T00:59:07	pg_run	cohere-100k	engine=proven	setting=probes=256	keep_one_in=1	k=10	recall=0.9896	ms_median=0.222	ms_mean=0.232	ms_p95=0.330	qps=4305	pass_medians=0.22/0.22/0.22	nq=500
 2026-12-01T00:59:08	pg_run	cohere-100k	engine=proven	setting=probes=512	keep_one_in=1	k=10	recall=0.9980	ms_median=0.257	ms_mean=0.271	ms_p95=0.388	qps=3695	pass_medians=0.25/0.26/0.26	nq=500
 2026-12-01T00:59:08	pg_run	cohere-100k	engine=proven	setting=probes=1024	keep_one_in=1	k=10	recall=0.9998	ms_median=0.339	ms_mean=0.353	ms_p95=0.473	qps=2835	pass_medians=0.33/0.34/0.34	nq=500
+2026-12-02T13:49:17	pg_pages	cohere-100k	engine=hnsw	setting=ef_search=40	recall=0.9800	nq=20	index_pages=998.6	table_pages=10.0	toast_pages=10.0	toast_index_pages=13.1
+2026-12-02T13:49:18	pg_pages	cohere-100k	engine=hnsw	setting=ef_search=80	recall=0.9950	nq=20	index_pages=1709.6	table_pages=10.0	toast_pages=10.0	toast_index_pages=13.0
+2026-12-02T13:49:19	pg_pages	cohere-100k	engine=hnsw	setting=ef_search=160	recall=0.9950	nq=20	index_pages=2952.2	table_pages=10.0	toast_pages=10.0	toast_index_pages=13.0
+2026-12-02T13:49:20	pg_pages	cohere-100k	engine=hnsw	setting=ef_search=320	recall=1.0000	nq=20	index_pages=5118.1	table_pages=10.0	toast_pages=10.0	toast_index_pages=13.0
+2026-12-02T13:49:20	pg_pages	cohere-100k	engine=hnsw	setting=ef_search=640	recall=1.0000	nq=20	index_pages=8785.9	table_pages=10.0	toast_pages=10.0	toast_index_pages=13.0
+2026-12-02T13:49:21	pg_pages	cohere-100k	engine=proven	setting=probes=64	recall=0.9400	nq=20	index_pages=1.0	table_pages=12.4	toast_pages=12.6	toast_index_pages=15.4
+2026-12-02T13:49:21	pg_pages	cohere-100k	engine=proven	setting=probes=128	recall=0.9750	nq=20	index_pages=1.0	table_pages=12.4	toast_pages=12.6	toast_index_pages=15.4
+2026-12-02T13:49:21	pg_pages	cohere-100k	engine=proven	setting=probes=256	recall=0.9850	nq=20	index_pages=1.0	table_pages=12.4	toast_pages=12.6	toast_index_pages=15.4
+2026-12-02T13:49:22	pg_pages	cohere-100k	engine=proven	setting=probes=512	recall=0.9900	nq=20	index_pages=1.0	table_pages=12.5	toast_pages=12.6	toast_index_pages=15.5
+2026-12-02T13:49:22	pg_pages	cohere-100k	engine=proven	setting=probes=1024	recall=0.9950	nq=20	index_pages=1.0	table_pages=12.5	toast_pages=12.6	toast_index_pages=15.5
+2026-12-02T13:49:23	pg_pages	cohere-100k	engine=diskann	setting=list=50,rescore=25	recall=0.9450	nq=20	index_pages=2275.1	table_pages=32.9	toast_pages=34.0	toast_index_pages=35.7
+2026-12-02T13:49:30	pg_pages	cohere-100k	engine=diskann	setting=list=100,rescore=50	recall=0.9750	nq=20	index_pages=3407.9	table_pages=56.4	toast_pages=59.0	toast_index_pages=58.9
+2026-12-02T13:49:30	pg_pages	cohere-100k	engine=diskann	setting=list=100,rescore=100	recall=0.9950	nq=20	index_pages=3994.7	table_pages=100.7	toast_pages=109.0	toast_index_pages=102.1
+2026-12-02T13:49:31	pg_pages	cohere-100k	engine=diskann	setting=list=200,rescore=200	recall=1.0000	nq=20	index_pages=5555.7	table_pages=178.3	toast_pages=208.9	toast_index_pages=176.9
+2026-12-02T13:49:32	pg_pages	cohere-100k	engine=diskann	setting=list=400,rescore=400	recall=1.0000	nq=20	index_pages=7026.4	table_pages=300.4	toast_pages=408.5	toast_index_pages=291.8
+2026-12-02T13:51:21	pg_build	cohere-1m	engine=proven	seconds=98.1	index_mb=597	lists=
+2026-12-02T13:51:26	pg_pages	cohere-1m	engine=proven	setting=probes=64	recall=0.9123	nq=300	index_pages=1.0	table_pages=13.0	toast_pages=13.0	toast_index_pages=23.6
+2026-12-02T13:51:29	pg_pages	cohere-1m	engine=proven	setting=probes=128	recall=0.9517	nq=300	index_pages=1.0	table_pages=13.0	toast_pages=13.1	toast_index_pages=23.6
+2026-12-02T13:51:33	pg_pages	cohere-1m	engine=proven	setting=probes=256	recall=0.9743	nq=300	index_pages=1.0	table_pages=13.0	toast_pages=13.0	toast_index_pages=23.6
+2026-12-02T13:51:36	pg_pages	cohere-1m	engine=proven	setting=probes=512	recall=0.9893	nq=300	index_pages=1.0	table_pages=13.1	toast_pages=13.1	toast_index_pages=23.7
+2026-12-02T13:51:40	pg_pages	cohere-1m	engine=proven	setting=probes=1024	recall=0.9963	nq=300	index_pages=1.0	table_pages=13.1	toast_pages=13.1	toast_index_pages=23.7
+2026-12-02T13:51:51	pg_pages	cohere-1m	engine=hnsw	setting=ef_search=40	recall=0.9477	nq=300	index_pages=1000.3	table_pages=10.0	toast_pages=10.0	toast_index_pages=18.9
+2026-12-02T13:52:07	pg_pages	cohere-1m	engine=hnsw	setting=ef_search=80	recall=0.9763	nq=300	index_pages=1717.6	table_pages=10.0	toast_pages=10.0	toast_index_pages=18.9
+2026-12-02T13:52:30	pg_pages	cohere-1m	engine=hnsw	setting=ef_search=160	recall=0.9893	nq=300	index_pages=3125.0	table_pages=10.0	toast_pages=10.0	toast_index_pages=18.9
+2026-12-02T13:53:55	pg_pages	cohere-1m	engine=hnsw	setting=ef_search=40	recall=0.9477	nq=300	index_pages=1000.3	table_pages=10.0	toast_pages=10.0	toast_index_pages=18.9
+2026-12-02T13:54:09	pg_pages	cohere-1m	engine=hnsw	setting=ef_search=80	recall=0.9763	nq=300	index_pages=1717.6	table_pages=10.0	toast_pages=10.0	toast_index_pages=18.9
+2026-12-02T13:54:36	pg_pages	cohere-1m	engine=hnsw	setting=ef_search=160	recall=0.9893	nq=300	index_pages=3125.0	table_pages=10.0	toast_pages=10.0	toast_index_pages=18.9
+2026-12-02T13:55:57	pg_pages	cohere-1m	engine=hnsw	setting=ef_search=40	recall=0.9477	nq=300	index_pages=1000.3	table_pages=10.0	toast_pages=10.0	toast_index_pages=18.9

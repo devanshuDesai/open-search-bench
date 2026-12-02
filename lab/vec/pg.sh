@@ -1,7 +1,7 @@
 #!/bin/sh
 # The benchmark Postgres: a release build (no asserts) of 18.7 with its own data directory, on
 # loopback port 28900. Usage: lab/vec/pg.sh init|start|stop|psql [args]
-PG=/Volumes/ExternalData/XDG/pg-bench
+PG=${VECBENCH_PG:-/Volumes/ExternalData/XDG/pg-bench}  # lab/vec/cloud/setup.sh puts it under ~/vecbench
 B=$PG/18.7/bin D=$PG/data-18
 case "$1" in
   init) [ -d "$D" ] || { "$B/initdb" -D "$D" -U bench --no-sync >/dev/null && cat >> "$D/postgresql.conf" <<CONF

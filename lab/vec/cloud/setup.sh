@@ -1,0 +1,111 @@
+#!/bin/bash
+# Sets up the vector benchmark on a fresh Linux machine (Ubuntu/Debian): a release build of
+# Postgres 18.7 on loopback port 28900, the engines at the commits measured on the laptop,
+# pg_proven from this checkout, the Python environment, the Cohere datasets, and their tables.
+#
+#   lab/vec/cloud/setup.sh [step ...]      (from the repository root; no step = all of them, in order)
+#
+# Steps: deps postgres rust extensions proven python data load. Each can be rerun alone.
+# Everything built goes under $VECBENCH (default ~/vecbench); the datasets under data/vec/ here.
+# Needs about 25 GB of disk for Cohere 1M (download, prepared files, table and indexes) and
+# 16 GB of memory or more (the HNSW build on 1M rows takes about 4 GB at once).
+set -euo pipefail
+cd "$(dirname "$0")/../../.."
+REPO=$PWD
+VECBENCH=${VECBENCH:-$HOME/vecbench}
+PG=$VECBENCH/pg-bench            # lab/vec/pg.sh reads this as VECBENCH_PG
+PGV=18.7
+PG_CONFIG=$PG/$PGV/bin/pg_config
+export CARGO_HOME=${CARGO_HOME:-$VECBENCH/cargo} RUSTUP_HOME=${RUSTUP_HOME:-$VECBENCH/rustup}
+export PATH=$CARGO_HOME/bin:$PG/$PGV/bin:$PATH
+JOBS=${JOBS:-$(nproc)}
+SUDO=$([ "$(id -u)" = 0 ] && echo "" || echo sudo)
+mkdir -p "$VECBENCH/src"
+
+# The engines as measured (REPORT.md): repository and commit.
+PGVECTOR="https://github.com/pgvector/pgvector.git 26b1afd"              # 0.8.7
+VCHORD="https://github.com/tensorchord/VectorChord.git 0768657"
+PRISM="https://github.com/timescale/pg_vectorsearch.git b7cef3d"        # pg_vectorsearch 0.3.0-dev
+SCALE="https://github.com/timescale/pgvectorscale.git 3ae6fcc"          # 0.9.2-dev
+
+checkout() {  # checkout <repo url> <commit> <dir>: just that commit, shallow
+  [ -d "$3/.git" ] || { git init -q "$3" && git -C "$3" remote add origin "$1"; }
+  git -C "$3" fetch -q --depth 1 origin "$2" && git -C "$3" checkout -q FETCH_HEAD
+}
+
+deps() {
+  $SUDO apt-get update -q
+  $SUDO apt-get install -y -q build-essential git curl ca-certificates pkg-config bison flex \
+    libreadline-dev zlib1g-dev libicu-dev libssl-dev libxml2-dev clang libclang-dev \
+    meson ninja-build python3 python3-venv
+  command -v uv >/dev/null || curl -LsSf https://astral.sh/uv/install.sh | sh
+}
+
+postgres() {
+  [ -x "$PG_CONFIG" ] && return
+  cd "$VECBENCH/src"
+  [ -d postgresql-$PGV ] || curl -fsSL https://ftp.postgresql.org/pub/source/v$PGV/postgresql-$PGV.tar.bz2 | tar xj
+  cd postgresql-$PGV
+  # a release build: no assertions, no debug allocation
+  ./configure -q --prefix="$PG/$PGV" --with-icu CFLAGS="-O2"
+  make -s -j"$JOBS" world-bin && make -s install-world-bin
+  cd "$REPO"
+  VECBENCH_PG=$PG lab/vec/pg.sh init
+  # VectorChord must be preloaded
+  echo "shared_preload_libraries = 'vchord'" >> "$PG/data-18/postgresql.conf"
+}
+
+rust() {
+  command -v rustup >/dev/null || curl -sSf https://sh.rustup.rs | sh -s -- -y --no-modify-path --default-toolchain stable
+  rustup default stable
+  # pg_proven builds with cargo-pgrx 0.20.1; pgvectorscale with 0.16.1, kept apart with its own home
+  [ "$(cargo pgrx --version 2>/dev/null)" = "cargo-pgrx 0.20.1" ] || cargo install -q --locked cargo-pgrx --version 0.20.1
+  PGRX_HOME=$VECBENCH/pgrx cargo pgrx init --pg18 "$PG_CONFIG"
+  [ -x "$VECBENCH/pgrx-0.16/bin/cargo-pgrx" ] || cargo install -q --locked cargo-pgrx --version 0.16.1 --root "$VECBENCH/pgrx-0.16"
+  PGRX_HOME=$VECBENCH/pgrx-0.16/home "$VECBENCH/pgrx-0.16/bin/cargo-pgrx" pgrx init --pg18 "$PG_CONFIG"
+}
+
+extensions() {
+  cd "$VECBENCH/src"
+  checkout $PGVECTOR pgvector && make -s -C pgvector PG_CONFIG="$PG_CONFIG" -j"$JOBS" && make -s -C pgvector PG_CONFIG="$PG_CONFIG" install
+  checkout $VCHORD VectorChord && (cd VectorChord && PG_CONFIG="$PG_CONFIG" make build && PG_CONFIG="$PG_CONFIG" make install)
+  checkout $PRISM pg_vectorsearch && (cd pg_vectorsearch && PATH=$PG/$PGV/bin:$PATH meson setup --wipe builddir --buildtype=release -Dnative=true && meson install -C builddir)
+  checkout $SCALE pgvectorscale && (cd pgvectorscale/pgvectorscale && PGRX_HOME=$VECBENCH/pgrx-0.16/home RUSTFLAGS="-C target-cpu=native" \
+    "$VECBENCH/pgrx-0.16/bin/cargo-pgrx" pgrx install --release --pg-config "$PG_CONFIG")
+  cd "$REPO"
+}
+
+proven() {
+  (cd engine/pg && PGRX_HOME=$VECBENCH/pgrx cargo pgrx install --release --pg-config "$PG_CONFIG")
+  (cd engine && cargo test --release -q)
+  (cd lab/vec/kernel && cargo build --release -q --bin provenlab && cp target/release/provenlab "$VECBENCH/provenlab-plain" \
+    && cargo build --release -q --features pages --bin provenlab)
+}
+
+python() {
+  [ -d .venv ] || uv venv -q --python 3.12 .venv
+  uv pip install -q --python .venv/bin/python numpy==2.5.5 "psycopg[binary]==3.3.9" pgvector==0.5.1 pyarrow==26.0.1
+}
+
+data() {
+  # VectorDBBench's Cohere 1M (768 d, cosine): about 3.2 GB to download, plus test and ground truth
+  raw=data/vec/raw/cohere_medium_1m
+  mkdir -p $raw
+  for f in shuffle_train.parquet test.parquet neighbors.parquet; do
+    sh lab/vec/fetch.sh https://assets.zilliz.com/benchmark/cohere_medium_1m/$f $raw/$f 8
+  done
+  [ -f data/vec/cohere-1m/meta.json ] || .venv/bin/python -I lab/vec/prepare.py cohere_medium_1m --out cohere-1m
+  [ -f data/vec/cohere-100k/meta.json ] || .venv/bin/python -I lab/vec/prepare.py cohere_medium_1m --n 100000 --out cohere-100k
+}
+
+load() {
+  VECBENCH_PG=$PG lab/vec/pg.sh start || true
+  VECBENCH_PG=$PG lab/vec/pg.sh psql -q -c "CREATE EXTENSION IF NOT EXISTS vector" -c "CREATE EXTENSION IF NOT EXISTS vchord CASCADE" \
+    -c "CREATE EXTENSION IF NOT EXISTS pg_vectorsearch" -c "CREATE EXTENSION IF NOT EXISTS vectorscale" \
+    -c "CREATE EXTENSION IF NOT EXISTS pg_proven" -c "CREATE EXTENSION IF NOT EXISTS pg_buffercache"
+  for ds in cohere-100k cohere-1m; do .venv/bin/python -I lab/vec/pgbench.py load $ds; done
+}
+
+steps=("$@")
+[ ${#steps[@]} -gt 0 ] || steps=(deps postgres rust extensions proven python data load)
+for s in "${steps[@]}"; do echo "== $s"; $s; done
