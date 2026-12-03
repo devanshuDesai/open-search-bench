@@ -1739,7 +1739,7 @@ and what does proven still lose? The full results are in the REPORT under "Round
 - **postgres_fdw.** `nearest(q, k)` sends LIMIT to each shard: 29.6 ms instead of 107, exact.
 - **Types and operations.** `sparsevec`, `bit` (Hamming), version 0.2.0 with an upgrade script,
   cancel during the segment build, a spool at the column's precision, DROP frees the cache file
-  at commit. Three reviews found nine faults in these; one gave wrong rows (empty bit strings),
+  at commit. Three reviews found eleven faults in these; one gave wrong rows (empty bit strings),
   and each is fixed with a test.
 
 Next: the sketch's allowance for the hardest queries (proven's p95 at 10M); one stored copy of
