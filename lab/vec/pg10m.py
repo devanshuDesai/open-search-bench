@@ -185,6 +185,19 @@ def run(engine, nq, clients, only):
     start()
     Q, gt = queries()
     with connect() as c:
+        # the other engines' indexes, if any, are marked invalid for the run, so the planner ignores
+        # them (a throwaway benchmark database only), and valid again after
+        others = [r[0] for r in c.execute("SELECT indexrelid::regclass::text FROM pg_index WHERE indrelid = 'items'::regclass").fetchall() if r[0] != f"items_{engine}"]
+        flip = "UPDATE pg_index SET indisvalid = %s WHERE indexrelid = ANY(%s::regclass[])"
+        c.execute(flip, (False, others))
+        try:
+            sweep(c, engine, nq, clients, only, Q, gt)
+        finally:
+            c.execute(flip, (True, others))
+
+
+def sweep(c, engine, nq, clients, only, Q, gt):
+    if True:
         c.execute(f"SELECT {'proven_prewarm' if engine == 'proven' else 'pg_prewarm'}('items_{engine}'::regclass)")
         for label, settings in ENGINES[engine][1]:
             if only and only not in label:

@@ -1831,3 +1831,11 @@ levels=128,128,256,256	clip=4	k=10	probe=316/316	recall=1.0000	identical=20/20	m
 2026-12-03T18:47:37	pg10m_run	cohere-10m/halfvec	engine=proven	setting=probes=16384	recall=0.9870	ms_median=18.683	ms_p95=166.810	pass_medians=18.04/18.68/20.54	nq=300	clients=4	qps_clients=91
 2026-12-03T18:49:19	pg10m_run	cohere-10m/halfvec	engine=proven	setting=probes=32768	recall=0.9873	ms_median=29.724	ms_p95=254.849	pass_medians=27.46/29.72/29.77	nq=300	clients=4	qps_clients=67
 2026-12-03T18:54:37	pg10m_ceiling	cohere-10m/halfvec	engine=proven	setting=exact	recall=0.9997	nq=300	queries_below_1=1
+2026-12-03T18:55:30	pg10m_run	cohere-10m/halfvec	engine=proven	setting=probes=1024,tail=0.75	recall=0.9440	ms_median=20.751	ms_p95=32.772	pass_medians=20.47/20.75/21.48	nq=300	clients=4	qps_clients=207
+2026-12-03T18:56:21	pg10m_run	cohere-10m/halfvec	engine=proven	setting=probes=2048,tail=0.75	recall=0.9693	ms_median=32.206	ms_p95=57.767	pass_medians=28.70/32.21/32.65	nq=300	clients=4	qps_clients=120
+2026-12-03T18:57:44	pg10m_run	cohere-10m/halfvec	engine=proven	setting=probes=4096,tail=0.75	recall=0.9813	ms_median=49.158	ms_p95=110.306	pass_medians=47.64/49.16/49.22	nq=300	clients=4	qps_clients=75
+2026-12-03T18:59:56	pg10m_run	cohere-10m/halfvec	engine=proven	setting=probes=8192,tail=0.75	recall=0.9860	ms_median=72.880	ms_p95=203.288	pass_medians=70.98/72.88/73.98	nq=300	clients=4	qps_clients=47
+2026-12-03T19:00:36	pg10m_run	cohere-10m/halfvec	engine=proven	setting=probes=1024,tail=1	recall=0.9543	ms_median=24.044	ms_p95=30.245	pass_medians=23.85/24.04/27.26	nq=300	clients=4	qps_clients=155
+2026-12-03T19:01:47	pg10m_run	cohere-10m/halfvec	engine=proven	setting=probes=2048,tail=1	recall=0.9803	ms_median=48.276	ms_p95=62.805	pass_medians=43.69/48.28/48.92	nq=300	clients=4	qps_clients=88
+2026-12-03T19:03:58	pg10m_run	cohere-10m/halfvec	engine=proven	setting=probes=4096,tail=1	recall=0.9933	ms_median=84.227	ms_p95=102.780	pass_medians=83.45/84.23/91.79	nq=300	clients=4	qps_clients=46
+2026-12-03T19:07:55	pg10m_run	cohere-10m/halfvec	engine=proven	setting=probes=8192,tail=1	recall=0.9980	ms_median=161.884	ms_p95=195.482	pass_medians=159.47/161.88/164.49	nq=300	clients=4	qps_clients=24
