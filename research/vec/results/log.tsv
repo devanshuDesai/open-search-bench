@@ -1618,3 +1618,7 @@ levels=128,128,256,256	clip=4	k=10	probe=316/316	recall=1.0000	identical=20/20	m
 2026-12-03T13:19:49	robust	cohere-100k	test=cache_cancelled	result=pass	build=integrated-2	cancelled=True	temporary_files=none
 2026-12-03T13:20:33	robust	cohere-100k	test=replica	result=pass	build=integrated-2	before_mismatched=0	after_mismatched=0	after_second_fold_mismatched=0	failures=none	standby_cache_files=1
 2026-12-03T13:20:40	robust	cohere-100k	test=promote	result=pass	build=integrated-2	failures=none	mismatched=0	fold_result=1
+2026-12-03T13:38:59	robust	cohere-100k	test=dump_restore	result=pass	build=integrated-2	mismatched=0	restore_s=139.3
+2026-12-03T13:39:09	robust	cohere-100k	test=partition	result=pass	build=integrated-2	partitions=4	mismatched=0	merge_append=True
+2026-12-03T13:39:11	robust	cohere-100k	test=files	result=pass	build=integrated-2	tablespace_cache_files=1->1	mismatched=0	dropped_index_files=0	dropped_database_dir=removed
+2026-12-03T13:39:41	robust	cohere-100k	test=check_sql	result=pass	build=integrated-2	exit=0	tail=psql:/tmp/claude-0/-home-user-open-search-bench/b22bde2c-4b8d-55c3-bb03-745cc2dd2a12/scratchpad/pg-integrate/sql/check.sql:274: NOTICE:  proven: the index keeps its rows as vectors, each measured exactly by a search, since its rows lie within 0e0 of their mean, and a segment needs that between 1e-12
