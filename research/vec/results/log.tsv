@@ -1862,3 +1862,9 @@ levels=128,128,256,256	clip=4	k=10	probe=316/316	recall=1.0000	identical=20/20	m
 2026-12-03T19:55:59	pg10m_run	cohere-10m/halfvec	engine=proven_sqrt	setting=probes=256,tail=1	recall=0.9573	ms_median=57.285	ms_p95=70.848	pass_medians=55.93/57.29/59.33	nq=300	clients=4	qps_clients=56
 2026-12-03T19:58:45	pg10m_run	cohere-10m/halfvec	engine=proven_sqrt	setting=probes=512,tail=1	recall=0.9890	ms_median=113.678	ms_p95=140.520	pass_medians=109.64/113.68/114.29	nq=300	clients=4	qps_clients=36
 2026-12-03T20:03:54	pg10m_run	cohere-10m/halfvec	engine=proven_sqrt	setting=probes=1024,tail=1	recall=0.9973	ms_median=210.917	ms_p95=264.478	pass_medians=204.73/210.92/213.61	nq=300	clients=4	qps_clients=19
+2026-12-03T20:12:15	shard_build	cohere-1m	shard=1	engine=proven	seconds=34.5	index_mb=146
+2026-12-03T20:12:18	shard_build	cohere-1m	shard=0	engine=proven	seconds=37.7	index_mb=146
+2026-12-03T20:12:20	shard_build	cohere-1m	shard=3	engine=proven	seconds=39.1	index_mb=146
+2026-12-03T20:12:20	shard_build	cohere-1m	shard=2	engine=proven	seconds=39.1	index_mb=146
+2026-12-03T20:12:44	shard_fdw	cohere-1m	way=partitioned_table	shards=4	queries=100	mismatched=0	ms_median=106.76	ms_p95=140.12	order_by_pushed_down=True	limit_pushed_down=False	async_append=False
+2026-12-03T20:12:50	shard_fdw	cohere-1m	way=nearest_function	shards=4	queries=100	mismatched=0	ms_median=29.59	ms_p95=38.02	order_by_pushed_down=True	limit_pushed_down=True	async_append=False
