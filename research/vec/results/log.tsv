@@ -1550,3 +1550,19 @@ levels=128,128,256,256	clip=4	k=10	probe=316/316	recall=1.0000	identical=20/20	m
 2026-12-03T12:01:31	robust	cohere-100k	test=partition	result=pass	build=bench-native	partitions=4	mismatched=0	merge_append=True
 2026-12-03T12:01:46	robust	cohere-100k	test=check_sql	result=pass	build=bench-native	exit=0	tail=psql:/root/vecbench/src/pg_proven/sql/check.sql:4: NOTICE:  extension "vector" already exists, skipping | psql:/root/vecbench/src/pg_proven/sql/check.sql:6: NOTICE:  table "proven_check" does not exist, skipping | psql:/root/vecbench/src/pg_proven/sql/check.sql:71: NOTICE:  table "proven_photos" doe
 2026-12-03T12:06:22	robust	cohere-100k	test=dump_restore	result=pass	mismatched=0	restore_s=123.2
+2026-12-03T12:08:14	robust	cohere-100k	test=cache_deleted	result=pass	build=F0	files_before=6	files_remade=1	mismatched=0
+2026-12-03T12:08:14	robust	cohere-100k	test=cache_damaged	result=FAIL	build=F0	damage=zeroed 64 KiB of 16780-a25d5263e509c1f3-34.seg (249 MiB)	mismatched=0	error=none	still_damaged=True
+2026-12-03T12:08:14	robust	cohere-100k	test=cache_cancelled	result=FAIL	build=F0	cancelled=True	temporary_files=16780-a25d5263e509c1f3-0.seg.tmp.31825
+2026-12-03T12:09:30	robust	cohere-100k	test=setup	result=pass	build=baseline	rows=100000	build_s=9.9
+2026-12-03T12:09:35	robust	cohere-100k	test=cache_deleted	result=pass	build=baseline	files_before=1	files_remade=1	mismatched=0
+2026-12-03T12:09:35	robust	cohere-100k	test=cache_damaged	result=FAIL	build=baseline	damage=zeroed 64 KiB of 16780-5022efa0569028fe-0.seg (59 MiB)	mismatched=0	error=none	still_damaged=True
+2026-12-03T12:09:35	robust	cohere-100k	test=cache_cancelled	result=FAIL	build=baseline	cancelled=True	temporary_files=16780-5022efa0569028fe-0.seg.tmp.32304
+2026-12-03T12:09:44	robust	cohere-100k	test=replica	result=pass	build=baseline	before_mismatched=0	after_mismatched=0	failures=none	standby_cache_files=1
+2026-12-03T12:10:04	robust	cohere-100k	test=partition	result=pass	build=baseline	partitions=4	mismatched=0	merge_append=True
+2026-12-03T12:12:38	robust	cohere-100k	test=setup	result=pass	build=baseline	rows=100000	build_s=15.5
+2026-12-03T12:12:43	robust	cohere-100k	test=setup	result=pass	build=durability-fixes	rows=100000	build_s=16.9
+2026-12-03T12:12:45	robust	cohere-100k	test=exact	result=pass	build=durability-fixes	queries=200	mismatched=0
+2026-12-03T12:12:47	robust	cohere-100k	test=mvcc	result=pass	build=durability-fixes	failures=none	mismatched=0
+2026-12-03T12:12:53	robust	cohere-100k	test=replica	result=FAIL	build=baseline	before_mismatched=0	after_mismatched=0	after_second_fold_mismatched=0	failures=none	standby_cache_files=2
+2026-12-03T12:13:01	robust	cohere-100k	test=files	result=FAIL	build=baseline	tablespace_cache_files=0->0	mismatched=0	dropped_index_files=0	dropped_database_dir=left
+2026-12-03T12:13:14	robust	cohere-100k	test=check_sql	result=FAIL	build=baseline	exit=3	tail=psql:/home/user/pg_proven/sql/check.sql:71: NOTICE:  table "proven_crash" does not exist, skipping | psql:/home/user/pg_proven/sql/check.sql:113: ERROR:  idx_scan stayed 0 | CONTEXT:  PL/pgSQL function inline_code_block line 2 at RAISE

@@ -12,7 +12,7 @@ the end. ROBUST_DIR and ROBUST_PORT move them (to test another build beside this
 Data: Cohere 100k (768 d, cosine). Results go to the log as `robust` rows.
 
 Usage: python -I lab/vec/robust.py [test ...]    (default: all, in order)
-Tests: setup exact mvcc concurrent crash cache replica promote dump partition checksql
+Tests: setup exact mvcc concurrent crash cache replica promote dump partition files checksql
 """
 import multiprocessing, os, re, shutil, subprocess, sys, time
 from pathlib import Path
@@ -348,7 +348,7 @@ def t_cache(ds):
     remade = cache_files(PRIMARY)
     # damaged: overwrite 64 KiB in the middle of the largest cache file with zeros
     stop(PRIMARY)
-    note = "no cache file"
+    note, big = "no cache file", None
     if remade:
         big = max(remade, key=lambda p: p.stat().st_size)
         with open(big, "r+b") as f:
@@ -363,12 +363,32 @@ def t_cache(ds):
         bad2, err = ["error"], str(e).splitlines()[0]
     if not running(PRIMARY):
         start(PRIMARY)
+    # the damaged bytes must not stay in use: the file is made again (or gone), not mapped as it is
+    still_damaged = False
+    if big is not None and big.exists():
+        with open(big, "rb") as f:
+            f.seek(big.stat().st_size // 2)
+            still_damaged = f.read(65536) == bytes(65536)
+    # a rebuild cancelled part way (statement_timeout) leaves no temporary file behind
+    stop(PRIMARY)
+    shutil.rmtree(PRIMARY[0] / "pg_proven", ignore_errors=True)
+    start(PRIMARY)
+    cancelled = False
+    with connect(PRIMARY, autocommit=False) as c:
+        try:
+            c.execute("SET LOCAL statement_timeout = '50ms'")
+            topk(c, ds.queries[0])
+        except psycopg.errors.QueryCanceled:
+            cancelled = True
+        c.rollback()
+        temps = [p.name for p in cache_files(PRIMARY) if "tmp" in p.name]
     # leave a good cache behind for the next tests
     stop(PRIMARY)
     shutil.rmtree(PRIMARY[0] / "pg_proven", ignore_errors=True)
     start(PRIMARY)
     record("cache_deleted", not bad1 and bool(remade), files_before=len(files), files_remade=len(remade), mismatched=len(bad1))
-    record("cache_damaged", not bad2, damage=note, mismatched=len(bad2), error=err or "none")
+    record("cache_damaged", not bad2 and not still_damaged, damage=note, mismatched=len(bad2), error=err or "none", still_damaged=still_damaged)
+    record("cache_cancelled", cancelled and not temps, cancelled=cancelled, temporary_files=" ".join(temps) or "none")
 
 
 def t_replica(ds):
@@ -409,8 +429,17 @@ def t_replica(ds):
             fails.append("update not seen")
         s.rollback()
     bad1 = exact(STANDBY, ds.queries[:200])
-    record("replica", not bad0 and not bad1 and not fails, before_mismatched=len(bad0), after_mismatched=len(bad1),
-           failures="; ".join(fails[:5]) or "none", standby_cache_files=len(cache_files(STANDBY)))
+    # another fold after the standby made its cache: more inserts and deletes, and vacuum
+    with connect(PRIMARY) as c:
+        copy_rows(c, np.arange(40_012_000, 40_013_000, dtype=np.int32), vecs[1000:2000] + np.float32(0.001))
+        c.execute(f"DELETE FROM {T} WHERE id >= 40011000 AND id < 40011100")
+        c.execute(f"VACUUM {T}")
+    wait_replay()
+    bad2 = exact(STANDBY, ds.queries[:50])
+    # one proven index: the standby keeps one cache of it, not one per fold it replayed
+    files = cache_files(STANDBY)
+    record("replica", not bad0 and not bad1 and not bad2 and not fails and len(files) == 1, before_mismatched=len(bad0), after_mismatched=len(bad1),
+           after_second_fold_mismatched=len(bad2), failures="; ".join(fails[:5]) or "none", standby_cache_files=len(files))
 
 
 def t_promote(ds):
@@ -472,6 +501,73 @@ def t_partition(ds):
     record("partition", not bad, partitions=4, mismatched=len(bad), merge_append="Merge Append" in plan)
 
 
+def index_files(node, relfilenode):
+    """The cache files of the index with this file number (named by it, among other parts)."""
+    return [p for p in cache_files(node) if str(relfilenode) in p.name.split("-")[:3]]
+
+
+def t_files(ds):
+    """Cache files: an index in another tablespace keeps its cache when another build sweeps the directory; the caches of
+    a dropped index and of a dropped database are swept."""
+    # (a standby on this host would replay the tablespace into the same directory as the primary's)
+    if STANDBY[0].exists() and running(STANDBY):
+        stop(STANDBY)
+    ts = TEST / "tablespace"
+    ts.mkdir(exist_ok=True)
+    if AS:
+        shutil.chown(ts, "vecbench")
+    n = 20_000
+    sweeps = iter(range(1, 100))
+
+    def sweep(c):  # a build sweeps its database's cache directory
+        c.execute("DROP TABLE IF EXISTS sweeper")
+        c.execute(f"CREATE TABLE sweeper (id int, embedding vector({ds.d}))")
+        copy_rows(c, np.arange(100, dtype=np.int32), np.asarray(ds.base[next(sweeps) * 100:][:100]), table="sweeper")
+        c.execute("CREATE INDEX ON sweeper USING proven (embedding vector_cosine_ops)")
+
+    global T
+    with connect(PRIMARY) as c:
+        c.execute("DROP TABLE IF EXISTS spaced")
+        c.execute("DROP TABLESPACE IF EXISTS robust_ts")
+        c.execute(f"CREATE TABLESPACE robust_ts LOCATION '{ts}'")
+        c.execute(f"CREATE TABLE spaced (id int PRIMARY KEY, embedding vector({ds.d})) TABLESPACE robust_ts")
+        copy_rows(c, np.arange(n, dtype=np.int32), np.asarray(ds.base[:n]), table="spaced")
+        c.execute("CREATE INDEX spaced_proven ON spaced USING proven (embedding vector_cosine_ops) TABLESPACE robust_ts")
+        c.execute("VACUUM ANALYZE spaced")
+        node = c.execute("SELECT pg_relation_filenode('spaced_proven')").fetchone()[0]
+        made = len(index_files(PRIMARY, node))
+        sweep(c)
+        kept = len(index_files(PRIMARY, node))
+    saved, T = T, "spaced"
+    try:
+        bad = exact(PRIMARY, ds.queries[:50])
+    finally:
+        T = saved
+    with connect(PRIMARY) as c:
+        c.execute("DROP INDEX spaced_proven")
+        sweep(c)
+        dropped_index = len(index_files(PRIMARY, node))
+        c.execute("DROP TABLE spaced, sweeper")
+        c.execute("DROP TABLESPACE robust_ts")
+        c.execute("DROP DATABASE IF EXISTS dropped")
+        c.execute("CREATE DATABASE dropped")
+        db = c.execute("SELECT oid FROM pg_database WHERE datname = 'dropped'").fetchone()[0]
+    with connect(PRIMARY, "dropped") as c:
+        c.execute("CREATE EXTENSION vector")
+        c.execute("CREATE EXTENSION pg_proven")
+    with connect(PRIMARY, "dropped") as c:
+        sweep(c)
+    made_db = (PRIMARY[0] / "pg_proven" / str(db)).exists()
+    with connect(PRIMARY) as c:
+        c.execute("DROP DATABASE dropped")
+        sweep(c)
+        c.execute("DROP TABLE sweeper")
+    dropped_db = (PRIMARY[0] / "pg_proven" / str(db)).exists()
+    ok = made > 0 and kept == made and not bad and dropped_index == 0 and made_db and not dropped_db
+    record("files", ok, tablespace_cache_files=f"{made}->{kept}", mismatched=len(bad), dropped_index_files=dropped_index,
+           dropped_database_dir="left" if dropped_db else "removed")
+
+
 def t_checksql(ds):
     """pg_proven's own check: index scans against sequential scans through a row's whole life."""
     with connect(PRIMARY) as c:
@@ -486,7 +582,7 @@ def t_checksql(ds):
 
 
 TESTS = {"setup": t_setup, "exact": t_exact, "mvcc": t_mvcc, "concurrent": t_concurrent, "crash": t_crash, "cache": t_cache,
-         "replica": t_replica, "promote": t_promote, "dump": t_dump, "partition": t_partition, "checksql": t_checksql}
+         "replica": t_replica, "promote": t_promote, "dump": t_dump, "partition": t_partition, "files": t_files, "checksql": t_checksql}
 
 
 def main():
