@@ -1480,3 +1480,10 @@ levels=128,128,256,256	clip=4	k=10	probe=316/316	recall=1.0000	identical=20/20	m
 2026-12-03T00:07:35	pg_pages	cohere-1m	engine=prism	setting=nprobe=40	recall=0.9542	nq=1000	index_pages=480.4	table_pages=46.4	toast_pages=46.5	toast_index_pages=64.3
 2026-12-03T00:08:49	pg_pages	cohere-1m	engine=prism	setting=nprobe=80	recall=0.9803	nq=1000	index_pages=892.0	table_pages=50.3	toast_pages=50.6	toast_index_pages=68.4
 2026-12-03T00:10:10	pg_pages	cohere-1m	engine=prism	setting=nprobe=160	recall=0.9948	nq=1000	index_pages=1714.0	table_pages=54.0	toast_pages=54.3	toast_index_pages=72.3
+2026-12-03T01:12:24	pg_build	cohere-1m	engine=diskann	seconds=2931.5	index_mb=651	lists=
+2026-12-03T01:13:54	pg_pages	cohere-1m	engine=diskann	setting=list=50,rescore=25	recall=0.9379	nq=1000	index_pages=2705.8	table_pages=33.9	toast_pages=34.0	toast_index_pages=50.9
+2026-12-03T01:15:34	pg_pages	cohere-1m	engine=diskann	setting=list=100,rescore=50	recall=0.9711	nq=1000	index_pages=4586.1	table_pages=58.8	toast_pages=59.0	toast_index_pages=77.9
+2026-12-03T01:17:22	pg_pages	cohere-1m	engine=diskann	setting=list=100,rescore=100	recall=0.9865	nq=1000	index_pages=5760.7	table_pages=108.1	toast_pages=109.0	toast_index_pages=128.0
+2026-12-03T01:19:36	pg_pages	cohere-1m	engine=diskann	setting=list=200,rescore=200	recall=0.9947	nq=1000	index_pages=9990.2	table_pages=205.6	toast_pages=209.0	toast_index_pages=225.1
+2026-12-03T01:22:32	pg_pages	cohere-1m	engine=diskann	setting=list=400,rescore=400	recall=0.9981	nq=1000	index_pages=16999.8	table_pages=396.1	toast_pages=408.9	toast_index_pages=414.1
+2026-12-03T01:26:01	pg_pages	cohere-1m	engine=vchordrq	setting=probes=320,epsilon=1.9	recall=0.9943	nq=1000	index_pages=4884.6	table_pages=10.0	toast_pages=10.0	toast_index_pages=18.9
