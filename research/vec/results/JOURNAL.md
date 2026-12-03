@@ -1716,3 +1716,31 @@ separate agent reviewed the fixes. The full results are in the REPORT under "Rou
 
 Next: Postgres and the competitors at 10M on a machine with more disk; a two-level centre search
 for large list counts; `sparsevec`; upgrade scripts; cancel during the segment build.
+
+## P30. Round 3, second half: 10M in Postgres, the closed gaps, and what is still open (2026-12-03)
+
+The question: P29 left gaps a competitor could point at. Which of them close on this machine,
+and what does proven still lose? The full results are in the REPORT under "Round 3".
+
+- **Cohere 10M in Postgres** (`lab/vec/pg10m.py`, halfvec, 300 queries). Exact in 206 ms against
+  6.1 s for a sequential scan. Against VectorChord: 2.3 to 4.8 times faster at every recall, half
+  the build time. Against PRISM: level from 0.977 to 0.985 (0.9853 in 5.8 ms against 0.9827 in
+  5.9 ms); PRISM is faster elsewhere (1.6 times near 0.99), its p95 is much lower, and its index is
+  a sixth of proven's two copies. HNSW not run: about 24 GB of index, more than the disk left.
+- **Why proven was slow at 10M.** Cohere 10M's first principal component has 7.5 times the spread
+  of the second. One int8 scale per level made the rounding slack large, so the deeper levels
+  pruned nothing (44,260 rows a query read to the end at probes 512). Two int8 weight sets for a
+  dominant weight cut that to 283; with AVX-512/AVX2 row passes, exact went 977 → 530 → 206 ms
+  and 0.9773 recall 8.65 → 3.96 ms. Results are bit-identical; 1M runs the old arithmetic. The
+  levels now weigh the unread part at halfway from `tail` to 1, which keeps recall the same.
+- **Filters, 1 row in 100, one index for every value.** proven exact in 1.69 ms; HNSW's iterative
+  scan peaks at 0.952 in 46 ms; VectorChord's prefilter 0.965 in 18.8 ms. proven now also beats a
+  partial HNSW index built for the one value (0.995 in 0.82 ms against 0.996 in 1.40 ms).
+- **postgres_fdw.** `nearest(q, k)` sends LIMIT to each shard: 29.6 ms instead of 107, exact.
+- **Types and operations.** `sparsevec`, `bit` (Hamming), version 0.2.0 with an upgrade script,
+  cancel during the segment build, a spool at the column's precision, DROP frees the cache file
+  at commit. Three reviews found nine faults in these; one gave wrong rows (empty bit strings),
+  and each is fixed with a test.
+
+Next: the sketch's allowance for the hardest queries (proven's p95 at 10M); one stored copy of
+the index; HNSW and DiskANN at 10M on a machine with more disk; the new kernels on ARM.
