@@ -1,0 +1,513 @@
+"""Does pg_proven stay correct where a customer would push it: transactions, concurrent writes,
+crashes, a streaming standby and its promotion, dump and restore, partitioned tables?
+
+pg_proven's default search is exact (README: the rows ORDER BY ... LIMIT returns without an
+index), so every check here is strict: in one snapshot (REPEATABLE READ), the index scan's ten
+distances must equal a sequential scan's, position by position. A missing, stale or invisible row
+changes a distance and fails the check. No recall slack hides anything.
+
+Each test runs on throwaway clusters of the benchmark's Postgres build ($VECBENCH_PG), on loopback
+ports 28911 (primary) and 28912 (standby), under ~/vecbench/test, with fsync on, and stops them at
+the end. ROBUST_DIR and ROBUST_PORT move them (to test another build beside this one).
+Data: Cohere 100k (768 d, cosine). Results go to the log as `robust` rows.
+
+Usage: python -I lab/vec/robust.py [test ...]    (default: all, in order)
+Tests: setup exact mvcc concurrent crash cache replica promote dump partition checksql
+"""
+import multiprocessing, os, re, shutil, subprocess, sys, time
+from pathlib import Path
+
+import numpy as np
+import psycopg
+from pgvector.psycopg import register_vector
+
+sys.path.insert(0, __file__.rsplit("/", 1)[0])
+from common import Dataset, log
+
+BIN = Path(os.environ.get("VECBENCH_PG", "~/vecbench/pg-bench")).expanduser().resolve() / "18.7" / "bin"
+TEST = Path(os.environ.get("ROBUST_DIR", "~/vecbench/test")).expanduser().resolve()
+PORT = int(os.environ.get("ROBUST_PORT", "28911"))  # the primary's; the standby's is the next
+PRIMARY, STANDBY = (TEST / "primary", PORT), (TEST / "standby", PORT + 1)
+AS = ["runuser", "-u", "vecbench", "--"] if os.geteuid() == 0 else []
+DS = "cohere-100k"
+T = "items"
+CHECKSQL = Path(os.environ.get("ROBUST_CHECKSQL", "~/vecbench/src/pg_proven/sql/check.sql")).expanduser()
+results = []
+
+
+def pg(*args, check=True):
+    """A Postgres binary, as the server's user when root."""
+    r = subprocess.run(AS + [str(BIN / args[0]), *map(str, args[1:])], capture_output=True, text=True)
+    if check and r.returncode:
+        sys.exit(f"{args[0]} failed: {r.stdout}{r.stderr}")
+    return r
+
+
+def dsn(node, db="postgres"):
+    return f"host=localhost port={node[1]} user=bench dbname={db}"
+
+
+def connect(node, db="postgres", autocommit=True):
+    c = psycopg.connect(dsn(node, db), autocommit=autocommit)
+    try:
+        register_vector(c)
+    except psycopg.ProgrammingError:  # a new database: no vector type yet
+        if not autocommit:
+            c.rollback()
+    return c
+
+
+def start(node):
+    pg("pg_ctl", "-D", node[0], "-l", node[0] / "server.log", "-w", "start")
+
+
+def stop(node, mode="fast"):
+    pg("pg_ctl", "-D", node[0], "-m", mode, "-w", "stop", check=False)
+
+
+def running(node):
+    return pg("pg_ctl", "-D", node[0], "status", check=False).returncode == 0
+
+
+def record(test, ok, **fields):
+    results.append((test, ok))
+    log("robust", DS, test=test, result="pass" if ok else "FAIL", build=os.environ.get("ROBUST_LABEL", BIN.parent.parent.name), **fields)
+
+
+def topk(c, q, k=10, index=True, where=""):
+    """(ids, distances) of the k nearest, by the index or by a sequential scan, inside the caller's transaction."""
+    if index:
+        c.execute("SET LOCAL enable_seqscan = off")
+        c.execute("SET LOCAL enable_indexscan = on")
+    else:
+        c.execute("SET LOCAL enable_indexscan = off")
+        c.execute("SET LOCAL enable_bitmapscan = off")
+        c.execute("SET LOCAL max_parallel_workers_per_gather = 0")
+    rows = c.execute(f"SELECT id, embedding <=> %s FROM {T} {where} ORDER BY embedding <=> %s LIMIT {k}", (q, q)).fetchall()
+    return [r[0] for r in rows], np.array([r[1] for r in rows])
+
+
+def uses_index(c, where=""):
+    q = np.zeros(768, dtype=np.float32)
+    q[0] = 1
+    plan = "\n".join(r[0] for r in c.execute(f"EXPLAIN SELECT id FROM {T} {where} ORDER BY embedding <=> %s LIMIT 10", (q,)).fetchall())
+    used = re.findall(r"Index Scan using (\S+)", plan)
+    ams = {r[0] for r in c.execute("SELECT am.amname FROM pg_class i JOIN pg_am am ON am.oid = i.relam WHERE i.relname = ANY(%s)", (used,)).fetchall()}
+    return bool(used) and ams == {"proven"}, plan
+
+
+def exact(node, queries, db="postgres", k=10, where=""):
+    """Queries whose index answer differs from the sequential scan's in the same snapshot."""
+    bad = []
+    with connect(node, db, autocommit=False) as c:
+        c.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+        used, plan = uses_index(c, where)
+        if not used:
+            sys.exit(f"the index scan is not used:\n{plan}")
+        for i, q in enumerate(queries):
+            ia, da = topk(c, q, k, True, where)
+            ib, db_ = topk(c, q, k, False, where)
+            if len(da) != len(db_) or not np.allclose(da, db_, atol=1e-6, rtol=0):
+                bad.append((i, ia, ib, da, db_))
+        c.rollback()
+    return bad
+
+
+def copy_rows(c, ids, vecs, table=T):
+    with c.cursor().copy(f"COPY {table} (id, embedding) FROM STDIN WITH (FORMAT BINARY)") as copy:
+        d = vecs.shape[1]
+        copy.write(b"PGCOPY\n\xff\r\n\x00" + bytes(8))
+        row = np.dtype([("n", ">i2"), ("l1", ">i4"), ("id", ">i4"), ("l2", ">i4"), ("dim", ">i2"), ("z", ">i2"), ("v", ">f4", d)])
+        for s in range(0, len(ids), 20_000):
+            x = vecs[s : s + 20_000]
+            buf = np.empty(len(x), dtype=row)
+            buf["n"], buf["l1"], buf["id"], buf["l2"], buf["dim"], buf["z"], buf["v"] = 2, 4, ids[s : s + len(x)], 4 + 4 * d, d, 0, x
+            copy.write(buf.tobytes())
+        copy.write(b"\xff\xff")
+
+
+def wait_replay(timeout=300):
+    with connect(PRIMARY) as p:
+        lsn = p.execute("SELECT pg_current_wal_lsn()").fetchone()[0]
+    with connect(STANDBY) as s:
+        t0 = time.time()
+        while not s.execute("SELECT pg_last_wal_replay_lsn() >= %s::pg_lsn", (lsn,)).fetchone()[0]:
+            if time.time() - t0 > timeout:
+                sys.exit("the standby did not catch up")
+            time.sleep(0.2)
+
+
+# ---------------------------------------------------------------- tests
+
+def t_setup(ds):
+    """A fresh primary with Cohere 100k and a proven index."""
+    for node in (STANDBY, PRIMARY):
+        if node[0].exists():
+            stop(node, "immediate")
+    shutil.rmtree(TEST, ignore_errors=True)
+    TEST.mkdir(parents=True)
+    if AS:
+        shutil.chown(TEST, "vecbench")
+    pg("initdb", "-D", PRIMARY[0], "-U", "bench", "--no-sync", "--data-checksums")
+    with open(PRIMARY[0] / "postgresql.conf", "a") as f:
+        f.write(f"listen_addresses = 'localhost'\nport = {PRIMARY[1]}\nshared_buffers = 1GB\nmaintenance_work_mem = 1GB\n"
+                "wal_level = replica\nmax_wal_senders = 4\nhot_standby = on\nfsync = on\nmax_connections = 50\njit = off\n")
+    start(PRIMARY)
+    with connect(PRIMARY) as c:
+        c.execute("CREATE EXTENSION vector")
+        c.execute("CREATE EXTENSION pg_proven")
+    with connect(PRIMARY) as c:
+        c.execute(f"CREATE TABLE {T} (id int PRIMARY KEY, embedding vector({ds.d}))")
+        c.execute(f"ALTER TABLE {T} ALTER COLUMN embedding SET STORAGE PLAIN")
+        copy_rows(c, np.arange(ds.n, dtype=np.int32), np.asarray(ds.base))
+        t0 = time.time()
+        c.execute(f"CREATE INDEX {T}_proven ON {T} USING proven (embedding vector_cosine_ops)")
+        build = time.time() - t0
+        c.execute(f"VACUUM ANALYZE {T}")
+    record("setup", True, rows=ds.n, build_s=f"{build:.1f}")
+
+
+def t_exact(ds):
+    bad = exact(PRIMARY, ds.queries[:200])
+    record("exact", not bad, queries=200, mismatched=len(bad))
+
+
+def t_mvcc(ds):
+    """Snapshots, own writes, rollback, update, delete: each by a query that finds the row at distance 0."""
+    q = ds.queries
+    fails = []
+    with connect(PRIMARY, autocommit=False) as a, connect(PRIMARY) as b:
+        # 1. a snapshot taken before another session's insert does not see it, through the index
+        a.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+        topk(a, q[0])
+        copy_rows(b, np.arange(10_000_000, 10_000_010, dtype=np.int32), q[:10])
+        for i in range(10):
+            ids, _ = topk(a, q[i])
+            if 10_000_000 + i in ids:
+                fails.append(f"snapshot saw a later insert ({i})")
+        a.commit()
+        # 2. after commit, a new transaction finds each at distance 0
+        for i in range(10):
+            ids, d = topk(a, q[i])
+            if ids[0] != 10_000_000 + i or d[0] > 1e-6:
+                fails.append(f"committed insert not first ({i}: {ids[:3]})")
+        a.commit()
+        # 3. own uncommitted insert is found, and gone after rollback
+        a.execute(f"INSERT INTO {T} VALUES (20000000, %s)", (q[20],))
+        ids, _ = topk(a, q[20])
+        if ids[0] != 20_000_000:
+            fails.append("own uncommitted insert not found")
+        a.rollback()
+        ids, _ = topk(a, q[20])
+        if 20_000_000 in ids:
+            fails.append("rolled-back insert returned")
+        a.commit()
+        # 4. update: the row is found at its new vector, and not at its old one
+        old = np.array(a.execute(f"SELECT embedding FROM {T} WHERE id = 5").fetchone()[0].to_numpy())
+        a.commit()
+        b.execute(f"UPDATE {T} SET embedding = %s WHERE id = 5", (q[30],))
+        ids, d = topk(a, q[30])
+        if ids[0] != 5 or d[0] > 1e-6:
+            fails.append(f"updated row not found at its new vector ({ids[:3]})")
+        ids, d = topk(a, old)
+        if ids and ids[0] == 5 and d[0] < 1e-6:
+            fails.append("updated row found at its old vector")
+        a.commit()
+        # 5. delete: the true nearest of a query, deleted, is not returned, before and after vacuum
+        target = int(ds.gt[40][0])
+        b.execute(f"DELETE FROM {T} WHERE id = %s", (target,))
+        ids, _ = topk(a, q[40])
+        a.commit()
+        if target in ids:
+            fails.append("deleted row returned before vacuum")
+        b.execute(f"VACUUM {T}")
+        ids, _ = topk(a, q[40])
+        a.commit()
+        if target in ids:
+            fails.append("deleted row returned after vacuum")
+    bad = exact(PRIMARY, q[:100])
+    record("mvcc", not fails and not bad, failures="; ".join(fails) or "none", mismatched=len(bad))
+
+
+def writer(seed, seconds, base_n, start_id, out):
+    """Random inserts (60%), updates (20%) and deletes (20%), each its own transaction."""
+    rng = np.random.default_rng(seed)
+    ds = Dataset(DS)
+    n = {"insert": 0, "update": 0, "delete": 0, "error": 0}
+    nid = start_id
+    try:
+        c = connect(PRIMARY)
+        c.execute("SET synchronous_commit = off")
+        t0 = time.time()
+        while time.time() - t0 < seconds:
+            r = rng.random()
+            v = (ds.base[rng.integers(base_n)] + rng.normal(0, 0.01, ds.d)).astype(np.float32)
+            try:
+                if r < 0.6:
+                    c.execute(f"INSERT INTO {T} VALUES (%s, %s)", (nid, v))
+                    nid += 1
+                    n["insert"] += 1
+                elif r < 0.8:
+                    c.execute(f"UPDATE {T} SET embedding = %s WHERE id = %s", (v, int(rng.integers(base_n))))
+                    n["update"] += 1
+                else:
+                    c.execute(f"DELETE FROM {T} WHERE id = %s", (int(rng.integers(base_n)),))
+                    n["delete"] += 1
+            except psycopg.OperationalError:
+                n["error"] += 1
+                break
+            except psycopg.Error:
+                n["error"] += 1
+    except psycopg.OperationalError:
+        n["error"] += 1
+    out.put(n)
+
+
+def reader(seed, seconds, out):
+    """Index against sequential scan, one snapshot at a time, while the writers run."""
+    rng = np.random.default_rng(seed)
+    ds = Dataset(DS)
+    checked, bad, errors = 0, 0, 0
+    t0 = time.time()
+    try:
+        c = connect(PRIMARY, autocommit=False)
+        while time.time() - t0 < seconds:
+            q = ds.queries[rng.integers(ds.nq)]
+            try:
+                c.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+                _, da = topk(c, q, 10, True)
+                _, db = topk(c, q, 10, False)
+                c.rollback()
+                checked += 1
+                bad += not np.allclose(da, db, atol=1e-6, rtol=0)
+            except psycopg.OperationalError:
+                errors += 1
+                break
+            except psycopg.Error:
+                errors += 1
+                c.rollback()
+    except psycopg.OperationalError:
+        errors += 1
+    out.put({"checked": checked, "bad": bad, "errors": errors})
+
+
+def load(seconds, writers=3, readers=1, start_id=1_000_000, crash_after=None):
+    out = multiprocessing.Queue()
+    ps = [multiprocessing.Process(target=writer, args=(i, seconds, 100_000, start_id + i * 1_000_000, out)) for i in range(writers)]
+    ps += [multiprocessing.Process(target=reader, args=(100 + i, seconds, out)) for i in range(readers)]
+    for p in ps:
+        p.start()
+    if crash_after:
+        time.sleep(crash_after)
+        stop(PRIMARY, "immediate")  # what a crash leaves: no checkpoint, no clean shutdown
+    got = [out.get() for _ in ps]
+    for p in ps:
+        p.join()
+    w = {k: sum(g.get(k, 0) for g in got if "insert" in g) for k in ("insert", "update", "delete", "error")}
+    r = {k: sum(g.get(k, 0) for g in got if "checked" in g) for k in ("checked", "bad", "errors")}
+    return w, r
+
+
+def t_concurrent(ds):
+    """Three writers and one reader for 120 s; enough inserts to cross the fold line several times."""
+    w, r = load(120)
+    bad1 = exact(PRIMARY, ds.queries[:100])
+    with connect(PRIMARY) as c:
+        c.execute(f"VACUUM {T}")
+    bad2 = exact(PRIMARY, ds.queries[100:200])
+    ok = r["bad"] == 0 and not bad1 and not bad2 and r["checked"] > 0
+    record("concurrent", ok, **w, reader_checked=r["checked"], reader_mismatched=r["bad"], reader_errors=r["errors"],
+           after_mismatched=len(bad1), after_vacuum_mismatched=len(bad2))
+
+
+def t_crash(ds):
+    """Writers running, then the server killed without a checkpoint; restarted, it must recover and stay exact."""
+    w, _ = load(40, readers=0, start_id=5_000_000, crash_after=20)
+    start(PRIMARY)
+    bad = exact(PRIMARY, ds.queries[:200])
+    with connect(PRIMARY) as c:
+        n = c.execute(f"SELECT count(*) FROM {T}").fetchone()[0]
+        c.execute(f"INSERT INTO {T} VALUES (30000000, %s)", (ds.queries[50],))
+    with connect(PRIMARY, autocommit=False) as c:
+        ids, d = topk(c, ds.queries[50])
+    ok = not bad and ids[0] == 30_000_000
+    record("crash", ok, inserts_before_kill=w["insert"], rows_after=n, mismatched=len(bad), insert_after_recovery="found" if ids[0] == 30_000_000 else "missing")
+
+
+def cache_files(node):
+    return sorted(p for p in (node[0] / "pg_proven").rglob("*") if p.is_file()) if (node[0] / "pg_proven").exists() else []
+
+
+def t_cache(ds):
+    """The derived cache: deleted (a node without one must make it again from the pages), then damaged."""
+    stop(PRIMARY)
+    files = cache_files(PRIMARY)
+    shutil.rmtree(PRIMARY[0] / "pg_proven", ignore_errors=True)
+    start(PRIMARY)
+    bad1 = exact(PRIMARY, ds.queries[:100])
+    remade = cache_files(PRIMARY)
+    # damaged: overwrite 64 KiB in the middle of the largest cache file with zeros
+    stop(PRIMARY)
+    note = "no cache file"
+    if remade:
+        big = max(remade, key=lambda p: p.stat().st_size)
+        with open(big, "r+b") as f:
+            f.seek(big.stat().st_size // 2)
+            f.write(bytes(65536))
+        note = f"zeroed 64 KiB of {big.name} ({big.stat().st_size >> 20} MiB)"
+    start(PRIMARY)
+    try:
+        bad2 = exact(PRIMARY, ds.queries[:100])
+        err = ""
+    except psycopg.Error as e:
+        bad2, err = ["error"], str(e).splitlines()[0]
+    if not running(PRIMARY):
+        start(PRIMARY)
+    # leave a good cache behind for the next tests
+    stop(PRIMARY)
+    shutil.rmtree(PRIMARY[0] / "pg_proven", ignore_errors=True)
+    start(PRIMARY)
+    record("cache_deleted", not bad1 and bool(remade), files_before=len(files), files_remade=len(remade), mismatched=len(bad1))
+    record("cache_damaged", not bad2, damage=note, mismatched=len(bad2), error=err or "none")
+
+
+def t_replica(ds):
+    """A streaming standby made by pg_basebackup: exact on it, then after inserts (past a fold), updates, deletes and vacuum on the primary."""
+    if STANDBY[0].exists():
+        stop(STANDBY, "immediate")
+        shutil.rmtree(STANDBY[0])
+    pg("pg_basebackup", "-h", "localhost", "-p", PRIMARY[1], "-U", "bench", "-D", STANDBY[0], "-R", "-X", "stream", "-c", "fast")
+    with open(STANDBY[0] / "postgresql.auto.conf", "a") as f:
+        f.write(f"port = {STANDBY[1]}\n")
+    start(STANDBY)
+    wait_replay()
+    bad0 = exact(STANDBY, ds.queries[:100])
+    # changes on the primary: 12,000 inserts (rows that are exact copies of queries 200-299 among them), updates, deletes of true nearest rows
+    rng = np.random.default_rng(7)
+    with connect(PRIMARY) as c:
+        ids = np.arange(40_000_000, 40_012_000, dtype=np.int32)
+        vecs = (np.asarray(ds.base)[rng.integers(0, ds.n, 12_000)] + rng.normal(0, 0.01, (12_000, ds.d))).astype(np.float32)
+        vecs[:100] = ds.queries[200:300]
+        copy_rows(c, ids, vecs)
+        gone = [int(ds.gt[i][0]) for i in range(300, 350)]
+        c.execute(f"DELETE FROM {T} WHERE id = ANY(%s)", (gone,))
+        c.execute(f"UPDATE {T} SET embedding = %s WHERE id = 7", (ds.queries[400],))
+        c.execute(f"VACUUM {T}")
+    wait_replay()
+    fails = []
+    with connect(STANDBY, autocommit=False) as s:
+        for j in range(100):
+            got, d = topk(s, ds.queries[200 + j])
+            if got[0] != 40_000_000 + j or d[0] > 1e-6:
+                fails.append(f"insert {j} not first on the standby")
+        for j, g in enumerate(gone):
+            got, _ = topk(s, ds.queries[300 + j])
+            if g in got:
+                fails.append(f"deleted {g} returned")
+        got, d = topk(s, ds.queries[400])
+        if got[0] != 7:
+            fails.append("update not seen")
+        s.rollback()
+    bad1 = exact(STANDBY, ds.queries[:200])
+    record("replica", not bad0 and not bad1 and not fails, before_mismatched=len(bad0), after_mismatched=len(bad1),
+           failures="; ".join(fails[:5]) or "none", standby_cache_files=len(cache_files(STANDBY)))
+
+
+def t_promote(ds):
+    """Fail over: promote the standby, write to it, and it stays exact."""
+    stop(PRIMARY)
+    pg("pg_ctl", "-D", STANDBY[0], "-w", "promote")
+    fails = []
+    with connect(STANDBY) as c:
+        c.execute(f"INSERT INTO {T} VALUES (50000000, %s)", (ds.queries[500],))
+        c.execute(f"DELETE FROM {T} WHERE id = %s", (int(ds.gt[501][0]),))
+    with connect(STANDBY, autocommit=False) as c:
+        got, d = topk(c, ds.queries[500])
+        if got[0] != 50_000_000:
+            fails.append("insert after promotion not found")
+        got, _ = topk(c, ds.queries[501])
+        if int(ds.gt[501][0]) in got:
+            fails.append("delete after promotion returned")
+        c.rollback()
+    with connect(STANDBY) as c:
+        folded = c.execute(f"SELECT proven_fold('{T}_proven'::regclass)").fetchone()[0]
+    bad = exact(STANDBY, ds.queries[:100])
+    stop(STANDBY)
+    start(PRIMARY)
+    record("promote", not fails and not bad, failures="; ".join(fails) or "none", mismatched=len(bad), fold_result=folded)
+
+
+def t_dump(ds):
+    """pg_dump of the database, restored into another: the index is rebuilt and exact."""
+    with connect(PRIMARY) as c:
+        c.execute("DROP DATABASE IF EXISTS restored")
+        c.execute("CREATE DATABASE restored")
+    dump = TEST / "dump.custom"
+    pg("pg_dump", "-h", "localhost", "-p", PRIMARY[1], "-U", "bench", "-Fc", "-f", dump, "postgres")
+    t0 = time.time()
+    pg("pg_restore", "-h", "localhost", "-p", PRIMARY[1], "-U", "bench", "-d", "restored", dump)
+    secs = time.time() - t0
+    bad = exact(PRIMARY, ds.queries[:100], db="restored")
+    record("dump_restore", not bad, mismatched=len(bad), restore_s=f"{secs:.1f}")
+
+
+def t_partition(ds):
+    """A hash-partitioned table (a stand-in for shards) with a proven index on the parent: ORDER BY ... LIMIT across partitions."""
+    global T
+    with connect(PRIMARY) as c:
+        c.execute("DROP TABLE IF EXISTS parts")
+        c.execute(f"CREATE TABLE parts (id int, embedding vector({ds.d})) PARTITION BY HASH (id)")
+        for i in range(4):
+            c.execute(f"CREATE TABLE parts_{i} PARTITION OF parts FOR VALUES WITH (MODULUS 4, REMAINDER {i})")
+        copy_rows(c, np.arange(ds.n, dtype=np.int32), np.asarray(ds.base), table="parts")
+        c.execute("CREATE INDEX parts_proven ON parts USING proven (embedding vector_cosine_ops)")
+        c.execute("VACUUM ANALYZE parts")
+    saved, T = T, "parts"
+    try:
+        bad = exact(PRIMARY, ds.queries[:100])
+        with connect(PRIMARY) as c:
+            plan = uses_index(c)[1]
+    finally:
+        T = saved
+    record("partition", not bad, partitions=4, mismatched=len(bad), merge_append="Merge Append" in plan)
+
+
+def t_checksql(ds):
+    """pg_proven's own check: index scans against sequential scans through a row's whole life."""
+    with connect(PRIMARY) as c:
+        c.execute("DROP DATABASE IF EXISTS checksql")
+        c.execute("CREATE DATABASE checksql")
+    with connect(PRIMARY, "checksql") as c:
+        c.execute("CREATE EXTENSION vector")
+    r = subprocess.run([str(BIN / "psql"), "-X", "-q", "-v", "ON_ERROR_STOP=1", "-h", "localhost", "-p", str(PRIMARY[1]), "-U", "bench",
+                        "-d", "checksql", "-f", str(CHECKSQL)], capture_output=True, text=True)
+    tail = (r.stdout + r.stderr).strip().splitlines()[-3:]
+    record("check_sql", r.returncode == 0, exit=r.returncode, tail=" | ".join(tail)[:300])
+
+
+TESTS = {"setup": t_setup, "exact": t_exact, "mvcc": t_mvcc, "concurrent": t_concurrent, "crash": t_crash, "cache": t_cache,
+         "replica": t_replica, "promote": t_promote, "dump": t_dump, "partition": t_partition, "checksql": t_checksql}
+
+
+def main():
+    names = sys.argv[1:] or list(TESTS)
+    unknown = [n for n in names if n not in TESTS]
+    if unknown:
+        sys.exit(f"unknown tests {unknown}; tests: {' '.join(TESTS)}")
+    ds = Dataset(DS)
+    if names[0] != "setup" and not running(PRIMARY):
+        start(PRIMARY)
+    try:
+        for n in names:
+            print(f"== {n}", flush=True)
+            TESTS[n](ds)
+    finally:
+        for node in (STANDBY, PRIMARY):
+            if node[0].exists() and running(node):
+                stop(node)
+    print("\n".join(f"{'pass' if ok else 'FAIL'}  {t}" for t, ok in results))
+    return 0 if all(ok for _, ok in results) else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
