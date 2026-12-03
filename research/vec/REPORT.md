@@ -49,7 +49,7 @@ The builds:
 | "It is not crash safe." | After a kill without a checkpoint: 0 differences. After a fault injected between a fold's dead-row bits and its metapage: 0 differences. The old build returned wrong rows there in 107 of 200 queries. A cache file with 64 KiB zeroed fails its checksum, and proven rebuilds it from the pages. | |
 | "It does not scale out." | Over four shards of 250k rows, scatter-gather gives 3.3 times HNSW's throughput at recall 0.99. Through a postgres_fdw coordinator the merged answer is exact (0 of 100 queries differ). A function that queries each shard alone, `nearest(q, k)`, sends the LIMIT to each shard: 29.6 ms a query instead of 107. | Through postgres_fdw the shards are still queried one after another, and each sends its 10 rows' vectors as text. For low latency, query the shards from the application or a coordinator such as Citus (1.6 ms above). |
 | "It is hard to run." | `idx_scan` and EXPLAIN's index searches count proven scans. `pg_stat_progress_create_index` shows the build's phases. A cancel, `statement_timeout` or `pg_terminate_backend` stops CREATE INDEX within about 0.2 s (terminated on a 10M build: no files left). `ALTER EXTENSION pg_proven UPDATE` goes from 0.1.0 to 0.2.0; the catalog then equals a fresh install, and old indexes answer exactly. DROP INDEX, DROP TABLE, TRUNCATE and REINDEX give the cache file's disk back at commit. A 1M build takes 65 to 150 s, against 667 s for HNSW. | The index is stored twice (pages and cache file). A standby removes a dropped index's cache only when a backend there uses it, or at its next rebuild. |
-| "Filters are slow." | One proven index serves every filter value. With 1 row in 10 passing: 0.985 recall in 0.88 ms, against 2.55 ms for a partial HNSW index built for that one value. Exact search takes 5.75 ms, against 359 ms for a b-tree. | With 1 row in 100 passing, the per-value partial HNSW index is faster at middle recall (0.979 in 0.66 ms against 0.978 in 1.11 ms). At 0.995 the two are level. |
+| "Filters are slow." | One proven index serves every filter value. With 1 row in 100 passing, proven gives the exact answer in 1.69 ms. HNSW's iterative scan over one index reaches 0.952 recall at best, in 46 ms. VectorChord's prefilter needs 18.8 ms for 0.965. A b-tree, then a sort, takes 62 ms. A partial HNSW index built for the one value is slower than proven at equal recall: 0.996 in 1.40 ms, against 0.995 in 0.82 ms. With 1 row in 10: 0.985 in 0.88 ms, against 2.55 ms for the partial index. | A filter on a column that is not in the index goes to the executor. Filter columns must be integers, booleans, dates or timestamps. |
 | "It does not scale past 1M rows." | The kernel searches all 10M Cohere rows exactly in 745 ms, and gets 0.9927 recall in 55.6 ms. It builds in 22 minutes with 13.2 GB peak memory on 4 cores. Four shards of 250k rows keep each index in its fast range. | Approximate search slows at 10M: 0.955 recall costs 16.2 ms, against 2.5 ms for 0.996 at 1M. A graph index is likely faster at this size. We ran the kernel only, not Postgres, and no competitor at 10M: the disk allowance (about 70 GB) cannot hold the table and three competitor indexes. |
 | "It runs anywhere Postgres does." | | Postgres 17 and 18 only. The pg17 build of this round is untested. Installing it needs a superuser, so it cannot run on managed services that do not ship it. |
 
@@ -133,6 +133,36 @@ application with many filter values cannot build one HNSW index per value.
 | 1 in 100 | ~0.978 | 1.96 ms | 1.11 ms | 0.9790 in 0.66 ms | |
 | 1 in 100 | 0.995 | 1.76 ms | 1.28 ms | 1.19 ms | |
 | 1 in 100 | exact | 4.61 ms | 2.13 ms | 0.9995 in 3.05 ms | 60.7 ms |
+
+**One index for every filter value, 1 row in 100 (build 1f580a4).** The table above compares
+proven with a partial HNSW index, which serves one filter value only. An application with many
+values needs one index for all of them. pgvector's answer is HNSW's iterative scan; VectorChord's
+is its prefilter. Same machine, Cohere 1M, 200 queries, `id % 100 = 7`, one client:
+
+| engine | setting | recall | median | p95 |
+|---|---|---|---|---|
+| proven | probes 1024 | 0.9395 | 0.58 ms | 0.69 ms |
+| proven | probes 2048 | 0.9780 | 0.67 ms | 0.77 ms |
+| proven | probes 4096 | 0.9950 | 0.82 ms | 0.91 ms |
+| proven | exact | 1.0000 | 1.69 ms | 1.91 ms |
+| HNSW, iterative scan | ef_search 40, max_scan_tuples 20,000 | 0.9445 | 53.2 ms | 69.5 ms |
+| HNSW, iterative scan | ef_search 200, max_scan_tuples 1,000,000 | 0.9520 | 46.3 ms | 68.7 ms |
+| VectorChord, prefilter | probes 80 | 0.8410 | 7.37 ms | 9.33 ms |
+| VectorChord, prefilter | probes 320 | 0.9645 | 18.8 ms | 23.6 ms |
+| partial HNSW (this value only) | ef_search 40 | 0.9725 | 0.81 ms | 0.92 ms |
+| partial HNSW (this value only) | ef_search 100 | 0.9960 | 1.40 ms | 1.59 ms |
+| partial HNSW (this value only) | ef_search 400 | 1.0000 | 3.81 ms | 5.20 ms |
+| b-tree, then sort | | 1.0000 | 62.4 ms | 92.7 ms |
+
+- proven's exact answer is 27 times faster than HNSW's best iterative-scan setting, and HNSW's
+  never reaches 0.96. HNSW walks the graph through rows the filter rejects; proven skips them in
+  its bitmap before it reads any codes.
+- The new x86 kernels (proven aee2210) also made proven faster than the partial HNSW index at 1
+  row in 100. The earlier table, from the build before them, had the partial index ahead at middle
+  recall.
+- Builds: proven 67 s (597 MB, both filter columns), HNSW 721 s (3,905 MB, with
+  `maintenance_work_mem` 1 GB because a 10M cluster shared the machine), VectorChord 143 s
+  (4,112 MB, 2,000 lists), the partial HNSW index 5 s (39 MB, one value).
 
 The first x86 run found filtered search 3 to 5 times slower than on ARM. A profile showed three
 costs, and each was fixed:
