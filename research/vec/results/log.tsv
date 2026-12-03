@@ -1597,3 +1597,10 @@ levels=128,128,256,256	clip=4	k=10	probe=316/316	recall=1.0000	identical=20/20	m
 2026-12-03T13:02:15	robust	cohere-100k	test=setup	result=pass	build=integrated	rows=100000	build_s=7.2
 2026-12-03T13:02:16	robust	cohere-100k	test=exact	result=pass	build=integrated	queries=200	mismatched=0
 2026-12-03T13:02:16	robust	cohere-100k	test=mvcc	result=pass	build=integrated	failures=none	mismatched=0
+2026-12-03T13:04:35	robust	cohere-100k	test=concurrent	result=pass	build=integrated	insert=522742	update=174673	delete=173697	error=0	reader_checked=4082	reader_mismatched=0	reader_errors=0	after_mismatched=0	after_vacuum_mismatched=0
+2026-12-03T13:05:08	robust	cohere-100k	test=crash	result=pass	build=integrated	inserts_before_kill=99818	rows_after=640203	mismatched=0	insert_after_recovery=found
+2026-12-03T13:05:24	robust	cohere-100k	test=cache_deleted	result=pass	build=integrated	files_before=1	files_remade=1	mismatched=0
+2026-12-03T13:05:24	robust	cohere-100k	test=cache_damaged	result=pass	build=integrated	damage=zeroed 64 KiB of 16878-0-16878-d3ef6f234b90d421-35.seg (351 MiB)	mismatched=0	error=none	still_damaged=False
+2026-12-03T13:05:24	robust	cohere-100k	test=cache_cancelled	result=pass	build=integrated	cancelled=True	temporary_files=none
+2026-12-03T13:06:10	robust	cohere-100k	test=replica	result=pass	build=integrated	before_mismatched=0	after_mismatched=0	after_second_fold_mismatched=0	failures=none	standby_cache_files=1
+2026-12-03T13:06:18	robust	cohere-100k	test=promote	result=pass	build=integrated	failures=none	mismatched=0	fold_result=1
