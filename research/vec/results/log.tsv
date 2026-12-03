@@ -1689,3 +1689,27 @@ levels=128,128,256,256	clip=4	k=10	probe=316/316	recall=1.0000	identical=20/20	m
 2026-12-03T14:06:33	pg_clients	cohere-1m	engine=vchordrq	setting=probes=160,epsilon=1.9	keep_one_in=1	k=10	clients=8	qps=534
 2026-12-03T14:06:40	pg_run	cohere-1m	engine=prism	setting=nprobe=160	keep_one_in=1	k=10	recall=0.9948	ms_median=3.060	ms_mean=3.165	ms_p95=4.087	qps=316	pass_medians=2.90/3.06/3.78	nq=500
 2026-12-03T14:06:45	pg_clients	cohere-1m	engine=prism	setting=nprobe=160	keep_one_in=1	k=10	clients=8	qps=1233
+2026-12-03T14:08:24	shard_build	cohere-1m	shard=3	engine=proven	seconds=38.5	index_mb=146
+2026-12-03T14:08:33	shard_build	cohere-1m	shard=1	engine=proven	seconds=47.1	index_mb=146
+2026-12-03T14:08:34	shard_build	cohere-1m	shard=2	engine=proven	seconds=48.3	index_mb=146
+2026-12-03T14:08:34	shard_build	cohere-1m	shard=0	engine=proven	seconds=48.5	index_mb=146
+2026-12-03T14:08:45	shard_run	cohere-1m	engine=proven	setting=probes=16	shards=4	recall=0.8337	ms_median=1.164	ms_p95=1.837	clients=4	qps=571	nq=300
+2026-12-03T14:08:57	shard_run	cohere-1m	engine=proven	setting=probes=32	shards=4	recall=0.8960	ms_median=1.919	ms_p95=2.709	clients=4	qps=489	nq=300
+2026-12-03T14:09:08	shard_run	cohere-1m	engine=proven	setting=probes=64	shards=4	recall=0.9390	ms_median=1.831	ms_p95=2.682	clients=4	qps=581	nq=300
+2026-12-03T14:09:19	shard_run	cohere-1m	engine=proven	setting=probes=128	shards=4	recall=0.9743	ms_median=1.438	ms_p95=2.047	clients=4	qps=510	nq=300
+2026-12-03T14:09:30	shard_run	cohere-1m	engine=proven	setting=probes=256	shards=4	recall=0.9923	ms_median=1.638	ms_p95=2.471	clients=4	qps=569	nq=300
+2026-12-03T14:09:45	shard_run	cohere-1m	engine=proven	setting=exact	shards=4	recall=1.0000	ms_median=7.182	ms_p95=10.502	clients=4	qps=196	nq=300
+2026-12-03T14:19:43	shard_build	cohere-1m	shard=0	engine=hnsw	seconds=598.2	index_mb=976
+2026-12-03T14:19:49	shard_build	cohere-1m	shard=2	engine=hnsw	seconds=604.5	index_mb=976
+2026-12-03T14:19:51	shard_build	cohere-1m	shard=3	engine=hnsw	seconds=606.0	index_mb=976
+2026-12-03T14:19:57	shard_build	cohere-1m	shard=1	engine=hnsw	seconds=611.9	index_mb=976
+2026-12-03T14:20:10	shard_run	cohere-1m	engine=hnsw	setting=ef_search=20	shards=4	recall=0.9093	ms_median=3.233	ms_p95=4.852	clients=4	qps=491	nq=300
+2026-12-03T14:20:22	shard_run	cohere-1m	engine=hnsw	setting=ef_search=40	shards=4	recall=0.9593	ms_median=3.367	ms_p95=5.190	clients=4	qps=439	nq=300
+2026-12-03T14:20:36	shard_run	cohere-1m	engine=hnsw	setting=ef_search=80	shards=4	recall=0.9780	ms_median=4.660	ms_p95=6.827	clients=4	qps=265	nq=300
+2026-12-03T14:20:50	shard_run	cohere-1m	engine=hnsw	setting=ef_search=160	shards=4	recall=0.9900	ms_median=7.697	ms_p95=10.675	clients=4	qps=170	nq=300
+2026-12-03T14:21:08	shard_run	cohere-1m	engine=hnsw	setting=ef_search=320	shards=4	recall=0.9940	ms_median=12.420	ms_p95=16.986	clients=4	qps=108	nq=300
+2026-12-03T14:21:59	shard_build	cohere-1m	shard=2	engine=proven	seconds=33.7	index_mb=146
+2026-12-03T14:21:59	shard_build	cohere-1m	shard=3	engine=proven	seconds=33.6	index_mb=146
+2026-12-03T14:22:03	shard_build	cohere-1m	shard=0	engine=proven	seconds=37.9	index_mb=146
+2026-12-03T14:22:03	shard_build	cohere-1m	shard=1	engine=proven	seconds=38.3	index_mb=146
+2026-12-03T14:22:20	shard_fdw	cohere-1m	shards=4	queries=100	mismatched=0	ms_median=125.94	order_by_pushed_down=True
