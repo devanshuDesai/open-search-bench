@@ -1539,3 +1539,74 @@ datasets' preparation, the research and the cloud setup, which now clones both a
 Checked: `proven`'s tests pass and its lab builds from the new repository; `pg_proven` built and
 installed from its repository passes `sql/check.sql` (0 differing queries at every step). Paths in
 the entries above are as they were.
+
+The work also moved from the laptop to a cloud machine (2026-12-02): Ubuntu 24.04, x86-64, 4
+cores, 15 GB, no swap. `lab/vec/cloud/setup.sh` had never run on Linux; four of its steps failed
+and were fixed (commit 4ac59fa). ftp.postgresql.org and sh.rustup.rs were not reachable, so
+Postgres now comes from GitHub's mirror of the release tag when the tarball cannot be fetched,
+and rustup-init from static.rust-lang.org. The preinstalled Rust (1.97) was too old for cargo-pgrx
+0.20.1 (it needs 1.99.1), so the step updates the stable toolchain. The engines were pinned by
+7-digit hashes, which `git fetch` cannot fetch by name; they are now full hashes. And initdb
+refuses to run as root, so `pg.sh`, as root, runs the server as a system user `vecbench`. The
+dataset came from assets.zilliz.com, which the environment's network had to allow. Every step then
+passed: Postgres 18.7, the four engines at the commits measured, pg_proven and the kernel's tests,
+`provenlab-plain` and `provenlab-pages`, the Python environment, and both tables loaded (1M rows
+in 39 s). pgvectorscale's serial build took 2,932 s here (1,440 s on the laptop). The container
+restarted once, during that build; everything on disk survived, Postgres recovered from its WAL
+(the table still had 1,000,000 rows), and only that build was lost and rerun.
+
+## P26, continued: the page-count model, on the cloud machine (2026-12-03)
+
+Counted on Cohere 1M, 1,000 queries a setting (not the 300 planned: the model trains on one half
+and tests on the other, and 500 a half fill the cache better).
+
+proven's segment pages (`provenlab-pages`, 15,627 lists, built in 46 s): 607, 771, 1,007, 1,355
+and 1,863 a query at 64 to 1,024 lists (the laptop's 500 queries gave 613 to 1,890), recall
+0.9036, 0.9438, 0.9697, 0.9858 and 0.9947. In Postgres (pg_proven) the same probes give 0.9037 to
+0.9948, with 13 table pages and about 37 TOAST pages a query for its rescoring, and its metapage.
+The segment is 74,224 pages (580 MB).
+
+Postgres's engines (`lab/vec/pages.py`), index pages a query and recall:
+
+| engine | settings | recall | index pages | table + TOAST pages |
+|---|---|---|---|---|
+| HNSW | ef_search 40 to 640 | 0.9384 to 0.9968 | 1,000 to 10,598 | 39 |
+| VectorChord | probes 10 to 320 | 0.8199 to 0.9943 | 251 to 4,885 | 39 |
+| PRISM | nprobe 10 to 160 | 0.8549 to 0.9948 | 127 to 1,714 | 133 to 181 |
+| pgvectorscale | list 50/rescore 25 to 400/400 | 0.9379 to 0.9981 | 2,706 to 17,000 | 119 to 1,219 |
+
+VectorChord's 320-list setting was added (`pages.py --only`) because 160 lists reached only
+0.9867, short of the 0.99 comparison. Index sizes in pages: HNSW 499,961, VectorChord 526,345,
+PRISM 30,788, pgvectorscale 83,336; table 6,384, TOAST 500,000, TOAST index 5,486.
+
+`lab/vec/pagemodel.py`: a cache of C holds the pages the first 500 queries read most; the other
+500 count their misses. Two problems found while writing it, both fixed:
+
+1. 500 queries do not fill a cache of 1 GB or more for the list indexes (40 to 55%). Left empty
+   ("strict"), every list index then misses 40 to 60 pages a query at 1 and 2 GB, mostly table
+   and TOAST pages that a longer run would have cached. First fix tried: spread the unused budget
+   evenly over all the engine's pages. That under-credits an index that would fit (proven at
+   1 GB still missed 25 list pages a query, though its 580 MB segment fits), because the 4 GB of
+   TOAST takes most of the share. Kept: give the unused budget to one kind of page at a time
+   (index, table, TOAST index, TOAST), the kind whose pages the first half read most often first.
+2. The first version held every page set as Python strings, and two runs at once were killed for
+   memory. It now reads one setting at a time and holds pages as integers (3 GB at most).
+
+Batched reads were first modelled for proven only. VectorChord and PRISM are list indexes too and
+could do the same, so the model now gives all three that option; the graph walks stay synchronous.
+
+Results (filled variant; `results/pagemodel/cohere-1m-filled.md`, and `-strict.md`), misses a
+query at recall 0.95 for 0.25 / 0.5 / 1 / 2 GB: proven 125 / 52 / 16 / 12; HNSW 946 / 811 / 626 /
+368; VectorChord 73 / 61 / 55 / 43; PRISM 102 / 41 / 36 / 25; pgvectorscale 1,832 / 669 / 39 /
+29. At 0.99: proven 151 / 53 / 15 / 12; HNSW 3,602 / 2,992 / 2,173 / 1,126; VectorChord 72 / 61 /
+55 / 43; PRISM 135 / 49 / 40 / 27; pgvectorscale 4,309 / 1,653 / 130 / 89.
+
+So: proven keeps and widens its lead over HNSW at every cache size, and over pgvectorscale until
+pgvectorscale's 651 MB graph fits. It does not keep it over the other list indexes in a cache
+smaller than its segment: at 0.25 GB VectorChord and PRISM miss fewer pages, and at 0.5 GB PRISM
+does. From 1 GB it misses the fewest, and what it still misses are the TOAST pages of the 13 rows
+it rescores. With synchronous reads (80 µs each), the I/O wait at 0.5 GB is about 4 ms for
+proven, PRISM and VectorChord alike, 3 to 20 times the processor time each needed in memory. The two
+levers for proven: issue all its list reads at once (modelled: 0.2 to 0.7 ms on NVMe), and cut the
+TOAST reads of its rescoring. Next: check the model under a real cap (a cgroup memory limit),
+then a 10M dataset. The REPORT has the tables.

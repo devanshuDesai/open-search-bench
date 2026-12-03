@@ -28,56 +28,41 @@ It runs these steps in order; any one can be rerun alone (`lab/vec/cloud/setup.s
 
 `VECBENCH` moves the install (default `~/vecbench`); `JOBS` sets the build's parallelism. After
 setup, start and stop the server with `VECBENCH_PG=~/vecbench/pg-bench lab/vec/pg.sh start|stop|psql`.
-Not built on Linux before: if a step fails, the engines' own READMEs have their build steps.
+Every step passed on Ubuntu 24.04, x86-64, 4 cores and 15 GB (2026-12-02), after the fixes in
+JOURNAL P27. The network must reach github.com, static.rust-lang.org, the package registries and
+assets.zilliz.com. Run as root, `pg.sh` runs the server as a system user `vecbench`.
 
 The indexes are built the first time a benchmark asks for one (`lab/vec/pgbench.py run cohere-1m
 <engine>`). On 1M rows: proven about 1.5 minutes, HNSW about 10 minutes with 4 GB of memory at
-once, VectorChord about 2 minutes, pgvectorscale about 24 minutes (it is built serially: its
-parallel build gave a worse graph).
+once, VectorChord about 2 minutes, pgvectorscale about 24 minutes (49 on the 4-core cloud machine; it is built
+serially: its parallel build gave a worse graph).
 
-## Where it stopped: the page-count model
+## The page-count model (done 2026-12-03)
 
-The question: if the indexes do not fit in memory, does proven keep its lead? Instead of
-downloading a 10M dataset, count the 8 KiB pages each query reads, then model a cache of a given
-size over those page sets. Three parts, one done:
+The question: if the indexes do not fit in memory, does proven keep its lead? Instead of a 10M
+dataset, count the 8 KiB pages each query reads on 1M rows, then model a cache of a given size over
+them. Results: `research/vec/REPORT.md` ("If the index does not fit in memory") and JOURNAL P26.
+To run it again (about 3 hours on 4 cores, most of it building HNSW and pgvectorscale):
 
-1. **proven's index pages** (done on the laptop, rerun here in two minutes). Its index is a mapped
-   file, not a Postgres relation, so the kernel counts them (`provenlab` built with `--features
-   pages`, from the proven repository):
+```bash
+mkdir -p lab/vec/scratch/pages
+# proven's own pages, from the kernel
+~/vecbench/provenlab-pages data/vec/cohere-1m --cosine --probes 64,128,256,512,1024 \
+  --tail 0.5 --nq 1000 --passes 1 --pages lab/vec/scratch/pages/proven-1m.txt
+# every engine's pages in Postgres (it builds missing indexes first)
+VECBENCH_PG=~/vecbench/pg-bench lab/vec/pg.sh start
+.venv/bin/python -I lab/vec/pages.py cohere-1m lab/vec/scratch/pages/pg-1m.txt proven hnsw vchordrq prism diskann --nq 1000
+.venv/bin/python -I lab/vec/pages.py cohere-1m lab/vec/scratch/pages/pg-1m.txt vchordrq --nq 1000 --only probes=320,epsilon=1.9
+VECBENCH_PG=~/vecbench/pg-bench lab/vec/pg.sh stop
+# the model; --sizes takes lines `engine kind pages` (kinds: i index, p proven's segment,
+# h table, t TOAST, x TOAST index), from pg_relation_size and the segment's last page
+.venv/bin/python -I lab/vec/pagemodel.py lab/vec/scratch/pages/pg-1m.txt lab/vec/scratch/pages/proven-1m.txt \
+  --sizes lab/vec/scratch/pages/sizes-1m.txt --md research/vec/results/pagemodel/cohere-1m-filled.md
+```
 
-   ```bash
-   mkdir -p lab/vec/scratch/pages
-   ~/vecbench/provenlab-pages data/vec/cohere-1m --cosine --probes 64,128,256,512,1024 \
-     --tail 0.5 --nq 500 --passes 1 --pages lab/vec/scratch/pages/proven-1m.txt
-   ```
-
-   Laptop result, pages a query: 613 at 64 lists (recall 0.907), 780 at 128 (0.945), 1,023 at
-   256 (0.969), 1,377 at 512 (0.986), 1,890 at 1,024 (0.994). About 275 of each are the list
-   centres, which every query reads.
-
-2. **Every other engine's pages, and every engine's table and TOAST pages** (not done: the laptop's
-   swap kept stopping it). `lab/vec/pages.py` empties Postgres's buffers before each query
-   (`pg_buffercache_evict_all`), runs it, and lists the pages it brought in, by relation:
-
-   ```bash
-   VECBENCH_PG=~/vecbench/pg-bench lab/vec/pg.sh start
-   .venv/bin/python -I lab/vec/pages.py cohere-1m lab/vec/scratch/pages/pg-1m.txt proven hnsw vchordrq prism diskann --nq 300
-   ```
-
-   A 20-query trial on Cohere 100k worked: HNSW read about 1,000 index pages a query at
-   ef_search 40 (recall 0.98); pgvectorscale 2,300 to 7,000 plus 30 to 300 table pages for its
-   rescoring; for proven Postgres sees its metapage and about 40 table and TOAST pages.
-
-3. **The cache model** (not written: `lab/vec/pagemodel.py`). From the page sets: for a cache of
-   C bytes holding the pages the first half of the queries used most, the pages each query of the
-   second half misses, per engine and setting, compared at equal recall. Then latency: today every
-   engine reads synchronously (Postgres's ReadBuffer; proven's page faults), so a miss costs a
-   full read; a proven that asked for all its lists at once would pay about one round trip a
-   query. Report misses for C at, say, 0.25, 0.5, 1 and 2 GB, with the table's pages counted in
-   the same cache.
-
-Then, if proven keeps its lead in the model, confirm it with a real cap (Postgres in a container
-with a memory limit, which on Linux counts the page cache), and only after that a 10M dataset.
+Run one model at a time: it needs about 3 GB of memory. Next: check the model under a real cap
+(Postgres in a cgroup with a memory limit, which on Linux counts the page cache), then a 10M
+dataset.
 
 ## What is different on this machine
 

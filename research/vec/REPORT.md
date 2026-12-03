@@ -10,7 +10,8 @@ worth".
 **This report has two parts.** "Round 2" below is the index as it is now (2026-11-28), measured
 in Postgres on 100k and 1M Cohere embeddings and 500k OpenAI embeddings against pgvector HNSW,
 VectorChord and pg_pinecone, (2026-11-29) pg_vectorsearch's PRISM and pgvectorscale, and
-(2026-12-01) live writes and the build's memory. Everything from "Round 1" on describes the index as it was a day
+(2026-12-01) live writes and the build's memory, and (2026-12-03) a page-count model of the
+indexes on disk. Everything from "Round 1" on describes the index as it was a day
 earlier; it is kept for the tables that have not been rerun (filters, LIMIT 100 and pg_pinecone's
 filtered modes at 1M) and for the description of the bounds, which has not changed. Where the
 two parts disagree, round 2 is current.
@@ -424,8 +425,122 @@ The insert that crosses the line waits for the fold, which writes the whole cach
 rows; more at 1M, not measured). The full 1M run (500k built, 484k inserted) was stopped by the
 guard both times, before its build finished, while other work on the laptop was filling swap.
 
+### If the index does not fit in memory: a page-count model (2026-12-03)
+
+Every number above has the index and the table in memory. To see what happens when they do not,
+without a 10M dataset, we counted the 8 KiB pages each query reads on Cohere 1M, then modelled a
+cache of 0.25, 0.5, 1 and 2 GB over them. This is a model, not a measurement: no query here ran
+with a capped cache, and the latencies below are reads counted and multiplied, not timed.
+
+How it was done (on a 4-core x86 cloud machine, 15 GB, Postgres 18.7, the same engine commits as
+above; JOURNAL P26 and P27):
+
+- **Postgres's engines.** `lab/vec/pages.py` empties the shared buffers before each query
+  (`pg_buffercache_evict_all`), runs it, and lists the buffers it filled: index, table, TOAST
+  table and TOAST index pages. 1,000 queries for each of five or six settings an engine.
+- **proven.** Its index is a mapped file, not a relation, so the kernel lists the pages it read
+  (`provenlab --pages`, the same 1,000 queries). Its table and TOAST pages come from Postgres,
+  as for the others. In Postgres it gives the same recall as the kernel alone (0.9037 against
+  0.9036 at 64 lists).
+- **The cache** (`lab/vec/pagemodel.py`). It holds the pages the first 500 queries read most,
+  index and table pages in one budget. Each of the other 500 queries misses the pages it reads
+  that are not in the cache. 500 queries do not read enough distinct pages to fill a cache of
+  1 GB or more for proven, VectorChord and PRISM (they fill 40 to 55% of it). So the rest of the
+  budget goes to the pages not yet read, one kind at a time (index, table, TOAST index, TOAST),
+  the kind whose pages the first half read most often first. This is close to what a cache that
+  keeps its most-used pages would hold after a longer run. Without this fill ("strict", in
+  `results/pagemodel/cohere-1m-strict.md`), the numbers at 0.25 and 0.5 GB are the same, and at
+  1 and 2 GB every list index misses 40 to 60 pages a query.
+
+Pages a query reads, and how large each engine's index is:
+
+| engine | index | recall ~0.95 | ~0.97 | ~0.99 | of which table and TOAST |
+|---|---|---|---|---|---|
+| proven | 580 MB mapped (and 597 MB of pages Postgres does not read at query time) | 867 | 1,046 | 1,616 | about 50 (13 rows rescored) |
+| pgvector HNSW | 3,906 MB | 1,320 | 2,018 | 4,898 | about 39 |
+| VectorChord | 4,112 MB | 1,050 | 1,500 | 3,608 | about 39 |
+| PRISM | 240 MB | 612 | 893 | 1,617 | 130 to 180 (it reranks 40 to 55 rows) |
+| pgvectorscale | 651 MB | 3,511 | 4,686 | 7,987 | 120 to 1,200 (its rescore setting) |
+
+Pages a query misses, at equal recall (interpolated between each engine's settings):
+
+| recall | cache | proven | HNSW | VectorChord | PRISM | pgvectorscale |
+|---|---|---|---|---|---|---|
+| 0.95 | 0.25 GB | 125 | 946 | **73** | 102 | 1,832 |
+| | 0.5 GB | 52 | 811 | 61 | **41** | 669 |
+| | 1 GB | **16** | 626 | 55 | 36 | 39 |
+| | 2 GB | **12** | 368 | 43 | 25 | 29 |
+| 0.97 | 0.25 GB | 134 | 1,464 | **72** | 117 | 2,463 |
+| | 0.5 GB | 53 | 1,239 | 61 | **45** | 894 |
+| | 1 GB | **16** | 936 | 55 | 37 | 52 |
+| | 2 GB | **12** | 535 | 43 | 26 | 37 |
+| 0.99 | 0.25 GB | 151 | 3,602 | **72** | 135 | 4,309 |
+| | 0.5 GB | 53 | 2,992 | 61 | **49** | 1,653 |
+| | 1 GB | **15** | 2,173 | 55 | 40 | 130 |
+| | 2 GB | **12** | 1,126 | 43 | 27 | 89 |
+
+Where the misses are: at 0.25 GB proven's segment does not fit, and 77 to 118 of its misses are
+list pages. From 1 GB, its segment and the table's 50 MB of row pages fit, and every miss left is
+a TOAST page of a rescored row. PRISM's index fits from 0.5 GB, and its misses are then TOAST
+pages of the 40 to 55 rows it reranks. VectorChord reads few distinct pages for its lists (its
+codes are small), but index pages are still 25 to 59 of its misses a query at every size (25
+to 28 at 2 GB): the full vectors it reranks are kept in its 4 GB index. HNSW's misses are graph pages at every size.
+
+I/O wait a query, if each miss is one read and every engine reads synchronously, as all of them do
+today (Postgres's `ReadBuffer`; page faults on proven's mapped file). Local NVMe at 80 µs a read:
+
+| recall 0.97 | 0.25 GB | 0.5 GB | 1 GB | 2 GB |
+|---|---|---|---|---|
+| proven | 10.8 ms | 4.3 ms | 1.2 ms | 1.0 ms |
+| pgvector HNSW | 117 ms | 99 ms | 75 ms | 43 ms |
+| VectorChord | 5.8 ms | 4.9 ms | 4.4 ms | 3.5 ms |
+| PRISM | 9.4 ms | 3.6 ms | 3.0 ms | 2.1 ms |
+| pgvectorscale | 197 ms | 72 ms | 4.1 ms | 3.0 ms |
+
+A network block device at 500 µs a read multiplies these by about 6 (proven 67, 27, 7.8 and 6.1
+ms). A list index knows every list it will read once it has ranked the centres, so it could ask
+for all of them at once, then for its rescored rows at once. The model gives that a wait of one
+read for each step that missed, plus the device's throughput. On local NVMe at recall 0.97:
+proven 0.66, 0.45, 0.20 and 0.19 ms; PRISM 0.61, 0.27, 0.21 and 0.18; VectorChord 0.50, 0.47,
+0.46 and 0.43. No engine here does this today. A graph walk (HNSW, pgvectorscale) cannot do it,
+because each step needs the page before it.
+
+What this says:
+
+- **Against HNSW, proven's lead holds and grows.** HNSW misses 8 to 56 times more pages than
+  proven at 0.25 and 0.5 GB, and 31 to 145 times more at 1 and 2 GB. In memory proven was 3.3 to
+  8 times faster. With synchronous reads, HNSW's wait is 11 to 140 times proven's.
+- **Against pgvectorscale, the lead holds while its 651 MB index does not fit.** At 0.25 and
+  0.5 GB pgvectorscale misses 13 to 31 times more pages. At 1 GB and more its graph fits, and it
+  misses 2.4 to 3.3 times proven's pages at 0.95 to 0.97, and 7 to 9 times at 0.99 (its rescore
+  reads 100 to 200 rows from the table there).
+- **Against VectorChord and PRISM, the lead does not hold in a small cache.** At 0.25 GB proven
+  misses the most of the three list indexes: 125 pages against 102 (PRISM) and 73 (VectorChord)
+  at 0.95, because its 580 MB segment is the largest hot set. At 0.5 GB they miss 41 to 61
+  pages a query: PRISM fewest, proven second. From 1 GB, proven misses the fewest: 16 against
+  36 and 55 at 0.95, because it rescores 13 rows where PRISM reranks 40 to 55, and VectorChord keeps
+  missing on its index.
+- **Synchronous reads hide most of proven's speed.** Its in-memory lead over PRISM was 2.8 to
+  4.5 times (0.20 against 0.55 ms at 0.94). With a 0.5 GB cache on NVMe they wait 4.1 to 4.3 ms
+  (proven) and 3.3 to 3.9 ms (PRISM) a query for reads, 6 to 20 times their processor time, which
+  no longer decides the result. From 1 GB, proven waits 1.2 ms against PRISM's 2.9 to 3.2. Batched reads would bring all three list indexes back to 0.2 to 0.7 ms,
+  where processor time counts again.
+- **The two changes this points to for proven:** read its lists in one batch (Linux's io_uring,
+  or Postgres 18's read streams), and cut the TOAST reads of its rescoring, which are every miss
+  it has from 1 GB on (store the vectors inline, or keep a compact copy for rescoring in the
+  segment).
+
+Limits of the model: the cache is the first half's most-read pages, not Postgres's clock sweep or
+the kernel's page cache; the latencies are assumed for two kinds of device, not measured; proven's
+page faults on Linux read 4 KiB pages with read-around, which the model counts as 8 KiB pages
+read one at a time; one build of each index; 1,000 queries. HNSW's recall here (0.938 at
+ef_search 40, 1,000 queries) is lower than the laptop's (0.948, 300 queries) on the same settings.
+The next step is a real cap (Postgres in a cgroup with a memory limit, which on Linux counts the
+page cache) to check the model, before a 10M dataset. Tables: `results/pagemodel/`.
+
 ### Not done
 
+- The page-count model above, checked against a real memory cap; batched list reads in proven.
 - PRISM on OpenAI 1,536 d, with filters, and under inserts; its 8-client throughput (the machine
   was shared when it was measured).
 - pgvector HNSW's cost of inserting into a 1M-row index (3.48 ms a row on 100k): its build on
