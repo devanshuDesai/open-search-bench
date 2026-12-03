@@ -411,13 +411,6 @@ each fixed with a test:
 - A cancel at one step of the kernel's partition gathered nearly every row before it stopped
   (about 5 GB at 10M rows). It now stops at once.
 
-A fourth review tried to break the two-term weights and the new SIMD kernels: 46 adversarial
-datasets (a leading direction 7 to 3,000 times the rest, codes at their limits, steps at the
-smallest float, odd dimensions), about 1.6M row checks, every kernel width, FMA and non-FMA builds.
-No input made a bound wrong or lost a true neighbour. It found that the kernel API accepted a NaN
-`tail`, which dismissed every row; pg_proven's setting could not pass one, and the kernel now
-reads NaN as a proof (proven d20f1ff).
-
 A third review, of giving the disk back at commit, found two faults and one older gap. None gave
 a wrong answer; each is fixed (pg_proven 1790def) with a test that fails before the fix:
 - A parallel query in the same transaction as CREATE INDEX, REINDEX or TRUNCATE removed the new
@@ -426,6 +419,13 @@ a wrong answer; each is fixed (pg_proven 1790def) with a test that fails before 
 - A temporary table's `ON COMMIT DROP` ran after the commit-time cleanup, so its file stayed, for
   good if the next transaction aborted. It now goes at that commit.
 - TRUNCATE of a table created in the same transaction kept the old file. It now goes at commit.
+
+A fourth review tried to break the two-term weights and the new SIMD kernels: 46 adversarial
+datasets (a leading direction 7 to 3,000 times the rest, codes at their limits, steps at the
+smallest float, odd dimensions), about 1.6M row checks, every kernel width, FMA and non-FMA builds.
+No input made a bound wrong or lost a true neighbour. It found that the kernel API accepted a NaN
+`tail`, which dismissed every row; pg_proven's setting could not pass one, and the kernel now
+reads NaN as a proof (proven d20f1ff).
 
 ### Not done in this round
 
