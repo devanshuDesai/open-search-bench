@@ -1933,3 +1933,13 @@ levels=128,128,256,256	clip=4	k=10	probe=316/316	recall=1.0000	identical=20/20	m
 2026-12-03T23:32:25	robust	cohere-100k	test=setup	result=pass	build=pg-bench	rows=100000	build_s=5.6
 2026-12-03T23:32:26	robust	cohere-100k	test=exact	result=pass	build=pg-bench	queries=200	mismatched=0
 2026-12-03T23:33:20	robust	cohere-100k	test=check_sql	result=pass	build=pg-bench	exit=0	tail=psql:/tmp/claude-0/-home-user-open-search-bench/b22bde2c-4b8d-55c3-bb03-745cc2dd2a12/scratchpad/pg-integrate/sql/check.sql:898: ERROR:  cannot PREPARE a transaction that has operated on temporary objects | psql:/tmp/claude-0/-home-user-open-search-bench/b22bde2c-4b8d-55c3-bb03-745cc2dd2a12/scratchpa
+2026-12-03T23:50:03	robust	cohere-100k	test=setup	result=pass	build=pg17.12-pg17-fixes	rows=100000	build_s=9.5
+2026-12-03T23:50:16	robust	cohere-100k	test=exact	result=pass	build=pg17.12-pg17-fixes	queries=200	mismatched=0
+2026-12-03T23:50:16	robust	cohere-100k	test=mvcc	result=pass	build=pg17.12-pg17-fixes	failures=none	mismatched=0
+2026-12-03T23:52:28	robust	cohere-100k	test=concurrent	result=pass	build=pg17.12-pg17-fixes	insert=399832	update=133432	delete=132725	error=0	reader_checked=6412	reader_mismatched=0	reader_errors=0	after_mismatched=0	after_vacuum_mismatched=0
+2026-12-03T23:52:55	robust	cohere-100k	test=crash	result=pass	build=pg17.12-pg17-fixes	inserts_before_kill=101079	rows_after=527555	mismatched=0	insert_after_recovery=found
+2026-12-03T23:53:04	robust	cohere-100k	test=cache_deleted	result=pass	build=pg17.12-pg17-fixes	files_before=1	files_remade=1	mismatched=0
+2026-12-03T23:53:04	robust	cohere-100k	test=cache_damaged	result=pass	build=pg17.12-pg17-fixes	damage=zeroed 64 KiB of 16889-0-16889-a19cd595943eae4b-34.seg (294 MiB)	mismatched=0	error=none	still_damaged=False
+2026-12-03T23:53:04	robust	cohere-100k	test=cache_cancelled	result=pass	build=pg17.12-pg17-fixes	cancelled=True	temporary_files=none
+2026-12-03T23:53:36	robust	cohere-100k	test=replica	result=pass	build=pg17.12-pg17-fixes	before_mismatched=0	after_mismatched=0	after_second_fold_mismatched=0	failures=none	standby_cache_files=1
+2026-12-03T23:53:40	robust	cohere-100k	test=promote	result=pass	build=pg17.12-pg17-fixes	failures=none	mismatched=0	fold_result=1
