@@ -1839,3 +1839,12 @@ levels=128,128,256,256	clip=4	k=10	probe=316/316	recall=1.0000	identical=20/20	m
 2026-12-03T19:01:47	pg10m_run	cohere-10m/halfvec	engine=proven	setting=probes=2048,tail=1	recall=0.9803	ms_median=48.276	ms_p95=62.805	pass_medians=43.69/48.28/48.92	nq=300	clients=4	qps_clients=88
 2026-12-03T19:03:58	pg10m_run	cohere-10m/halfvec	engine=proven	setting=probes=4096,tail=1	recall=0.9933	ms_median=84.227	ms_p95=102.780	pass_medians=83.45/84.23/91.79	nq=300	clients=4	qps_clients=46
 2026-12-03T19:07:55	pg10m_run	cohere-10m/halfvec	engine=proven	setting=probes=8192,tail=1	recall=0.9980	ms_median=161.884	ms_p95=195.482	pass_medians=159.47/161.88/164.49	nq=300	clients=4	qps_clients=24
+2026-12-03T19:20:50	pg10m_build	cohere-10m/halfvec	engine=prism	seconds=753.9	index_mb=2427	machine_mb_above_idle_peak=5206
+2026-12-03T19:20:54	pg10m_run	cohere-10m/halfvec	engine=prism	setting=nprobe=10	recall=0.7743	ms_median=0.596	ms_p95=0.925	pass_medians=0.58/0.60/0.66	nq=300	clients=4	qps_clients=5058
+2026-12-03T19:20:56	pg10m_run	cohere-10m/halfvec	engine=prism	setting=nprobe=20	recall=0.8583	ms_median=0.909	ms_p95=1.315	pass_medians=0.78/0.91/1.01	nq=300	clients=4	qps_clients=2723
+2026-12-03T19:21:00	pg10m_run	cohere-10m/halfvec	engine=prism	setting=nprobe=40	recall=0.9167	ms_median=1.432	ms_p95=1.973	pass_medians=1.40/1.43/1.88	nq=300	clients=4	qps_clients=1677
+2026-12-03T19:21:05	pg10m_run	cohere-10m/halfvec	engine=prism	setting=nprobe=80	recall=0.9577	ms_median=2.757	ms_p95=3.680	pass_medians=2.73/2.76/2.89	nq=300	clients=4	qps_clients=1235
+2026-12-03T19:21:16	pg10m_run	cohere-10m/halfvec	engine=prism	setting=nprobe=160	recall=0.9827	ms_median=5.912	ms_p95=8.370	pass_medians=5.78/5.91/6.24	nq=300	clients=4	qps_clients=635
+2026-12-03T19:21:35	pg10m_run	cohere-10m/halfvec	engine=prism	setting=nprobe=320	recall=0.9930	ms_median=12.389	ms_p95=15.751	pass_medians=11.82/12.39/12.63	nq=300	clients=4	qps_clients=330
+2026-12-03T19:22:11	pg10m_run	cohere-10m/halfvec	engine=prism	setting=nprobe=640	recall=0.9973	ms_median=23.538	ms_p95=30.109	pass_medians=20.41/23.54/24.05	nq=300	clients=4	qps_clients=156
+2026-12-03T19:23:10	pg10m_run	cohere-10m/halfvec	engine=prism	setting=nprobe=1280	recall=0.9990	ms_median=34.442	ms_p95=41.068	pass_medians=33.48/34.44/37.60	nq=300	clients=4	qps_clients=90
