@@ -1915,3 +1915,6 @@ levels=128,128,256,256	clip=4	k=10	probe=316/316	recall=1.0000	identical=20/20	m
 2026-12-03T22:57:59	pg_run	cohere-1m	engine=proven	setting=recall=0.9	keep_one_in=1	k=10	recall=0.9450	ms_median=0.790	ms_mean=0.802	ms_p95=1.014	qps=1248	pass_medians=0.73/0.79/0.81	nq=200
 2026-12-03T22:58:00	pg_run	cohere-1m	engine=proven	setting=recall=0.95	keep_one_in=1	k=10	recall=0.9715	ms_median=0.775	ms_mean=0.805	ms_p95=1.030	qps=1242	pass_medians=0.77/0.78/0.82	nq=200
 2026-12-03T22:58:01	pg_run	cohere-1m	engine=proven	setting=recall=0.99	keep_one_in=1	k=10	recall=0.9980	ms_median=1.067	ms_mean=1.122	ms_p95=1.472	qps=891	pass_medians=1.05/1.07/1.08	nq=200
+2026-12-03T22:58:51	robust	cohere-100k	test=setup	result=pass	build=pg-bench	rows=100000	build_s=6.5
+2026-12-03T22:58:52	robust	cohere-100k	test=exact	result=pass	build=pg-bench	queries=200	mismatched=0
+2026-12-03T22:58:53	robust	cohere-100k	test=mvcc	result=pass	build=pg-bench	failures=none	mismatched=0
