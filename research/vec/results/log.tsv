@@ -1737,3 +1737,11 @@ levels=128,128,256,256	clip=4	k=10	probe=316/316	recall=1.0000	identical=20/20	m
 2026-12-03T14:25:03	pg_run	cohere-1m	engine=hnsw_partial	setting=ef_search=100	keep_one_in=100	k=10	recall=0.9950	ms_median=1.188	ms_mean=1.222	ms_p95=1.569	qps=818	pass_medians=1.18/1.19/1.22	nq=200
 2026-12-03T14:25:06	pg_run	cohere-1m	engine=hnsw_partial	setting=ef_search=400	keep_one_in=100	k=10	recall=0.9995	ms_median=3.051	ms_mean=3.193	ms_p95=5.229	qps=313	pass_medians=3.00/3.05/4.17	nq=200
 2026-12-03T14:25:07	pg_run	cohere-1m	engine=btree	setting=filter, then sort	keep_one_in=100	k=10	recall=1.0000	ms_median=60.667	ms_mean=62.142	ms_p95=83.223	qps=16	pass_medians=60.67	nq=20
+2026-12-03T14:27:30	pg_inserts	cohere-1m	engine=proven	step=build	rows=990000	seconds=64.9
+2026-12-03T14:27:31	pg_inserts	cohere-1m	engine=proven	step=before inserts	recall=0.9607	ms_median=0.889
+2026-12-03T14:27:36	pg_inserts	cohere-1m	engine=proven	step=insert	rows=10000	seconds=4.5	ms_a_row=0.447
+2026-12-03T14:27:36	pg_inserts	cohere-1m	engine=proven	step=after inserts	recall=0.9713	ms_median=0.780
+2026-12-03T14:39:15	pg_inserts	cohere-1m	engine=hnsw	step=build	rows=990000	seconds=667.3
+2026-12-03T14:39:19	pg_inserts	cohere-1m	engine=hnsw	step=before inserts	recall=0.9777	ms_median=5.670
+2026-12-03T14:40:47	pg_inserts	cohere-1m	engine=hnsw	step=insert	rows=10000	seconds=88.4	ms_a_row=8.844
+2026-12-03T14:40:51	pg_inserts	cohere-1m	engine=hnsw	step=after inserts	recall=0.9880	ms_median=5.839
