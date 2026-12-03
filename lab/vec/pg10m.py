@@ -1,0 +1,268 @@
+"""Cohere 10M inside Postgres: proven against the competitors on a table that does not fit in memory.
+
+The table is `items (id int, embedding halfvec(768))`: 10M rows of 16-bit floats, 16 GB. As
+float32 it would be 31 GB, which with an index does not fit this machine's disk allowance; every
+engine indexes the same halfvec column with its halfvec cosine class. The ground truth is the
+float32 one (data/vec/cohere-10m/gt.i32), so the rounding to 16 bits costs every engine the same:
+the recall of proven's exact search is the ceiling for all of them.
+
+One cluster (port 28950, ~/vecbench/pg10m), one engine's index at a time (the disk holds one):
+
+  setup              initdb, then COPY FREEZE of the rows in the transaction that creates the table
+                     (with wal_level minimal this writes no WAL, and no later pass sets hint bits)
+  build ENGINE       CREATE INDEX, timed; logs its size and the peak memory in use above idle
+  run ENGINE         the sweep: per setting, one untimed pass and three timed (the middle logged),
+                     then 4 clients for one pass each
+  check              proven's exact search against a sequential scan on a few queries
+  drop ENGINE | stop
+
+Usage: python -I lab/vec/pg10m.py setup | build proven | run proven [--nq 300] | check | drop proven | stop
+"""
+import argparse, multiprocessing, os, subprocess, sys, threading, time
+from pathlib import Path
+
+import numpy as np
+import psycopg
+from pgvector import HalfVector
+from pgvector.psycopg import register_vector
+
+sys.path.insert(0, __file__.rsplit("/", 1)[0])
+from common import ROOT, log, recall
+
+BIN = Path(os.environ.get("VECBENCH_PG", "~/vecbench/pg-bench")).expanduser().resolve() / "18.7" / "bin"
+DIR = Path("~/vecbench/pg10m").expanduser().resolve()
+PORT = 28950
+DSN = f"host=localhost port={PORT} user=bench dbname=postgres"
+AS = ["runuser", "-u", "vecbench", "--"] if os.geteuid() == 0 else []
+DS, N, D = "cohere-10m", 10_000_000, 768
+LABEL = DS + "/halfvec"
+
+ENGINES = {
+    "proven": ("proven (embedding halfvec_cosine_ops)",
+               [("exact", ["SET proven.probes = 0"])] + [(f"probes={p}", [f"SET proven.probes = {p}"]) for p in (64, 128, 256, 512, 1024, 2048, 4096)]),
+    # VectorChord's guide: lists between 4 and 16 times sqrt(rows) at this size; 2,000 was its 1M setting
+    "vchordrq": ("vchordrq (embedding halfvec_cosine_ops) WITH (options = $$\nresidual_quantization = true\n[build.internal]\n"
+                 "lists = [12800]\nspherical_centroids = true\nbuild_threads = 4\n$$)",
+                 [(f"probes={p},epsilon=1.9", [f"SET vchordrq.probes = '{p}'", "SET vchordrq.epsilon = 1.9"]) for p in (20, 40, 80, 160, 320, 640, 1280)]),
+    "hnsw": ("hnsw (embedding halfvec_cosine_ops) WITH (m = 16, ef_construction = 200)",
+             [(f"ef_search={e}", [f"SET hnsw.ef_search = {e}"]) for e in (40, 80, 160, 320, 640, 1000)]),
+}
+SQL = "SELECT id FROM items ORDER BY embedding <=> %s LIMIT 10"
+
+
+def pg(*args, check=True):
+    r = subprocess.run(AS + [str(BIN / args[0]), *map(str, args[1:])], capture_output=True, text=True)
+    if check and r.returncode:
+        sys.exit(f"{args[0]} failed: {r.stdout}{r.stderr}")
+    return r
+
+
+def start():
+    if pg("pg_ctl", "-D", DIR, "status", check=False).returncode:
+        pg("pg_ctl", "-D", DIR, "-l", DIR / "server.log", "-w", "start")
+
+
+def stop():
+    if DIR.exists():
+        pg("pg_ctl", "-D", DIR, "-m", "fast", "-w", "stop", check=False)
+
+
+def connect(autocommit=True):
+    c = psycopg.connect(DSN, autocommit=autocommit)
+    try:
+        register_vector(c)
+    except psycopg.ProgrammingError:
+        pass
+    return c
+
+
+def queries():
+    p = ROOT / DS
+    q = np.fromfile(p / "queries.f32", dtype=np.float32).reshape(-1, D)
+    gt = np.fromfile(p / "gt.i32", dtype=np.int32).reshape(len(q), -1)
+    return q, gt
+
+
+def setup():
+    base = np.memmap(ROOT / DS / "base.f32", dtype=np.float32, mode="r", shape=(N, D))
+    if DIR.exists():
+        sys.exit(f"{DIR} exists; remove it first")
+    DIR.mkdir(parents=True)
+    if AS:
+        import shutil
+        shutil.chown(DIR, "vecbench")
+        DIR.chmod(0o700)
+    pg("initdb", "-D", DIR, "-U", "bench", "--no-sync")
+    with open(DIR / "postgresql.conf", "a") as f:
+        f.write(f"listen_addresses = 'localhost'\nport = {PORT}\nshared_buffers = 2GB\nmaintenance_work_mem = 4GB\n"
+                "max_parallel_maintenance_workers = 3\nmax_parallel_workers_per_gather = 0\nwal_level = minimal\nmax_wal_senders = 0\n"
+                "max_wal_size = 2GB\nfsync = off\nsynchronous_commit = off\nfull_page_writes = off\njit = off\n"
+                "effective_cache_size = 10GB\nmax_connections = 40\nshared_preload_libraries = 'vchord'\n")
+    start()
+    with connect() as c:
+        for ext in ("vector", "pg_proven", "vchord", "pg_prewarm"):
+            c.execute(f"CREATE EXTENSION IF NOT EXISTS {ext} CASCADE")
+    t0 = time.perf_counter()
+    with connect(autocommit=False) as c:
+        c.execute(f"CREATE TABLE items (id int, embedding halfvec({D}))")
+        # binary COPY: per row a field count, then (length, value) for the int and the halfvec,
+        # whose value is (int16 dim, int16 0, float16[dim]), all big-endian
+        row = np.dtype([("n", ">i2"), ("l1", ">i4"), ("id", ">i4"), ("l2", ">i4"), ("dim", ">i2"), ("z", ">i2"), ("v", ">f2", D)])
+        with c.cursor().copy("COPY items (id, embedding) FROM STDIN WITH (FORMAT BINARY, FREEZE)") as copy:
+            copy.write(b"PGCOPY\n\xff\r\n\x00" + bytes(8))
+            for s in range(0, N, 50_000):
+                x = base[s : s + 50_000]
+                buf = np.empty(len(x), dtype=row)
+                buf["n"], buf["l1"], buf["id"], buf["l2"], buf["dim"], buf["z"], buf["v"] = 2, 4, np.arange(s, s + len(x)), 4 + 2 * D, D, 0, x
+                copy.write(buf.tobytes())
+            copy.write(b"\xff\xff")
+        c.commit()
+    with connect() as c:
+        c.execute("ALTER TABLE items SET (parallel_workers = 3)")
+        c.execute("VACUUM ANALYZE items")
+        size = c.execute("SELECT pg_total_relation_size('items')").fetchone()[0]
+    log("pg10m_load", LABEL, rows=N, seconds=f"{time.perf_counter() - t0:.1f}", table_mb=size >> 20)
+
+
+def build(engine, timeout_h):
+    start()
+    using = ENGINES[engine][0]
+    with connect() as c:
+        if c.execute("SELECT 1 FROM pg_class WHERE relname = %s", (f"items_{engine}",)).fetchone():
+            return
+        c.execute(f"SET statement_timeout = '{timeout_h}h'")
+        t0 = time.perf_counter()
+        # peak memory: sample the backends while the build runs
+        peak, base_mb = [0], used_mb()
+        stop_flag = multiprocessing.Event()
+        def sample():
+            while not stop_flag.wait(5):
+                peak[0] = max(peak[0], used_mb() - base_mb)
+        th = threading.Thread(target=sample, daemon=True)
+        th.start()
+        ok, err = True, ""
+        try:
+            c.execute(f"CREATE INDEX items_{engine} ON items USING {using}")
+        except psycopg.Error as e:
+            ok, err = False, str(e).splitlines()[0]
+        stop_flag.set()
+        th.join()
+        seconds = time.perf_counter() - t0
+        if ok:
+            size = c.execute(f"SELECT pg_relation_size('items_{engine}')").fetchone()[0]
+            log("pg10m_build", LABEL, engine=engine, seconds=f"{seconds:.1f}", index_mb=size >> 20, machine_mb_above_idle_peak=peak[0])
+        else:
+            log("pg10m_build", LABEL, engine=engine, seconds=f"{seconds:.1f}", result="did_not_finish", error=err.replace("\t", " "), machine_mb_above_idle_peak=peak[0])
+
+
+def used_mb():
+    """Memory in use on the machine (MemTotal - MemAvailable), in MB. Counts the build's memory once,
+    shared buffers included, without counting a page shared by several processes twice."""
+    m = {l.split(":")[0]: int(l.split()[1]) for l in open("/proc/meminfo")}
+    return (m["MemTotal"] - m["MemAvailable"]) >> 10
+
+
+def client(settings, Q, ready, go, out):
+    with connect() as c:
+        for s in settings:
+            c.execute(s)
+        cur = c.cursor(binary=True)
+        cur.execute(SQL, (HalfVector(Q[0]),), prepare=True).fetchall()
+        ready.release()
+        go.wait()
+        t0 = time.perf_counter()
+        for q in Q:
+            cur.execute(SQL, (HalfVector(q),), prepare=True).fetchall()
+        out.put((t0, time.perf_counter()))
+
+
+def run(engine, nq, clients, only):
+    start()
+    Q, gt = queries()
+    with connect() as c:
+        c.execute(f"SELECT {'proven_prewarm' if engine == 'proven' else 'pg_prewarm'}('items_{engine}'::regclass)")
+        for label, settings in ENGINES[engine][1]:
+            if only and only not in label:
+                continue
+            n = min(nq, 50) if label == "exact" else nq
+            for s in settings:
+                c.execute(s)
+            cur = c.cursor(binary=True)
+            passes = []
+            for timed in ([False, True] if label == "exact" else [False, True, True, True]):
+                ids, ms = [], np.empty(n)
+                for i in range(n):
+                    t = time.perf_counter()
+                    rows = cur.execute(SQL, (HalfVector(Q[i]),), prepare=True).fetchall()
+                    ms[i] = (time.perf_counter() - t) * 1e3
+                    ids.append([r[0] for r in rows])
+                if timed:
+                    passes.append(ms)
+            passes.sort(key=np.median)
+            ms = passes[len(passes) // 2]
+            qps = ""
+            if clients > 1 and label != "exact":
+                ctx = multiprocessing.get_context("spawn")
+                ready, go, out = ctx.Semaphore(0), ctx.Event(), ctx.Queue()
+                procs = [ctx.Process(target=client, args=(settings, Q[:n], ready, go, out)) for _ in range(clients)]
+                for p in procs:
+                    p.start()
+                for _ in procs:
+                    ready.acquire()
+                go.set()
+                spans = [out.get() for _ in procs]
+                for p in procs:
+                    p.join()
+                qps = f"{clients * n / (max(e for _, e in spans) - min(s for s, _ in spans)):.0f}"
+            log("pg10m_run", LABEL, engine=engine, setting=label, recall=f"{recall(ids, gt[:n]):.4f}", ms_median=f"{np.median(ms):.3f}",
+                ms_p95=f"{np.quantile(ms, .95):.3f}", pass_medians="/".join(f"{np.median(p):.2f}" for p in passes), nq=n,
+                clients=clients if qps else 1, qps_clients=qps)
+
+
+def check(nq):
+    """proven's default (exact) search against a sequential scan: same distances at every rank."""
+    start()
+    Q, _ = queries()
+    sql = "SELECT id, embedding <=> %s FROM items ORDER BY embedding <=> %s LIMIT 10"
+    bad, seq_ms = 0, []
+    with connect() as c:
+        for i in range(nq):
+            q = HalfVector(Q[i])
+            c.execute("SET proven.probes = 0")
+            got = c.execute(sql, (q, q)).fetchall()
+            with c.transaction():
+                c.execute("SET LOCAL enable_indexscan = off")
+                c.execute("SET LOCAL max_parallel_workers_per_gather = 3")
+                t = time.perf_counter()
+                want = c.execute(sql, (q, q)).fetchall()
+                seq_ms.append((time.perf_counter() - t) * 1e3)
+            bad += not np.allclose([r[1] for r in got], [r[1] for r in want], rtol=0, atol=1e-6)
+    log("pg10m_check", LABEL, engine="proven", setting="exact", queries=nq, mismatched=bad, seqscan_ms_median=f"{np.median(seq_ms):.0f}")
+
+
+def drop(engine):
+    start()
+    with connect() as c:
+        c.execute(f"DROP INDEX IF EXISTS items_{engine}")
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("what", choices=["setup", "build", "run", "check", "drop", "stop"])
+    ap.add_argument("engine", nargs="?", choices=list(ENGINES))
+    ap.add_argument("--nq", type=int, default=300)
+    ap.add_argument("--clients", type=int, default=4)
+    ap.add_argument("--only")
+    ap.add_argument("--timeout-h", type=float, default=4)
+    ap.add_argument("--keep-running", action="store_true", help="leave the server up afterwards")
+    a = ap.parse_args()
+    try:
+        {"setup": setup, "build": lambda: build(a.engine, a.timeout_h), "run": lambda: run(a.engine, a.nq, a.clients, a.only),
+         "check": lambda: check(min(a.nq, 10)), "drop": lambda: drop(a.engine), "stop": lambda: None}[a.what]()
+    finally:
+        if not a.keep_running:
+            stop()
+
+
+if __name__ == "__main__":
+    main()

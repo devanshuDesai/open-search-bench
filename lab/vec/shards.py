@@ -9,8 +9,10 @@ builds the index it needs and drops the other. Two ways to query them:
              threads) and merges their top 10 by distance: what Citus's coordinator, or an
              application that shards by itself, does.
   fdw        a coordinator (port 28940) with postgres_fdw: a table partitioned by id % 4 whose
-             partitions are the shards' tables. Checked for exactness only (proven's default
-             search is exact, so the merged answer must equal the exact global top 10).
+             partitions are the shards' tables. Checked for exactness (proven's default search is
+             exact, so the merged answer must equal the exact global top 10) and timed, both as a
+             plain query on the partitioned table and through nearest(q, k), which sends the
+             LIMIT to every shard (see NEAREST).
 
 Latency is the median over the queries, after one untimed pass; throughput runs C client threads,
 each doing scatter-gather. Recall is against the global exact top 10 (data/vec/cohere-1m/gt.i32).
@@ -201,26 +203,49 @@ def run(ds, nq, clients):
                 qps=f"{sum(done) / (time.time() - t0):.0f}", nq=nq)
 
 
+# postgres_fdw sends ORDER BY ... LIMIT to a foreign table that is queried alone, but not below the
+# Merge Append of a partitioned table: each shard then streams its rows in order, 100 at a time,
+# until the coordinator has its 10. This function queries each partition alone, so each shard gets
+# the LIMIT and returns k rows, and the four run at once (async_capable). It is inlined by the planner.
+NEAREST = """CREATE OR REPLACE FUNCTION nearest(q vector, k int) RETURNS TABLE (id int, distance float8)
+LANGUAGE sql STABLE PARALLEL SAFE AS $$
+  SELECT id, distance FROM (
+    {branches}
+  ) s ORDER BY distance, id LIMIT k
+$$"""
+
+
 def fdw(ds, nq=100):
-    """Through the coordinator: plan, and exactness against the global exact answer (proven, default settings)."""
+    """Through the coordinator, proven at its default (exact) setting: the merged answer must equal
+    the global exact top 10. Both ways: the plain query on the partitioned table, and nearest()."""
     for node in SHARDS + [COORD]:
         start(node)
     use("proven")
     with connect(COORD) as c:
+        branches = "\n    UNION ALL ".join(f"(SELECT id, embedding <=> q AS distance FROM items_{s} ORDER BY embedding <=> q LIMIT k)" for s in range(len(SHARDS)))
+        c.execute(NEAREST.format(branches=branches))
         q = ds.queries[0]
-        plan = "\n".join(r[0] for r in c.execute("EXPLAIN (VERBOSE) SELECT id FROM items ORDER BY embedding <=> %s LIMIT 10", (q,)).fetchall())
-        print(plan)
-        bad, ms = 0, []
-        for i in range(nq):
-            t = time.perf_counter()
-            got = [r[0] for r in c.execute("SELECT id FROM items ORDER BY embedding <=> %s LIMIT 10", (ds.queries[i],)).fetchall()]
-            ms.append((time.perf_counter() - t) * 1e3)
-            want = ds.gt[i][:10]
-            # ties aside, the exact answer: compare by distance to the 10th
-            d_got = np.sort(2 - 2 * (np.asarray(ds.base[sorted(got)]) @ ds.queries[i]))
-            bad += not np.allclose(d_got, ds.gt_d[i][:10], atol=1e-5)
-        pushed = "ORDER BY" in plan and "<=>" in plan.split("Remote SQL")[-1] if "Remote SQL" in plan else False
-        log("shard_fdw", DS, shards=4, queries=nq, mismatched=bad, ms_median=f"{np.median(ms):.2f}", order_by_pushed_down=pushed)
+        ways = {"partitioned_table": "SELECT id FROM items ORDER BY embedding <=> %s LIMIT 10",
+                "nearest_function": "SELECT id FROM nearest(%s, 10)"}
+        for way, sql in ways.items():
+            plan = "\n".join(r[0] for r in c.execute("EXPLAIN (VERBOSE) " + sql, (q,)).fetchall())
+            print(plan)
+            remote = [l for l in plan.splitlines() if "Remote SQL" in l]
+            bad, ms = 0, []
+            for timed in (False, True):
+                for i in range(nq):
+                    t = time.perf_counter()
+                    got = [r[0] for r in c.execute(sql, (ds.queries[i],)).fetchall()]
+                    ms.append((time.perf_counter() - t) * 1e3)
+                    if timed:
+                        # ties aside, the exact answer: compare the distances at each rank
+                        d_got = np.sort(2 - 2 * (np.asarray(ds.base[sorted(got)]) @ ds.queries[i]))
+                        bad += not np.allclose(d_got, ds.gt_d[i][:10], atol=1e-5)
+                if not timed:
+                    ms = []
+            log("shard_fdw", DS, way=way, shards=4, queries=nq, mismatched=bad, ms_median=f"{np.median(ms):.2f}", ms_p95=f"{np.percentile(ms, 95):.2f}",
+                order_by_pushed_down=bool(remote) and all("ORDER BY" in l for l in remote),
+                limit_pushed_down=bool(remote) and all("LIMIT" in l for l in remote), async_append="Async Foreign Scan" in plan)
 
 
 def main():
