@@ -1891,3 +1891,17 @@ levels=128,128,256,256	clip=4	k=10	probe=316/316	recall=1.0000	identical=20/20	m
 2026-12-03T21:40:24	pg_run	cohere-1m	engine=vchordrq	setting=probes=20,prefilter	keep_one_in=100	k=10	recall=0.6190	ms_median=2.312	ms_mean=2.316	ms_p95=2.899	qps=432	pass_medians=2.28/2.31/2.86	nq=200
 2026-12-03T21:40:30	pg_run	cohere-1m	engine=vchordrq	setting=probes=80,prefilter	keep_one_in=100	k=10	recall=0.8410	ms_median=7.372	ms_mean=7.198	ms_p95=9.332	qps=139	pass_medians=6.85/7.37/7.71	nq=200
 2026-12-03T21:40:45	pg_run	cohere-1m	engine=vchordrq	setting=probes=320,prefilter	keep_one_in=100	k=10	recall=0.9645	ms_median=18.824	ms_mean=18.893	ms_p95=23.606	qps=53	pass_medians=16.12/18.82/21.93	nq=200
+2026-12-03T22:53:17	pg10m_run	cohere-10m/halfvec	engine=proven_sqrt	setting=exact	recall=1.0000	ms_median=205.873	ms_p95=370.036	pass_medians=205.87	nq=50	clients=1	qps_clients=
+2026-12-03T22:53:22	pg10m_run	cohere-10m/halfvec	engine=proven_sqrt	setting=probes=16	recall=0.6710	ms_median=1.138	ms_p95=1.869	pass_medians=1.10/1.14/1.17	nq=300	clients=4	qps_clients=3612
+2026-12-03T22:53:27	pg10m_run	cohere-10m/halfvec	engine=proven_sqrt	setting=probes=32	recall=0.7590	ms_median=1.409	ms_p95=2.979	pass_medians=1.40/1.41/1.43	nq=300	clients=4	qps_clients=2551
+2026-12-03T22:53:32	pg10m_run	cohere-10m/halfvec	engine=proven_sqrt	setting=probes=64	recall=0.8447	ms_median=1.675	ms_p95=4.540	pass_medians=1.67/1.67/1.82	nq=300	clients=4	qps_clients=1778
+2026-12-03T22:53:39	pg10m_run	cohere-10m/halfvec	engine=proven_sqrt	setting=probes=128	recall=0.9093	ms_median=2.012	ms_p95=7.547	pass_medians=1.99/2.01/2.02	nq=300	clients=4	qps_clients=1246
+2026-12-03T22:53:49	pg10m_run	cohere-10m/halfvec	engine=proven_sqrt	setting=probes=256	recall=0.9477	ms_median=3.104	ms_p95=14.166	pass_medians=2.42/3.10/3.24	nq=300	clients=4	qps_clients=816
+2026-12-03T22:54:01	pg10m_run	cohere-10m/halfvec	engine=proven_sqrt	setting=probes=512	recall=0.9773	ms_median=3.963	ms_p95=22.753	pass_medians=3.94/3.96/4.24	nq=300	clients=4	qps_clients=556
+2026-12-03T22:54:19	pg10m_run	cohere-10m/halfvec	engine=proven_sqrt	setting=probes=1024	recall=0.9853	ms_median=5.815	ms_p95=34.686	pass_medians=5.21/5.81/5.88	nq=300	clients=4	qps_clients=354
+2026-12-03T22:54:44	pg10m_run	cohere-10m/halfvec	engine=proven_sqrt	setting=probes=2048	recall=0.9870	ms_median=8.188	ms_p95=44.879	pass_medians=8.06/8.19/10.45	nq=300	clients=4	qps_clients=232
+2026-12-03T22:55:24	pg10m_run	cohere-10m/halfvec	engine=proven_sqrt	setting=probes=4096	recall=0.9877	ms_median=16.756	ms_p95=63.448	pass_medians=16.65/16.76/17.16	nq=300	clients=4	qps_clients=158
+2026-12-03T22:55:36	pg10m_run	cohere-10m/halfvec	engine=proven_sqrt	setting=probes=128,tail=1	recall=0.9180	ms_median=6.243	ms_p95=10.086	pass_medians=4.82/6.24/6.39	nq=300	clients=4	qps_clients=661
+2026-12-03T22:55:56	pg10m_run	cohere-10m/halfvec	engine=proven_sqrt	setting=probes=256,tail=1	recall=0.9573	ms_median=11.097	ms_p95=19.027	pass_medians=10.13/11.10/11.14	nq=300	clients=4	qps_clients=355
+2026-12-03T22:56:30	pg10m_run	cohere-10m/halfvec	engine=proven_sqrt	setting=probes=512,tail=1	recall=0.9890	ms_median=19.268	ms_p95=35.219	pass_medians=19.15/19.27/19.94	nq=300	clients=4	qps_clients=197
+2026-12-03T22:57:20	pg10m_run	cohere-10m/halfvec	engine=proven_sqrt	setting=probes=1024,tail=1	recall=0.9973	ms_median=28.643	ms_p95=51.794	pass_medians=28.64/28.64/30.38	nq=300	clients=4	qps_clients=109
