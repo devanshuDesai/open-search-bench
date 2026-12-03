@@ -1604,3 +1604,7 @@ levels=128,128,256,256	clip=4	k=10	probe=316/316	recall=1.0000	identical=20/20	m
 2026-12-03T13:05:24	robust	cohere-100k	test=cache_cancelled	result=pass	build=integrated	cancelled=True	temporary_files=none
 2026-12-03T13:06:10	robust	cohere-100k	test=replica	result=pass	build=integrated	before_mismatched=0	after_mismatched=0	after_second_fold_mismatched=0	failures=none	standby_cache_files=1
 2026-12-03T13:06:18	robust	cohere-100k	test=promote	result=pass	build=integrated	failures=none	mismatched=0	fold_result=1
+2026-12-03T13:14:18	robust	cohere-100k	test=dump_restore	result=pass	build=integrated	mismatched=0	restore_s=126.0
+2026-12-03T13:14:29	robust	cohere-100k	test=partition	result=pass	build=integrated	partitions=4	mismatched=0	merge_append=True
+2026-12-03T13:14:32	robust	cohere-100k	test=files	result=pass	build=integrated	tablespace_cache_files=1->1	mismatched=0	dropped_index_files=0	dropped_database_dir=removed
+2026-12-03T13:14:46	robust	cohere-100k	test=check_sql	result=FAIL	build=integrated	exit=3	tail=psql:/tmp/claude-0/-home-user-open-search-bench/b22bde2c-4b8d-55c3-bb03-745cc2dd2a12/scratchpad/pg-integrate/sql/check.sql:143: NOTICE:  table "proven_iph" does not exist, skipping | psql:/tmp/claude-0/-home-user-open-search-bench/b22bde2c-4b8d-55c3-bb03-745cc2dd2a12/scratchpad/pg-integrate/sql/chec
