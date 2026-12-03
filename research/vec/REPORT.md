@@ -29,11 +29,12 @@ below is from one cloud machine: an Intel Xeon at 2.3 GHz with AVX-512 and VNNI,
 of memory, Postgres 18.7. Nothing else ran during the timings.
 
 The builds:
-- **pg_proven** [2b958f4](https://github.com/devanshuDesai/pg_proven/pull/1) has the durability
+- **pg_proven** [c4c4c91](https://github.com/devanshuDesai/pg_proven/pull/1) has the durability
   fixes, the new SQL features, the fixes from their reviews, and faster filter bitmaps. The 1M
   scorecard below was measured on 9d432c3; the filters at 1 in 100 on 1f580a4; the 10M table and
-  the final 1M sweep on 2b958f4.
-- **proven** [d063f36](https://github.com/devanshuDesai/proven/pull/1) has x86 kernels that it
+  the final 1M sweep on 2b958f4. c4c4c91 changes only text and a check that `proven.tail`'s range
+  already enforced; the correctness suite and `check.sql` pass on it.
+- **proven** [d20f1ff](https://github.com/devanshuDesai/proven/pull/1) has x86 kernels that it
   chooses at run time, so the default build uses AVX-512 VNNI or AVX2 where the CPU has them, and
   two-term int8 query weights for data with one dominant direction (see "Cohere 10M").
 - pg_proven is built without a `target-cpu` flag. pgvectorscale is built with
@@ -409,6 +410,13 @@ each fixed with a test:
   temporary cache file. A callback at backend exit now stops the build and removes it.
 - A cancel at one step of the kernel's partition gathered nearly every row before it stopped
   (about 5 GB at 10M rows). It now stops at once.
+
+A fourth review tried to break the two-term weights and the new SIMD kernels: 46 adversarial
+datasets (a leading direction 7 to 3,000 times the rest, codes at their limits, steps at the
+smallest float, odd dimensions), about 1.6M row checks, every kernel width, FMA and non-FMA builds.
+No input made a bound wrong or lost a true neighbour. It found that the kernel API accepted a NaN
+`tail`, which dismissed every row; pg_proven's setting could not pass one, and the kernel now
+reads NaN as a proof (proven d20f1ff).
 
 A third review, of giving the disk back at commit, found two faults and one older gap. None gave
 a wrong answer; each is fixed (pg_proven 1790def) with a test that fails before the fix:

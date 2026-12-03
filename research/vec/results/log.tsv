@@ -1930,3 +1930,6 @@ levels=128,128,256,256	clip=4	k=10	probe=316/316	recall=1.0000	identical=20/20	m
 2026-12-03T23:07:04	robust	cohere-100k	test=partition	result=pass	build=pg-bench	partitions=4	mismatched=0	merge_append=True
 2026-12-03T23:07:07	robust	cohere-100k	test=files	result=pass	build=pg-bench	tablespace_cache_files=1->1	mismatched=0	dropped_index_files=0	dropped_database_dir=removed
 2026-12-03T23:08:08	robust	cohere-100k	test=check_sql	result=pass	build=pg-bench	exit=0	tail=psql:/tmp/claude-0/-home-user-open-search-bench/b22bde2c-4b8d-55c3-bb03-745cc2dd2a12/scratchpad/pg-integrate/sql/check.sql:898: ERROR:  cannot PREPARE a transaction that has operated on temporary objects | psql:/tmp/claude-0/-home-user-open-search-bench/b22bde2c-4b8d-55c3-bb03-745cc2dd2a12/scratchpa
+2026-12-03T23:32:25	robust	cohere-100k	test=setup	result=pass	build=pg-bench	rows=100000	build_s=5.6
+2026-12-03T23:32:26	robust	cohere-100k	test=exact	result=pass	build=pg-bench	queries=200	mismatched=0
+2026-12-03T23:33:20	robust	cohere-100k	test=check_sql	result=pass	build=pg-bench	exit=0	tail=psql:/tmp/claude-0/-home-user-open-search-bench/b22bde2c-4b8d-55c3-bb03-745cc2dd2a12/scratchpad/pg-integrate/sql/check.sql:898: ERROR:  cannot PREPARE a transaction that has operated on temporary objects | psql:/tmp/claude-0/-home-user-open-search-bench/b22bde2c-4b8d-55c3-bb03-745cc2dd2a12/scratchpa
