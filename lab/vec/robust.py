@@ -411,7 +411,9 @@ def t_replica(ds):
         copy_rows(c, ids, vecs)
         gone = [int(ds.gt[i][0]) for i in range(300, 350)]
         c.execute(f"DELETE FROM {T} WHERE id = ANY(%s)", (gone,))
-        c.execute(f"UPDATE {T} SET embedding = %s WHERE id = 7", (ds.queries[400],))
+        # (a row that still exists: the concurrent test's writers delete most of the first 100,000)
+        moved = c.execute(f"SELECT min(id) FROM {T}").fetchone()[0]
+        c.execute(f"UPDATE {T} SET embedding = %s WHERE id = %s", (ds.queries[400], moved))
         c.execute(f"VACUUM {T}")
     wait_replay()
     fails = []
@@ -425,7 +427,7 @@ def t_replica(ds):
             if g in got:
                 fails.append(f"deleted {g} returned")
         got, d = topk(s, ds.queries[400])
-        if got[0] != 7:
+        if got[0] != moved:
             fails.append("update not seen")
         s.rollback()
     bad1 = exact(STANDBY, ds.queries[:200])

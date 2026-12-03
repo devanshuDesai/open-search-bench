@@ -1587,3 +1587,10 @@ levels=128,128,256,256	clip=4	k=10	probe=316/316	recall=1.0000	identical=20/20	m
 2026-12-03T12:37:36	robust	cohere-100k	test=cache_cancelled	result=pass	build=durability-fixes	cancelled=True	temporary_files=none
 2026-12-03T12:39:15	robust	cohere-100k	test=replica	result=FAIL	build=durability-fixes	before_mismatched=0	after_mismatched=0	after_second_fold_mismatched=0	failures=update not seen	standby_cache_files=1
 2026-12-03T12:39:32	robust	cohere-100k	test=promote	result=pass	build=durability-fixes	failures=none	mismatched=0	fold_result=1
+2026-12-03T12:48:46	robust	cohere-100k	test=dump_restore	result=pass	build=durability-fixes	mismatched=0	restore_s=160.6
+2026-12-03T12:49:00	robust	cohere-100k	test=partition	result=pass	build=durability-fixes	partitions=4	mismatched=0	merge_append=True
+2026-12-03T12:49:05	robust	cohere-100k	test=files	result=pass	build=durability-fixes	tablespace_cache_files=1->1	mismatched=0	dropped_index_files=0	dropped_database_dir=removed
+2026-12-03T12:49:19	robust	cohere-100k	test=check_sql	result=pass	build=durability-fixes	exit=0	tail=psql:/home/user/pg_proven/sql/check.sql:79: ERROR:  proven: injected fault fold_before_metapage | CONTEXT:  while vacuuming index "proven_crash_idx" of relation "public.proven_crash" | psql:/home/user/pg_proven/sql/check.sql:124: NOTICE:  table "proven_photos" does not exist, skipping
+2026-12-03T12:50:00	robust	cohere-100k	test=setup	result=pass	build=durability-fixes	rows=100000	build_s=7.4
+2026-12-03T12:52:34	robust	cohere-100k	test=concurrent	result=pass	build=durability-fixes	insert=566148	update=189002	delete=187946	error=0	reader_checked=1046	reader_mismatched=0	reader_errors=0	after_mismatched=0	after_vacuum_mismatched=0
+2026-12-03T12:53:35	robust	cohere-100k	test=replica	result=pass	build=durability-fixes	before_mismatched=0	after_mismatched=0	after_second_fold_mismatched=0	failures=none	standby_cache_files=1
