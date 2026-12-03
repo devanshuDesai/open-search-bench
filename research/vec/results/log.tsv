@@ -1809,3 +1809,4 @@ levels=128,128,256,256	clip=4	k=10	probe=316/316	recall=1.0000	identical=20/20	m
 2026-12-03T15:48:45	robust	cohere-100k	test=files	result=pass	build=final-9d432c3	tablespace_cache_files=1->1	mismatched=0	dropped_index_files=0	dropped_database_dir=removed
 2026-12-03T15:49:15	robust	cohere-100k	test=check_sql	result=pass	build=final-9d432c3	exit=0	tail=psql:/tmp/claude-0/-home-user-open-search-bench/b22bde2c-4b8d-55c3-bb03-745cc2dd2a12/scratchpad/pg-integrate/sql/check.sql:274: NOTICE:  proven: the index keeps its rows as vectors, each measured exactly by a search, since its rows lie within 0e0 of their mean, and a segment needs that between 1e-12
 2026-12-03T16:54:37	pg10m_load	cohere-10m/halfvec	rows=10000000	seconds=157.1	table_mb=15629
+2026-12-03T17:52:07	pg10m_build	cohere-10m/halfvec	engine=vchordrq	seconds=2300.1	index_mb=1638	machine_mb_above_idle_peak=11563
