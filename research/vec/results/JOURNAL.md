@@ -1687,3 +1687,32 @@ not rank them. Each model run takes about 14 minutes on the 4-core machine.
 
 Next, unchanged: a real cap (a cgroup memory limit) with query-scoped I/O counts, then a 10M
 dataset.
+
+## P29. Round 3: x86, correctness under load, shards, and Cohere 10M (2026-12-03)
+
+The question: do round 2's results hold on an x86 server, and what objections could a competitor
+raise against proven? Agents audited the index for each objection, fixed what they found, and a
+separate agent reviewed the fixes. The full results are in the REPORT under "Round 3".
+
+- **x86.** proven now chooses VNNI, AVX2, SSSE3 or plain kernels at run time, bit for bit equal
+  to the plain code. At equal recall on Cohere 1M, proven is 2.5 to 9.0 times faster than HNSW
+  (3.3 to 8 on ARM). Exact search is 15.4 ms (3.7 on ARM): memory bandwidth.
+- **Correctness.** `lab/vec/robust.py`, 14 tests, all pass on the final build: concurrent writes
+  (664,585 inserts, 222,161 updates, 220,900 deletes, 4,530 checks, 0 differences), vacuum, kill
+  without a checkpoint, an injected fault inside a fold, a damaged cache file, a replica and its
+  promotion, dump and restore, partitions, tablespaces and dropped objects. The audits found five
+  durability bugs. Each is fixed, and a test covers it.
+- **Shards.** Four shards of 250k rows (`lab/vec/shards.py`): proven 0.9923 at 569 queries/s,
+  HNSW 0.9900 at 170. Through postgres_fdw the merged answer is exact, but LIMIT is not pushed
+  down, so a query takes 126 ms.
+- **Filters.** Bitmaps with prefetch across lists: at 1 row in 10, 0.985 in 0.88 ms (was 3.00).
+  At 1 row in 100, a partial HNSW index for that one value is still faster at middle recall.
+- **Inserts.** One row into a 990k-row index: 0.447 ms for proven, 8.84 ms for HNSW.
+- **Cohere 10M, kernel only.** `lab/vec/prepare10m.py` writes the set one parquet file at a time.
+  Exact search 745 ms; 0.9927 recall in 55.6 ms at 4,096 probes; 0.955 in 16.2 ms at 1,024. Build
+  1,309 s, 13.2 GB peak. Ranking 156k centres costs 1.9 ms before any list is read, and recall at
+  a fixed probe count falls. This is where proven loses: past a few million rows per index, a
+  graph is likely faster on approximate search. No competitor and no Postgres run at 10M (disk).
+
+Next: Postgres and the competitors at 10M on a machine with more disk; a two-level centre search
+for large list counts; `sparsevec`; upgrade scripts; cancel during the segment build.
