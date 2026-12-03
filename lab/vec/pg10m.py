@@ -39,7 +39,7 @@ LABEL = DS + "/halfvec"
 
 ENGINES = {
     "proven": ("proven (embedding halfvec_cosine_ops)",
-               [("exact", ["SET proven.probes = 0"])] + [(f"probes={p}", [f"SET proven.probes = {p}"]) for p in (64, 128, 256, 512, 1024, 2048, 4096)]),
+               [("exact", ["SET proven.probes = 0"])] + [(f"probes={p}", [f"SET proven.probes = {p}"]) for p in (64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768)]),
     # VectorChord: lists about 3 x sqrt(rows) (its 1M runs used 2,000, 2 x sqrt); rerank_in_table keeps
     # the full vectors out of the index (they are read from the table), which is what lets it fit here
     "vchordrq": ("vchordrq (embedding halfvec_cosine_ops) WITH (options = $$\nresidual_quantization = true\nrerank_in_table = true\n"

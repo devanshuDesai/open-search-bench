@@ -1818,3 +1818,12 @@ levels=128,128,256,256	clip=4	k=10	probe=316/316	recall=1.0000	identical=20/20	m
 2026-12-03T17:56:55	pg10m_run	cohere-10m/halfvec	engine=vchordrq	setting=probes=640,epsilon=1.9	recall=0.9893	ms_median=51.548	ms_p95=68.011	pass_medians=51.38/51.55/53.35	nq=300	clients=4	qps_clients=56
 2026-12-03T17:59:35	pg10m_run	cohere-10m/halfvec	engine=vchordrq	setting=probes=1280,epsilon=1.9	recall=0.9917	ms_median=98.041	ms_p95=134.577	pass_medians=94.13/98.04/102.58	nq=300	clients=4	qps_clients=36
 2026-12-03T18:39:11	pg10m_build	cohere-10m/halfvec	engine=proven	seconds=2353.0	index_mb=7333	machine_mb_above_idle_peak=1785
+2026-12-03T18:41:58	pg10m_check	cohere-10m/halfvec	engine=proven	setting=exact	queries=10	mismatched=0	seqscan_ms_median=6143
+2026-12-03T18:43:39	pg10m_run	cohere-10m/halfvec	engine=proven	setting=exact	recall=1.0000	ms_median=999.980	ms_p95=1453.510	pass_medians=999.98	nq=50	clients=1	qps_clients=
+2026-12-03T18:43:46	pg10m_run	cohere-10m/halfvec	engine=proven	setting=probes=64	recall=0.7430	ms_median=2.402	ms_p95=3.354	pass_medians=2.35/2.40/2.47	nq=300	clients=4	qps_clients=1395
+2026-12-03T18:43:52	pg10m_run	cohere-10m/halfvec	engine=proven	setting=probes=128	recall=0.7970	ms_median=2.840	ms_p95=5.045	pass_medians=2.45/2.84/2.91	nq=300	clients=4	qps_clients=1220
+2026-12-03T18:44:01	pg10m_run	cohere-10m/halfvec	engine=proven	setting=probes=256	recall=0.8507	ms_median=3.406	ms_p95=7.319	pass_medians=3.32/3.41/3.89	nq=300	clients=4	qps_clients=874
+2026-12-03T18:44:12	pg10m_run	cohere-10m/halfvec	engine=proven	setting=probes=512	recall=0.9063	ms_median=4.629	ms_p95=12.538	pass_medians=4.46/4.63/4.64	nq=300	clients=4	qps_clients=607
+2026-12-03T18:44:28	pg10m_run	cohere-10m/halfvec	engine=proven	setting=probes=1024	recall=0.9437	ms_median=6.630	ms_p95=22.513	pass_medians=6.61/6.63/6.69	nq=300	clients=4	qps_clients=461
+2026-12-03T18:44:52	pg10m_run	cohere-10m/halfvec	engine=proven	setting=probes=2048	recall=0.9690	ms_median=10.191	ms_p95=44.093	pass_medians=10.05/10.19/10.78	nq=300	clients=4	qps_clients=272
+2026-12-03T18:45:25	pg10m_run	cohere-10m/halfvec	engine=proven	setting=probes=4096	recall=0.9810	ms_median=11.781	ms_p95=67.883	pass_medians=11.42/11.78/11.81	nq=300	clients=4	qps_clients=190
