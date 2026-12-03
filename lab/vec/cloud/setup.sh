@@ -15,6 +15,7 @@ REPO=$PWD
 VECBENCH=${VECBENCH:-$HOME/vecbench}
 PG=$VECBENCH/pg-bench            # lab/vec/pg.sh reads this as VECBENCH_PG
 PGV=18.7
+RUST=1.100.1                     # the Rust toolchain the measured builds used
 PG_CONFIG=$PG/$PGV/bin/pg_config
 export CARGO_HOME=${CARGO_HOME:-$VECBENCH/cargo} RUSTUP_HOME=${RUSTUP_HOME:-$VECBENCH/rustup}
 export PATH=$CARGO_HOME/bin:$PG/$PGV/bin:$PATH
@@ -31,9 +32,15 @@ SCALE="https://github.com/timescale/pgvectorscale.git 3ae6fccff8fe451f55825752e4
 PROVEN="https://github.com/devanshuDesai/proven.git 475a5a16c2e6f531bff5f34f8388f99575f66421"
 PG_PROVEN="https://github.com/devanshuDesai/pg_proven.git b26d97fc7cb7249ef03e53f002374601a92905a1"
 
+# set -e does not stop at a failed command inside "a && b" or "a || b" unless it is the last one:
+# so each step that must not fail stands on its own line.
 checkout() {  # checkout <repo url> <commit> <dir>: just that commit, shallow
-  [ -d "$3/.git" ] || { git init -q "$3" && git -C "$3" remote add origin "$1"; }
-  git -C "$3" fetch -q --depth 1 origin "$2" && git -C "$3" checkout -q FETCH_HEAD
+  if [ ! -d "$3/.git" ]; then
+    git init -q "$3"
+    git -C "$3" remote add origin "$1"
+  fi
+  git -C "$3" fetch -q --depth 1 origin "$2"
+  git -C "$3" checkout -q FETCH_HEAD
 }
 
 deps() {
@@ -45,26 +52,42 @@ deps() {
 }
 
 postgres() {
-  [ -x "$PG_CONFIG" ] && return
-  cd "$VECBENCH/src"
-  # the release tarball; where ftp.postgresql.org is not reachable, the same release from GitHub's mirror
-  [ -d postgresql-$PGV ] || curl -fsSL https://ftp.postgresql.org/pub/source/v$PGV/postgresql-$PGV.tar.bz2 | tar xj \
-    || { rm -rf postgresql-$PGV; checkout https://github.com/postgres/postgres.git REL_${PGV/./_} postgresql-$PGV; }
-  cd postgresql-$PGV
-  # a release build: no assertions, no debug allocation
-  ./configure -q --prefix="$PG/$PGV" --with-icu CFLAGS="-O2"
-  make -s -j"$JOBS" world-bin && make -s install-world-bin
-  cd "$REPO"
+  # each part is checked on its own, so a rerun finishes what an earlier run left undone
+  if [ ! -x "$PG_CONFIG" ]; then
+    cd "$VECBENCH/src"
+    # the release tarball; where ftp.postgresql.org is not reachable, the same release from GitHub's mirror
+    if [ ! -f postgresql-$PGV/configure ]; then
+      rm -rf postgresql-$PGV
+      if ! curl -fsSL https://ftp.postgresql.org/pub/source/v$PGV/postgresql-$PGV.tar.bz2 | tar xj; then
+        rm -rf postgresql-$PGV
+        checkout https://github.com/postgres/postgres.git REL_${PGV/./_} postgresql-$PGV
+      fi
+    fi
+    cd postgresql-$PGV
+    # a release build: no assertions, no debug allocation
+    ./configure -q --prefix="$PG/$PGV" --with-icu CFLAGS="-O2"
+    make -s -j"$JOBS" world-bin
+    make -s install-world-bin
+    cd "$REPO"
+  fi
   VECBENCH_PG=$PG lab/vec/pg.sh init
   # VectorChord must be preloaded
-  echo "shared_preload_libraries = 'vchord'" >> "$PG/data-18/postgresql.conf"
+  conf=$PG/data-18/postgresql.conf
+  grep -q "^shared_preload_libraries = 'vchord'" "$conf" || echo "shared_preload_libraries = 'vchord'" >> "$conf"
 }
 
 rust() {
   # rustup-init straight from static.rust-lang.org (sh.rustup.rs serves the same installer)
-  command -v rustup >/dev/null || { curl -sSf -o /tmp/rustup-init https://static.rust-lang.org/rustup/dist/$(uname -m)-unknown-linux-gnu/rustup-init \
-    && chmod +x /tmp/rustup-init && /tmp/rustup-init -y --no-modify-path --default-toolchain stable; }
-  rustup update --no-self-update stable && rustup default stable  # a toolchain already installed may be older than cargo-pgrx needs
+  if ! command -v rustup >/dev/null; then
+    tmp=$(mktemp -d)
+    curl -sSf -o "$tmp/rustup-init" https://static.rust-lang.org/rustup/dist/$(uname -m)-unknown-linux-gnu/rustup-init
+    chmod +x "$tmp/rustup-init"
+    "$tmp/rustup-init" -y --no-modify-path --default-toolchain $RUST
+    rm -rf "$tmp"
+  fi
+  # the toolchain the results were built with (an older one is too old for cargo-pgrx 0.20.1)
+  rustup toolchain install --no-self-update $RUST
+  rustup default $RUST
   # pg_proven builds with cargo-pgrx 0.20.1; pgvectorscale with 0.16.1, kept apart with its own home
   [ "$(cargo pgrx --version 2>/dev/null)" = "cargo-pgrx 0.20.1" ] || cargo install -q --locked cargo-pgrx --version 0.20.1
   PGRX_HOME=$VECBENCH/pgrx cargo pgrx init --pg18 "$PG_CONFIG"
@@ -74,20 +97,30 @@ rust() {
 
 extensions() {
   cd "$VECBENCH/src"
-  checkout $PGVECTOR pgvector && make -s -C pgvector PG_CONFIG="$PG_CONFIG" -j"$JOBS" && make -s -C pgvector PG_CONFIG="$PG_CONFIG" install
-  checkout $VCHORD VectorChord && (cd VectorChord && PG_CONFIG="$PG_CONFIG" make build && PG_CONFIG="$PG_CONFIG" make install)
-  checkout $PRISM pg_vectorsearch && (cd pg_vectorsearch && PATH=$PG/$PGV/bin:$PATH meson setup --wipe builddir --buildtype=release -Dnative=true && meson install -C builddir)
-  checkout $SCALE pgvectorscale && (cd pgvectorscale/pgvectorscale && PGRX_HOME=$VECBENCH/pgrx-0.16/home RUSTFLAGS="-C target-cpu=native" \
+  checkout $PGVECTOR pgvector
+  make -s -C pgvector PG_CONFIG="$PG_CONFIG" -j"$JOBS"
+  make -s -C pgvector PG_CONFIG="$PG_CONFIG" install
+  checkout $VCHORD VectorChord
+  (cd VectorChord; PG_CONFIG="$PG_CONFIG" make build; PG_CONFIG="$PG_CONFIG" make install)
+  checkout $PRISM pg_vectorsearch
+  (cd pg_vectorsearch; PATH=$PG/$PGV/bin:$PATH meson setup --wipe builddir --buildtype=release -Dnative=true; meson install -C builddir)
+  checkout $SCALE pgvectorscale
+  (cd pgvectorscale/pgvectorscale; PGRX_HOME=$VECBENCH/pgrx-0.16/home RUSTFLAGS="-C target-cpu=native" \
     "$VECBENCH/pgrx-0.16/bin/cargo-pgrx" pgrx install --release --pg-config "$PG_CONFIG")
   cd "$REPO"
 }
 
 proven() {
   cd "$VECBENCH/src"
-  checkout $PG_PROVEN pg_proven && (cd pg_proven && PGRX_HOME=$VECBENCH/pgrx cargo pgrx install --release --pg-config "$PG_CONFIG")
-  checkout $PROVEN proven && (cd proven && cargo test --release -q)
-  (cd proven/lab && cargo build --release -q --bin provenlab && cp target/release/provenlab "$VECBENCH/provenlab-plain" \
-    && cargo build --release -q --features pages --bin provenlab && cp target/release/provenlab "$VECBENCH/provenlab-pages")
+  checkout $PG_PROVEN pg_proven
+  (cd pg_proven; PGRX_HOME=$VECBENCH/pgrx cargo pgrx install --release --pg-config "$PG_CONFIG")
+  checkout $PROVEN proven
+  (cd proven; cargo test --release -q)
+  (cd proven/lab
+    cargo build --release -q --bin provenlab
+    cp target/release/provenlab "$VECBENCH/provenlab-plain"
+    cargo build --release -q --features pages --bin provenlab
+    cp target/release/provenlab "$VECBENCH/provenlab-pages")
   cd "$REPO"
 }
 
@@ -108,11 +141,12 @@ data() {
 }
 
 load() {
-  VECBENCH_PG=$PG lab/vec/pg.sh start || true
+  VECBENCH_PG=$PG lab/vec/pg.sh status || VECBENCH_PG=$PG lab/vec/pg.sh start
   VECBENCH_PG=$PG lab/vec/pg.sh psql -q -c "CREATE EXTENSION IF NOT EXISTS vector" -c "CREATE EXTENSION IF NOT EXISTS vchord CASCADE" \
     -c "CREATE EXTENSION IF NOT EXISTS pg_vectorsearch" -c "CREATE EXTENSION IF NOT EXISTS vectorscale" \
     -c "CREATE EXTENSION IF NOT EXISTS pg_proven" -c "CREATE EXTENSION IF NOT EXISTS pg_buffercache"
   for ds in cohere-100k cohere-1m; do .venv/bin/python -I lab/vec/pgbench.py load $ds; done
+  VECBENCH_PG=$PG lab/vec/pg.sh stop  # keep the server down when nothing is measured
 }
 
 steps=("$@")
