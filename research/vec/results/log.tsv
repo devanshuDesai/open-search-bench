@@ -1794,3 +1794,17 @@ levels=128,128,256,256	clip=4	k=10	probe=316/316	recall=1.0000	identical=20/20	m
 2026-12-03T15:32:33	pg_run	cohere-1m	engine=proven	setting=probes=1024	keep_one_in=100	k=10	recall=0.9395	ms_median=1.058	ms_mean=1.078	ms_p95=1.366	qps=928	pass_medians=0.92/1.06/1.07	nq=200
 2026-12-03T15:32:34	pg_run	cohere-1m	engine=proven	setting=probes=2048	keep_one_in=100	k=10	recall=0.9780	ms_median=1.110	ms_mean=1.174	ms_p95=1.862	qps=852	pass_medians=1.05/1.11/1.13	nq=200
 2026-12-03T15:32:35	pg_run	cohere-1m	engine=proven	setting=probes=4096	keep_one_in=100	k=10	recall=0.9950	ms_median=1.277	ms_mean=1.404	ms_p95=2.249	qps=712	pass_medians=0.91/1.28/1.28	nq=200
+2026-12-03T15:35:14	robust	cohere-100k	test=setup	result=pass	build=final-9d432c3	rows=100000	build_s=6.8
+2026-12-03T15:35:14	robust	cohere-100k	test=exact	result=pass	build=final-9d432c3	queries=200	mismatched=0
+2026-12-03T15:35:15	robust	cohere-100k	test=mvcc	result=pass	build=final-9d432c3	failures=none	mismatched=0
+2026-12-03T15:37:36	robust	cohere-100k	test=concurrent	result=pass	build=final-9d432c3	insert=664585	update=222161	delete=220900	error=0	reader_checked=4530	reader_mismatched=0	reader_errors=0	after_mismatched=0	after_vacuum_mismatched=0
+2026-12-03T15:38:08	robust	cohere-100k	test=crash	result=pass	build=final-9d432c3	inserts_before_kill=97096	rows_after=772730	mismatched=0	insert_after_recovery=found
+2026-12-03T15:38:24	robust	cohere-100k	test=cache_deleted	result=pass	build=final-9d432c3	files_before=1	files_remade=1	mismatched=0
+2026-12-03T15:38:24	robust	cohere-100k	test=cache_damaged	result=pass	build=final-9d432c3	damage=zeroed 64 KiB of 16878-0-16878-0594ac19a79fe46f-39.seg (438 MiB)	mismatched=0	error=none	still_damaged=False
+2026-12-03T15:38:24	robust	cohere-100k	test=cache_cancelled	result=pass	build=final-9d432c3	cancelled=True	temporary_files=none
+2026-12-03T15:39:12	robust	cohere-100k	test=replica	result=pass	build=final-9d432c3	before_mismatched=0	after_mismatched=0	after_second_fold_mismatched=0	failures=none	standby_cache_files=1
+2026-12-03T15:39:20	robust	cohere-100k	test=promote	result=pass	build=final-9d432c3	failures=none	mismatched=0	fold_result=1
+2026-12-03T15:48:32	robust	cohere-100k	test=dump_restore	result=pass	build=final-9d432c3	mismatched=0	restore_s=149.3
+2026-12-03T15:48:41	robust	cohere-100k	test=partition	result=pass	build=final-9d432c3	partitions=4	mismatched=0	merge_append=True
+2026-12-03T15:48:45	robust	cohere-100k	test=files	result=pass	build=final-9d432c3	tablespace_cache_files=1->1	mismatched=0	dropped_index_files=0	dropped_database_dir=removed
+2026-12-03T15:49:15	robust	cohere-100k	test=check_sql	result=pass	build=final-9d432c3	exit=0	tail=psql:/tmp/claude-0/-home-user-open-search-bench/b22bde2c-4b8d-55c3-bb03-745cc2dd2a12/scratchpad/pg-integrate/sql/check.sql:274: NOTICE:  proven: the index keeps its rows as vectors, each measured exactly by a search, since its rows lie within 0e0 of their mean, and a segment needs that between 1e-12
