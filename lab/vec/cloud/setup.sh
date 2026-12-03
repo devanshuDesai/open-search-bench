@@ -29,8 +29,8 @@ VCHORD="https://github.com/tensorchord/VectorChord.git 0768657e5738ac8d33a0c4b01
 PRISM="https://github.com/timescale/pg_vectorsearch.git b7cef3d4dc05589eb3ace40722e1c5ea23521689"        # pg_vectorsearch 0.3.0-dev
 SCALE="https://github.com/timescale/pgvectorscale.git 3ae6fccff8fe451f55825752e46a60b42dfdfa0d"          # 0.9.2-dev
 # proven and its Postgres extension, in their own repositories
-PROVEN="https://github.com/devanshuDesai/proven.git 20f91184bb6bb9df8889afbaf3b1eeb7c7818300"
-PG_PROVEN="https://github.com/devanshuDesai/pg_proven.git 9d432c37920b3356c541c7fa34fd338dee113ebf"
+PROVEN="https://github.com/devanshuDesai/proven.git 3e67b33bbc5f3d3d315dfe3b2b4b2821207986fa"
+PG_PROVEN="https://github.com/devanshuDesai/pg_proven.git 1e60d6ca49fbf2cab6d8dea7b605664073b31c2b"
 
 # set -e does not stop at a failed command inside "a && b" or "a || b" unless it is the last one:
 # so each step that must not fail stands on its own line.

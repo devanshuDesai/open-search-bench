@@ -1810,3 +1810,9 @@ levels=128,128,256,256	clip=4	k=10	probe=316/316	recall=1.0000	identical=20/20	m
 2026-12-03T15:49:15	robust	cohere-100k	test=check_sql	result=pass	build=final-9d432c3	exit=0	tail=psql:/tmp/claude-0/-home-user-open-search-bench/b22bde2c-4b8d-55c3-bb03-745cc2dd2a12/scratchpad/pg-integrate/sql/check.sql:274: NOTICE:  proven: the index keeps its rows as vectors, each measured exactly by a search, since its rows lie within 0e0 of their mean, and a segment needs that between 1e-12
 2026-12-03T16:54:37	pg10m_load	cohere-10m/halfvec	rows=10000000	seconds=157.1	table_mb=15629
 2026-12-03T17:52:07	pg10m_build	cohere-10m/halfvec	engine=vchordrq	seconds=2300.1	index_mb=1638	machine_mb_above_idle_peak=11563
+2026-12-03T17:53:52	pg10m_run	cohere-10m/halfvec	engine=vchordrq	setting=probes=20,epsilon=1.9	recall=0.8560	ms_median=2.554	ms_p95=3.657	pass_medians=2.51/2.55/2.56	nq=300	clients=4	qps_clients=894
+2026-12-03T17:54:01	pg10m_run	cohere-10m/halfvec	engine=vchordrq	setting=probes=40,epsilon=1.9	recall=0.9050	ms_median=4.709	ms_p95=6.438	pass_medians=4.38/4.71/4.77	nq=300	clients=4	qps_clients=583
+2026-12-03T17:54:14	pg10m_run	cohere-10m/halfvec	engine=vchordrq	setting=probes=80,epsilon=1.9	recall=0.9433	ms_median=7.638	ms_p95=10.884	pass_medians=7.22/7.64/9.09	nq=300	clients=4	qps_clients=463
+2026-12-03T17:54:41	pg10m_run	cohere-10m/halfvec	engine=vchordrq	setting=probes=160,epsilon=1.9	recall=0.9707	ms_median=15.770	ms_p95=22.401	pass_medians=14.99/15.77/17.03	nq=300	clients=4	qps_clients=212
+2026-12-03T17:55:28	pg10m_run	cohere-10m/halfvec	engine=vchordrq	setting=probes=320,epsilon=1.9	recall=0.9853	ms_median=27.742	ms_p95=36.025	pass_medians=26.12/27.74/30.08	nq=300	clients=4	qps_clients=109
+2026-12-03T17:56:55	pg10m_run	cohere-10m/halfvec	engine=vchordrq	setting=probes=640,epsilon=1.9	recall=0.9893	ms_median=51.548	ms_p95=68.011	pass_medians=51.38/51.55/53.35	nq=300	clients=4	qps_clients=56
