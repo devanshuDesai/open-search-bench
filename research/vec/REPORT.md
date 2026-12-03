@@ -45,10 +45,10 @@ The builds:
 | "It is fast only because it gives up consistency." | Each check compares the index's top 10 with a sequential scan in the same REPEATABLE READ snapshot. All checks give 0 differences. They run after the build, under MVCC, and during 120 s of concurrent writes (664,585 inserts, 222,161 updates, 220,900 deletes, while a reader made 4,530 checks). They also run after vacuum, after a kill without a checkpoint, on a streaming replica, after its promotion, after dump and restore, and across partitions. The index pages are WAL-logged. The search cache is made from them. | |
 | "It gives up concurrency." | Cohere 1M, recall about 0.99, 8 clients on 4 cores: proven 3,248 queries/s, HNSW 839, PRISM 1,233, VectorChord 534. A one-row insert into a 990k-row index takes 0.447 ms for proven and 8.84 ms for HNSW. | |
 | "It is fast only on Apple silicon." | At equal recall on Cohere 1M, proven is 2.5 to 9.0 times faster than HNSW on x86 (3.3 to 8 on ARM). | Exact search takes 15.4 ms on x86 against 3.7 ms on ARM, because this machine's memory bandwidth limits it. |
-| "It works only with limited data types." | `vector`, `halfvec`, and their arrays. L2, cosine and inner product (`<#>`), all exact. Filter columns of `int2`, `int4`, `int8`, `bool`, `date`, `timestamp` and `timestamptz`, with `=`, `<`, `<=`, `>`, `>=`, `<>`, `IN` and `= ANY`. | No `sparsevec` or `bit`. No text filter columns. `NOT IN` goes to the executor. |
+| "It works only with limited data types." | `vector`, `halfvec`, `sparsevec` (up to 16,000 dimensions) and `bit` (Hamming, up to 16,000 bits), and arrays of `vector` and `halfvec`. L2, cosine and inner product (`<#>`), all exact. Filter columns of `int2`, `int4`, `int8`, `bool`, `date`, `timestamp` and `timestamptz`, with `=`, `<`, `<=`, `>`, `>=`, `<>`, `IN` and `= ANY`. | No Jaccard distance for `bit`. A `sparsevec` row is stored densely, so very wide sparse vectors (SPLADE-style, 30,000 dimensions) are refused. No text filter columns. `NOT IN` goes to the executor. |
 | "It is not crash safe." | After a kill without a checkpoint: 0 differences. After a fault injected between a fold's dead-row bits and its metapage: 0 differences. The old build returned wrong rows there in 107 of 200 queries. A cache file with 64 KiB zeroed fails its checksum, and proven rebuilds it from the pages. | |
-| "It does not scale out." | Over four shards of 250k rows, scatter-gather gives 3.3 times HNSW's throughput at recall 0.99. Through a postgres_fdw coordinator the merged answer is exact (0 of 100 queries differ). | postgres_fdw does not push LIMIT below the Merge Append, so a query that way takes 126 ms, with any index. |
-| "It is hard to run." | `idx_scan` and EXPLAIN's index searches count proven scans. `pg_stat_progress_create_index` shows the build's phases. Caches follow tablespaces, dropped indexes and dropped databases. A 1M build takes 65 to 150 s, against 667 s for HNSW. | No upgrade scripts yet. CREATE INDEX ignores a cancel while the kernel builds the segment. The index is stored twice (pages and cache file). |
+| "It does not scale out." | Over four shards of 250k rows, scatter-gather gives 3.3 times HNSW's throughput at recall 0.99. Through a postgres_fdw coordinator the merged answer is exact (0 of 100 queries differ). A function that queries each shard alone, `nearest(q, k)`, sends the LIMIT to each shard: 29.6 ms a query instead of 107. | Through postgres_fdw the shards are still queried one after another, and each sends its 10 rows' vectors as text. For low latency, query the shards from the application or a coordinator such as Citus (1.6 ms above). |
+| "It is hard to run." | `idx_scan` and EXPLAIN's index searches count proven scans. `pg_stat_progress_create_index` shows the build's phases. A cancel, `statement_timeout` or `pg_terminate_backend` stops CREATE INDEX within about 0.2 s (terminated on a 10M build: no files left). `ALTER EXTENSION pg_proven UPDATE` goes from 0.1.0 to 0.2.0; the catalog then equals a fresh install, and old indexes answer exactly. DROP INDEX, DROP TABLE, TRUNCATE and REINDEX give the cache file's disk back at commit. A 1M build takes 65 to 150 s, against 667 s for HNSW. | The index is stored twice (pages and cache file). A standby removes a dropped index's cache only when a backend there uses it, or at its next rebuild. |
 | "Filters are slow." | One proven index serves every filter value. With 1 row in 10 passing: 0.985 recall in 0.88 ms, against 2.55 ms for a partial HNSW index built for that one value. Exact search takes 5.75 ms, against 359 ms for a b-tree. | With 1 row in 100 passing, the per-value partial HNSW index is faster at middle recall (0.979 in 0.66 ms against 0.978 in 1.11 ms). At 0.995 the two are level. |
 | "It does not scale past 1M rows." | The kernel searches all 10M Cohere rows exactly in 745 ms, and gets 0.9927 recall in 55.6 ms. It builds in 22 minutes with 13.2 GB peak memory on 4 cores. Four shards of 250k rows keep each index in its fast range. | Approximate search slows at 10M: 0.955 recall costs 16.2 ms, against 2.5 ms for 0.996 at 1M. A graph index is likely faster at this size. We ran the kernel only, not Postgres, and no competitor at 10M: the disk allowance (about 70 GB) cannot hold the table and three competitor indexes. |
 | "It runs anywhere Postgres does." | | Postgres 17 and 18 only. The pg17 build of this round is untested. Installing it needs a superuser, so it cannot run on managed services that do not ship it. |
@@ -214,6 +214,20 @@ batches of 100, with their 768-float vectors, and a query takes 126 ms. That cos
 postgres_fdw, not to the index. A coordinator that pushes LIMIT down (Citus does, and so does an
 application that queries each shard) gets the scatter-gather numbers above.
 
+Within postgres_fdw, a function on the coordinator can send the LIMIT down. `nearest(q, k)` (in
+`lab/vec/shards.py`) is a UNION ALL of `ORDER BY embedding <=> q LIMIT k` on each foreign
+partition, ordered and cut to k. postgres_fdw pushes ORDER BY and LIMIT to a foreign table queried
+alone. Over the same four shards, at proven's default (exact) setting:
+
+| query | differing from the exact top 10 | median | p95 |
+|---|---|---|---|
+| `SELECT ... FROM items ORDER BY embedding <=> q LIMIT 10` | 0 of 100 | 106.8 ms | 140.1 ms |
+| `SELECT ... FROM nearest(q, 10)` | 0 of 100 | 29.6 ms | 38.0 ms |
+
+The shards are still queried one after another: the Limit node above each foreign scan rules out
+an async Append. And each shard sends its rows' vectors as text, because postgres_fdw computes the
+distance on the coordinator.
+
 ### Inserts into a 1M index
 
 10,000 single-row inserts into an index built on Cohere 1M's first 990,000 rows:
@@ -292,6 +306,24 @@ What this shows:
   them as vectors and searches them exactly. It never raises an error into INSERT, VACUUM or
   CREATE INDEX.
 - **Builds** use `max_parallel_maintenance_workers + 1` threads, or `WITH (build_threads = n)`.
+- **`bit` with Hamming distance** (`<~>`, `bit_hamming_ops`). The Hamming distance between two
+  bit strings is the squared L2 distance between their 0/1 vectors, so the index uses its L2 path
+  and hands back the exact count. Up to 16,000 bits. Jaccard (`<%>`) has no such mapping and is
+  not supported.
+- **`sparsevec`** with `<->`, `<=>` and `<#>`. Each row is made dense at the column's declared
+  dimension, up to 16,000.
+- **`WITH (lists = n)`** sets the segment's list count (default: one list per 64 rows).
+- **Version 0.2.0** with an upgrade script from 0.1.0 (the version on `main`).
+- **Cancel during CREATE INDEX.** The kernel builds on worker threads and reads a stop flag between
+  blocks of rows; the backend waits on its latch and sets the flag on a cancel, a timeout or a
+  terminate. A 1.5 s statement_timeout stopped a 6.5 s build at 1.65 s.
+- **A smaller build spool.** The build writes the rows to a temporary file. It now keeps halfvec
+  and bit rows at 16 bits and lifts inner-product rows as it reads them, instead of writing a
+  second file. On 10M halfvec rows the file is 15.4 GB instead of 30.7 GB (which filled the disk
+  on the first attempt). The segments built are byte-identical to before.
+- **DROP gives the disk back at commit.** The cache file of a dropped index used to stay until a
+  later build in that database swept it (7.7 GB at 10M). An object-access hook notes the drop, and
+  the transaction removes the file just before it commits; a rolled-back drop keeps it.
 
 A separate agent reviewed these features. It found no path to a wrong result. It found five
 failures, and each is fixed:
@@ -300,6 +332,15 @@ failures, and each is fixed:
 - The inner-product limit was set too tightly when an empty index grew.
 - A cache sweep could run from INSERT.
 - An insert into a halfvec index with more than 4,080 dimensions gave a misleading error.
+
+A second review, of `bit`, `sparsevec`, the upgrade, cancel and the spool, found three faults,
+each fixed with a test:
+- **A wrong result.** An index on empty bit strings (`B''`) returned no rows where a sequential
+  scan returned them, and a later insert could damage it. Empty bit strings are now refused.
+- A backend ended by a FATAL error during a build (terminate, transaction_timeout) left its
+  temporary cache file. A callback at backend exit now stops the build and removes it.
+- A cancel at one step of the kernel's partition gathered nearly every row before it stopped
+  (about 5 GB at 10M rows). It now stops at once.
 
 ### Not done in this round
 
