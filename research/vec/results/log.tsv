@@ -1905,3 +1905,13 @@ levels=128,128,256,256	clip=4	k=10	probe=316/316	recall=1.0000	identical=20/20	m
 2026-12-03T22:55:56	pg10m_run	cohere-10m/halfvec	engine=proven_sqrt	setting=probes=256,tail=1	recall=0.9573	ms_median=11.097	ms_p95=19.027	pass_medians=10.13/11.10/11.14	nq=300	clients=4	qps_clients=355
 2026-12-03T22:56:30	pg10m_run	cohere-10m/halfvec	engine=proven_sqrt	setting=probes=512,tail=1	recall=0.9890	ms_median=19.268	ms_p95=35.219	pass_medians=19.15/19.27/19.94	nq=300	clients=4	qps_clients=197
 2026-12-03T22:57:20	pg10m_run	cohere-10m/halfvec	engine=proven_sqrt	setting=probes=1024,tail=1	recall=0.9973	ms_median=28.643	ms_p95=51.794	pass_medians=28.64/28.64/30.38	nq=300	clients=4	qps_clients=109
+2026-12-03T22:57:55	pg_run	cohere-1m	engine=proven	setting=probes=0	keep_one_in=1	k=10	recall=1.0000	ms_median=12.967	ms_mean=13.776	ms_p95=19.023	qps=73	pass_medians=11.75/12.97/15.64	nq=200
+2026-12-03T22:57:56	pg_run	cohere-1m	engine=proven	setting=probes=32	keep_one_in=1	k=10	recall=0.8590	ms_median=0.644	ms_mean=0.647	ms_p95=0.760	qps=1545	pass_medians=0.64/0.64/0.67	nq=200
+2026-12-03T22:57:56	pg_run	cohere-1m	engine=proven	setting=probes=64	keep_one_in=1	k=10	recall=0.9040	ms_median=0.541	ms_mean=0.549	ms_p95=0.650	qps=1821	pass_medians=0.50/0.54/0.63	nq=200
+2026-12-03T22:57:57	pg_run	cohere-1m	engine=proven	setting=probes=128	keep_one_in=1	k=10	recall=0.9450	ms_median=0.504	ms_mean=0.525	ms_p95=0.664	qps=1904	pass_medians=0.49/0.50/0.54	nq=200
+2026-12-03T22:57:57	pg_run	cohere-1m	engine=proven	setting=probes=256	keep_one_in=1	k=10	recall=0.9715	ms_median=0.534	ms_mean=0.558	ms_p95=0.727	qps=1793	pass_medians=0.53/0.53/0.54	nq=200
+2026-12-03T22:57:58	pg_run	cohere-1m	engine=proven	setting=probes=512	keep_one_in=1	k=10	recall=0.9895	ms_median=0.612	ms_mean=0.642	ms_p95=0.855	qps=1558	pass_medians=0.61/0.61/0.76	nq=200
+2026-12-03T22:57:59	pg_run	cohere-1m	engine=proven	setting=probes=1024	keep_one_in=1	k=10	recall=0.9980	ms_median=1.093	ms_mean=1.158	ms_p95=1.501	qps=863	pass_medians=1.06/1.09/1.14	nq=200
+2026-12-03T22:57:59	pg_run	cohere-1m	engine=proven	setting=recall=0.9	keep_one_in=1	k=10	recall=0.9450	ms_median=0.790	ms_mean=0.802	ms_p95=1.014	qps=1248	pass_medians=0.73/0.79/0.81	nq=200
+2026-12-03T22:58:00	pg_run	cohere-1m	engine=proven	setting=recall=0.95	keep_one_in=1	k=10	recall=0.9715	ms_median=0.775	ms_mean=0.805	ms_p95=1.030	qps=1242	pass_medians=0.77/0.78/0.82	nq=200
+2026-12-03T22:58:01	pg_run	cohere-1m	engine=proven	setting=recall=0.99	keep_one_in=1	k=10	recall=0.9980	ms_median=1.067	ms_mean=1.122	ms_p95=1.472	qps=891	pass_medians=1.05/1.07/1.08	nq=200
