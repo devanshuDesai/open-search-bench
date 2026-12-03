@@ -1860,3 +1860,4 @@ levels=128,128,256,256	clip=4	k=10	probe=316/316	recall=1.0000	identical=20/20	m
 2026-12-03T19:53:39	pg10m_run	cohere-10m/halfvec	engine=proven_sqrt	setting=probes=2048	recall=0.9870	ms_median=18.693	ms_p95=198.612	pass_medians=17.38/18.69/18.71	nq=300	clients=4	qps_clients=80
 2026-12-03T19:54:27	pg10m_run	cohere-10m/halfvec	engine=proven_sqrt	setting=probes=128,tail=1	recall=0.9180	ms_median=28.419	ms_p95=35.295	pass_medians=28.33/28.42/29.51	nq=300	clients=4	qps_clients=108
 2026-12-03T19:55:59	pg10m_run	cohere-10m/halfvec	engine=proven_sqrt	setting=probes=256,tail=1	recall=0.9573	ms_median=57.285	ms_p95=70.848	pass_medians=55.93/57.29/59.33	nq=300	clients=4	qps_clients=56
+2026-12-03T19:58:45	pg10m_run	cohere-10m/halfvec	engine=proven_sqrt	setting=probes=512,tail=1	recall=0.9890	ms_median=113.678	ms_p95=140.520	pass_medians=109.64/113.68/114.29	nq=300	clients=4	qps_clients=36
