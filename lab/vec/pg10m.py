@@ -42,6 +42,10 @@ ENGINES = {
                [("exact", ["SET proven.probes = 0"])] + [(f"probes={p}", [f"SET proven.probes = {p}"]) for p in (64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768)]
                # proven.tail: the share of an unread part's worst case a search of some lists allows for (default 0.5)
                + [(f"probes={p},tail={t}", [f"SET proven.probes = {p}", f"SET proven.tail = {t}"]) for t in (0.75, 1) for p in (1024, 2048, 4096, 8192)]),
+    # proven with lists about 4 x sqrt(rows) (12,649) instead of one per 64 rows (156,250)
+    "proven_sqrt": ("proven (embedding halfvec_cosine_ops) WITH (lists = 12649)",
+                    [("exact", ["SET proven.probes = 0"])] + [(f"probes={p}", [f"SET proven.probes = {p}"]) for p in (16, 32, 64, 128, 256, 512, 1024, 2048)]
+                    + [(f"probes={p},tail=1", [f"SET proven.probes = {p}", "SET proven.tail = 1"]) for p in (128, 256, 512, 1024)]),
     # VectorChord: lists about 3 x sqrt(rows) (its 1M runs used 2,000, 2 x sqrt); rerank_in_table keeps
     # the full vectors out of the index (they are read from the table), which is what lets it fit here
     "vchordrq": ("vchordrq (embedding halfvec_cosine_ops) WITH (options = $$\nresidual_quantization = true\nrerank_in_table = true\n"
@@ -198,7 +202,7 @@ def run(engine, nq, clients, only):
 
 def sweep(c, engine, nq, clients, only, Q, gt):
     if True:
-        c.execute(f"SELECT {'proven_prewarm' if engine == 'proven' else 'pg_prewarm'}('items_{engine}'::regclass)")
+        c.execute(f"SELECT {'proven_prewarm' if engine.startswith('proven') else 'pg_prewarm'}('items_{engine}'::regclass)")
         for label, settings in ENGINES[engine][1]:
             if only and only not in label:
                 continue
