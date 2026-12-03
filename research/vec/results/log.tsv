@@ -1608,3 +1608,13 @@ levels=128,128,256,256	clip=4	k=10	probe=316/316	recall=1.0000	identical=20/20	m
 2026-12-03T13:14:29	robust	cohere-100k	test=partition	result=pass	build=integrated	partitions=4	mismatched=0	merge_append=True
 2026-12-03T13:14:32	robust	cohere-100k	test=files	result=pass	build=integrated	tablespace_cache_files=1->1	mismatched=0	dropped_index_files=0	dropped_database_dir=removed
 2026-12-03T13:14:46	robust	cohere-100k	test=check_sql	result=FAIL	build=integrated	exit=3	tail=psql:/tmp/claude-0/-home-user-open-search-bench/b22bde2c-4b8d-55c3-bb03-745cc2dd2a12/scratchpad/pg-integrate/sql/check.sql:143: NOTICE:  table "proven_iph" does not exist, skipping | psql:/tmp/claude-0/-home-user-open-search-bench/b22bde2c-4b8d-55c3-bb03-745cc2dd2a12/scratchpad/pg-integrate/sql/chec
+2026-12-03T13:16:38	robust	cohere-100k	test=setup	result=pass	build=integrated-2	rows=100000	build_s=6.9
+2026-12-03T13:16:39	robust	cohere-100k	test=exact	result=pass	build=integrated-2	queries=200	mismatched=0
+2026-12-03T13:16:39	robust	cohere-100k	test=mvcc	result=pass	build=integrated-2	failures=none	mismatched=0
+2026-12-03T13:19:01	robust	cohere-100k	test=concurrent	result=pass	build=integrated-2	insert=682436	update=228058	delete=226810	error=0	reader_checked=3615	reader_mismatched=0	reader_errors=0	after_mismatched=0	after_vacuum_mismatched=0
+2026-12-03T13:19:34	robust	cohere-100k	test=crash	result=pass	build=integrated-2	inserts_before_kill=98363	rows_after=791200	mismatched=0	insert_after_recovery=found
+2026-12-03T13:19:49	robust	cohere-100k	test=cache_deleted	result=pass	build=integrated-2	files_before=1	files_remade=1	mismatched=0
+2026-12-03T13:19:49	robust	cohere-100k	test=cache_damaged	result=pass	build=integrated-2	damage=zeroed 64 KiB of 16878-0-16878-3ac03317832f917f-39.seg (449 MiB)	mismatched=0	error=none	still_damaged=False
+2026-12-03T13:19:49	robust	cohere-100k	test=cache_cancelled	result=pass	build=integrated-2	cancelled=True	temporary_files=none
+2026-12-03T13:20:33	robust	cohere-100k	test=replica	result=pass	build=integrated-2	before_mismatched=0	after_mismatched=0	after_second_fold_mismatched=0	failures=none	standby_cache_files=1
+2026-12-03T13:20:40	robust	cohere-100k	test=promote	result=pass	build=integrated-2	failures=none	mismatched=0	fold_result=1
