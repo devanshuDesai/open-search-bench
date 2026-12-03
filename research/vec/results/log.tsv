@@ -1594,3 +1594,6 @@ levels=128,128,256,256	clip=4	k=10	probe=316/316	recall=1.0000	identical=20/20	m
 2026-12-03T12:50:00	robust	cohere-100k	test=setup	result=pass	build=durability-fixes	rows=100000	build_s=7.4
 2026-12-03T12:52:34	robust	cohere-100k	test=concurrent	result=pass	build=durability-fixes	insert=566148	update=189002	delete=187946	error=0	reader_checked=1046	reader_mismatched=0	reader_errors=0	after_mismatched=0	after_vacuum_mismatched=0
 2026-12-03T12:53:35	robust	cohere-100k	test=replica	result=pass	build=durability-fixes	before_mismatched=0	after_mismatched=0	after_second_fold_mismatched=0	failures=none	standby_cache_files=1
+2026-12-03T13:02:15	robust	cohere-100k	test=setup	result=pass	build=integrated	rows=100000	build_s=7.2
+2026-12-03T13:02:16	robust	cohere-100k	test=exact	result=pass	build=integrated	queries=200	mismatched=0
+2026-12-03T13:02:16	robust	cohere-100k	test=mvcc	result=pass	build=integrated	failures=none	mismatched=0
