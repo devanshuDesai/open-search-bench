@@ -40,10 +40,13 @@ LABEL = DS + "/halfvec"
 ENGINES = {
     "proven": ("proven (embedding halfvec_cosine_ops)",
                [("exact", ["SET proven.probes = 0"])] + [(f"probes={p}", [f"SET proven.probes = {p}"]) for p in (64, 128, 256, 512, 1024, 2048, 4096)]),
-    # VectorChord's guide: lists between 4 and 16 times sqrt(rows) at this size; 2,000 was its 1M setting
-    "vchordrq": ("vchordrq (embedding halfvec_cosine_ops) WITH (options = $$\nresidual_quantization = true\n[build.internal]\n"
-                 "lists = [12800]\nspherical_centroids = true\nbuild_threads = 4\n$$)",
+    # VectorChord: lists about 3 x sqrt(rows) (its 1M runs used 2,000, 2 x sqrt); rerank_in_table keeps
+    # the full vectors out of the index (they are read from the table), which is what lets it fit here
+    "vchordrq": ("vchordrq (embedding halfvec_cosine_ops) WITH (options = $$\nresidual_quantization = true\nrerank_in_table = true\n"
+                 "[build.internal]\nlists = [10000]\nspherical_centroids = true\nbuild_threads = 4\n$$)",
                  [(f"probes={p},epsilon=1.9", [f"SET vchordrq.probes = '{p}'", "SET vchordrq.epsilon = 1.9"]) for p in (20, 40, 80, 160, 320, 640, 1280)]),
+    # pg_vectorsearch's PRISM on its 16-bit type, which takes a halfvec column as it is
+    "prism": ("prism (embedding vec16_cosine_ops)", [(f"nprobe={p}", [f"SET prism.nprobe = {p}"]) for p in (10, 20, 40, 80, 160, 320, 640, 1280)]),
     "hnsw": ("hnsw (embedding halfvec_cosine_ops) WITH (m = 16, ef_construction = 200)",
              [(f"ef_search={e}", [f"SET hnsw.ef_search = {e}"]) for e in (40, 80, 160, 320, 640, 1000)]),
 }
@@ -100,7 +103,7 @@ def setup():
                 "effective_cache_size = 10GB\nmax_connections = 40\nshared_preload_libraries = 'vchord'\n")
     start()
     with connect() as c:
-        for ext in ("vector", "pg_proven", "vchord", "pg_prewarm"):
+        for ext in ("vector", "pg_proven", "vchord", "pg_vectorsearch", "pg_prewarm"):
             c.execute(f"CREATE EXTENSION IF NOT EXISTS {ext} CASCADE")
     t0 = time.perf_counter()
     with connect(autocommit=False) as c:
