@@ -4,7 +4,8 @@ index). The page sets go to a file, a line a query, for lab/vec/pagemodel.py to 
 any size over. proven's own index is a mapped file, not a relation: its pages come from the
 kernel (provenlab --pages); here only its table and TOAST pages are counted.
 
-Usage: python -I lab/vec/pages.py <dataset> <out file> [engine ...] [--nq 300]   (the benchmark Postgres must be up)"""
+Usage: python -I lab/vec/pages.py <dataset> <out file> [engine ...] [--nq 300] [--only LABEL]   (the benchmark Postgres must be up)
+  --only LABEL   just that setting (one from ENGINES, which need not be in SETTINGS)"""
 import sys
 import numpy as np, psycopg
 from pgvector.psycopg import register_vector
@@ -16,13 +17,14 @@ from pgbench import DSN, ENGINES, ensure_index, index_name, index_names, table
 SETTINGS = {
     "proven": ["probes=64", "probes=128", "probes=256", "probes=512", "probes=1024"],
     "hnsw": ["ef_search=40", "ef_search=80", "ef_search=160", "ef_search=320", "ef_search=640"],
-    "vchordrq": ["probes=10,epsilon=1.9", "probes=20,epsilon=1.9", "probes=40,epsilon=1.9", "probes=80,epsilon=1.9", "probes=160,epsilon=1.9"],
+    "vchordrq": ["probes=10,epsilon=1.9", "probes=20,epsilon=1.9", "probes=40,epsilon=1.9", "probes=80,epsilon=1.9", "probes=160,epsilon=1.9", "probes=320,epsilon=1.9"],
     "prism": ["nprobe=10", "nprobe=20", "nprobe=40", "nprobe=80", "nprobe=160"],
     "diskann": ["list=50,rescore=25", "list=100,rescore=50", "list=100,rescore=100", "list=200,rescore=200", "list=400,rescore=400"],
 }
 args = [a for a in sys.argv[1:] if not a.startswith("--")]
 nq = int(sys.argv[sys.argv.index("--nq") + 1]) if "--nq" in sys.argv else 300
-args = [a for a in args if a != str(nq)]
+only = sys.argv[sys.argv.index("--only") + 1] if "--only" in sys.argv else None
+args = [a for a in args if a not in (str(nq), only)]
 ds, out = Dataset(args[0]), open(args[1], "a")
 engines = args[2:] or list(SETTINGS)
 with psycopg.connect(DSN, autocommit=True) as c:
@@ -44,7 +46,7 @@ with psycopg.connect(DSN, autocommit=True) as c:
             db = c.execute("SELECT oid FROM pg_database WHERE datname = current_database()").fetchone()[0]
             cur = c.cursor(binary=True)
             for label, settings in ENGINES[e][1]:
-                if label not in SETTINGS[e]:
+                if (label != only) if only else (label not in SETTINGS[e]):
                     continue
                 for s in settings:
                     c.execute(s.replace("SET ", "SET LOCAL ", 1))
