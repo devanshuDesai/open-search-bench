@@ -1868,3 +1868,4 @@ levels=128,128,256,256	clip=4	k=10	probe=316/316	recall=1.0000	identical=20/20	m
 2026-12-03T20:12:20	shard_build	cohere-1m	shard=2	engine=proven	seconds=39.1	index_mb=146
 2026-12-03T20:12:44	shard_fdw	cohere-1m	way=partitioned_table	shards=4	queries=100	mismatched=0	ms_median=106.76	ms_p95=140.12	order_by_pushed_down=True	limit_pushed_down=False	async_append=False
 2026-12-03T20:12:50	shard_fdw	cohere-1m	way=nearest_function	shards=4	queries=100	mismatched=0	ms_median=29.59	ms_p95=38.02	order_by_pushed_down=True	limit_pushed_down=True	async_append=False
+2026-12-03T21:10:31	pg_load	cohere-1m	rows=1000000	seconds=27.0	table_mb=4000
