@@ -4,8 +4,14 @@ index). The page sets go to a file, a line a query, for lab/vec/pagemodel.py to 
 any size over. proven's own index is a mapped file, not a relation: its pages come from the
 kernel (provenlab --pages); here only its table and TOAST pages are counted.
 
-Usage: python -I lab/vec/pages.py <dataset> <out file> [engine ...] [--nq 300] [--only LABEL]   (the benchmark Postgres must be up)
-  --only LABEL   just that setting (one from ENGINES, which need not be in SETTINGS)"""
+Only main-fork pages of the four relations are listed (not the visibility or free space maps, not
+the catalogs). Buffers the eviction could not evict (pinned) are counted and logged as `skipped`;
+they would be listed although the query may not have read them. The log row has the recall on all
+queries and on the second half (`recall_test`), the half pagemodel.py counts misses on.
+
+Usage: python -I lab/vec/pages.py <dataset> <out file> [engine ...] [--nq 300] [--only LABEL] [--recall-only]   (the benchmark Postgres must be up)
+  --only LABEL    just that setting (one from ENGINES, which need not be in SETTINGS)
+  --recall-only   no eviction and no pages: run each setting warm and log its recall (`pg_recall`)"""
 import sys
 import numpy as np, psycopg
 from pgvector.psycopg import register_vector
@@ -24,9 +30,18 @@ SETTINGS = {
 args = [a for a in sys.argv[1:] if not a.startswith("--")]
 nq = int(sys.argv[sys.argv.index("--nq") + 1]) if "--nq" in sys.argv else 300
 only = sys.argv[sys.argv.index("--only") + 1] if "--only" in sys.argv else None
+recall_only = "--recall-only" in sys.argv
 args = [a for a in args if a not in (str(nq), only)]
-ds, out = Dataset(args[0]), open(args[1], "a")
+ds = Dataset(args[0])
 engines = args[2:] or list(SETTINGS)
+for e in engines:
+    if e not in SETTINGS:
+        sys.exit(f"unknown engine {e}")
+    if only and only not in [label for label, _ in ENGINES[e][1]]:
+        sys.exit(f"{e} has no setting {only}")
+if not 2 <= nq <= len(ds.queries):
+    sys.exit(f"--nq must be from 2 to {len(ds.queries)}")
+out = None if recall_only else open(args[1], "a")
 with psycopg.connect(DSN, autocommit=True) as c:
     register_vector(c)
     c.execute("CREATE EXTENSION IF NOT EXISTS pg_buffercache")
@@ -50,14 +65,25 @@ with psycopg.connect(DSN, autocommit=True) as c:
                     continue
                 for s in settings:
                     c.execute(s.replace("SET ", "SET LOCAL ", 1))
-                found, counts = [], {k: 0 for k in "ihtx"}
+                query = f"SELECT id FROM {t} ORDER BY embedding <=> %s LIMIT 10"
+                half = nq // 2
+                if recall_only:
+                    for qi in range(nq):  # once untimed, so the pages are in memory; recall does not depend on it
+                        cur.execute(query, (ds.queries[qi],), prepare=True).fetchall()
+                    found = [[r[0] for r in cur.execute(query, (ds.queries[qi],), prepare=True).fetchall()] for qi in range(nq)]
+                    log("pg_recall", ds.name, engine=e, setting=label, recall=f"{recall(found, ds.gt[:nq]):.4f}",
+                        recall_test=f"{recall(found[half:], ds.gt[half:nq]):.4f}", nq=nq)
+                    continue
+                found, counts, skipped = [], {k: 0 for k in "ihtx"}, 0
                 for qi in range(nq):
-                    c.execute("SELECT pg_buffercache_evict_all()")
-                    found.append([r[0] for r in cur.execute(f"SELECT id FROM {t} ORDER BY embedding <=> %s LIMIT 10", (ds.queries[qi],), prepare=True).fetchall()])
-                    pages = c.execute("SELECT relfilenode::oid, relblocknumber FROM pg_buffercache WHERE reldatabase = %s AND relfilenode::oid = ANY(%s)", (db, list(rels))).fetchall()
+                    skipped += c.execute("SELECT buffers_skipped FROM pg_buffercache_evict_all()").fetchone()[0]
+                    found.append([r[0] for r in cur.execute(query, (ds.queries[qi],), prepare=True).fetchall()])
+                    pages = c.execute("SELECT relfilenode::oid, relblocknumber FROM pg_buffercache WHERE reldatabase = %s AND relforknumber = 0 "
+                                      "AND relfilenode::oid = ANY(%s)", (db, list(rels))).fetchall()
                     for f, _ in pages:
                         counts[rels[f]] += 1
                     out.write(f"{e} {label} {qi} " + " ".join(f"{rels[f]}{b}" for f, b in pages) + "\n")
-                log("pg_pages", ds.name, engine=e, setting=label, recall=f"{recall(found, ds.gt[:nq]):.4f}", nq=nq,
+                log("pg_pages", ds.name, engine=e, setting=label, recall=f"{recall(found, ds.gt[:nq]):.4f}",
+                    recall_test=f"{recall(found[half:], ds.gt[half:nq]):.4f}", nq=nq, skipped=skipped,
                     **{f"{name}_pages": f"{counts[k] / nq:.1f}" for k, name in zip("ihtx", ("index", "table", "toast", "toast_index"))})
                 out.flush()

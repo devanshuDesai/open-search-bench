@@ -19,30 +19,34 @@ It runs these steps in order; any one can be rerun alone (`lab/vec/cloud/setup.s
 |---|---|
 | `deps` | apt packages (compilers, clang for bindgen, meson), and `uv` |
 | `postgres` | Postgres 18.7 from source, a release build, under `~/vecbench/pg-bench/18.7`; a data directory on loopback port 28900, user `bench` (`lab/vec/pg.sh init`), with VectorChord preloaded |
-| `rust` | rustup, cargo-pgrx 0.20.1 (pg_proven) and 0.16.1 (pgvectorscale, installed apart) |
+| `rust` | rustup with Rust 1.100.1 (the toolchain the measured builds used), cargo-pgrx 0.20.1 (pg_proven) and 0.16.1 (pgvectorscale, installed apart) |
 | `extensions` | pgvector 0.8.7, VectorChord, pg_vectorsearch (PRISM) and pgvectorscale, each at the commit measured |
 | `proven` | [pg_proven](https://github.com/devanshuDesai/pg_proven) and [proven](https://github.com/devanshuDesai/proven) at pinned commits: the extension installed, the kernel's tests, and its lab harness `provenlab` as `~/vecbench/provenlab-plain` and, with the `pages` feature, `~/vecbench/provenlab-pages` |
 | `python` | `.venv` with numpy, psycopg, pgvector and pyarrow at the versions used |
 | `data` | VectorDBBench's Cohere 1M from `assets.zilliz.com` (about 3.2 GB), prepared into `data/vec/cohere-1m` and `data/vec/cohere-100k` |
-| `load` | starts Postgres, creates the extensions, loads both tables |
+| `load` | starts Postgres if it is not running, creates the extensions, loads both tables, stops Postgres |
 
 `VECBENCH` moves the install (default `~/vecbench`); `JOBS` sets the build's parallelism. After
-setup, start and stop the server with `VECBENCH_PG=~/vecbench/pg-bench lab/vec/pg.sh start|stop|psql`.
+setup, start and stop the server with `VECBENCH_PG=~/vecbench/pg-bench lab/vec/pg.sh start|stop|status|psql`.
 Every step passed on Ubuntu 24.04, x86-64, 4 cores and 15 GB (2026-12-02), after the fixes in
 JOURNAL P27. The network must reach github.com, static.rust-lang.org, the package registries and
-assets.zilliz.com. Run as root, `pg.sh` runs the server as a system user `vecbench`.
+assets.zilliz.com. Run as root, `pg.sh` runs the server as a system user `vecbench` (it makes
+the user, and lets it reach the install, only for `init`, `start`, `stop` and `status`). The
+server listens only on localhost, and clients on the machine connect as `bench` without a
+password (initdb's default): do not use the cluster for anything but benchmark data.
 
 The indexes are built the first time a benchmark asks for one (`lab/vec/pgbench.py run cohere-1m
 <engine>`). On 1M rows: proven about 1.5 minutes, HNSW about 10 minutes with 4 GB of memory at
 once, VectorChord about 2 minutes, pgvectorscale about 24 minutes (49 on the 4-core cloud machine; it is built
 serially: its parallel build gave a worse graph).
 
-## The page-count model (done 2026-12-03)
+## The page-count model (2026-12-03; revised after a review, JOURNAL P28)
 
 The question: if the indexes do not fit in memory, does proven keep its lead? Instead of a 10M
 dataset, count the 8 KiB pages each query reads on 1M rows, then model a cache of a given size over
-them. Results: `research/vec/REPORT.md` ("If the index does not fit in memory") and JOURNAL P26.
-To run it again (about 3 hours on 4 cores, most of it building HNSW and pgvectorscale):
+them. Results: `research/vec/REPORT.md` ("If the index does not fit in memory") and JOURNAL P26 to P28.
+To run it again (about 3 hours on 4 cores, most of it building HNSW and pgvectorscale; the recall
+run about 30 minutes):
 
 ```bash
 mkdir -p lab/vec/scratch/pages
@@ -53,14 +57,19 @@ mkdir -p lab/vec/scratch/pages
 VECBENCH_PG=~/vecbench/pg-bench lab/vec/pg.sh start
 .venv/bin/python -I lab/vec/pages.py cohere-1m lab/vec/scratch/pages/pg-1m.txt proven hnsw vchordrq prism diskann --nq 1000
 .venv/bin/python -I lab/vec/pages.py cohere-1m lab/vec/scratch/pages/pg-1m.txt vchordrq --nq 1000 --only probes=320,epsilon=1.9
+# recall on the half the model counts (the page runs above log it too; this is only for older runs)
+.venv/bin/python -I lab/vec/pages.py cohere-1m - proven hnsw vchordrq prism diskann --nq 1000 --recall-only
 VECBENCH_PG=~/vecbench/pg-bench lab/vec/pg.sh stop
 # the model; --sizes takes lines `engine kind pages` (kinds: i index, p proven's segment,
 # h table, t TOAST, x TOAST index), from pg_relation_size and the segment's last page
 .venv/bin/python -I lab/vec/pagemodel.py lab/vec/scratch/pages/pg-1m.txt lab/vec/scratch/pages/proven-1m.txt \
-  --sizes lab/vec/scratch/pages/sizes-1m.txt --md research/vec/results/pagemodel/cohere-1m-filled.md
+  --sizes lab/vec/scratch/pages/sizes-1m.txt --md research/vec/results/pagemodel/cohere-1m.md
+# the same with the halves swapped (train on the second, count the first)
+.venv/bin/python -I lab/vec/pagemodel.py lab/vec/scratch/pages/pg-1m.txt lab/vec/scratch/pages/proven-1m.txt \
+  --sizes lab/vec/scratch/pages/sizes-1m.txt --swap --md research/vec/results/pagemodel/cohere-1m-swap.md
 ```
 
-Run one model at a time: it needs about 3 GB of memory. Next: check the model under a real cap
+Run one model at a time: it needs about 3 GB of memory and about 14 minutes on 4 cores. Next: check the model under a real cap
 (Postgres in a cgroup with a memory limit, which on Linux counts the page cache), then a 10M
 dataset.
 

@@ -1487,3 +1487,29 @@ levels=128,128,256,256	clip=4	k=10	probe=316/316	recall=1.0000	identical=20/20	m
 2026-12-03T01:19:36	pg_pages	cohere-1m	engine=diskann	setting=list=200,rescore=200	recall=0.9947	nq=1000	index_pages=9990.2	table_pages=205.6	toast_pages=209.0	toast_index_pages=225.1
 2026-12-03T01:22:32	pg_pages	cohere-1m	engine=diskann	setting=list=400,rescore=400	recall=0.9981	nq=1000	index_pages=16999.8	table_pages=396.1	toast_pages=408.9	toast_index_pages=414.1
 2026-12-03T01:26:01	pg_pages	cohere-1m	engine=vchordrq	setting=probes=320,epsilon=1.9	recall=0.9943	nq=1000	index_pages=4884.6	table_pages=10.0	toast_pages=10.0	toast_index_pages=18.9
+2026-12-03T03:34:26	pg_recall	cohere-1m	engine=proven	setting=probes=64	recall=0.9037	recall_test=0.9004	nq=1000
+2026-12-03T03:34:29	pg_recall	cohere-1m	engine=proven	setting=probes=128	recall=0.9439	recall_test=0.9432	nq=1000
+2026-12-03T03:34:34	pg_recall	cohere-1m	engine=proven	setting=probes=256	recall=0.9698	recall_test=0.9704	nq=1000
+2026-12-03T03:34:39	pg_recall	cohere-1m	engine=proven	setting=probes=512	recall=0.9859	recall_test=0.9862	nq=1000
+2026-12-03T03:34:49	pg_recall	cohere-1m	engine=proven	setting=probes=1024	recall=0.9948	recall_test=0.9952	nq=1000
+2026-12-03T03:42:50	pg_recall	cohere-1m	engine=hnsw	setting=ef_search=40	recall=0.9384	recall_test=0.9310	nq=1000
+2026-12-03T03:42:58	pg_recall	cohere-1m	engine=hnsw	setting=ef_search=80	recall=0.9668	recall_test=0.9626	nq=1000
+2026-12-03T03:43:10	pg_recall	cohere-1m	engine=hnsw	setting=ef_search=160	recall=0.9827	recall_test=0.9788	nq=1000
+2026-12-03T03:43:28	pg_recall	cohere-1m	engine=hnsw	setting=ef_search=320	recall=0.9936	recall_test=0.9906	nq=1000
+2026-12-03T03:44:00	pg_recall	cohere-1m	engine=hnsw	setting=ef_search=640	recall=0.9968	recall_test=0.9954	nq=1000
+2026-12-03T03:51:07	pg_recall	cohere-1m	engine=vchordrq	setting=probes=10,epsilon=1.9	recall=0.8199	recall_test=0.8244	nq=1000
+2026-12-03T03:51:10	pg_recall	cohere-1m	engine=vchordrq	setting=probes=20,epsilon=1.9	recall=0.8882	recall_test=0.8908	nq=1000
+2026-12-03T03:51:16	pg_recall	cohere-1m	engine=vchordrq	setting=probes=40,epsilon=1.9	recall=0.9350	recall_test=0.9358	nq=1000
+2026-12-03T03:51:24	pg_recall	cohere-1m	engine=vchordrq	setting=probes=80,epsilon=1.9	recall=0.9684	recall_test=0.9684	nq=1000
+2026-12-03T03:51:38	pg_recall	cohere-1m	engine=vchordrq	setting=probes=160,epsilon=1.9	recall=0.9867	recall_test=0.9872	nq=1000
+2026-12-03T03:52:06	pg_recall	cohere-1m	engine=vchordrq	setting=probes=320,epsilon=1.9	recall=0.9943	recall_test=0.9954	nq=1000
+2026-12-03T03:52:47	pg_recall	cohere-1m	engine=prism	setting=nprobe=10	recall=0.8549	recall_test=0.8476	nq=1000
+2026-12-03T03:52:54	pg_recall	cohere-1m	engine=prism	setting=nprobe=20	recall=0.9118	recall_test=0.9100	nq=1000
+2026-12-03T03:53:02	pg_recall	cohere-1m	engine=prism	setting=nprobe=40	recall=0.9542	recall_test=0.9506	nq=1000
+2026-12-03T03:53:10	pg_recall	cohere-1m	engine=prism	setting=nprobe=80	recall=0.9803	recall_test=0.9798	nq=1000
+2026-12-03T03:53:22	pg_recall	cohere-1m	engine=prism	setting=nprobe=160	recall=0.9948	recall_test=0.9948	nq=1000
+2026-12-03T03:54:34	pg_recall	cohere-1m	engine=diskann	setting=list=50,rescore=25	recall=0.9379	recall_test=0.9366	nq=1000
+2026-12-03T03:55:00	pg_recall	cohere-1m	engine=diskann	setting=list=100,rescore=50	recall=0.9711	recall_test=0.9712	nq=1000
+2026-12-03T03:55:44	pg_recall	cohere-1m	engine=diskann	setting=list=100,rescore=100	recall=0.9865	recall_test=0.9848	nq=1000
+2026-12-03T03:56:54	pg_recall	cohere-1m	engine=diskann	setting=list=200,rescore=200	recall=0.9947	recall_test=0.9946	nq=1000
+2026-12-03T03:58:35	pg_recall	cohere-1m	engine=diskann	setting=list=400,rescore=400	recall=0.9981	recall_test=0.9974	nq=1000

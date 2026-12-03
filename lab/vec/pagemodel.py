@@ -1,42 +1,49 @@
 """A cache model over the pages each query read: how each engine would do if its index and table
-did not fit in memory.
+did not fit in memory. A model of page counts, not a measurement of time.
 
 Input: the page sets lab/vec/pages.py wrote (Postgres's engines, and proven's table and TOAST
-pages), proven's index pages from the kernel (`provenlab --pages`), and the recall pages.py logged
-for each setting (research/vec/results/log.tsv, rows `pg_pages`).
+pages), proven's segment pages from the kernel (`provenlab --pages`), and the recall of each
+setting on the second half of the queries (research/vec/results/log.tsv, rows `pg_recall` or
+`pg_pages` with `recall_test`).
 
-The model: a cache of C bytes holds the 8 KiB pages the first half of the queries used most (index,
-table and TOAST pages in the same budget). Each query of the second half then misses the pages it
-reads that are not in the cache. Reported per engine and setting, then at equal recall
-(interpolated between an engine's settings), for each C.
+The queries are split in two halves: the first warms the cache, the second is counted (--swap: the
+other way round, a check on how much the result owes to the split). Four
+caches of C bytes (index, table and TOAST pages in one budget), because the result depends on the
+cache and none of them is Postgres's clock sweep or the kernel's page cache:
 
-Latency, two ways, for a device with read latency L and a ceiling of R reads a second:
-  - synchronous: every engine today reads a page when it needs it (Postgres's ReadBuffer; proven's
-    page faults on its mapped file), so each miss costs L.
-  - batched (list indexes: proven, VectorChord, PRISM): a list index knows every list it will
-    read once it has ranked the list centres, so it can ask for them all at once. A query then waits one L for each step that
-    missed (centres, then lists, then for the rows it rescores the table pages, the TOAST index and
-    the TOAST pages, each row's reads issued together), plus misses / R. Postgres has no way to
-    issue those row reads together today, and no engine here batches its lists; the batched figure
-    is what a list index could do, not what any does. A graph walk (HNSW, pgvectorscale) cannot:
-    each step needs the page before it.
+  frozen    the C/8 KiB pages the first half read most; the second half does not change it.
+  uniform   frozen, and the budget the first half did not fill spread evenly over the engine's
+            unread pages (needs --sizes).
+  ranked    frozen, and that budget given to one kind of page at a time (index, table, TOAST index,
+            TOAST), the kind with the most reads a page in the first half first (needs --sizes).
+  lru       least recently used, warmed by the first half and updated by the second. The traces
+            hold the pages a query read, not their order: a query's pages are taken in page order.
 
-If the first half read fewer pages than the budget holds, the rest of the budget is either left
-empty ("strict", the default) or, with --sizes, given to the engine's other pages, kind by kind
-(index, table, TOAST index, TOAST), the kind the first half read most often a page first
-("filled": about what a cache that keeps the most-used pages would hold after a longer run).
+500 queries do not read enough distinct pages to fill a cache of 1 GiB or more for the smaller
+indexes; there, frozen and lru leave the rest empty (too few hits), and uniform and ranked guess
+what a longer run would have cached. Read a ranking at that size only where all four agree.
 
-Usage: python -I lab/vec/pagemodel.py <pg pages> <proven pages> [--dataset cohere-1m] [--cache 0.25,0.5,1,2] [--sizes FILE] [--md out.md]
+Time, two bounds for one device (read latency L, at most R reads a second; a slower device scales
+both by the same factor):
+  serial    every miss waits L. An upper bound: pgvector HNSW (PrefetchBuffer on Postgres 18),
+            VectorChord (read streams) and PRISM (list prefetch, heap read stream) already overlap
+            some reads; proven's page faults and pgvectorscale's reads do not, as far as their code shows.
+  steps     (list indexes, lru cache) one L for each dependent step with a miss: list centres,
+            lists, table pages, TOAST index, TOAST pages; plus misses / R. A lower bound that no
+            engine reaches today: it assumes every read of a step is issued at once.
+
+Usage: python -I lab/vec/pagemodel.py <pg pages> <proven pages> [--dataset cohere-1m] [--cache 0.25,0.5,1,2] [--sizes FILE] [--swap] [--md out.md]
+  --sizes  lines `engine kind pages` (kinds: i index, p proven's segment, h table, t TOAST, x TOAST index)
 """
-import argparse, collections, pathlib, sys
+import argparse, collections, math, pathlib, sys
 
 PAGE = 8192
 LOG = pathlib.Path(__file__).resolve().parents[2] / "research" / "vec" / "results" / "log.tsv"
-# Two devices: (name, read latency in microseconds, reads a second at most)
-DEVICES = [("local NVMe", 80, 400_000), ("network block (EBS io2 class)", 500, 64_000)]
+DEVICE = ("local NVMe", 80, 400_000)  # name, read latency in microseconds, reads a second at most
 TARGETS = [0.95, 0.97, 0.99]
 LISTS = ("proven", "vchordrq", "prism")  # list indexes: they know every list to read once the centres are ranked
 NAMES = {"proven": "proven", "hnsw": "pgvector HNSW", "vchordrq": "VectorChord", "prism": "PRISM", "diskann": "pgvectorscale"}
+POLICIES = ("frozen", "uniform", "ranked", "lru")
 
 
 def kind(p):
@@ -50,104 +57,135 @@ def page(k, n):
 
 
 def index_pages(pg_file, proven_file):
-    """(engine, setting) -> [(file, offset)] of its lines: the page sets are read one setting at a
-    time (all of them at once took more memory than the machine had)."""
-    where = collections.defaultdict(list)
-    for name, key in ((pg_file, lambda f: (f[0].decode(), f[1].decode())), (proven_file, lambda f: ("proven", f"probes={f[0].decode()}"))):
+    """(engine, setting) -> {source: {query: (file, offset)}}, the last line of each query in each
+    source: a setting's page sets are read one at a time (all at once took more memory than the
+    machine had), and a rerun replaces a query's line rather than adding to it."""
+    where = collections.defaultdict(lambda: collections.defaultdict(dict))
+    for name, src in ((pg_file, "pg"), (proven_file, "kernel")):
         with open(name, "rb") as fh:
             at = 0
             for line in fh:
-                where[key(line.split(maxsplit=2))].append((name, at))
+                f = line.split(maxsplit=3)
+                if src == "pg":
+                    key, qi = (f[0].decode(), f[1].decode()), int(f[2])
+                else:
+                    key, qi = ("proven", f"probes={f[0].decode()}"), int(f[1])
+                where[key][src][qi] = (name, at)
                 at += len(line)
     return where
 
 
-def load(lines):
-    """{query: set of pages} from one setting's lines. Later lines replace earlier ones for Postgres's
-    pages; proven's segment pages are added to its table and TOAST pages."""
-    runs, files = {}, {}
-    for name, at in lines:
-        fh = files.setdefault(name, open(name, "rb"))
-        fh.seek(at)
-        f = fh.readline().decode().split()
-        if f[0] in NAMES:  # Postgres: engine setting query pages
-            qi = int(f[2])
-            runs[qi] = {p for p in runs.get(qi, ()) if kind(p) == "p"} | {page(x[0], x[1:]) for x in f[3:]}
-        else:  # the kernel: probes query pages
-            runs.setdefault(int(f[1]), set()).update(page("p", x) for x in f[2:])
+def load(key, sources):
+    """{query: set of pages} for one setting. proven's come from two sources (the kernel's segment
+    pages, Postgres's table and TOAST pages), which must hold the same queries."""
+    if key[0] == "proven" and set(sources.get("pg", {})) != set(sources.get("kernel", {})):
+        sys.exit(f"{key}: the kernel's and Postgres's page files hold different queries")
+    runs, files = collections.defaultdict(set), {}
+    for src, lines in sources.items():
+        for qi, (name, at) in lines.items():
+            fh = files.setdefault(name, open(name, "rb"))
+            fh.seek(at)
+            f = fh.readline().decode().split()
+            if src == "pg":
+                runs[qi] |= {page(x[0], x[1:]) for x in f[3:]}
+            else:
+                runs[qi] |= {page("p", x) for x in f[2:]}
     for fh in files.values():
         fh.close()
-    return runs
+    return dict(runs)
 
 
-def read_recall(dataset):
+def read_recall(dataset, swap=False):
+    """(engine, setting) -> recall on the second half of the queries (the last row logged wins); with
+    swap, on the first half (from the recall on all of them: the halves are the same size)."""
     recall = {}
     for line in LOG.open():
         f = line.rstrip("\n").split("\t")
-        if len(f) > 3 and f[1] == "pg_pages" and f[2] == dataset:
+        if len(f) > 3 and f[1] in ("pg_pages", "pg_recall") and f[2] == dataset:
             kv = dict(x.split("=", 1) for x in f[3:])
-            recall[(kv["engine"], kv["setting"])] = float(kv["recall"])
+            if "recall_test" in kv:
+                r = float(kv["recall_test"])
+                recall[(kv["engine"], kv["setting"])] = 2 * float(kv["recall"]) - r if swap else r
     return recall
 
 
-def model(queries, cache_pages, sizes=None):
-    """Train on the first half, test on the second: per test query (pages, expected misses, misses
-    by step, chance an unread page of each kind is cached).
+def all_cached(n, spare, unread):
+    """Chance that n given pages, none of them in the trained cache, are all among `spare` pages
+    drawn at random from `unread` (without replacement)."""
+    if n > spare:
+        return 0.0
+    return math.exp(sum(math.log((spare - j) / (unread - j)) for j in range(n))) if n else 1.0
 
-    With the engine's size in pages by kind (`sizes`, {kind: pages}), the budget the first half
-    did not fill goes to the pages it did not read, kind by kind, in order of how often the first
-    half read a page of that kind: close to what a cache that keeps the most-used pages would hold
-    after a longer run ("filled"). Without, those pages always miss ("strict")."""
+
+def halves(queries, swap=False):
+    """(train, test): the first and second half of the queries in order, or with swap the reverse."""
     qs = sorted(queries)
-    train, test = qs[: len(qs) // 2], qs[len(qs) // 2 :]
+    first, second = qs[: len(qs) // 2], qs[len(qs) // 2 :]
+    return (second, first) if swap else (first, second)
+
+
+def model(queries, cache_pages, policy, sizes=None, swap=False):
+    """Per query of the test half: (pages, misses, {(step, kind): chance it misses at all},
+    {(step, kind): misses}). For uniform and ranked the misses are expected values."""
+    qs = sorted(queries)
+    train, test = halves(queries, swap)
+    testing = set(test)
+    # a list index's centres (and metapages): the index pages every query read; the rest are its lists ("l")
+    centres = set.intersection(*({p for p in queries[q] if kind(p) in "ip"} for q in qs))
+    step = lambda p: "c" if p in centres else "l" if kind(p) in "ip" else kind(p)
+    out = []
+    if policy == "lru":
+        cache = collections.OrderedDict()
+        for q in train + test:
+            miss = collections.Counter()
+            for p in sorted(queries[q]):
+                if p in cache:
+                    cache.move_to_end(p)
+                else:
+                    miss[(step(p), kind(p))] += 1
+                    cache[p] = None
+                    if len(cache) > cache_pages:
+                        cache.popitem(last=False)
+            if q in testing:
+                out.append((len(queries[q]), sum(miss.values()), {k: 1.0 for k in miss}, dict(miss)))
+        return out
     freq = collections.Counter(p for q in train for p in queries[q])
     cached = {p for p, _ in freq.most_common(cache_pages)}
     spare = max(0, cache_pages - len(cached))
-    hit = collections.defaultdict(float)  # kind -> chance a page of it the first half did not cache is cached
-    if sizes:
-        unread = {k: max(0, n - sum(1 for p in cached if kind(p) == k)) for k, n in sizes.items()}
-        reads = collections.Counter(kind(p) for q in train for p in queries[q] if p not in cached)
-        for k in sorted(unread, key=lambda k: -reads[k] / max(1, unread[k])):
-            if unread[k]:
-                hit[k] = min(1.0, spare / unread[k])
-                spare -= hit[k] * unread[k]
-    # a list index's centres (and metapages): the index pages every query read; the rest are its lists ("l")
-    centres = set.intersection(*({p for p in queries[q] if kind(p) in "ip"} for q in qs))
-    out = []
+    unread = {k: max(0, n - sum(1 for p in cached if kind(p) == k)) for k, n in (sizes or {}).items()}
+    share = {}  # kind -> pages of the spare budget given to it
+    if policy == "uniform" and unread:
+        total = sum(unread.values())
+        share = {k: spare * u / total for k, u in unread.items()} if total else {}
+    elif policy == "ranked" and unread:
+        reads = collections.Counter(kind(p) for q in train for p in queries[q])
+        for k in sorted(unread, key=lambda k: -reads[k] / max(1, sizes[k])):
+            share[k] = min(spare, unread[k])
+            spare -= share[k]
     for q in test:
-        miss = queries[q] - cached
-        steps = collections.Counter(("c" if p in centres else "l" if kind(p) in "ip" else kind(p), kind(p)) for p in miss)
-        out.append((len(queries[q]), sum(1 - hit[kind(p)] for p in miss), steps, hit))
-    return out, len(cached)
-
-
-def io_ms(engine, rows, device):
-    """Mean I/O wait a query: synchronous, and (list indexes) batched by step."""
-    _, lat, iops = device
-    sync = sum(r[1] for r in rows) / len(rows) * lat / 1000
-    if engine not in LISTS:
-        return sync, None
-    batched = 0.0
-    for _, m, steps, hit in rows:
-        # Dependent steps, each one request for all its pages if any of them missed: the list
-        # centres, the lists, then for the rows rescored the table pages, the TOAST index's leaves
-        # and the TOAST pages (13 rows a query, fetched together at each step).
-        for step in "clhxt":
-            cached = 1.0
-            for (s, kind), n in steps.items():
-                if s == step:
-                    cached *= hit[kind] ** n
-            batched += (1 - cached) * lat
-        batched += m / iops * 1e6
-    return sync, batched / len(rows) / 1000
+        miss = collections.Counter((step(p), kind(p)) for p in queries[q] - cached)
+        hit = {k: share.get(k, 0) / unread[k] if unread.get(k) else 0.0 for k in {kd for _, kd in miss}}
+        expected = sum(n * (1 - hit[kd]) for (_, kd), n in miss.items())
+        steps = {}
+        for (s, kd), n in miss.items():
+            steps[(s, kd)] = 1 - all_cached(n, int(share.get(kd, 0)), unread[kd]) if unread.get(kd) else 1.0
+        out.append((len(queries[q]), expected, steps, {sk: n * (1 - hit[sk[1]]) for sk, n in miss.items()}))
+    return out
 
 
 def at_recall(points, target):
-    """Linear interpolation of y over recall between an engine's two settings around the target."""
-    points = sorted(points)
-    for (r0, y0), (r1, y1) in zip(points, points[1:]):
-        if r0 <= target <= r1:
-            return y0 if r1 == r0 else y0 + (y1 - y0) * (target - r0) / (r1 - r0)
+    """y at the target recall, linear between the two settings around it; None outside them. Of
+    settings with the same recall, the cheaper one."""
+    best = {}
+    for r, y in points:
+        best[r] = min(y, best.get(r, y))
+    pts = sorted(best.items())
+    for r, y in pts:
+        if r == target:
+            return y
+    for (r0, y0), (r1, y1) in zip(pts, pts[1:]):
+        if r0 < target < r1:
+            return y0 + (y1 - y0) * (target - r0) / (r1 - r0)
     return None
 
 
@@ -155,91 +193,104 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("pg"), ap.add_argument("proven")
     ap.add_argument("--dataset", default="cohere-1m")
-    ap.add_argument("--cache", default="0.25,0.5,1,2")
-    ap.add_argument("--sizes", help="lines `engine kind pages` (kind: i index, p proven's segment, h table, t TOAST, x TOAST index)")
+    ap.add_argument("--cache", default="0.25,0.5,1,2", help="GiB")
+    ap.add_argument("--sizes")
+    ap.add_argument("--swap", action="store_true", help="train on the second half, count the first")
     ap.add_argument("--md")
     a = ap.parse_args()
-    where, recall = index_pages(a.pg, a.proven), read_recall(a.dataset)
-    md = []
-    say = lambda s="": (print(s), md.append(s))
-    caches = [float(c) for c in a.cache.split(",")]
-    order = [e for e in NAMES if any(k[0] == e for k in where)]
-    keys = sorted((k for k in where if k[0] in NAMES), key=lambda k: (order.index(k[0]), recall.get(k, 0)))
+    where, recall = index_pages(a.pg, a.proven), read_recall(a.dataset, a.swap)
+    half = "first" if a.swap else "second"
     sizes = collections.defaultdict(dict)
     for line in open(a.sizes) if a.sizes else []:
         e, k, n = line.split()
         sizes[e][k] = int(n)
-    results, summary, nq = {}, {}, 0  # results: (setting, cache) -> (pages, misses, cached, rows, misses by kind)
+    policies = POLICIES if a.sizes else ("frozen", "lru")
+    caches = [float(c) for c in a.cache.split(",")]
+    keys = [k for k in where if k[0] in NAMES]
+    missing = [k for k in keys if k not in recall]
+    if missing:
+        sys.exit(f"no held-out recall logged for {missing}: run pages.py --recall-only")
+    order = [e for e in NAMES if any(k[0] == e for k in keys)]
+    keys.sort(key=lambda k: (order.index(k[0]), recall[k]))
+    md = []
+    say = lambda s="": (print(s, flush=True), md.append(s))
+    res, summary = {}, {}  # res[(key, cache, policy)] = (misses, rows, misses by kind)
     for k in keys:
-        q = load(where[k])
-        nq = len(q)
+        q = load(k, where[k])
+        n = len(q)
         by = collections.Counter(kind(p) for s in q.values() for p in s)
-        summary[k] = (sum(len(s) for s in q.values()) / nq, by, len(set().union(*q.values())))
+        summary[k] = (n, sum(len(s) for s in q.values()) / n, by, len(set().union(*q.values())))
         for c in caches:
-            rows, cached = model(q, int(c * 2**30 / PAGE), sizes.get(k[0]))
-            kinds = collections.Counter()
-            for r in rows:
-                for (_, kd), n in r[2].items():
-                    kinds[kd] += n * (1 - r[3][kd])
-            results[(k, c)] = (sum(r[0] for r in rows) / len(rows), sum(r[1] for r in rows) / len(rows), cached, rows,
-                               {kd: v / len(rows) for kd, v in kinds.items()})
+            budget = int(c * 2**30 / PAGE)
+            for pol in policies:
+                rows = model(q, budget, pol, sizes.get(k[0]), a.swap)
+                kinds = collections.Counter()
+                for r in rows:
+                    for (_, kd), m in r[3].items():
+                        kinds[kd] += m
+                res[(k, c, pol)] = (sum(r[1] for r in rows) / len(rows), rows, {kd: v / len(rows) for kd, v in kinds.items()})
+            # how full the frozen cache is from the training half alone
+            res[(k, c, "fill")] = min(1.0, len({p for qi in halves(q, a.swap)[0] for p in q[qi]}) / budget)
         del q
-    say(f"## Pages a query reads ({a.dataset}, {nq} queries a setting)\n")
-    say("| engine | setting | recall | pages a query | index | table | TOAST | distinct pages seen (MB) |")
-    say("|---|---|---|---|---|---|---|---|")
+    say(f"## Pages a query reads ({a.dataset}; recall on the {half} half of the queries, which the cache model counts)\n")
+    say("| engine | setting | queries | recall | pages a query | index | table | TOAST | distinct pages read (MiB) |")
+    say("|---|---|---|---|---|---|---|---|---|")
     for k in keys:
-        n, by, distinct = summary[k]
-        say(f"| {NAMES[k[0]]} | {k[1]} | {recall.get(k, float('nan')):.4f} | {n:,.0f} | "
-            f"{(by['i'] + by['p']) / nq:,.0f} | {by['h'] / nq:,.0f} | {(by['t'] + by['x']) / nq:,.0f} | {distinct * PAGE / 2**20:,.0f} |")
-    fill = "the rest of the budget to the other pages, the most-read kind first" if sizes else "nothing else cached"
-    say(f"\n## Misses a query, by cache size (second half of the queries; cache: the first half's most-read pages, {fill})\n")
-    say("| engine | setting | recall | " + " | ".join(f"{c:g} GB" for c in caches) + " |")
+        n, avg, by, distinct = summary[k]
+        say(f"| {NAMES[k[0]]} | {k[1]} | {n} | {recall[k]:.4f} | {avg:,.0f} | {(by['i'] + by['p']) / n:,.0f} | {by['h'] / n:,.0f} | "
+            f"{(by['t'] + by['x']) / n:,.0f} | {distinct * PAGE / 2**20:,.0f} |")
+    say("\nHow full the frozen cache is from the training half alone (below 100%, frozen and lru leave the rest empty):\n")
+    say("| engine | setting | " + " | ".join(f"{c:g} GiB" for c in caches) + " |")
+    say("|---|---|" + "---|" * len(caches))
+    for k in keys:
+        say(f"| {NAMES[k[0]]} | {k[1]} | " + " | ".join(f"{res[(k, c, 'fill')]:.0%}" for c in caches) + " |")
+    say("\n## Misses a query, by setting (" + ", ".join(policies) + ")\n")
+    say("| engine | setting | recall | " + " | ".join(f"{c:g} GiB" for c in caches) + " |")
     say("|---|---|---|" + "---|" * len(caches))
     for k in keys:
-        say(f"| {NAMES[k[0]]} | {k[1]} | {recall.get(k, float('nan')):.4f} | " + " | ".join(f"{results[(k, c)][1]:,.0f}" for c in caches) + " |")
-    say("\nWhere the misses are: index / table / TOAST (TOAST index and TOAST table), a query.\n")
-    say("| engine | setting | " + " | ".join(f"{c:g} GB" for c in caches) + " |")
-    say("|---|---|" + "---|" * len(caches))
-    for k in keys:
-        cells = []
-        for c in caches:
-            m = results[(k, c)][4]
-            cells.append(f"{m.get('i', 0) + m.get('p', 0):,.0f} / {m.get('h', 0):,.0f} / {m.get('x', 0) + m.get('t', 0):,.0f}")
-        say(f"| {NAMES[k[0]]} | {k[1]} | " + " | ".join(cells) + " |")
-    say("\nHow full the cache is: pages the first half read, as a share of the budget (below 100%, the model's cache is not full).\n")
-    say("| engine | setting | " + " | ".join(f"{c:g} GB" for c in caches) + " |")
-    say("|---|---|" + "---|" * len(caches))
-    for k in keys:
-        say(f"| {NAMES[k[0]]} | {k[1]} | " + " | ".join(f"{results[(k, c)][2] / (c * 2**30 / PAGE):.0%}" for c in caches) + " |")
+        say(f"| {NAMES[k[0]]} | {k[1]} | {recall[k]:.4f} | " + " | ".join(" / ".join(f"{res[(k, c, p)][0]:,.0f}" for p in policies) for c in caches) + " |")
+    if a.sizes:
+        say("\nWhere the misses are (ranked cache): index / table / TOAST (TOAST index and TOAST table), a query.\n")
+        say("| engine | setting | " + " | ".join(f"{c:g} GiB" for c in caches) + " |")
+        say("|---|---|" + "---|" * len(caches))
+        for k in keys:
+            cells = []
+            for c in caches:
+                m = res[(k, c, "ranked")][2]
+                cells.append(f"{m.get('i', 0) + m.get('p', 0):,.0f} / {m.get('h', 0):,.0f} / {m.get('x', 0) + m.get('t', 0):,.0f}")
+            say(f"| {NAMES[k[0]]} | {k[1]} | " + " | ".join(cells) + " |")
+    name, lat, iops = DEVICE
     for target in TARGETS:
         say(f"\n## At recall {target} (interpolated between settings)\n")
-        head = "| engine | pages a query | " + " | ".join(f"misses, {c:g} GB" for c in caches) + " |"
-        say(head)
+        say("Misses a query, " + " / ".join(policies) + ":\n")
+        say("| engine | pages a query | " + " | ".join(f"{c:g} GiB" for c in caches) + " |")
         say("|---|---|" + "---|" * len(caches))
         for e in order:
-            mine = [k for k in keys if k[0] == e and k in recall]
-            pages = at_recall([(recall[k], results[(k, caches[0])][0]) for k in mine], target)
+            mine = [k for k in keys if k[0] == e]
+            pages = at_recall([(recall[k], summary[k][1]) for k in mine], target)
             if pages is None:
                 say(f"| {NAMES[e]} | out of range ({min(recall[k] for k in mine):.3f} to {max(recall[k] for k in mine):.3f}) |" + " |" * len(caches))
                 continue
-            miss = [at_recall([(recall[k], results[(k, c)][1]) for k in mine], target) for c in caches]
-            say(f"| {NAMES[e]} | {pages:,.0f} | " + " | ".join(f"{m:,.0f}" for m in miss) + " |")
-        for dev in DEVICES:
-            say(f"\nI/O wait a query, ms, {dev[0]} ({dev[1]} µs a read, {dev[2]:,} reads/s):\n")
-            say("| engine | " + " | ".join(f"{c:g} GB" for c in caches) + " |")
-            say("|---|" + "---|" * len(caches))
-            for e in order:
-                mine = [k for k in keys if k[0] == e and k in recall]
-                cells, batched = [], []
-                for c in caches:
-                    s = at_recall([(recall[k], io_ms(e, results[(k, c)][3], dev)[0]) for k in mine], target)
-                    cells.append("" if s is None else f"{s:.2f}")
-                    if e in LISTS:
-                        b = at_recall([(recall[k], io_ms(e, results[(k, c)][3], dev)[1]) for k in mine], target)
-                        batched.append("" if b is None else f"{b:.2f}")
-                say(f"| {NAMES[e]}, synchronous | " + " | ".join(cells) + " |")
-                if batched:
-                    say(f"| {NAMES[e]}, all lists at once | " + " | ".join(batched) + " |")
+            cells = [" / ".join(f"{at_recall([(recall[k], res[(k, c, p)][0]) for k in mine], target):,.0f}" for p in policies) for c in caches]
+            say(f"| {NAMES[e]} | {pages:,.0f} | " + " | ".join(cells) + " |")
+        say(f"\nI/O wait a query, ms, {name} ({lat} µs a read, {iops:,} reads/s), lru cache: serial (upper bound) / steps (list indexes, lower bound):\n")
+        say("| engine | " + " | ".join(f"{c:g} GiB" for c in caches) + " |")
+        say("|---|" + "---|" * len(caches))
+        for e in order:
+            mine = [k for k in keys if k[0] == e]
+            cells = []
+            for c in caches:
+                serial = at_recall([(recall[k], res[(k, c, "lru")][0] * lat / 1000) for k in mine], target)
+                if serial is None:
+                    cells.append("")
+                    continue
+                cell = f"{serial:.2f}"
+                if e in LISTS:
+                    def steps(rows):
+                        return sum(len({s for s, _ in r[2]}) * lat + r[1] / iops * 1e6 for r in rows) / len(rows) / 1000  # µs to ms
+                    cell += f" / {at_recall([(recall[k], steps(res[(k, c, 'lru')][1])) for k in mine], target):.2f}"
+                cells.append(cell)
+            say(f"| {NAMES[e]} | " + " | ".join(cells) + " |")
     if a.md:
         pathlib.Path(a.md).write_text("\n".join(md) + "\n")
 

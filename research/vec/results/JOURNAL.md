@@ -1610,3 +1610,80 @@ proven, PRISM and VectorChord alike, 3 to 20 times the processor time each neede
 levers for proven: issue all its list reads at once (modelled: 0.2 to 0.7 ms on NVMe), and cut the
 TOAST reads of its rescoring. Next: check the model under a real cap (a cgroup memory limit),
 then a 10M dataset. The REPORT has the tables.
+
+## P28. An adversarial review of the page-count model, and its fixes (2026-12-03)
+
+An outside model (gpt-6.2-sol through the Codex CLI, reasoning effort xhigh) reviewed the P26 and
+P27 work read-only: `pages.py`, `pagemodel.py`, the setup scripts and the REPORT section. It
+recomputed the miss tables from the traces. Its verdict: the HNSW miss gap and proven's
+small-cache advantage over pgvectorscale hold; the widening in real speed, the large-cache winner,
+the proven-PRISM crossover and the batched latencies do not. A second review (Grok) was planned
+but skipped: its sign-in did not complete from the cloud machine.
+
+Findings confirmed, and what changed:
+
+1. **The fill followed the sizes file, not the reads.** When the cache had spare room, the
+   "ranked" fill counted training reads outside a cache that already held every training page, so
+   every kind scored zero and the order was the file's (index, table, TOAST, TOAST index). This
+   made proven the clear winner from 1 GB. Fixed: kinds are ranked by all training reads divided by
+   the kind's size. The model now reports four caches (frozen, uniform, ranked, lru) side by side.
+2. **"Every engine reads synchronously" was false.** pgvector HNSW on Postgres 18 uses
+   `PrefetchBuffer`; VectorChord uses read streams by default (`vchordrq.io_search`,
+   `io_rerank`); PRISM prefetches its list heads (`query_scan.c`) and reads the heap through a read
+   stream. Postgres 18 itself runs `io_method=worker`. The serial time is now labelled an upper
+   bound, and the batched time a lower bound that no engine reaches.
+3. **Batched latency was idealized.** Its "centres" were pages every query touched, and both device
+   profiles had the same latency times rate, so the network profile only scaled everything by
+   6.25. Dropped the network profile. The step bound remains, labelled as a bound.
+4. **Independent cache hits.** The chance that a step needs no read was hit**n, which assumes
+   independent pages; with a fixed budget it is hypergeometric. Fixed (`all_cached`).
+5. **Recall and cost on different queries.** Recall was on all 1,000 queries, misses on the second
+   500. `pages.py` now logs `recall_test` on the counted half, and `--recall-only` measured it for
+   the existing traces (a warm rerun; its overall recall equals the page runs' for all 26
+   settings). HNSW is the most affected: ef_search 40 gives 0.931 on the second half and 0.946 on
+   the first, so it needs more pages for the same recall than before.
+6. **`at_recall` edge cases**: an exact match with one point returned None; duplicate recalls
+   jumped; an engine with no recall crashed. Fixed. Each setting now uses its own query count.
+7. **Silent splicing of reruns.** The loader unioned kernel lines for a query and accepted queries
+   present in one source only. Now the last line of each query in each source wins, and proven's
+   two sources must hold the same queries. `pages.py` rejects unknown engines, `--only` labels and
+   out-of-range `--nq`.
+8. **Page identity.** The buffer query now keeps the main fork only (`relforknumber = 0`) and logs
+   the buffers `pg_buffercache_evict_all` could not evict (`skipped`).
+9. **Report errors.** The HNSW/proven ratio was 7.58 to 140.65 (not 11 to 140); the list indexes
+   fill 40 to 55% of 1 GB and 20 to 27% of 2 GB; PRISM's misses at 0.5 GB were mostly, not all,
+   TOAST; the "6 to 20 times processor time" claim mixed laptop timings with cloud I/O (removed);
+   capacities are GiB. The REPORT section is rewritten.
+10. **Setup.** `pg.sh`: makes the `vecbench` user and opens the path to it only for init, start,
+    stop and status; resolves a relative install path (it looped forever); `init` checks for
+    `PG_VERSION` and refuses a half-made directory; new `status`; trust authentication documented.
+    `setup.sh`: rustup-init from a private `mktemp -d`; Rust pinned to 1.100.1; `postgres` checks
+    the build, the cluster and the preload line separately; no `a && b` chains that hide a failure
+    from `set -e`; `load` starts the server only if it is down, and stops it after.
+
+Not fixed, stated as limits in the REPORT: the buffer snapshot is not query-scoped (pinned or
+prefetched pages count, pages replaced before the snapshot do not); proven's segment trace comes
+from a standalone build, not pg_proven inside SQL; the cache is a model with no access order; no
+real memory cap. Trust authentication on loopback stays: the benchmark's DSN uses it, and the
+server listens only on localhost.
+
+The model run again (`results/pagemodel/cohere-1m.md`; `cohere-1m-swap.md` trains on the second
+half and counts the first). Misses a query at recall 0.97, frozen / uniform / ranked / lru:
+
+| engine | 0.25 GiB | 0.5 GiB | 1 GiB | 2 GiB |
+|---|---|---|---|---|
+| proven | 134 / 134 / 134 / 183 | 53 / 53 / 53 / 54 | 47 / 41 / 12 / 34 | 47 / 29 / 8 / 34 |
+| pgvector HNSW | 1,728 / 1,728 / 1,728 / 2,019 | 1,457 / 1,457 / 1,457 / 1,745 | 1,091 / 1,091 / 1,091 / 1,317 | 611 / 611 / 611 / 686 |
+| VectorChord | 72 / 72 / 72 / 85 | 61 / 61 / 57 / 59 | 61 / 57 / 51 / 56 | 61 / 49 / 40 / 56 |
+| PRISM | 118 / 118 / 118 / 186 | 48 / 47 / 45 / 47 | 48 / 41 / 37 / 42 | 48 / 28 / 25 / 42 |
+| pgvectorscale | 2,461 / 2,461 / 2,461 / 2,906 | 894 / 894 / 894 / 1,230 | 53 / 52 / 51 / 51 | 53 / 37 / 37 / 50 |
+
+Across all four caches, both splits and recall 0.95 to 0.99: HNSW misses 5 to 207 times proven's
+pages; pgvectorscale 12 to 47 times at 0.25 and 0.5 GiB; VectorChord misses the fewest at
+0.25 GiB and PRISM at 0.5 GiB (76 to 92% of proven's). From 1 GiB the list index with the fewest
+misses depends on the cache: proven under ranked and lru, PRISM or pgvectorscale at some recalls
+under frozen and uniform. The I/O bounds for the list indexes differ by 7 to 19 times, so they do
+not rank them. Each model run takes about 14 minutes on the 4-core machine.
+
+Next, unchanged: a real cap (a cgroup memory limit) with query-scoped I/O counts, then a 10M
+dataset.
