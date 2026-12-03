@@ -50,6 +50,21 @@ class _Postgres:
     def size_bytes(self):
         return self.con.execute("SELECT pg_relation_size(%s::regclass)", [self.index]).fetchone()[0]
 
+    def churn(self, fraction):
+        """Gives this share of the rows a new version with the same text, then vacuums: the heap and the
+        index of a table that takes writes, not of one loaded once. Answers don't change."""
+        c = self.con
+        c.execute("SET statement_timeout = 0")
+        t0 = time.perf_counter()
+        c.execute(f"UPDATE {self.table} SET body = body WHERE id %% %s = 0", [round(1 / fraction)])
+        # the update's own counts reach the statistics before VACUUM reports there are no dead rows left
+        c.execute("SELECT pg_stat_force_next_flush()")
+        c.execute(f"VACUUM ANALYZE {self.table}")
+        took = time.perf_counter() - t0
+        c.execute("CHECKPOINT")
+        c.execute("SET statement_timeout = '60s'")
+        return took
+
     def close(self):
         for c in self.__dict__.get("_all", []):
             c.close()

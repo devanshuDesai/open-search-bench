@@ -138,6 +138,13 @@ def run_workload(engine, mode, kind, qs, warmup, clients=1, docs=None):
     }
 
 
+def churn(engine, name, fraction):
+    """Has the engine rewrite `fraction` of its rows before timing; an engine that can't is an error."""
+    if not hasattr(engine, "churn"):
+        raise SystemExit(f"{name} has no churn: --churn works with the Postgres engines")
+    return engine.churn(fraction)
+
+
 def run(args):
     docs = corpus.load(args.dataset)
     qs = [json.loads(line) for line in open(corpus.DATA / args.dataset / "queries.jsonl")]
@@ -156,6 +163,12 @@ def run(args):
         base = {"engine": name, "version": e.version(), "dataset": args.dataset, **env}
         size = e.size_bytes()
         rows.append({**base, "workload": "build", "build_s": build_s, "size_mb": size and size / 2**20})
+        if args.churn:
+            print(f"[{name}] updating {args.churn:.0%} of the rows, then VACUUM ...", flush=True)
+            took, size = churn(e, name, args.churn), e.size_bytes()
+            base["churn"] = args.churn
+            rows.append({**base, "workload": "churn", "build_s": took, "size_mb": size and size / 2**20})
+            print(f"  churn took {took:.1f} s; the index is now {size / 2**20:.1f} MB", flush=True)
         for clients in map(int, str(args.clients).split(",")):
             for mode in ("top10", "count"):
                 for kind in ("or", "and", "phrase"):
@@ -181,14 +194,14 @@ def _fmt(r):
 
 
 def report(rows):
-    lines = ["| engine | index s | size MB | version |", "|---|---:|---:|---|"]
+    lines = ["| engine | step | s | size MB | version |", "|---|---|---:|---:|---|"]
     for r in rows:
-        if r["workload"] == "build":
+        if r["workload"] in ("build", "churn"):
             size = "n/a" if r["size_mb"] is None else f"{r['size_mb']:.1f}"
-            lines.append(f"| {r['engine']} | {r['build_s']:.1f} | {size} | {r['version']} |")
+            lines.append(f"| {r['engine']} | {r['workload']} | {r['build_s']:.1f} | {size} | {r['version']} |")
     lines += ["", "| engine | clients | workload | qps | p50 ms | p99 ms | correct |", "|---|---:|---|---:|---:|---:|---:|"]
     for r in rows:
-        if r["workload"] == "build":
+        if r["workload"] in ("build", "churn"):
             continue
         if r["status"] in ("ok", "failed"):
             mark = f" (FAILED: {r['errors']} errors)" if r["status"] == "failed" else ""
@@ -218,6 +231,7 @@ def main():
     r.add_argument("--engines", default="tantivy,duckdb,lance")
     r.add_argument("--warmup", type=int, default=1, help="untimed passes over each workload first")
     r.add_argument("--clients", default="1", help="concurrent client threads; a list such as 1,8 runs each")
+    r.add_argument("--churn", type=float, default=0.0, help="update this share of the rows, then VACUUM, before timing (Postgres engines), e.g. 0.1")
     r.set_defaults(func=run)
     args = ap.parse_args()
     args.func(args)

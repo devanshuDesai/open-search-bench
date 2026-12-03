@@ -32,6 +32,7 @@ Each run writes one JSON line per (engine, workload) to `results/` and prints a 
 A workload that loses any query to an error (a timeout, an engine error) is marked failed, and the run
 exits non-zero: its numbers measured a different workload.
 `--clients N` (or a list such as `1,8`) runs each workload from N threads (only engines that release the GIL gain from it).
+`--churn F` (Postgres engines) updates a fraction F of rows in place after the build, then runs `VACUUM ANALYZE` and a checkpoint, and measures the index as it is after that: the state a table under updates lives in, rather than a freshly built index. The time it took and the index size after it are reported as a `churn` step.
 
 ## Engines
 
