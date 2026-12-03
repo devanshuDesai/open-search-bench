@@ -1549,3 +1549,4 @@ levels=128,128,256,256	clip=4	k=10	probe=316/316	recall=1.0000	identical=20/20	m
 2026-12-03T12:00:26	robust	cohere-100k	test=promote	result=pass	failures=none	mismatched=0	fold_result=1
 2026-12-03T12:01:31	robust	cohere-100k	test=partition	result=pass	build=bench-native	partitions=4	mismatched=0	merge_append=True
 2026-12-03T12:01:46	robust	cohere-100k	test=check_sql	result=pass	build=bench-native	exit=0	tail=psql:/root/vecbench/src/pg_proven/sql/check.sql:4: NOTICE:  extension "vector" already exists, skipping | psql:/root/vecbench/src/pg_proven/sql/check.sql:6: NOTICE:  table "proven_check" does not exist, skipping | psql:/root/vecbench/src/pg_proven/sql/check.sql:71: NOTICE:  table "proven_photos" doe
+2026-12-03T12:06:22	robust	cohere-100k	test=dump_restore	result=pass	mismatched=0	restore_s=123.2
