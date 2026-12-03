@@ -44,7 +44,7 @@ ENGINES = {
                + [(f"probes={p},tail={t}", [f"SET proven.probes = {p}", f"SET proven.tail = {t}"]) for t in (0.75, 1) for p in (1024, 2048, 4096, 8192)]),
     # proven with lists about 4 x sqrt(rows) (12,649) instead of one per 64 rows (156,250)
     "proven_sqrt": ("proven (embedding halfvec_cosine_ops) WITH (lists = 12649)",
-                    [("exact", ["SET proven.probes = 0"])] + [(f"probes={p}", [f"SET proven.probes = {p}"]) for p in (16, 32, 64, 128, 256, 512, 1024, 2048)]
+                    [("exact", ["SET proven.probes = 0"])] + [(f"probes={p}", [f"SET proven.probes = {p}"]) for p in (16, 32, 64, 128, 256, 512, 1024, 2048, 4096)]
                     + [(f"probes={p},tail=1", [f"SET proven.probes = {p}", "SET proven.tail = 1"]) for p in (128, 256, 512, 1024)]),
     # VectorChord: lists about 3 x sqrt(rows) (its 1M runs used 2,000, 2 x sqrt); rerank_in_table keeps
     # the full vectors out of the index (they are read from the table), which is what lets it fit here
