@@ -1566,3 +1566,14 @@ levels=128,128,256,256	clip=4	k=10	probe=316/316	recall=1.0000	identical=20/20	m
 2026-12-03T12:12:53	robust	cohere-100k	test=replica	result=FAIL	build=baseline	before_mismatched=0	after_mismatched=0	after_second_fold_mismatched=0	failures=none	standby_cache_files=2
 2026-12-03T12:13:01	robust	cohere-100k	test=files	result=FAIL	build=baseline	tablespace_cache_files=0->0	mismatched=0	dropped_index_files=0	dropped_database_dir=left
 2026-12-03T12:13:14	robust	cohere-100k	test=check_sql	result=FAIL	build=baseline	exit=3	tail=psql:/home/user/pg_proven/sql/check.sql:71: NOTICE:  table "proven_crash" does not exist, skipping | psql:/home/user/pg_proven/sql/check.sql:113: ERROR:  idx_scan stayed 0 | CONTEXT:  PL/pgSQL function inline_code_block line 2 at RAISE
+2026-12-03T12:15:19	robust	cohere-100k	test=concurrent	result=pass	build=durability-fixes	insert=394321	update=131885	delete=130988	error=0	reader_checked=1395	reader_mismatched=0	reader_errors=0	after_mismatched=0	after_vacuum_mismatched=0
+2026-12-03T12:16:02	robust	cohere-100k	test=crash	result=pass	build=durability-fixes	inserts_before_kill=75317	rows_after=496745	mismatched=0	insert_after_recovery=found
+2026-12-03T12:16:28	robust	cohere-100k	test=cache_deleted	result=FAIL	build=durability-fixes	files_before=1	files_remade=0	mismatched=0
+2026-12-03T12:16:28	robust	cohere-100k	test=cache_damaged	result=pass	build=durability-fixes	damage=no cache file	mismatched=0	error=none	still_damaged=False
+2026-12-03T12:16:28	robust	cohere-100k	test=cache_cancelled	result=pass	build=durability-fixes	cancelled=True	temporary_files=none
+2026-12-03T12:17:30	robust	cohere-100k	test=replica	result=FAIL	build=durability-fixes	before_mismatched=0	after_mismatched=0	after_second_fold_mismatched=0	failures=none	standby_cache_files=0
+2026-12-03T12:17:46	robust	cohere-100k	test=promote	result=pass	build=durability-fixes	failures=none	mismatched=0	fold_result=1
+2026-12-03T12:24:27	robust	cohere-100k	test=dump_restore	result=pass	build=durability-fixes	mismatched=0	restore_s=117.2
+2026-12-03T12:24:53	robust	cohere-100k	test=partition	result=pass	build=durability-fixes	partitions=4	mismatched=0	merge_append=True
+2026-12-03T12:25:00	robust	cohere-100k	test=files	result=pass	build=durability-fixes	tablespace_cache_files=1->1	mismatched=0	dropped_index_files=0	dropped_database_dir=removed
+2026-12-03T12:25:17	robust	cohere-100k	test=check_sql	result=pass	build=durability-fixes	exit=0	tail=psql:/home/user/pg_proven/sql/check.sql:79: ERROR:  proven: injected fault fold_before_metapage | CONTEXT:  while vacuuming index "proven_crash_idx" of relation "public.proven_crash" | psql:/home/user/pg_proven/sql/check.sql:124: NOTICE:  table "proven_photos" does not exist, skipping
