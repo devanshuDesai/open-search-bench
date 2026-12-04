@@ -29,12 +29,13 @@ below is from one cloud machine: an Intel Xeon at 2.3 GHz with AVX-512 and VNNI,
 of memory, Postgres 18.7. Nothing else ran during the timings.
 
 The builds:
-- **pg_proven** [c4c4c91](https://github.com/devanshuDesai/pg_proven/pull/1) has the durability
-  fixes, the new SQL features, the fixes from their reviews, and faster filter bitmaps. The 1M
-  scorecard below was measured on 9d432c3; the filters at 1 in 100 on 1f580a4; the 10M table and
-  the final 1M sweep on 2b958f4. c4c4c91 changes only text and a check that `proven.tail`'s range
-  already enforced; the correctness suite and `check.sql` pass on it.
-- **proven** [d20f1ff](https://github.com/devanshuDesai/proven/pull/1) has x86 kernels that it
+- **pg_proven** [e800d33](https://github.com/devanshuDesai/pg_proven/pull/1) has the durability
+  fixes, the new SQL features, the fixes from their reviews, faster filter bitmaps, Postgres 17
+  support and `proven.hedge`. The 1M scorecard below was measured on 9d432c3; the filters at 1 in
+  100 on 1f580a4; the final 1M sweep on 2b958f4; the 10M table on f92b95c. e800d33 changes only
+  which settings the recall table is measured with and the order of the first lists in a search of
+  every list; `check.sql` passes on it, and the correctness suite passes on f92b95c.
+- **proven** [590ce1d](https://github.com/devanshuDesai/proven/pull/1) has x86 kernels that it
   chooses at run time, so the default build uses AVX-512 VNNI or AVX2 where the CPU has them, and
   two-term int8 query weights for data with one dominant direction (see "Cohere 10M").
 - pg_proven is built without a `target-cpu` flag. pgvectorscale is built with
