@@ -2060,3 +2060,4 @@ levels=128,128,256,256	clip=4	k=10	probe=316/316	recall=1.0000	identical=20/20	m
 2026-12-04T04:03:32	robust	cohere-100k	test=setup	result=pass	build=pg-bench	rows=100000	build_s=6.8
 2026-12-04T04:03:33	robust	cohere-100k	test=exact	result=pass	build=pg-bench	queries=200	mismatched=0
 2026-12-04T04:03:34	robust	cohere-100k	test=mvcc	result=pass	build=pg-bench	failures=none	mismatched=0
+2026-12-04T04:06:00	robust	cohere-100k	test=concurrent	result=pass	build=pg-bench	insert=685823	update=229246	delete=227939	error=0	reader_checked=4011	reader_mismatched=0	reader_errors=0	after_mismatched=0	after_vacuum_mismatched=0
