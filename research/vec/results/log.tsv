@@ -2354,3 +2354,7 @@ levels=128,128,256,256	clip=4	k=10	probe=316/316	recall=1.0000	identical=20/20	m
 2026-12-04T07:27:44	robust	cohere-100k	test=mvcc	result=pass	build=firstquery-2725ad4	failures=none	mismatched=0
 2026-12-04T07:30:00	robust	cohere-100k	test=concurrent	result=pass	build=firstquery-2725ad4	insert=454622	update=151876	delete=151025	error=0	reader_checked=4373	reader_mismatched=0	reader_errors=0	after_mismatched=0	after_vacuum_mismatched=0
 2026-12-04T07:30:36	robust	cohere-100k	test=crash	result=pass	build=firstquery-2725ad4	inserts_before_kill=123883	rows_after=600613	mismatched=0	insert_after_recovery=found
+2026-12-04T08:07:57	robust	cohere-100k	test=setup	result=pass	build=firstquery-af981e5	rows=100000	build_s=8.4
+2026-12-04T08:07:59	robust	cohere-100k	test=cache_deleted	result=pass	build=firstquery-af981e5	files_before=1	files_remade=1	mismatched=0
+2026-12-04T08:07:59	robust	cohere-100k	test=cache_damaged	result=pass	build=firstquery-af981e5	damage=zeroed 64 KiB of 16890-0-16890-69a71fbcecf98d7d-0.seg (59 MiB)	mismatched=0	error=none	still_damaged=False
+2026-12-04T08:07:59	robust	cohere-100k	test=cache_cancelled	result=pass	build=firstquery-af981e5	cancelled=True	temporary_files=none
