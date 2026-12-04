@@ -68,9 +68,12 @@ ENGINES = {
                   f"LIMIT {n}) s ORDER BY embedding <=> %s LIMIT 10")
                  for n, e in ((40, 40), (100, 100), (200, 200), (400, 400), (800, 800), (40, 80), (100, 200), (200, 400), (400, 800), (800, 1000))]),
 }
-# settings for the CREATE INDEX of an engine (session-level), beyond postgresql.conf
-BUILD_SETTINGS = {e: ["SET maintenance_work_mem = '6GB'", "SET max_parallel_maintenance_workers = 3", "SET log_min_messages = notice"]
-                  for e in ("hnsw_ef64", "hnsw_bq")}
+# settings for the CREATE INDEX of an engine (session-level), beyond postgresql.conf; log_min_messages
+# puts pgvector's "graph no longer fits into maintenance_work_mem" notice in the server log. The full
+# graph (~2.2 KB a row in memory) cannot fit; the bit graph (~0.8 KB a row, 2.9M halfvec rows filled 6 GB)
+# needs about 8 GB for 10M rows
+BUILD_SETTINGS = {e: [f"SET maintenance_work_mem = '{m}'", "SET max_parallel_maintenance_workers = 3", "SET log_min_messages = notice"]
+                  for e, m in (("hnsw_ef64", "6GB"), ("hnsw_bq", "8GB"))}
 SQL = "SELECT id FROM items ORDER BY embedding <=> %s LIMIT 10"
 
 
