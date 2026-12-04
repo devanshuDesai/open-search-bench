@@ -2057,3 +2057,6 @@ levels=128,128,256,256	clip=4	k=10	probe=316/316	recall=1.0000	identical=20/20	m
 2026-12-04T03:57:01	pg10m_run	cohere-10m/halfvec	engine=hnsw_bq	setting=limit=200,ef_search=400	recall=0.9000	ms_median=26.623	ms_p95=33.821	pass_medians=25.78/26.62/28.40	nq=300	clients=4	qps_clients=154
 2026-12-04T03:58:20	pg10m_run	cohere-10m/halfvec	engine=hnsw_bq	setting=limit=400,ef_search=800	recall=0.9323	ms_median=53.782	ms_p95=75.007	pass_medians=49.48/53.78/54.39	nq=300	clients=4	qps_clients=94
 2026-12-04T04:00:09	pg10m_run	cohere-10m/halfvec	engine=hnsw_bq	setting=limit=800,ef_search=1000	recall=0.9507	ms_median=72.708	ms_p95=98.618	pass_medians=71.76/72.71/73.54	nq=300	clients=4	qps_clients=68
+2026-12-04T04:03:32	robust	cohere-100k	test=setup	result=pass	build=pg-bench	rows=100000	build_s=6.8
+2026-12-04T04:03:33	robust	cohere-100k	test=exact	result=pass	build=pg-bench	queries=200	mismatched=0
+2026-12-04T04:03:34	robust	cohere-100k	test=mvcc	result=pass	build=pg-bench	failures=none	mismatched=0
