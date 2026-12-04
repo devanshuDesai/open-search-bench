@@ -363,6 +363,9 @@ def _cold(qs, docs):
     return Run("cold", len(qs) / wall, float(statistics.quantiles(lat, n=100)[98]) if len(lat) > 1 else lat[0], min(ok)), lat
 
 
+_STEADY_ANSWERS: dict = {}
+
+
 def _steady(qs, docs, cfg, min_s):
     """steady-insert: a table rebuilt from the first rows of clean, a writer inserting 50 rows/s of
     tokens no query has (`zzins<n>`) throughout, top-10 and count OR queries. Counts must equal the
@@ -374,11 +377,12 @@ def _steady(qs, docs, cfg, min_s):
     c.execute(f"CREATE TABLE steady AS SELECT * FROM docs_bb WHERE id < {cfg['steady_rows']}")
     c.execute(f"CREATE INDEX steady_idx ON steady USING bitbm25 (body) WITH (tokenizer = 'whitespace'{_opts()})")
     c.execute("VACUUM ANALYZE steady")
-    o = Oracle(list(docs[: cfg["steady_rows"]]) if not isinstance(docs, list) else docs[: cfg["steady_rows"]])
-    subset = []
-    for q in qs:
-        m = o.matches(q["terms"], "or")
-        subset.append({**q, "count": len(m), "acceptable": [int(i) for i in m]})
+    key = (cfg["steady_rows"], len(qs))
+    if key not in _STEADY_ANSWERS:  # the same subset every run: its answers computed once
+        o = Oracle(list(docs[: cfg["steady_rows"]]) if not isinstance(docs, list) else docs[: cfg["steady_rows"]])
+        _STEADY_ANSWERS[key] = [{**q, "count": len(m), "acceptable": [int(i) for i in m]} for q in qs for m in [o.matches(q["terms"], "or")]]
+        del o
+    subset = _STEADY_ANSWERS[key]
     stop, n, failed = threading.Event(), [0], []
 
     def writer():
@@ -503,13 +507,16 @@ def gate(args):
             guard(f"pair {pair} {side}")
             for attempt in range(4):
                 if attempt == 3:
-                    raise GateStop("inconclusive: machine")
+                    raise GateStop("inconclusive: machine: swap grew or memory pressure is critical")
                 _up(side)
                 if args.skip_machine_check:
                     break
-                ok, machine = machine_ok(machine)
+                # compared with the last accepted run, never with a refused attempt
+                ok, state = machine_ok(machine)
                 if ok:
+                    machine = state
                     break
+                time.sleep(60)
             machines.append({"pair": pair, "side": side, "swap_used_mb": machine and machine[0], "vm_swap_kb": machine and machine[1], "pressure": machine and machine[2]})
             if pair == 0:
                 guard("setup")
@@ -563,7 +570,8 @@ def gate(args):
     ]
     for n, v in verdicts.items():
         lines.append(f"| {n} | {v.mean:.3f} | [{v.ci[0]:.3f}, {v.ci[1]:.3f}] | {v.p99_mean:.3f} | [{v.p99_ci[0]:.3f}, {v.p99_ci[1]:.3f}] | {v.verdict} |")
-    lines += ["", f"size and build: {size} (bytes {sizes['baseline'][0][0]:,} → {sizes['candidate'][0][0]:,})", ""]
+    build_ratio = statistics.mean(c / b for (_, b), (_, c) in zip(sizes["baseline"], sizes["candidate"]))
+    lines += ["", f"size and build: {size} (bytes {sizes['baseline'][0][0]:,} → {sizes['candidate'][0][0]:,}; build s {[round(b, 2) for _, b in sizes['baseline']]} → {[round(c, 2) for _, c in sizes['candidate']]}, paired mean ratio {build_ratio:.3f})", ""]
     # the first plan after a flush builds that segment's cache file: steady's and cold's slowest
     # queries, reported apart from the verdicts
     for n in ("steady:top10", "steady:count", "cold"):
