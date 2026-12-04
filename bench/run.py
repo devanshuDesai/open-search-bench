@@ -261,6 +261,7 @@ def main():
     g.add_argument("--steady-rows", type=int, default=1_000_000)
     g.add_argument("--size-rows", type=int, default=1_000_000)
     g.add_argument("--skip-machine-check", action="store_true", help="smoke tests only: a judged gate needs a quiet machine")
+    g.add_argument("--candidate-opts", default="", help="extra WITH options on the candidate's indexes, e.g. ', positions = false'")
     g.set_defaults(func=lambda a: __import__("bench.gate", fromlist=["gate"]).gate(a))
     args = ap.parse_args()
     args.func(args)

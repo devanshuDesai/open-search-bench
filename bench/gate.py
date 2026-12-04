@@ -141,9 +141,24 @@ def machine_ok(prev, sh=_sh):
     used = float(re.search(r"used = ([\d.]+)M", sh("sysctl vm.swapusage")).group(1))
     mem = dict(re.findall(r"(\w+):\s+(\d+)", sh(VM_MEMINFO)))
     vm = int(mem["SwapTotal"]) - int(mem["SwapFree"])
-    state = (used, vm)
-    ok = level == "1" and (prev is None or (used <= prev[0] and vm <= prev[1]))
+    state = (used, vm, level)
+    # the swap's absolute size isn't the test (the laptop runs in swap): its growth between runs
+    # is, and memory pressure short of critical (level 4)
+    ok = level != "4" and (prev is None or (used <= prev[0] and vm <= prev[1]))
     return ok, state
+
+
+MIN_FREE_DISK = 8 * 2**30
+
+
+def guard(step: str):
+    """Before every step: under 8 GB free on the system disk, the containers stop and the gate exits."""
+    import shutil
+
+    free = shutil.disk_usage("/System/Volumes/Data").free
+    if free < MIN_FREE_DISK:
+        subprocess.run(["docker", "compose", "down"], capture_output=True)
+        raise GateStop(f"stop: disk: {free / 2**30:.1f} GB free before {step}")
 
 
 # ---- orchestration ----
@@ -217,11 +232,25 @@ def _con():
     return c
 
 
+CANDIDATE_OPTS = {"value": ""}  # extra WITH options on the candidate's indexes, e.g. ", positions = false"
+SIDE = {"value": ""}
+
+
+def _opts() -> str:
+    return CANDIDATE_OPTS["value"] if SIDE["value"] == "candidate" else ""
+
+
 def _bb(table: str, index: str):
     from .engines.postgres import BitBm25Pg
 
     e = BitBm25Pg()
     e.table, e.index = table, index
+
+    def create_index():
+        e.con.execute("CREATE EXTENSION IF NOT EXISTS pg_bitbm25")
+        e.con.execute(f"CREATE INDEX {index} ON {table} USING bitbm25 (body) WITH (tokenizer = 'whitespace'{_opts()})")
+
+    e.create_index = create_index
     return e
 
 
@@ -248,7 +277,7 @@ def _setup(side: str, docs, cfg) -> dict:
         c.execute("CREATE TABLE docs_churn AS SELECT * FROM docs_bb")
         # a churned heap; the index rewrites a segment past 1% dead rows, so its statistics (which
         # count excluded rows until a rewrite) and so its answers stay the clean table's
-        c.execute("CREATE INDEX docs_churn_idx ON docs_churn USING bitbm25 (body) WITH (tokenizer = 'whitespace', dead_percent_threshold = 0.01)")
+        c.execute("CREATE INDEX docs_churn_idx ON docs_churn USING bitbm25 (body) WITH (tokenizer = 'whitespace', dead_percent_threshold = 0.01{_opts()})")
         e = _bb("docs_churn", "docs_churn_idx")
         facts["churn_s"] = e.churn(cfg["churn"])
         e.close()
@@ -259,16 +288,16 @@ def _setup(side: str, docs, cfg) -> dict:
             with c.cursor().copy("COPY two_field FROM STDIN") as cp:
                 for i, d in enumerate(docs):
                     cp.write_row((i, titles[i], d))
-            c.execute("CREATE INDEX two_field_idx ON two_field USING bitbm25 (title, body) WITH (tokenizer = 'whitespace')")
+            c.execute(f"CREATE INDEX two_field_idx ON two_field USING bitbm25 (title, body) WITH (tokenizer = 'whitespace'{_opts()})")
         if not _exists(c, "sparse_t"):
             c.execute("CREATE TABLE sparse_t (id bigint, body text, sparse text)")
             with c.cursor().copy("COPY sparse_t FROM STDIN") as cp:
                 for i, d in enumerate(docs):
                     cp.write_row((i, d, d if i in sparse else None))
-            c.execute("CREATE INDEX sparse_t_idx ON sparse_t USING bitbm25 (body, sparse) WITH (tokenizer = 'whitespace')")
+            c.execute(f"CREATE INDEX sparse_t_idx ON sparse_t USING bitbm25 (body, sparse) WITH (tokenizer = 'whitespace'{_opts()})")
         if not _exists(c, "feat_bb"):
             c.execute("CREATE TABLE feat_bb AS SELECT id, body, (id % 1000)::int AS n, 'c' || (id % 20) AS cat FROM docs_bb")
-            c.execute("CREATE INDEX feat_bb_idx ON feat_bb USING bitbm25 (body, n, cat bitbm25_keyword_ops) WITH (tokenizer = 'whitespace')")
+            c.execute(f"CREATE INDEX feat_bb_idx ON feat_bb USING bitbm25 (body, n, cat bitbm25_keyword_ops) WITH (tokenizer = 'whitespace'{_opts()})")
         if not _exists(c, "feat_pdb"):
             c.execute("CREATE EXTENSION IF NOT EXISTS pg_search")
             c.execute("CREATE TABLE feat_pdb AS SELECT * FROM feat_bb")
@@ -343,7 +372,7 @@ def _steady(qs, docs, cfg, min_s):
     c = _con()
     c.execute("DROP TABLE IF EXISTS steady")
     c.execute(f"CREATE TABLE steady AS SELECT * FROM docs_bb WHERE id < {cfg['steady_rows']}")
-    c.execute("CREATE INDEX steady_idx ON steady USING bitbm25 (body) WITH (tokenizer = 'whitespace')")
+    c.execute(f"CREATE INDEX steady_idx ON steady USING bitbm25 (body) WITH (tokenizer = 'whitespace'{_opts()})")
     c.execute("VACUUM ANALYZE steady")
     o = Oracle(list(docs[: cfg["steady_rows"]]) if not isinstance(docs, list) else docs[: cfg["steady_rows"]])
     subset = []
@@ -465,10 +494,13 @@ def gate(args):
     names = [f"{t}:{w}:c{c}" for t, c, w in judged] + ["cold", "steady:top10", "steady:count"]
     res = {side: {n: [] for n in names} for side in sides}
     sizes = {side: [] for side in sides}
-    measured, facts, inserted = {}, {}, {}
+    measured, facts, inserted, machines = {}, {}, {}, []
+    CANDIDATE_OPTS["value"] = args.candidate_opts
     machine, pair = None, 0
     while True:
         for side in pair_order(pair):
+            SIDE["value"] = side
+            guard(f"pair {pair} {side}")
             for attempt in range(4):
                 if attempt == 3:
                     raise GateStop("inconclusive: machine")
@@ -478,11 +510,16 @@ def gate(args):
                 ok, machine = machine_ok(machine)
                 if ok:
                     break
+            machines.append({"pair": pair, "side": side, "swap_used_mb": machine and machine[0], "vm_swap_kb": machine and machine[1], "pressure": machine and machine[2]})
             if pair == 0:
+                guard("setup")
                 facts[side] = _setup(side, docs, cfg)
+                guard("measured")
                 measured[side] = _measured(side, qs, args.min_seconds)
+            guard("size")
             sizes[side].append(_size_build(side, cfg))
             for (table, clients, w), name in zip(judged, names):
+                guard(name)
                 mode, kind = w.split(":")
                 e = _bb("docs_bb", "docs_bb_idx") if table == "clean" else _bb("docs_churn", "docs_churn_idx")
                 run, lat = _timed(e, mode, kind, [q for q in qs if q["kind"] == kind], clients, args.min_seconds)
@@ -491,12 +528,14 @@ def gate(args):
                 check_run(run)
                 res[side][name].append(run)
                 jsonl.write(json.dumps({"pair": pair, "side": side, **dataclasses.asdict(run), "latencies_ms": lat}) + "\n")
+            guard("steady")
             steady, inserted[side] = _steady([q for q in qs if q["kind"] == "or"], docs, cfg, args.min_seconds)
             for m, (run, lat) in steady.items():
                 run.workload = f"steady:{m}"
                 check_run(run)
                 res[side][f"steady:{m}"].append(run)
                 jsonl.write(json.dumps({"pair": pair, "side": side, **dataclasses.asdict(run), "latencies_ms": lat}) + "\n")
+            guard("cold")
             _restart_cold(side)
             run, lat = _cold([q for q in qs if q["kind"] == "or"], docs)
             check_run(run)
@@ -538,7 +577,7 @@ def gate(args):
             lines.append(f"| {n} | {c['qps']:.1f} | {b['qps']:.1f} | {c['qps'] / b['qps']:.3f} |")
         else:
             lines.append(f"| {n} | {c} | {b} | - |")
-    lines += ["", f"steady inserts: {inserted}", f"setup: {facts}"]
+    lines += ["", f"steady inserts: {inserted}", f"setup: {facts}", f"candidate index options: '{args.candidate_opts}'", f"machine per run: {machines}"]
     out = RESULTS / f"gate-{stamp}.md"
     out.write_text("\n".join(lines) + "\n")
     print(out.read_text())

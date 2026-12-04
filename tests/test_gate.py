@@ -66,7 +66,7 @@ def test_machine_check_discards():
     out[gate.VM_MEMINFO] = "SwapTotal:  1000000 kB\nSwapFree:  800000 kB\n"  # VM swap grew
     ok, _ = gate.machine_ok(state, sh=lambda cmd: out[cmd])
     assert not ok
-    out["sysctl -n kern.memorystatus_vm_pressure_level"] = "2"
+    out["sysctl -n kern.memorystatus_vm_pressure_level"] = "4"
     assert not gate.machine_ok(None, sh=lambda cmd: out[cmd])[0]
 
 
