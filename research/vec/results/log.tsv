@@ -2373,3 +2373,16 @@ levels=128,128,256,256	clip=4	k=10	probe=316/316	recall=1.0000	identical=20/20	m
 2026-12-04T08:43:12	robust	cohere-100k	test=setup	result=pass	build=pg-bench	rows=100000	build_s=7.3
 2026-12-04T08:43:13	robust	cohere-100k	test=exact	result=pass	build=pg-bench	queries=200	mismatched=0
 2026-12-04T08:43:13	robust	cohere-100k	test=mvcc	result=pass	build=pg-bench	failures=none	mismatched=0
+2026-12-04T08:45:33	robust	cohere-100k	test=concurrent	result=pass	build=pg-bench	insert=575654	update=192265	delete=191046	error=0	reader_checked=3479	reader_mismatched=0	reader_errors=0	after_mismatched=0	after_vacuum_mismatched=0
+2026-12-04T08:46:05	robust	cohere-100k	test=crash	result=pass	build=pg-bench	inserts_before_kill=82444	rows_after=672868	mismatched=0	insert_after_recovery=found
+2026-12-04T08:46:20	robust	cohere-100k	test=setup	result=pass	build=pg-bench	rows=100000	build_s=7.7
+2026-12-04T08:46:23	robust	cohere-100k	test=cache_deleted	result=pass	build=pg-bench	files_before=1	files_remade=1	mismatched=0
+2026-12-04T08:46:23	robust	cohere-100k	test=cache_damaged	result=pass	build=pg-bench	damage=zeroed 64 KiB of 16890-0-16890-31da3f86ddc462d3-0.seg (59 MiB)	mismatched=0	error=none	still_damaged=False
+2026-12-04T08:46:23	robust	cohere-100k	test=cache_cancelled	result=pass	build=pg-bench	cancelled=True	temporary_files=none
+2026-12-04T08:46:30	robust	cohere-100k	test=replica	result=pass	build=pg-bench	before_mismatched=0	after_mismatched=0	after_second_fold_mismatched=0	failures=none	standby_cache_files=1
+2026-12-04T08:46:31	robust	cohere-100k	test=promote	result=pass	build=pg-bench	failures=none	mismatched=0	fold_result=1
+2026-12-04T08:46:44	robust	cohere-100k	test=setup	result=pass	build=pg-bench	rows=100000	build_s=7.9
+2026-12-04T08:48:00	robust	cohere-100k	test=dump_restore	result=pass	build=pg-bench	mismatched=0	restore_s=17.6
+2026-12-04T08:48:13	robust	cohere-100k	test=partition	result=pass	build=pg-bench	partitions=4	mismatched=0	merge_append=True
+2026-12-04T08:48:16	robust	cohere-100k	test=files	result=pass	build=pg-bench	tablespace_cache_files=1->1	mismatched=0	dropped_index_files=0	dropped_database_dir=removed
+2026-12-04T08:49:59	robust	cohere-100k	test=check_sql	result=pass	build=pg-bench	exit=0	tail=drop cascades to table proven_damage.cases | drop cascades to function proven_damage.damage(integer) | drop cascades to function proven_damage.after(integer)
