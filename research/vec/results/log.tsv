@@ -2103,3 +2103,42 @@ levels=128,128,256,256	clip=4	k=10	probe=316/316	recall=1.0000	identical=20/20	m
 2026-12-04T04:33:48	pg10m_run	cohere-10m/halfvec	engine=proven_sqrt	setting=probes=768,hedge=0.5	recall=0.9977	ms_median=4.399	ms_p95=18.101	pass_medians=4.33/4.40/4.79	nq=300	clients=4	qps_clients=526
 2026-12-04T04:34:04	pg10m_run	cohere-10m/halfvec	engine=proven_sqrt	setting=probes=1024,hedge=0.5	recall=0.9987	ms_median=5.744	ms_p95=24.827	pass_medians=5.46/5.74/5.96	nq=300	clients=4	qps_clients=401
 2026-12-04T04:34:29	pg10m_run	cohere-10m/halfvec	engine=proven_sqrt	setting=probes=2048,hedge=0.5	recall=0.9993	ms_median=9.353	ms_p95=33.890	pass_medians=9.12/9.35/10.84	nq=300	clients=4	qps_clients=244
+2026-12-04T05:18:05	robust	cohere-100k	test=setup	result=pass	build=storage	rows=100000	build_s=6.3
+2026-12-04T05:18:07	robust	cohere-100k	test=exact	result=pass	build=storage	queries=200	mismatched=0
+2026-12-04T05:18:07	robust	cohere-100k	test=mvcc	result=pass	build=storage	failures=none	mismatched=0
+2026-12-04T05:20:24	robust	cohere-100k	test=concurrent	result=pass	build=storage	insert=561585	update=187497	delete=186428	error=0	reader_checked=4349	reader_mismatched=0	reader_errors=0	after_mismatched=0	after_vacuum_mismatched=0
+2026-12-04T05:20:56	robust	cohere-100k	test=crash	result=pass	build=storage	inserts_before_kill=107720	rows_after=684836	mismatched=0	insert_after_recovery=found
+2026-12-04T05:22:50	robust	cohere-100k	test=setup	result=pass	build=storage	rows=100000	build_s=8.9
+2026-12-04T05:22:53	robust	cohere-100k	test=cache_deleted	result=pass	build=storage	files_before=1	files_remade=1	mismatched=0
+2026-12-04T05:22:53	robust	cohere-100k	test=cache_damaged	result=pass	build=storage	damage=zeroed 64 KiB of 16890-0-16890-112b1b47f8480530-0.seg (59 MiB)	mismatched=0	error=none	still_damaged=False
+2026-12-04T05:22:53	robust	cohere-100k	test=cache_cancelled	result=pass	build=storage	cancelled=True	temporary_files=none
+2026-12-04T05:22:58	robust	cohere-100k	test=replica	result=pass	build=storage	before_mismatched=0	after_mismatched=0	after_second_fold_mismatched=0	failures=none	standby_cache_files=1
+2026-12-04T05:23:00	robust	cohere-100k	test=promote	result=pass	build=storage	failures=none	mismatched=0	fold_result=1
+2026-12-04T05:23:16	robust	cohere-100k	test=setup	result=pass	build=storage	rows=100000	build_s=5.8
+2026-12-04T05:24:22	robust	cohere-100k	test=dump_restore	result=pass	build=storage	mismatched=0	restore_s=14.3
+2026-12-04T05:24:32	robust	cohere-100k	test=partition	result=pass	build=storage	partitions=4	mismatched=0	merge_append=True
+2026-12-04T05:24:36	robust	cohere-100k	test=files	result=pass	build=storage	tablespace_cache_files=1->1	mismatched=0	dropped_index_files=0	dropped_database_dir=removed
+2026-12-04T05:25:56	robust	cohere-100k	test=check_sql	result=pass	build=storage	exit=0	tail=psql:/tmp/claude-0/-home-user-open-search-bench/b22bde2c-4b8d-55c3-bb03-745cc2dd2a12/scratchpad/pg-storage/sql/check.sql:1131: ERROR:  cannot PREPARE a transaction that has operated on temporary objects | psql:/tmp/claude-0/-home-user-open-search-bench/b22bde2c-4b8d-55c3-bb03-745cc2dd2a12/scratchpad
+2026-12-04T05:26:13	robust	cohere-100k	test=setup	result=pass	build=storage-cache_dir	rows=100000	build_s=6.1
+2026-12-04T05:26:15	robust	cohere-100k	test=exact	result=pass	build=storage-cache_dir	queries=200	mismatched=0
+2026-12-04T05:26:43	robust	cohere-100k	test=crash	result=pass	build=storage-cache_dir	inserts_before_kill=102860	rows_after=174016	mismatched=0	insert_after_recovery=found
+2026-12-04T05:26:49	robust	cohere-100k	test=cache_deleted	result=pass	build=storage-cache_dir	files_before=1	files_remade=1	mismatched=0
+2026-12-04T05:26:49	robust	cohere-100k	test=cache_damaged	result=pass	build=storage-cache_dir	damage=zeroed 64 KiB of 16890-0-16890-37c76965b72a21ac-12.seg (133 MiB)	mismatched=0	error=none	still_damaged=False
+2026-12-04T05:26:49	robust	cohere-100k	test=cache_cancelled	result=pass	build=storage-cache_dir	cancelled=True	temporary_files=none
+2026-12-04T05:27:05	robust	cohere-100k	test=replica	result=pass	build=storage-cache_dir	before_mismatched=0	after_mismatched=0	after_second_fold_mismatched=0	failures=none	standby_cache_files=1
+2026-12-04T05:27:07	robust	cohere-100k	test=promote	result=pass	build=storage-cache_dir	failures=none	mismatched=0	fold_result=1
+2026-12-04T05:32:47	robust	cohere-100k	test=setup	result=pass	build=storage	rows=100000	build_s=6.3
+2026-12-04T05:32:49	robust	cohere-100k	test=exact	result=pass	build=storage	queries=200	mismatched=0
+2026-12-04T05:32:49	robust	cohere-100k	test=mvcc	result=pass	build=storage	failures=none	mismatched=0
+2026-12-04T05:35:04	robust	cohere-100k	test=concurrent	result=pass	build=storage	insert=512759	update=171218	delete=170482	error=0	reader_checked=4418	reader_mismatched=0	reader_errors=0	after_mismatched=0	after_vacuum_mismatched=0
+2026-12-04T05:35:33	robust	cohere-100k	test=crash	result=pass	build=storage	inserts_before_kill=115533	rows_after=646521	mismatched=0	insert_after_recovery=found
+2026-12-04T05:35:50	robust	cohere-100k	test=setup	result=pass	build=storage	rows=100000	build_s=5.5
+2026-12-04T05:35:52	robust	cohere-100k	test=cache_deleted	result=pass	build=storage	files_before=1	files_remade=1	mismatched=0
+2026-12-04T05:35:52	robust	cohere-100k	test=cache_damaged	result=pass	build=storage	damage=zeroed 64 KiB of 16890-0-16890-77e7bc500f8cb8e1-0.seg (59 MiB)	mismatched=0	error=none	still_damaged=False
+2026-12-04T05:35:52	robust	cohere-100k	test=cache_cancelled	result=pass	build=storage	cancelled=True	temporary_files=none
+2026-12-04T05:35:57	robust	cohere-100k	test=replica	result=pass	build=storage	before_mismatched=0	after_mismatched=0	after_second_fold_mismatched=0	failures=none	standby_cache_files=1
+2026-12-04T05:35:59	robust	cohere-100k	test=promote	result=pass	build=storage	failures=none	mismatched=0	fold_result=1
+2026-12-04T05:36:10	robust	cohere-100k	test=setup	result=pass	build=storage	rows=100000	build_s=6.0
+2026-12-04T05:37:15	robust	cohere-100k	test=dump_restore	result=pass	build=storage	mismatched=0	restore_s=13.8
+2026-12-04T05:37:24	robust	cohere-100k	test=partition	result=pass	build=storage	partitions=4	mismatched=0	merge_append=True
+2026-12-04T05:37:28	robust	cohere-100k	test=files	result=pass	build=storage	tablespace_cache_files=1->1	mismatched=0	dropped_index_files=0	dropped_database_dir=removed
