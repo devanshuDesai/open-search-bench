@@ -134,6 +134,9 @@ def _sh(cmd: str) -> str:
     return subprocess.run(shlex.split(cmd), check=True, capture_output=True, text=True).stdout
 
 
+SWAP_GROWTH_MB = 768  # swap fluctuates on a laptop in swap: growth past this between runs counts
+
+
 def machine_ok(prev, sh=_sh):
     """(ok, state): memory pressure normal, host swap and the Docker VM's swap not grown since the
     previous run (read from inside the running container)."""
@@ -144,7 +147,7 @@ def machine_ok(prev, sh=_sh):
     state = (used, vm, level)
     # the swap's absolute size isn't the test (the laptop runs in swap): its growth between runs
     # is, and memory pressure short of critical (level 4)
-    ok = level != "4" and (prev is None or (used <= prev[0] and vm <= prev[1]))
+    ok = level != "4" and (prev is None or (used <= prev[0] + SWAP_GROWTH_MB and vm <= prev[1] + SWAP_GROWTH_MB * 1024))
     return ok, state
 
 
@@ -477,7 +480,15 @@ def _measured(side: str, qs, min_s) -> dict:
 
 
 def gate(args):
-    """Pairs alternating sides, judged per workload; adds pairs while straddling, up to --max-pairs."""
+    """Pairs alternating sides, judged per workload; adds pairs while straddling, up to --max-pairs.
+    The container stops however the gate ends."""
+    try:
+        _gate(args)
+    finally:
+        _compose("down")
+
+
+def _gate(args):
     from . import corpus
 
     cfg = {"churn": 0.1, "steady_rows": args.steady_rows, "size_rows": args.size_rows}
