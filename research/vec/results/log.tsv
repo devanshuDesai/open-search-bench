@@ -2349,3 +2349,8 @@ levels=128,128,256,256	clip=4	k=10	probe=316/316	recall=1.0000	identical=20/20	m
 2026-12-04T06:58:42	pg10m_run	cohere-10m/halfvec	engine=proven_sqrt	setting=probes=512	recall=0.9907	ms_median=3.472	ms_p95=14.939	pass_medians=3.33/3.47/4.45	nq=300	clients=4	qps_clients=454	build=9c8cc105
 2026-12-04T06:58:59	pg10m_run	cohere-10m/halfvec	engine=proven_sqrt	setting=probes=1024	recall=0.9987	ms_median=6.013	ms_p95=23.055	pass_medians=5.08/6.01/6.81	nq=300	clients=4	qps_clients=345	build=9c8cc105
 2026-12-04T06:59:29	pg10m_run	cohere-10m/halfvec	engine=proven_sqrt	setting=probes=2048	recall=0.9993	ms_median=10.986	ms_p95=43.410	pass_medians=10.09/10.99/13.26	nq=300	clients=4	qps_clients=187	build=9c8cc105
+2026-12-04T07:27:43	robust	cohere-100k	test=setup	result=pass	build=firstquery-2725ad4	rows=100000	build_s=7.9
+2026-12-04T07:27:44	robust	cohere-100k	test=exact	result=pass	build=firstquery-2725ad4	queries=200	mismatched=0
+2026-12-04T07:27:44	robust	cohere-100k	test=mvcc	result=pass	build=firstquery-2725ad4	failures=none	mismatched=0
+2026-12-04T07:30:00	robust	cohere-100k	test=concurrent	result=pass	build=firstquery-2725ad4	insert=454622	update=151876	delete=151025	error=0	reader_checked=4373	reader_mismatched=0	reader_errors=0	after_mismatched=0	after_vacuum_mismatched=0
+2026-12-04T07:30:36	robust	cohere-100k	test=crash	result=pass	build=firstquery-2725ad4	inserts_before_kill=123883	rows_after=600613	mismatched=0	insert_after_recovery=found
