@@ -2044,3 +2044,4 @@ levels=128,128,256,256	clip=4	k=10	probe=316/316	recall=1.0000	identical=20/20	m
 2026-12-04T02:06:07	robust	cohere-100k	test=partition	result=pass	build=pg-bench	partitions=4	mismatched=0	merge_append=True
 2026-12-04T02:06:11	robust	cohere-100k	test=files	result=pass	build=pg-bench	tablespace_cache_files=1->1	mismatched=0	dropped_index_files=0	dropped_database_dir=removed
 2026-12-04T02:07:41	robust	cohere-100k	test=check_sql	result=pass	build=pg-bench	exit=0	tail=psql:/tmp/claude-0/-home-user-open-search-bench/b22bde2c-4b8d-55c3-bb03-745cc2dd2a12/scratchpad/pg-integrate/sql/check.sql:953: ERROR:  cannot PREPARE a transaction that has operated on temporary objects | psql:/tmp/claude-0/-home-user-open-search-bench/b22bde2c-4b8d-55c3-bb03-745cc2dd2a12/scratchpa
+2026-12-04T03:08:28	pg10m_build	cohere-10m/halfvec	engine=hnsw_ef64	seconds=1836.2	result=cancelled	error=canceling statement due to user request	machine_mb_above_idle_peak=12087
