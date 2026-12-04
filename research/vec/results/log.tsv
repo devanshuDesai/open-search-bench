@@ -2151,3 +2151,4 @@ levels=128,128,256,256	clip=4	k=10	probe=316/316	recall=1.0000	identical=20/20	m
 2026-12-04T05:39:38	robust	cohere-100k	test=cache_cancelled	result=pass	build=storage-cache_dir	cancelled=True	temporary_files=none
 2026-12-04T05:39:52	robust	cohere-100k	test=replica	result=pass	build=storage-cache_dir	before_mismatched=0	after_mismatched=0	after_second_fold_mismatched=0	failures=none	standby_cache_files=1
 2026-12-04T05:39:55	robust	cohere-100k	test=promote	result=pass	build=storage-cache_dir	failures=none	mismatched=0	fold_result=1
+2026-12-04T05:41:34	pg10m_run	cohere-10m/halfvec	engine=proven_sqrt	setting=probes=64	recall=0.8557	ms_median=1.708	ms_p95=2.614	pass_medians=1.59/1.71/1.76	nq=300	clients=4	qps_clients=2294	build=fd39c66b

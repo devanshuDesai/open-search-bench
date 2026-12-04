@@ -211,7 +211,7 @@ def client(settings, Q, ready, go, out, sql=SQL):
         out.put((t0, time.perf_counter()))
 
 
-def run(engine, nq, clients, only):
+def run(engine, nq, clients, only, build=""):
     start()
     Q, gt = queries()
     with connect() as c:
@@ -221,17 +221,18 @@ def run(engine, nq, clients, only):
         flip = "UPDATE pg_index SET indisvalid = %s WHERE indexrelid = ANY(%s::regclass[])"
         c.execute(flip, (False, others))
         try:
-            sweep(c, engine, nq, clients, only, Q, gt)
+            sweep(c, engine, nq, clients, only, Q, gt, build)
         finally:
             c.execute(flip, (True, others))
 
 
-def sweep(c, engine, nq, clients, only, Q, gt):
+def sweep(c, engine, nq, clients, only, Q, gt, build=""):
     if True:
         c.execute(f"SELECT {'proven_prewarm' if engine.startswith('proven') else 'pg_prewarm'}('items_{engine}'::regclass)")
         for label, settings, *own in ENGINES[engine][1]:
             sql = own[0] if own else SQL
-            if only and only not in label:
+            # --only: a setting's label contains it, or, given as a comma list, is one of them
+            if only and (label not in only.split(",") if "," in only else only not in label):
                 continue
             n = min(nq, 50) if label == "exact" else nq
             if engine.startswith("proven"):  # a setting must not carry over from the row before
@@ -268,7 +269,7 @@ def sweep(c, engine, nq, clients, only, Q, gt):
                 qps = f"{clients * n / (max(e for _, e in spans) - min(s for s, _ in spans)):.0f}"
             log("pg10m_run", LABEL, engine=engine, setting=label, recall=f"{recall(ids, gt[:n]):.4f}", ms_median=f"{np.median(ms):.3f}",
                 ms_p95=f"{np.quantile(ms, .95):.3f}", pass_medians="/".join(f"{np.median(p):.2f}" for p in passes), nq=n,
-                clients=clients if qps else 1, qps_clients=qps)
+                clients=clients if qps else 1, qps_clients=qps, **({"build": build} if build else {}))
 
 
 def check(nq):
@@ -304,12 +305,13 @@ def main():
     ap.add_argument("engine", nargs="?", choices=list(ENGINES))
     ap.add_argument("--nq", type=int, default=300)
     ap.add_argument("--clients", type=int, default=4)
-    ap.add_argument("--only")
+    ap.add_argument("--only", help="the settings whose label contains this, or (a comma list) those labels exactly")
+    ap.add_argument("--build", default="", help="a tag for the extension build, logged with each row (the .so's md5, say)")
     ap.add_argument("--timeout-h", type=float, default=4)
     ap.add_argument("--keep-running", action="store_true", help="leave the server up afterwards")
     a = ap.parse_args()
     try:
-        {"setup": setup, "build": lambda: build(a.engine, a.timeout_h), "run": lambda: run(a.engine, a.nq, a.clients, a.only),
+        {"setup": setup, "build": lambda: build(a.engine, a.timeout_h), "run": lambda: run(a.engine, a.nq, a.clients, a.only, a.build),
          "check": lambda: check(min(a.nq, 10)), "drop": lambda: drop(a.engine), "stop": lambda: None}[a.what]()
     finally:
         if not a.keep_running:
