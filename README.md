@@ -70,6 +70,30 @@ experimental index this benchmark exists to evaluate.
   query from the client. Postgres numbers include the round trip into the container. Index build time
   excludes data loading, except that corpora over 1M docs are streamed from Parquet while indexing (so the corpus never sits in memory next to the index).
 
+## Parity gate
+
+`bench gate` pairs two builds of pg_bitbm25 (a baseline and a candidate) in alternating runs, each
+in its own container, and judges every workload by the ratio of their qps and p99 with a BCa 95%
+interval: pass when the interval clears the bar, fail when it falls below, inconclusive when it
+straddles. The first run, `main` against the parity-foundation branch on synthetic-500000 (5 pairs
+with positions off, 10 with positions on, a laptop that was swapping), is in
+[`results/gate-20261204-083413.md`](results/gate-20261204-083413.md) and
+[`results/gate-20261204-065941.md`](results/gate-20261204-065941.md):
+
+| | positions off | positions on |
+|---|---|---|
+| clean top-10, qps ratio | 0.85-0.94 (fail) | 0.86-0.92 (fail) |
+| clean count, qps ratio | 0.79-0.97 (and: fail; or: inconclusive) | 0.78-0.99 |
+| churned top-10 / count | 0.90-1.01 / 0.97-1.06 (3 counts and one top-10 pass) | |
+| steady top-10 / count | 1.010 (pass) / 0.966 (fail) | inconclusive |
+| cold first query, p99 | 379 vs 337 ms (inconclusive) | 1,481 vs 500 ms |
+| index bytes | +0.03% | |
+| build time | 1.48 (fail, one outlier) | |
+
+Most of the top-10 gap was the client's prepared statements: a prepared top-10 replanned at every
+execution. With that fixed after the run, pgbench at 500k rows puts prepared top-10 at 0.97-1.00 of
+`main`; a prepared selective count still replans (0.83-0.86, 0.97-1.00 when forced generic).
+
 ## Vector search
 
 The same method, pointed at embeddings: [`proven`](https://github.com/devanshuDesai/proven) is a
