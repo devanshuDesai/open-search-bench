@@ -2028,3 +2028,6 @@ levels=128,128,256,256	clip=4	k=10	probe=316/316	recall=1.0000	identical=20/20	m
 2026-12-04T01:58:40	pg10m_run	cohere-10m/halfvec	engine=proven_sqrt	setting=probes=768,hedge=0.5	recall=0.9947	ms_median=6.252	ms_p95=22.714	pass_medians=5.57/6.25/6.60	nq=300	clients=4	qps_clients=381
 2026-12-04T01:58:58	pg10m_run	cohere-10m/halfvec	engine=proven_sqrt	setting=probes=1024,hedge=0.5	recall=0.9973	ms_median=7.945	ms_p95=28.812	pass_medians=7.69/7.94/8.25	nq=300	clients=4	qps_clients=365
 2026-12-04T01:59:25	pg10m_run	cohere-10m/halfvec	engine=proven_sqrt	setting=probes=2048,hedge=0.5	recall=0.9990	ms_median=11.591	ms_p95=41.884	pass_medians=11.51/11.59/14.76	nq=300	clients=4	qps_clients=226
+2026-12-04T02:00:39	robust	cohere-100k	test=setup	result=pass	build=pg-bench	rows=100000	build_s=7.4
+2026-12-04T02:00:40	robust	cohere-100k	test=exact	result=pass	build=pg-bench	queries=200	mismatched=0
+2026-12-04T02:00:41	robust	cohere-100k	test=mvcc	result=pass	build=pg-bench	failures=none	mismatched=0

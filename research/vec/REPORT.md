@@ -282,56 +282,68 @@ VectorDBBench's Cohere 10M set: 10M rows, 768 dimensions, cosine, 1,000 queries.
 again by exact distance. A brute-force scan of all 10M rows agrees with it on 20 of 20 queries
 checked. `lab/vec/pg10m.py` loads the rows into one Postgres table as `halfvec(768)` (15.6 GB),
 builds one index at a time, and runs 300 queries: one untimed pass, then three timed passes. The
-times are the median of the three passes' medians. The last column is the queries per second of
-4 clients together. `shared_buffers` is 2 GB; the machine has 15 GB of memory and 4 cores.
+times are the median of the three passes' medians. q/s is the queries per second of 4 clients
+together. `shared_buffers` is 2 GB; the machine has 15 GB of memory and 4 cores.
 
-| recall | proven (`lists = 12649`) | VectorChord | PRISM |
+proven (pg_proven f92b95c) and PRISM were measured in the same session, in the order PRISM,
+proven, PRISM, proven; each cell gives the range of the two rounds. Timings on this shared host
+vary by up to about 20% between runs, which is why we ran them side by side. VectorChord was
+measured earlier in the day; it is far behind both, so we did not rebuild it (38 minutes).
+
+| recall | proven (`lists = 12649`) | PRISM | VectorChord (earlier) |
 |---|---|---|---|
-| ~0.91 | 0.9093 in 2.01 ms (p95 7.5; 1,246/s) | 0.9050 in 4.71 ms (p95 6.4; 583/s) | 0.9167 in 1.43 ms (p95 2.0; 1,677/s) |
-| ~0.95 | 0.9477 in 3.10 ms (p95 14.2; 816/s) | 0.9433 in 7.64 ms (p95 10.9; 463/s) | 0.9577 in 2.76 ms (p95 3.7; 1,235/s) |
-| ~0.98 | 0.9773 in 3.96 ms (p95 22.8; 556/s) | 0.9707 in 15.8 ms (p95 22.4; 212/s) | 0.9827 in 5.91 ms (p95 8.4; 635/s) |
-| ~0.985 | 0.9853 in 5.82 ms (p95 34.7; 354/s) | 0.9853 in 27.7 ms (p95 36.0; 109/s) | |
-| ~0.99 | 0.9890 in 19.3 ms (p95 35.2; 197/s) | 0.9893 in 51.5 ms (p95 68.0; 56/s) | 0.9930 in 12.4 ms (p95 15.8; 330/s) |
-| ~0.997 | 0.9973 in 28.6 ms (p95 51.8; 109/s) | 0.9917 in 98.0 ms (p95 135; 36/s) | 0.9973 in 23.5 ms (p95 30.1; 156/s) |
-| exact | 1.0000 in 206 ms (p95 370; 50 queries) | | |
-| build | 1,060 s, 4.6 GB peak | 2,300 s, 11.6 GB peak | 754 s, 5.2 GB peak |
-| index | 7.3 GB pages + 7.1 GB cache file | 1.6 GB (vectors read from the table) | 2.4 GB |
+| ~0.92 | 0.9093 in 1.65 ms (p95 5.3; 1,242 q/s) | 0.9193 in 1.59-1.84 ms (p95 2.1-2.4; 1,564-1,913 q/s) | 0.9050 in 4.71 ms (p95 6.4; 583 q/s) |
+| ~0.96 | 0.9573 in 2.67-2.99 ms (p95 8.9-10.2; 896-947 q/s) | 0.9627 in 2.73-2.97 ms (p95 3.7-4.2; 891-1,029 q/s) | 0.9433 in 7.64 ms (p95 10.9; 463 q/s) |
+| ~0.985 | 0.9883 in 3.77-4.76 ms (p95 14.9-17.9; 633-648 q/s) | 0.9817 in 6.40-6.74 ms (p95 8.7-9.7; 574-635 q/s) | 0.9853 in 27.7 ms (p95 36.0; 109 q/s) |
+| ~0.993 | 0.9940 in 5.29-6.00 ms (p95 20.4-22.2; 386-521 q/s) | 0.9920 in 11.4-12.1 ms (p95 15.8-16.2; 293-304 q/s) | 0.9917 in 98.0 ms (p95 135; 36 q/s) |
+| ~0.997 | 0.9973 in 7.16-7.95 ms (p95 27.2-28.8; 365-412 q/s) | 0.9973 in 22.2-24.7 ms (p95 30.3-30.5; 128-139 q/s) | |
+| ~0.999 | 0.9990 in 11.6-13.5 ms (p95 41.9-44.5; 226-227 q/s) | 0.9993 in 42.0-44.0 ms (p95 55.8-57.8; 79-87 q/s) | |
+| exact | 1.0000 in 175-229 ms (50 queries) | | |
+| build | 1,060 s, 4.6 GB peak | 754 s and 1,509 s (two builds), 5.2-5.4 GB peak | 2,300 s, 11.6 GB peak |
+| index | 7.3 GB pages + 7.1 GB cache file | 2.4 GB | 1.6 GB (vectors read from the table) |
 
-proven's rows at 0.99 and 0.997 use `proven.tail = 1` with 512 and 1,024 probes; the others use
-the default tail. VectorChord: 10,000 lists, residual quantization, `rerank_in_table`, epsilon
-1.9. PRISM: default build, `prism.nprobe` 10 to 1,280. The peak is the machine's memory above idle.
+proven's settings, from the top: `proven.probes` 128; 256 with `proven.hedge = 0.5`; 512 with
+hedge 0.4; 768 with hedge 0.4; 1,024 and 2,048 with hedge 0.5. The hedge (new in this build,
+default 0.25) sets how far below the current k-th distance a row's bound may fall before the
+approximate search gives it up. PRISM: default build, `prism.nprobe` 40 to 1,280. VectorChord:
+10,000 lists, residual quantization, `rerank_in_table`, epsilon 1.9. The peak is the machine's
+memory above idle.
 
 What this shows:
 - **The exact answer holds at 10M.** proven's default search returns a sequential scan's rows (0 of
-  10 checked queries differ; the scan takes 6.1 s) in 206 ms. No other engine here has an exact
-  mode. The best approximate setting of the engines we ran reaches 0.999 (PRISM, 34 ms).
-- **proven against VectorChord:** faster at every recall, by 2.3 to 4.8 times, with a build that
+  10 checked queries differ; the scan takes 6.1 s) in 175 to 229 ms. No other engine here has an
+  exact mode.
+- **proven against PRISM:**
+  - At 0.92, PRISM is ahead: the same median with higher recall, and 1.3 to 1.5 times the
+    queries per second.
+  - At 0.96, the two are level on median and throughput; PRISM's recall is 0.005 higher.
+  - From 0.985 up, proven is faster at equal or higher recall: 1.4 to 1.7 times near 0.985, about
+    2 times near 0.993, and about 3 times at 0.997 and 0.999. With 4 clients it serves the same
+    queries per second near 0.985, 1.3 to 1.8 times PRISM's near 0.993, and 2.6 to 3.2 times at
+    0.997 and above.
+  - PRISM's p95 is lower up to 0.993 (about 9 ms against 15 to 18 near 0.985). From 0.997 up,
+    proven's p95 is lower.
+  - PRISM's index is a sixth of proven's two copies, and its build is no slower.
+- **proven against VectorChord:** faster at every recall, by 2.7 to 17 times, with a build that
   takes half the time and 40% of the memory.
-- **proven against PRISM:** level from 0.977 to 0.985 by median (0.9853 in 5.8 ms against 0.9827
-  in 5.9 ms). Below and above that, PRISM is ahead: 1.4 times faster near 0.91, faster and with
-  higher recall near 0.95 (0.9577 in 2.76 ms against 0.9477 in 3.10 ms), 1.6 times faster near
-  0.99 and 1.2 times at 0.997. PRISM's p95 is 1.4 times its
-  median; proven's is 4 to 6 times its median at the default tail. So with 4 clients PRISM
-  serves 1.1 to 1.7 times proven's queries per second. PRISM also builds faster and its index is
-  a sixth of proven's two copies.
-- **HNSW at 10M was not run.** pgvector's HNSW index on these rows would be about 24 GB (its 1M index of
-  `vector` rows is 3.9 GB, of which 3 GB is the vectors), which
-  does not fit in the disk left beside the table, and its graph would not fit in 15 GB of memory
-  during the build. At 1M on this machine its build took 721 s; we estimate hours at 10M. At
-  1M, proven is 2.5 to 9 times faster than HNSW at equal recall (see the scorecard).
+- **HNSW at 10M was not run.** pgvector's HNSW index on these rows would be about 24 GB (its 1M
+  index of `vector` rows is 3.9 GB, of which 3 GB is the vectors), more than the disk left beside
+  the table and the other indexes, and its graph would not fit in 15 GB of memory during the
+  build. At 1M, proven is 2.5 to 9 times faster than HNSW at equal recall (see the scorecard).
 
 **How proven got here.** The first run of the extension at 10M took 1,000 ms for the exact
 answer and 8.65 ms for 0.9773 recall (probes 512). A profile found the cause in the data: Cohere
 10M's first principal component has 7.5 times the spread of the second. The query's int8 weights
 for the first level shared one scale, set by that one large weight, so the rounding slack in every
 row's bound was large, and the deeper levels pruned almost nothing: 44,260 rows per query were read
-to the end, against about 80 at 1M. Two changes, each tested for exactness:
+to the end, against about 80 at 1M. Three changes, each tested for exactness:
 
 | build | exact | probes 512 (0.9773) | probes 2048 (0.9870) | rows read to the end, probes 512 |
 |---|---|---|---|---|
 | first run | 977 ms | 8.65 ms | 18.7 ms | 44,260 |
 | AVX-512/AVX2 for the row-at-a-time passes (proven aee2210) | 515 to 530 ms | 5.3 to 6.1 ms | 10 to 12 ms | 44,260 |
 | two int8 weight sets for a dominant weight (proven d063f36) | 206 ms | 3.96 ms | 8.19 ms | 283 |
+| lighter deeper levels and a narrowed bar on the approximate path (proven ee54b39) | 175 to 229 ms (unchanged path) | 2.83 to 4.08 ms (p95 12 to 16, was 23) | 7.2 to 11.9 ms (p95 27 to 39, was 45) | |
 
 - The second set of int8 weights rounds what the first set left, on its own scale. The bound adds
   only what both roundings leave, so it stays a valid bound. The index format is unchanged.
@@ -344,8 +356,19 @@ to the end, against about 80 at 1M. Two changes, each tested for exactness:
 - The levels now weigh a row's unread part at halfway between `proven.tail` and 1 (0.75 at the
   default). Without the old rounding slack, 0.5 lost recall at 10M (0.9773 to 0.9750 at probes
   512). `tail = 1` still proves.
-- What is left: the sketch pass lets about half the swept rows through for the hardest 10% of
-  queries, which is where proven's p95 comes from. Its allowance was calibrated on 100k rows.
+- The third change touches only the approximate path (tail below 1). Levels after the first weigh a
+  row's unread part at `tail`; the bar a row must beat is narrowed around the found rows' upper
+  bounds; and the row loop prefetches only the next level. At probes 512, rows read past the first
+  level fell from 21,937 to 4,868 a query. Recall is the same at every probe count on 10M and 1M,
+  and exact search returns the same bits.
+- The hedge, until now a fixed 0.25, is a setting (`proven.hedge`). It accounts for most of the
+  recall that tail 0.5 gives up: at 512 probes, hedge 0.4 gives 0.9883 and hedge 0.5 gives 0.9890
+  (the same as tail 1), for about 5 to 8 more rows per query for the executor to check.
+- The same build ranks lists with no rows behind all others, so `proven.probes` counts only lists
+  that hold rows. Before, a query far from the data could spend its probes on empty lists and
+  return no rows at all: `LIMIT 10` on a non-empty table returned nothing (found by the ARM review,
+  now a test in `check.sql`).
+- What is left: proven's p95 is still 3 to 4 times its median below 0.993.
 
 **Lists.** The default build makes one list per 64 rows (156,254 lists at 10M), so ranking the
 list centres costs about 1.9 ms per query before any row is read. `WITH (lists = 12649)` (about
