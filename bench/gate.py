@@ -151,11 +151,11 @@ def machine_ok(prev, sh=_sh):
     return ok, state
 
 
-MIN_FREE_DISK = 8 * 2**30
+MIN_FREE_DISK = 10 * 2**30
 
 
 def guard(step: str):
-    """Before every step: under 8 GB free on the system disk, the containers stop and the gate exits."""
+    """Before every step: under 10 GB free on the system disk, the containers stop and the gate exits."""
     import shutil
 
     free = shutil.disk_usage("/System/Volumes/Data").free
