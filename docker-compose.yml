@@ -15,4 +15,9 @@ services:
       POSTGRES_DB: bench
     ports: ["127.0.0.1:5433:5432"]  # loopback only: the bench/bench credentials are throwaway
     shm_size: 2gb
-    command: postgres -c shared_buffers=2GB -c work_mem=64MB -c maintenance_work_mem=1GB
+    command: postgres -c shared_buffers=${PG_SHARED_BUFFERS:-2GB} -c work_mem=64MB -c maintenance_work_mem=1GB
+    # (the gate gives each side its own named volume)
+    volumes: ["pgdata:/var/lib/postgresql"]
+volumes:
+  pgdata:
+    name: ${BENCH_VOLUME:-bench-pgdata}

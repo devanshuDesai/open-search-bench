@@ -156,6 +156,9 @@ FILTERS = [
     lambda r: "u IS NOT NULL",
     lambda r: f"during && tstzrange(timestamptz '2020-01-01 00:00+00' + interval '{r.randint(0, 300)} days', NULL)",
     lambda r: f"(meta->>'n')::int > {r.randint(-50, 50)}",
+    lambda r: f"(meta->>'n')::bigint > {r.randint(-50, 50)}",
+    lambda r: f"price IN ({r.randint(0, 9000) / 10}, {r.randint(0, 9000) / 1000 + 0.0001}, 1.001)",
+    lambda r: f"price < {r.choice(['1e40', '100.0005', '(SELECT 50.5)'])}",
     lambda r: f"tiny < {r.randint(0, 99) / 100000}",
 ]
 WORDS = VOCAB[:40]  # common enough to match

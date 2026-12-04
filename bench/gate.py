@@ -135,11 +135,11 @@ def _sh(cmd: str) -> str:
 
 
 def machine_ok(prev, sh=_sh):
-    """(ok, state): memory pressure normal, host swap and the Colima VM's swap not grown since the
-    previous run."""
+    """(ok, state): memory pressure normal, host swap and the Docker VM's swap not grown since the
+    previous run (read from inside the running container)."""
     level = sh("sysctl -n kern.memorystatus_vm_pressure_level").strip()
     used = float(re.search(r"used = ([\d.]+)M", sh("sysctl vm.swapusage")).group(1))
-    mem = dict(re.findall(r"(\w+):\s+(\d+)", sh("colima ssh -- cat /proc/meminfo")))
+    mem = dict(re.findall(r"(\w+):\s+(\d+)", sh(VM_MEMINFO)))
     vm = int(mem["SwapTotal"]) - int(mem["SwapFree"])
     state = (used, vm)
     ok = level == "1" and (prev is None or (used <= prev[0] and vm <= prev[1]))
@@ -148,75 +148,400 @@ def machine_ok(prev, sh=_sh):
 
 # ---- orchestration ----
 
+import os  # noqa: E402
+import threading  # noqa: E402
+
+VM_MEMINFO = "docker compose exec -T paradedb cat /proc/meminfo"  # Docker Desktop's VM, from inside the container
+
+
+def _compose(*args, env=None, check=True):
+    return subprocess.run(["docker", "compose", *args], check=check, capture_output=True, text=True, env={**os.environ, **(env or {})})
+
+
+def _side_env(side: str) -> dict:
+    """Each side's image (tagged by side), its own named volume, and shared_buffers at 1GB so one
+    container fits the 16 GB machine."""
+    return {"BITBM25_REF": side, "BENCH_VOLUME": f"bench-gate-{side}", "PG_SHARED_BUFFERS": "1GB"}
+
+
+def _wait_ready():
+    import psycopg
+
+    from .engines.postgres import DSN
+
+    for _ in range(120):
+        try:
+            psycopg.connect(DSN, connect_timeout=2).close()
+            return
+        except psycopg.OperationalError:
+            time.sleep(1)
+    raise GateStop("inconclusive: the container never accepted connections")
+
+
+def _up(side: str):
+    """One container at a time: the other side's is stopped first."""
+    _compose("down")
+    r = _compose("up", "-d", "paradedb", env=_side_env(side), check=False)
+    if r.returncode:
+        raise GateStop(f"inconclusive: container {side}: {r.stderr[-500:]}")
+    _wait_ready()
+
+
+def _restart_cold(side: str):
+    """The cold workload's start: the index's cache files removed, the server restarted."""
+    _compose("exec", "-T", "paradedb", "sh", "-c", 'rm -rf "$PGDATA"/bitbm25_cache', env=_side_env(side))
+    _compose("restart", "paradedb", env=_side_env(side))
+    _wait_ready()
+
 
 def _worktree(repo: str, ref: str) -> str:
     path = f"/Volumes/ExternalData/tmp-gate-{re.sub(r'[^A-Za-z0-9._-]', '_', ref)}"
+    subprocess.run(["git", "-C", repo, "worktree", "remove", "--force", path], capture_output=True)
     subprocess.run(["git", "-C", repo, "worktree", "add", "--detach", "--force", path, ref], check=True, capture_output=True)
     return path
 
 
-def _image(side: str, ref: str, checkout: str) -> str:
-    env = {"BITBM25_DIR": checkout, "BITBM25_REF": side}
-    subprocess.run(["docker", "compose", "build", "paradedb"], check=True, env={**__import__("os").environ, **env})
-    return env["BITBM25_REF"]
+def _image(side: str, checkout: str):
+    r = _compose("build", "paradedb", env={**_side_env(side), "BITBM25_DIR": checkout}, check=False)
+    if r.returncode:
+        raise GateStop(f"inconclusive: image {side}: {r.stderr[-800:]}")
 
 
-def _up(side: str):
-    """One container at a time, each side on its own volume (the 16 GB machine never runs two)."""
-    import os
+def _con():
+    import psycopg
 
-    subprocess.run(["docker", "compose", "down"], check=True, capture_output=True)
-    env = {**os.environ, "BITBM25_REF": side, "BENCH_VOLUME": f"bench-gate-{side}"}
-    subprocess.run(["docker", "compose", "up", "-d", "--wait", "paradedb"], check=True, env=env)
+    from .engines.postgres import DSN
+
+    c = psycopg.connect(DSN, autocommit=True)
+    c.execute("SET statement_timeout = 0")
+    return c
+
+
+def _bb(table: str, index: str):
+    from .engines.postgres import BitBm25Pg
+
+    e = BitBm25Pg()
+    e.table, e.index = table, index
+    return e
+
+
+def _exists(c, table: str) -> bool:
+    return c.execute("SELECT to_regclass(%s) IS NOT NULL", [table]).fetchone()[0]
+
+
+def _derived(docs, seed: int = 7):
+    """R4's corpora: titles (each document's first 8 tokens), and the sparse field (the text of 5%
+    of rows, chosen by seed)."""
+    rng = random.Random(seed)
+    titles = [" ".join(d.split()[:8]) for d in docs]
+    sparse = {i for i in range(len(docs)) if rng.random() < 0.05}
+    return titles, sparse
+
+
+def _setup(side: str, docs, cfg) -> dict:
+    """The side's tables on its volume, built once (a later run finds them): clean, churned, and
+    the measured workloads' tables. Returns build facts for the report."""
+    c, facts = _con(), {}
+    if not _exists(c, "docs_bb"):
+        facts["clean_build_s"] = _bb("docs_bb", "docs_bb_idx").build(docs, None)
+    if not _exists(c, "docs_churn"):
+        c.execute("CREATE TABLE docs_churn AS SELECT * FROM docs_bb")
+        # a churned heap; the index rewrites a segment past 1% dead rows, so its statistics (which
+        # count excluded rows until a rewrite) and so its answers stay the clean table's
+        c.execute("CREATE INDEX docs_churn_idx ON docs_churn USING bitbm25 (body) WITH (tokenizer = 'whitespace', dead_percent_threshold = 0.01)")
+        e = _bb("docs_churn", "docs_churn_idx")
+        facts["churn_s"] = e.churn(cfg["churn"])
+        e.close()
+    titles, sparse = _derived(docs)
+    if side == "candidate":
+        if not _exists(c, "two_field"):
+            c.execute("CREATE TABLE two_field (id bigint, title text, body text)")
+            with c.cursor().copy("COPY two_field FROM STDIN") as cp:
+                for i, d in enumerate(docs):
+                    cp.write_row((i, titles[i], d))
+            c.execute("CREATE INDEX two_field_idx ON two_field USING bitbm25 (title, body) WITH (tokenizer = 'whitespace')")
+        if not _exists(c, "sparse_t"):
+            c.execute("CREATE TABLE sparse_t (id bigint, body text, sparse text)")
+            with c.cursor().copy("COPY sparse_t FROM STDIN") as cp:
+                for i, d in enumerate(docs):
+                    cp.write_row((i, d, d if i in sparse else None))
+            c.execute("CREATE INDEX sparse_t_idx ON sparse_t USING bitbm25 (body, sparse) WITH (tokenizer = 'whitespace')")
+        if not _exists(c, "feat_bb"):
+            c.execute("CREATE TABLE feat_bb AS SELECT id, body, (id % 1000)::int AS n, 'c' || (id % 20) AS cat FROM docs_bb")
+            c.execute("CREATE INDEX feat_bb_idx ON feat_bb USING bitbm25 (body, n, cat bitbm25_keyword_ops) WITH (tokenizer = 'whitespace')")
+        if not _exists(c, "feat_pdb"):
+            c.execute("CREATE EXTENSION IF NOT EXISTS pg_search")
+            c.execute("CREATE TABLE feat_pdb AS SELECT * FROM feat_bb")
+            c.execute(
+                "CREATE INDEX feat_pdb_idx ON feat_pdb USING bm25 (id, (body::pdb.unicode_words('pnorms=true')), n, (cat::pdb.literal)) "
+                "WITH (key_field = 'id')"
+            )
+    else:
+        # R4's baseline: single-field indexes over the same texts
+        if not _exists(c, "titles_bb"):
+            c.execute("CREATE TABLE titles_bb (id bigint, body text)")
+            with c.cursor().copy("COPY titles_bb FROM STDIN") as cp:
+                for i in range(len(docs)):
+                    cp.write_row((i, titles[i]))
+            c.execute("CREATE INDEX titles_bb_idx ON titles_bb USING bitbm25 (body) WITH (tokenizer = 'whitespace')")
+        if not _exists(c, "sparse_bb"):
+            c.execute("CREATE TABLE sparse_bb (id bigint, body text)")
+            with c.cursor().copy("COPY sparse_bb FROM STDIN") as cp:
+                for i in sorted(sparse):
+                    cp.write_row((i, docs[i]))
+            c.execute("CREATE INDEX sparse_bb_idx ON sparse_bb USING bitbm25 (body) WITH (tokenizer = 'whitespace')")
+    c.execute("VACUUM ANALYZE")
+    c.execute("CHECKPOINT")
+    c.close()
+    return facts
+
+
+def _timed(e, mode, kind, qs, clients, min_s, warm=True):
+    """One judged run: an untimed warm-up pass (unless cold), then the query list repeated until at
+    least `min_s` have passed, the pass finished. (Run, per-query latencies)."""
+    from .run import run_workload
+
+    t, n, lat, correct, first = 0.0, 0, [], 1.0, True
+    while t < min_s or n == 0:
+        r = run_workload(e, mode, kind, qs, 1 if (first and warm) else 0, clients)
+        first = False
+        if r.get("status") != "ok":
+            return Run(f"{mode}:{kind}", 0.0, 0.0, 0.0, r.get("status", "error"), r.get("note", "")), lat
+        t += r["queries"] / r["qps"]
+        n += r["queries"]
+        lat += r["latencies_ms"]
+        correct = min(correct, r["correct"])
+    return Run(f"{mode}:{kind}", n / t, float(statistics.quantiles(lat, n=100)[98]) if len(lat) > 1 else lat[0], correct), lat
+
+
+def _cold(qs, docs):
+    """The cold workload: every query on a new connection, no warm-up (the caller restarted the
+    server without cache files), top-10 OR queries."""
+    import psycopg
+
+    from .engines.postgres import DSN
+    from .run import correctness
+
+    lat, ok = [], []
+    t0 = time.perf_counter()
+    for q in qs:
+        s = time.perf_counter_ns()
+        with psycopg.connect(DSN) as c:
+            got = [r[0] for r in c.execute("SELECT id FROM docs_bb WHERE body ==> %s ORDER BY bitbm25.score(ctid) DESC LIMIT 10", [" OR ".join(q["terms"])]).fetchall()]
+        lat.append((time.perf_counter_ns() - s) / 1e6)
+        ok.append(correctness("top10", q, got, docs))
+    wall = time.perf_counter() - t0
+    return Run("cold", len(qs) / wall, float(statistics.quantiles(lat, n=100)[98]) if len(lat) > 1 else lat[0], min(ok)), lat
+
+
+def _steady(qs, docs, cfg, min_s):
+    """steady-insert: a table rebuilt from the first rows of clean, a writer inserting 50 rows/s of
+    tokens no query has (`zzins<n>`) throughout, top-10 and count OR queries. Counts must equal the
+    subset's, and every top-10 id must be in the subset's match set."""
+    from .oracle import Oracle
+
+    c = _con()
+    c.execute("DROP TABLE IF EXISTS steady")
+    c.execute(f"CREATE TABLE steady AS SELECT * FROM docs_bb WHERE id < {cfg['steady_rows']}")
+    c.execute("CREATE INDEX steady_idx ON steady USING bitbm25 (body) WITH (tokenizer = 'whitespace')")
+    c.execute("VACUUM ANALYZE steady")
+    o = Oracle(list(docs[: cfg["steady_rows"]]) if not isinstance(docs, list) else docs[: cfg["steady_rows"]])
+    subset = []
+    for q in qs:
+        m = o.matches(q["terms"], "or")
+        subset.append({**q, "count": len(m), "acceptable": [int(i) for i in m]})
+    stop, n, failed = threading.Event(), [0], []
+
+    def writer():
+        try:
+            w = _con()
+            while not stop.is_set():
+                t = time.perf_counter()
+                w.execute("INSERT INTO steady SELECT 1000000000 + g, 'zzins' || g FROM generate_series(%s::bigint, %s::bigint) g", [n[0], n[0] + 49])
+                n[0] += 50
+                stop.wait(max(0.0, 1.0 - (time.perf_counter() - t)))
+            w.close()
+        except Exception as e:  # the run would measure without inserts: it stops the gate
+            failed.append(repr(e))
+
+    th = threading.Thread(target=writer, daemon=True)
+    th.start()
+    try:
+        e = _bb("steady", "steady_idx")
+        out = {m: _timed(e, m, "or", subset, 1, min_s) for m in ("top10", "count")}
+        e.close()
+    finally:
+        stop.set()
+        th.join()
+    c.close()
+    if failed or n[0] == 0:
+        raise GateStop(f"fail: incorrect: steady-insert's writer inserted {n[0]} rows: {failed}")
+    return out, n[0]
+
+
+def _size_build(side: str, cfg) -> tuple[int, float]:
+    """The size check, as today's configuration: one field, the candidate without positions (the
+    baseline has no positions option); index plus cache bytes, and the build's seconds."""
+    c = _con()
+    c.execute("DROP TABLE IF EXISTS sizecheck")
+    c.execute(f"CREATE TABLE sizecheck AS SELECT * FROM docs_bb WHERE id < {cfg['size_rows']}")
+    opts = "tokenizer = 'whitespace', positions = false" if side == "candidate" else "tokenizer = 'whitespace'"
+    t0 = time.perf_counter()
+    c.execute(f"CREATE INDEX sizecheck_idx ON sizecheck USING bitbm25 (body) WITH ({opts})")
+    took = time.perf_counter() - t0
+    size = c.execute("SELECT pg_relation_size('sizecheck_idx') + bitbm25.cache_bytes('sizecheck_idx'::regclass)").fetchone()[0]
+    c.execute("DROP TABLE sizecheck")
+    c.close()
+    return size, took
+
+
+def _measured(side: str, qs, min_s) -> dict:
+    """R4's and the feature workloads' qps on this side (reported, not judged)."""
+    out = {}
+    ors = [q for q in qs if q["kind"] == "or"]
+
+    def bb_sql(name, sql_top):
+        from .run import run_workload
+
+        class E:
+            def __init__(self):
+                self.e = _bb("docs_bb", "docs_bb_idx")
+
+            def top10(self, kind, terms):
+                return [r[0] for r in self.e.con.execute(sql_top, [" OR ".join(terms)]).fetchall()]
+
+            count = top10
+
+        e = E()
+        t, n = 0.0, 0
+        while t < min_s or n == 0:
+            r = run_workload(e, "top10", "or", ors, 0 if n else 1, 1)
+            if r.get("status") != "ok":
+                out[name] = {"status": r.get("status"), "note": r.get("note", "")}
+                return
+            t += r["queries"] / r["qps"]
+            n += r["queries"]
+        out[name] = {"qps": n / t}
+        e.e.close()
+
+    top = "ORDER BY bitbm25.score(ctid) DESC LIMIT 10"
+    if side == "candidate":
+        bb_sql("two-field:order", f"SELECT id FROM two_field WHERE body ==> %s {top}")
+        bb_sql("two-field:other", f"SELECT id FROM two_field WHERE title ==> %s {top}")
+        bb_sql("sparse", f"SELECT id FROM sparse_t WHERE sparse ==> %s {top}")
+        bb_sql("filter-top10", f"SELECT id FROM feat_bb WHERE body ==> %s AND n BETWEEN 100 AND 500 {top}")
+        bb_sql("sort-col", "SELECT id FROM feat_bb WHERE body ==> %s ORDER BY n, id LIMIT 10")
+        bb_sql("agg-group", "SELECT cat FROM (SELECT cat, count(*), sum(n) FROM feat_bb WHERE body ==> %s GROUP BY cat) x")
+        pdb_top = "ORDER BY pdb.score(id) DESC LIMIT 10"
+        bb_sql("pg_search:filter-top10", f"SELECT id FROM feat_pdb WHERE body ||| %s AND n BETWEEN 100 AND 500 {pdb_top}")
+        bb_sql("pg_search:sort-col", "SELECT id FROM feat_pdb WHERE body ||| %s ORDER BY n, id LIMIT 10")
+        bb_sql("pg_search:agg-group", "SELECT cat FROM (SELECT cat, count(*), sum(n) FROM feat_pdb WHERE body ||| %s GROUP BY cat) x")
+    else:
+        bb_sql("two-field:order", f"SELECT id FROM docs_bb WHERE body ==> %s {top}")
+        bb_sql("two-field:other", f"SELECT id FROM titles_bb WHERE body ==> %s {top}")
+        bb_sql("sparse", f"SELECT id FROM sparse_bb WHERE body ==> %s {top}")
+    return out
 
 
 def gate(args):
-    """The gate's loop: pairs alternating sides, judged per workload; stops early on a fail, adds
-    pairs while straddling, up to --max-pairs."""
+    """Pairs alternating sides, judged per workload; adds pairs while straddling, up to --max-pairs."""
     from . import corpus
-    from .engines import get
-    from .run import RESULTS, run_workload
 
-    repo = args.engine_repo
+    cfg = {"churn": 0.1, "steady_rows": args.steady_rows, "size_rows": args.size_rows}
     sides = {"baseline": args.baseline, "candidate": args.candidate}
     for side, ref in sides.items():
-        _image(side, ref, _worktree(repo, ref))
+        _image(side, _worktree(args.engine_repo, ref))
+    for side in sides:
+        _compose("down")
+        subprocess.run(["docker", "volume", "rm", "-f", f"bench-gate-{side}"], capture_output=True)
     docs = corpus.load(args.dataset)
     qs = [json.loads(line) for line in open(corpus.DATA / args.dataset / "queries.jsonl")]
-    results = {side: {w: [] for w in JUDGED} for side in sides}
-    machine, verdicts, pair = None, {}, 0
+    stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
+    from .run import RESULTS
+
+    RESULTS.mkdir(exist_ok=True)
+    jsonl = open(RESULTS / f"gate-{stamp}.jsonl", "w")
+    judged = [(t, c, w) for t in ("clean", "churned") for c in args.clients for w in JUDGED]
+    names = [f"{t}:{w}:c{c}" for t, c, w in judged] + ["cold", "steady:top10", "steady:count"]
+    res = {side: {n: [] for n in names} for side in sides}
+    sizes = {side: [] for side in sides}
+    measured, facts, inserted = {}, {}, {}
+    machine, pair = None, 0
     while True:
         for side in pair_order(pair):
             for attempt in range(4):
                 if attempt == 3:
                     raise GateStop("inconclusive: machine")
-                ok, machine = machine_ok(machine)
-                if not ok:
-                    continue
                 _up(side)
-                e = get("bitbm25-pg")
-                if pair == 0:
-                    e.build(docs, None)
-                for w in JUDGED:
-                    mode, kind = w.split(":")
-                    subset = [q for q in qs if q["kind"] == kind]
-                    r = run_workload(e, mode, kind, subset, warmup=1)
-                    run = Run(w, r.get("qps", 0.0), r.get("p99_ms", 0.0), r.get("correct", 0.0), r["status"], r.get("note", ""))
-                    check_run(run)
-                    results[side][w].append(run)
+                if args.skip_machine_check:
+                    break
+                ok, machine = machine_ok(machine)
+                if ok:
+                    break
+            if pair == 0:
+                facts[side] = _setup(side, docs, cfg)
+                measured[side] = _measured(side, qs, args.min_seconds)
+            sizes[side].append(_size_build(side, cfg))
+            for (table, clients, w), name in zip(judged, names):
+                mode, kind = w.split(":")
+                e = _bb("docs_bb", "docs_bb_idx") if table == "clean" else _bb("docs_churn", "docs_churn_idx")
+                run, lat = _timed(e, mode, kind, [q for q in qs if q["kind"] == kind], clients, args.min_seconds)
                 e.close()
-                break
+                run.workload = name
+                check_run(run)
+                res[side][name].append(run)
+                jsonl.write(json.dumps({"pair": pair, "side": side, **dataclasses.asdict(run), "latencies_ms": lat}) + "\n")
+            steady, inserted[side] = _steady([q for q in qs if q["kind"] == "or"], docs, cfg, args.min_seconds)
+            for m, (run, lat) in steady.items():
+                run.workload = f"steady:{m}"
+                check_run(run)
+                res[side][f"steady:{m}"].append(run)
+                jsonl.write(json.dumps({"pair": pair, "side": side, **dataclasses.asdict(run), "latencies_ms": lat}) + "\n")
+            _restart_cold(side)
+            run, lat = _cold([q for q in qs if q["kind"] == "or"], docs)
+            check_run(run)
+            res[side]["cold"].append(run)
+            jsonl.write(json.dumps({"pair": pair, "side": side, **dataclasses.asdict(run), "latencies_ms": lat}) + "\n")
+            jsonl.flush()
         pair += 1
         if pair < args.pairs:
             continue
-        verdicts = {w: paired_verdict(results["baseline"][w], results["candidate"][w], args.max_pairs) for w in JUDGED}
-        if all(v.verdict != "more" for v in verdicts.values()):
+        verdicts = {n: paired_verdict(res["baseline"][n], res["candidate"][n], args.max_pairs) for n in names}
+        if all(v.verdict != "more" for v in verdicts.values()) or pair >= args.max_pairs:
             break
-    stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
-    RESULTS.mkdir(exist_ok=True)
+    _compose("down")
+    size = size_build_verdict(
+        statistics.mean(s for s, _ in sizes["baseline"]), statistics.mean(s for s, _ in sizes["candidate"]),
+        [b for _, b in sizes["baseline"]], [b for _, b in sizes["candidate"]],
+    )
+    lines = [
+        f"# Gate {args.baseline} → {args.candidate} on {args.dataset} ({len(docs):,} docs), {pair} pairs",
+        "",
+        f"steady rows {cfg['steady_rows']:,}; size-check rows {cfg['size_rows']:,}; clients {args.clients}; at least {args.min_seconds}s a run",
+        "",
+        "| workload | qps ratio | 95% CI | p99 ratio | p99 CI | verdict |",
+        "|---|---|---|---|---|---|",
+    ]
+    for n, v in verdicts.items():
+        lines.append(f"| {n} | {v.mean:.3f} | [{v.ci[0]:.3f}, {v.ci[1]:.3f}] | {v.p99_mean:.3f} | [{v.p99_ci[0]:.3f}, {v.p99_ci[1]:.3f}] | {v.verdict} |")
+    lines += ["", f"size and build: {size} (bytes {sizes['baseline'][0][0]:,} → {sizes['candidate'][0][0]:,})", ""]
+    # the first plan after a flush builds that segment's cache file: steady's and cold's slowest
+    # queries, reported apart from the verdicts
+    for n in ("steady:top10", "steady:count", "cold"):
+        for side in sides:
+            lines.append(f"{n} {side}: p99 {statistics.mean(r.p99_ms for r in res[side][n]):.1f} ms over {len(res[side][n])} runs")
+    lines.append("")
+    lines += ["| measured | candidate qps | baseline qps | ratio |", "|---|---|---|---|"]
+    for n in MEASURED:
+        c, b = measured.get("candidate", {}).get(n, {}), measured.get("baseline", {}).get(n, {}) or measured.get("candidate", {}).get(f"pg_search:{n}", {})
+        if "qps" in c and "qps" in b:
+            lines.append(f"| {n} | {c['qps']:.1f} | {b['qps']:.1f} | {c['qps'] / b['qps']:.3f} |")
+        else:
+            lines.append(f"| {n} | {c} | {b} | - |")
+    lines += ["", f"steady inserts: {inserted}", f"setup: {facts}"]
     out = RESULTS / f"gate-{stamp}.md"
-    lines = ["| workload | qps ratio | 95% CI | p99 ratio | p99 CI | verdict |", "|---|---|---|---|---|---|"]
-    for w, v in verdicts.items():
-        lines.append(f"| {w} | {v.mean:.3f} | [{v.ci[0]:.3f}, {v.ci[1]:.3f}] | {v.p99_mean:.3f} | [{v.p99_ci[0]:.3f}, {v.p99_ci[1]:.3f}] | {v.verdict} |")
-    out.write_text(f"# Gate {args.baseline} → {args.candidate} on {args.dataset}, {pair} pairs\n\n" + "\n".join(lines) + "\n")
+    out.write_text("\n".join(lines) + "\n")
     print(out.read_text())
+    failed = [n for n, v in verdicts.items() if v.verdict in ("fail", "inconclusive")]
+    if failed or size == "fail":
+        raise GateStop(f"verdicts: {', '.join(failed)}{' size/build' if size == 'fail' else ''}")

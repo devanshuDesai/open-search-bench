@@ -134,6 +134,7 @@ def run_workload(engine, mode, kind, qs, warmup, clients=1, docs=None):
         "p95_ms": float(np.percentile(a, 95)),
         "p99_ms": float(np.percentile(a, 99)),
         "correct": float(np.mean([ok for _, ok in done])),
+        "latencies_ms": [float(ms) for ms, _ in done],
         **({"note": errors[-1]} if errors else {}),
     }
 
@@ -255,6 +256,11 @@ def main():
     g.add_argument("--engine-repo", default="/Volumes/ExternalData/repos/bitbm25")
     g.add_argument("--pairs", type=int, default=5)
     g.add_argument("--max-pairs", type=int, default=10)
+    g.add_argument("--clients", type=lambda v: [int(x) for x in v.split(",")], default=[1, 8])
+    g.add_argument("--min-seconds", type=float, default=10.0, help="each timed run repeats its queries at least this long")
+    g.add_argument("--steady-rows", type=int, default=1_000_000)
+    g.add_argument("--size-rows", type=int, default=1_000_000)
+    g.add_argument("--skip-machine-check", action="store_true", help="smoke tests only: a judged gate needs a quiet machine")
     g.set_defaults(func=lambda a: __import__("bench.gate", fromlist=["gate"]).gate(a))
     args = ap.parse_args()
     args.func(args)

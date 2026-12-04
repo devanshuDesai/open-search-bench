@@ -59,11 +59,11 @@ def test_machine_check_discards():
     out = {
         "sysctl -n kern.memorystatus_vm_pressure_level": "1",
         "sysctl vm.swapusage": "vm.swapusage: total = 2048.00M  used = 100.00M  free = 1948.00M  (encrypted)",
-        "colima ssh -- cat /proc/meminfo": "MemTotal: 8000000 kB\nSwapTotal:  1000000 kB\nSwapFree:  900000 kB\n",
+        gate.VM_MEMINFO: "MemTotal: 8000000 kB\nSwapTotal:  1000000 kB\nSwapFree:  900000 kB\n",
     }
     ok, state = gate.machine_ok(None, sh=lambda cmd: out[cmd])
     assert ok
-    out["colima ssh -- cat /proc/meminfo"] = "SwapTotal:  1000000 kB\nSwapFree:  800000 kB\n"  # VM swap grew
+    out[gate.VM_MEMINFO] = "SwapTotal:  1000000 kB\nSwapFree:  800000 kB\n"  # VM swap grew
     ok, _ = gate.machine_ok(state, sh=lambda cmd: out[cmd])
     assert not ok
     out["sysctl -n kern.memorystatus_vm_pressure_level"] = "2"
