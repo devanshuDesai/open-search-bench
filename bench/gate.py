@@ -277,7 +277,7 @@ def _setup(side: str, docs, cfg) -> dict:
         c.execute("CREATE TABLE docs_churn AS SELECT * FROM docs_bb")
         # a churned heap; the index rewrites a segment past 1% dead rows, so its statistics (which
         # count excluded rows until a rewrite) and so its answers stay the clean table's
-        c.execute("CREATE INDEX docs_churn_idx ON docs_churn USING bitbm25 (body) WITH (tokenizer = 'whitespace', dead_percent_threshold = 0.01{_opts()})")
+        c.execute(f"CREATE INDEX docs_churn_idx ON docs_churn USING bitbm25 (body) WITH (tokenizer = 'whitespace', dead_percent_threshold = 0.01{_opts()})")
         e = _bb("docs_churn", "docs_churn_idx")
         facts["churn_s"] = e.churn(cfg["churn"])
         e.close()
