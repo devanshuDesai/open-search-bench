@@ -2370,3 +2370,6 @@ levels=128,128,256,256	clip=4	k=10	probe=316/316	recall=1.0000	identical=20/20	m
 2026-12-04T08:20:58	robust	cohere-100k	test=files	result=pass	build=firstquery-af981e5	tablespace_cache_files=1->1	mismatched=0	dropped_index_files=0	dropped_database_dir=removed
 2026-12-04T08:22:36	robust	cohere-100k	test=check_sql	result=pass	build=firstquery-af981e5	exit=0	tail=drop cascades to table proven_damage.cases | drop cascades to function proven_damage.damage(integer) | drop cascades to function proven_damage.after(integer)
 2026-12-04T08:37:12	check_sql	pg17.12	build=merge-trial-e73c548	preload=no,yes	result=pass	zero_difference_lines=117/117	damage_cases_rebuilt=8/8	expected_errors_only=yes
+2026-12-04T08:43:12	robust	cohere-100k	test=setup	result=pass	build=pg-bench	rows=100000	build_s=7.3
+2026-12-04T08:43:13	robust	cohere-100k	test=exact	result=pass	build=pg-bench	queries=200	mismatched=0
+2026-12-04T08:43:13	robust	cohere-100k	test=mvcc	result=pass	build=pg-bench	failures=none	mismatched=0
