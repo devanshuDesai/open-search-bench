@@ -214,6 +214,14 @@ def report(rows):
     return "\n".join(lines)
 
 
+def sql_oracle(args):
+    from . import sql_oracle as so
+    from .engines.postgres import DSN
+
+    so.run(args.dsn or DSN, range(args.seeds), args.rows, args.statements, args.concurrent)
+    print(f"sql-oracle: {args.seeds} seeds x {args.statements} statements on {args.rows} rows: all equal")
+
+
 def main():
     ap = argparse.ArgumentParser(prog="bench")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -233,5 +241,20 @@ def main():
     r.add_argument("--clients", default="1", help="concurrent client threads; a list such as 1,8 runs each")
     r.add_argument("--churn", type=float, default=0.0, help="update this share of the rows, then VACUUM, before timing (Postgres engines), e.g. 0.1")
     r.set_defaults(func=run)
+    o = sub.add_parser("sql-oracle", help="compare pg_bitbm25's predicate trees with the SQL oracle under one snapshot")
+    o.add_argument("--dsn", default=None, help="default: BENCH_PG_DSN")
+    o.add_argument("--seeds", type=int, default=20)
+    o.add_argument("--rows", type=int, default=5000)
+    o.add_argument("--statements", type=int, default=50)
+    o.add_argument("--concurrent", action="store_true", help="update and delete rows between comparisons (scores not compared)")
+    o.set_defaults(func=sql_oracle)
+    g = sub.add_parser("gate", help="paired A/B speed gate of two pg_bitbm25 refs")
+    g.add_argument("dataset")
+    g.add_argument("--baseline", required=True, help="a ref of the engine repository")
+    g.add_argument("--candidate", required=True)
+    g.add_argument("--engine-repo", default="/Volumes/ExternalData/repos/bitbm25")
+    g.add_argument("--pairs", type=int, default=5)
+    g.add_argument("--max-pairs", type=int, default=10)
+    g.set_defaults(func=lambda a: __import__("bench.gate", fromlist=["gate"]).gate(a))
     args = ap.parse_args()
     args.func(args)
