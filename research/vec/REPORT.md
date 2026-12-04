@@ -54,9 +54,9 @@ The builds:
 | "It works only with limited data types." | `vector`, `halfvec`, `sparsevec` (up to 16,000 dimensions) and `bit` (Hamming, up to 16,000 bits), and arrays of `vector` and `halfvec`. L2, cosine and inner product (`<#>`), all exact. Filter columns of `int2`, `int4`, `int8`, `bool`, `date`, `timestamp` and `timestamptz`, with `=`, `<`, `<=`, `>`, `>=`, `<>`, `IN` and `= ANY`. | No Jaccard distance for `bit`. A `sparsevec` row is stored densely, so very wide sparse vectors (SPLADE-style, 30,000 dimensions) are refused. No text filter columns. `NOT IN` goes to the executor. |
 | "It is not crash safe." | After a kill without a checkpoint: 0 differences. After a fault injected between a fold's dead-row bits and its metapage: 0 differences. The old build returned wrong rows there in 107 of 200 queries. A cache file with 64 KiB zeroed fails its checksum, and proven rebuilds it from the pages. | |
 | "It does not scale out." | Over four shards of 250k rows, scatter-gather gives 3.3 times HNSW's throughput at recall 0.99. Through a postgres_fdw coordinator the merged answer is exact (0 of 100 queries differ). A function that queries each shard alone, `nearest(q, k)`, sends the LIMIT to each shard: 29.6 ms a query instead of 107. | Through postgres_fdw the shards are still queried one after another, and each sends its 10 rows' vectors as text. For low latency, query the shards from the application or a coordinator such as Citus (1.6 ms above). |
-| "It is hard to run." | `idx_scan` and EXPLAIN's index searches count proven scans. `pg_stat_progress_create_index` shows the build's phases. A cancel, `statement_timeout` or `pg_terminate_backend` stops CREATE INDEX within about 0.2 s (terminated on a 10M build: no files left). `ALTER EXTENSION pg_proven UPDATE` goes from 0.1.0 to 0.2.0; the catalog then equals a fresh install, and old indexes answer exactly. DROP INDEX, DROP TABLE, TRUNCATE and REINDEX give the cache file's disk back at commit. A 1M build takes 65 to 150 s, against 667 s for HNSW. | The index is stored twice (pages and cache file). A standby removes a dropped index's cache only when a backend there uses it, or at its next rebuild. |
+| "It is hard to run." | `idx_scan` and EXPLAIN's index searches count proven scans. `pg_stat_progress_create_index` shows the build's phases. A cancel, `statement_timeout` or `pg_terminate_backend` stops CREATE INDEX within about 0.2 s (terminated on a 10M build: no files left). `ALTER EXTENSION pg_proven UPDATE` goes from 0.1.0 to 0.2.0; the catalog then equals a fresh install, and old indexes answer exactly. DROP INDEX, DROP TABLE, TRUNCATE and REINDEX give the cache file's disk back at commit. A 1M build takes 65 to 150 s, against 667 s for HNSW. | By default the index is stored twice (pages and cache file); `proven.cache_dir` on tmpfs stores it once on disk but pins the cache in memory (see "Tail latency, storage and cold connections"). The first connection after a restart verifies the cache file once (6.1 s at 10M); later ones take 15 to 54 ms. A standby removes a dropped index's cache only when a backend there uses it, or at its next rebuild. |
 | "Filters are slow." | One proven index serves every filter value. With 1 row in 100 passing, proven gives the exact answer in 1.69 ms. HNSW's iterative scan over one index reaches 0.952 recall at best, in 46 ms. VectorChord's prefilter needs 18.8 ms for 0.965. A b-tree, then a sort, takes 62 ms. A partial HNSW index built for the one value is slower than proven at equal recall: 0.996 in 1.40 ms, against 0.995 in 0.82 ms. With 1 row in 10: 0.985 in 0.88 ms, against 2.55 ms for the partial index. | A filter on a column that is not in the index goes to the executor. Filter columns must be integers, booleans, dates or timestamps. |
-| "It does not scale past 1M rows." | In Postgres on Cohere 10M (halfvec), proven returns the exact answer in 175 to 241 ms, against 6.1 s for a sequential scan; no other engine has an exact mode. Measured side by side with PRISM, proven is 1.4 to 1.7 times faster near 0.985 recall, about 2 times near 0.993 and about 3 times at 0.997 and 0.999, and with 4 clients it serves up to 3.2 times PRISM's queries per second there. It is 2.7 to 17 times faster than VectorChord at every recall. pgvector's HNSW on full vectors would take about 10 hours to build here; its binary-quantized form builds in 32 minutes but stops at 0.95 recall (73 ms), where proven takes 3 ms. The build takes 1,060 s with 4.6 GB peak memory. Shards of 250k rows keep each index in its fastest range. | PRISM is ahead near 0.92 (1.3 to 1.5 times the queries per second) and level near 0.96. Its p95 is lower up to 0.993 (about 9 ms against 15 to 18 near 0.985). proven stores 14.4 GB (pages plus cache file) against PRISM's 2.4 GB. |
+| "It does not scale past 1M rows." | In Postgres on Cohere 10M (halfvec), proven returns the exact answer in 175 to 241 ms, against 6.1 s for a sequential scan; no other engine has an exact mode. Measured side by side with PRISM, proven is 1.4 to 1.7 times faster near 0.985 recall, about 2 times near 0.993 and about 3 times at 0.997 and 0.999, and with 4 clients it serves up to 3.2 times PRISM's queries per second there. It is 2.7 to 17 times faster than VectorChord at every recall. pgvector's HNSW on full vectors would take about 10 hours to build here; its binary-quantized form builds in 32 minutes but stops at 0.95 recall (73 ms), where proven takes 3 ms. The build takes 1,060 s with 4.6 GB peak memory. Shards of 250k rows keep each index in its fastest range. | PRISM is level near 0.92 and 0.96 in median, and its p95 is lower there (2.1 to 2.4 ms against 3.1 near 0.92; 3.7 to 4.2 against 5.0 near 0.966). From 0.99 up, proven's p95 is lower (9.5 ms at 0.9907 against PRISM's 15.8 to 16.2 at 0.992). proven stores 14.4 GB by default (7.3 GB of pages with the cache on tmpfs) against PRISM's 2.4 GB. |
 | "It runs only on the newest Postgres." | Postgres 17.12 and 18.7. On 17.12 (pg_proven 9997edf), `check.sql` passes with and without preloading the library, all 14 correctness tests pass with 0 differences, and `ALTER EXTENSION pg_proven UPDATE` from 0.1.0 leaves a catalog identical to a fresh install. | Nothing older than 17. On 17, EXPLAIN shows no "Index Searches" count (a Postgres 18 feature). Installing needs a superuser, so it cannot run on managed services that do not ship it. |
 
 ### Scorecard on 1M rows, x86
@@ -476,6 +476,89 @@ true rows at 2 / 8 / 46 / 92 lists. Exact search returns the same bits as before
 44,640 checked results. An index built before 92c8432 keeps the recall table it measured at hedge
 0.25 until it is rebuilt.
 
+### Tail latency, storage and cold connections (proven 78ce534, pg_proven 5d022b8)
+
+Three objections were left after the 10M runs: proven's p95 was 3 to 4 times its median below 0.993
+recall; its index took 14.4 GB against PRISM's 2.4 GB; and every new connection read the whole cache
+file before its first answer. Each was given to its own agent, and each change to an approximate
+search was then reviewed by another agent that tried to make it lose recall.
+
+**The p95.** On Cohere 10M the time of a query follows the number of rows that pass its sketch
+(correlation 0.99), not the rows it sweeps. The slowest 10% of queries at 256 lists passed 132,656
+rows against 8,623 for the median, and their neighbours were farther (mean 10th distance 0.338
+against 0.261). proven 9d70775 caps the share of rows a search that guesses reads past its sketches
+(about 2.5% of the nearest lists' rows and 0.45% of the rest's, per row asked for, never fewer than
+50 a round, and growing toward all rows as more lists are read), and adds an AVX-512 sketch kernel.
+
+A review of the cap found that it lost recall on data where the levels cannot set rows apart:
+heavy-tailed rows (0.995 to 0.950 at 128 lists, k = 10), clusters of very different sizes,
+log-normal lengths, and 40 tight clusters at k = 1. proven 78ce534 stops capping a search once more
+than half of the rows it read went past every level, and counts k as at least 10. Recall is then at
+least that of the build before the cap on every stress set, at k = 1, 10, 100 and 1,000, except a
+dense-core-with-halo set at k = 10 (0.001 to 0.003 lower). Exact search returns the same bits.
+
+That rule also fires on some Cohere 10M queries, so it costs part of the gain there. Same index,
+3 alternating rounds, 300 queries, 4 clients (means; recall identical):
+
+| `proven.probes` | recall | p95 before the cap (25ebfc0) | p95 with the cap (9d70775) | p95 with the review's fix (78ce534) | median (78ce534) | q/s (78ce534) |
+|---|---|---|---|---|---|---|
+| 128 | 0.9167 | 5.45 ms | 3.27 ms | 3.10 ms | 1.75 ms | 1,092-1,244 |
+| 256 | 0.9660 | 9.97 ms | 6.12 ms | 5.01 ms | 2.38 ms | 799-888 |
+| 512 | 0.9907 | 14.5 ms | 8.35 ms | 9.54 ms | 4.21 ms | 553-751 |
+| 1,024 | 0.9987 | 23.8 ms | 13.7 ms | 15.7 ms | 6.43 ms | 420-485 |
+| 2,048 | 0.9993 | 37.1 ms | 26.4 ms | 27.1 ms | 10.8 ms | 292-296 |
+
+(The 25ebfc0 column is from the earlier agent's 4 rounds in another session.) Against PRISM's
+logged runs: at 0.99 recall proven's p95 is 9.5 ms against PRISM's 8.7 to 9.7 ms at only 0.98 and
+15.8 to 16.2 ms at 0.992; at 0.9987 it is 15.7 ms against PRISM's 30 ms at 0.997. PRISM's p95 is
+still lower near 0.92 (2.1 to 2.4 ms against 3.1) and 0.96 (3.7 to 4.2 against 5.0).
+
+**Storage.** A row of Cohere 1M's index takes 608 bytes: three levels of codes (144, 144 and 272
+bytes), a 36-byte sketch and an 8-byte id. Exact search reads the first level of every row; the
+deeper levels tighten bounds for the few rows still in doubt. The cache file repeats the pages
+because the kernel reads one contiguous segment and every 8 KiB page has a header inside it.
+Searching the pages in place would need a page-aware segment format, and making the cache file the
+only copy would need a WAL resource manager on every node, so the default still stores both. Two
+options, both opt-in:
+- `proven.cache_dir` puts the cache file on another file system, such as tmpfs. The index is then
+  on disk once (pages only), and the cache is memory that cannot be evicted. After a reboot empties
+  tmpfs, the first query rebuilds it: 6.8 s at 10M.
+- `WITH (coded_dims = n)` codes only the first n coordinates; the rest is bounded by its norm, so
+  the search stays exact and the executor rechecks more rows.
+
+| Cohere 10M | disk | pinned memory | build | median / p95 at 0.99 recall | exact |
+|---|---|---|---|---|---|
+| default | 7.3 GB pages + 7.1 GB cache file | none | 890-912 s | 4.2 / 9.5 ms | 216-241 ms |
+| `coded_dims = 384`, cache in /dev/shm | 4.4 GB | 4.4 GB | 3,002 s | 7.5 / 46.7 ms | 234 ms |
+
+`coded_dims = 384` is a poor trade at 10M: the rows it sends to the executor are random reads of a
+16 GB table that does not fit in memory. On Cohere 1M (table in memory) it cost little (index 21%
+smaller, same recall, exact median 16.2 against 15.1 to 19.3 ms). PRISM's index is still a third of
+proven's smallest useful one.
+
+A review of these options found one fault that gave wrong answers: with the cache allowed in two
+directories, a fold undone by a crash or an error could leave a cache file that a later fold of the
+same number reused (7 of 20 queries wrong after a `pg_rewind`). Each fold's file now carries a
+random number in its name.
+
+**Cold connections.** Every backend used to verify the checksum of the whole cache file before its
+first query: 99 to 105 ms of a 120 ms first query at 1M, and the file's full size read at 10M. The
+first backend of a server run now verifies the file once and records it in a small named
+shared-memory table (Postgres 17 and later, no preload needed), keyed by the file's device, inode,
+size, change times and checksum; later backends trust a file that matches. A file damaged through
+the file system changes its times and is checked again; check.sql damages files eight ways and gets
+0 wrong answers each time. Damage that does not change a file's times is now caught once per server
+run instead of once per connection.
+
+| first query of a new connection | before | after |
+|---|---|---|
+| 1M, file in the page cache | 120 ms (100-191) | 27 ms (19-44) |
+| 10M, server already running | | 15-54 ms |
+| 10M, first connection after a restart | | 6.1 s (verifies 7.1 GB once) |
+
+Tests on the merged build: all 15 robust tests pass; `check.sql` passes with and without preload on
+Postgres 18.7 and 17.12 (117 comparisons with 0 differences, and the eight damage cases).
+
 ### New SQL features
 
 - **halfvec.** `halfvec_l2_ops` and `halfvec_cosine_ops`, and classes for `halfvec[]`. The index
@@ -556,10 +639,18 @@ neither gave a wrong exact answer:
 
 - pgvector HNSW on full vectors at 10M (its build would take about 10 hours here; see "Cohere
   10M"), DiskANN at 10M, and proven's default-lists index on the final build.
-- proven's p95 at 10M: the sketch's allowance for the hardest queries.
+- proven's p95 near 0.92 and 0.96 recall at 10M, where PRISM's is still lower. The rule that
+  protects recall on hard data (proven 78ce534) also costs about 14% of p95 at 512 to 1,024 lists
+  on Cohere 10M.
 - Faster convergence on tightly clustered data whose neighbours differ in the coordinates the codes
   leave out: approximate recall there reaches 0.90 only at 256 of 312 lists.
-- Storing the index once. The cache file repeats the index pages; at 10M that is 7.1 GB more.
+- Storing the index once by default. `proven.cache_dir` on tmpfs does it at the cost of pinned
+  memory; a default would need the codes rebuilt from the table after a restore, or pages the
+  kernel can search in place.
+- An index as small as PRISM's (2.4 GB at 10M) at proven's speed: `coded_dims` shrinks it but sends
+  rows to a table that does not fit in memory.
+- Damage to a cache file that leaves its times unchanged is caught once per server run, not once
+  per connection.
 - A standby removes a dropped index's cache file only when a backend there next uses the
   extension, or at its next rebuild.
 - If a cache sweep runs in the same transaction as `SAVEPOINT; REINDEX`, a later `ROLLBACK TO`
