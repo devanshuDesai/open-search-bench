@@ -1775,3 +1775,31 @@ up to 0.993, and its index is a sixth of proven's two copies (2.4 GB against 14.
 
 Next: one stored copy of the index; the p95 at 10M; faster convergence on tightly clustered data;
 timings on real ARM hardware.
+
+## P32. The tail, the disk and the cold connection (2026-12-04)
+
+The question: P31 left three things a competitor could still point at on Cohere 10M: p95 3 to 4
+times the median, 14.4 GB of disk against PRISM's 2.4 GB, and a whole-file checksum before every new
+connection's first answer. Which of them close, and at what price?
+
+- **p95.** Time follows the rows that pass the sketch (correlation 0.99); slow queries pass 15 times
+  as many. proven 9d70775 caps the share of them a search that guesses reads. A review found the cap
+  lost recall on heavy-tailed rows, clusters of mixed sizes and log-normal lengths (0.995 to 0.950
+  at 128 lists); 78ce534 stops capping once the levels cannot rank the rows, and f7d1000 judges that
+  only after enough rows. Recall on every stress set is back to the uncapped build's, but a dense core with
+  a halo, 0.001 to 0.003 lower. At 10M (six counterbalanced rounds) p95 at 0.9907 is 8.8 ms (was
+  14.5 in another session) against PRISM's 15.8 at 0.992; PRISM is still lower near 0.92 and 0.96.
+  Our first A/B ran the builds in a fixed order and wrongly showed the fix costing 14%.
+- **Disk.** Pages and cache file both hold the codes, and the kernel needs a contiguous segment.
+  `proven.cache_dir` on tmpfs stores the index once on disk and pins it in memory (rebuilt in 6.8 s
+  after a reboot at 10M); `coded_dims = 384` gives 4.4 GB on disk at 10M but sends rows to a table
+  that does not fit in memory (p95 47 ms at 0.99). The default is unchanged. A review found that two
+  cache directories let an undone fold's file be reused (wrong answers after `pg_rewind`); fold files
+  now carry a random number.
+- **Cold connections.** The checksum is verified once per server run and recorded in named shared
+  memory: a new connection's first query at 1M went from 120 to 27 ms; at 10M it takes 15 to 54 ms,
+  and the first after a restart 6.1 s.
+- All 15 correctness tests pass on the merged build; `check.sql` passes on Postgres 17.12 and 18.7,
+  with and without preload.
+
+Next: storing the index once by default; PRISM's p95 near 0.92; an index nearer PRISM's size.
