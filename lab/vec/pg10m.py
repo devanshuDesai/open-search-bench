@@ -56,8 +56,27 @@ ENGINES = {
     "prism": ("prism (embedding vec16_cosine_ops)", [(f"nprobe={p}", [f"SET prism.nprobe = {p}"]) for p in (10, 20, 40, 80, 160, 320, 640, 1280)]),
     "hnsw": ("hnsw (embedding halfvec_cosine_ops) WITH (m = 16, ef_construction = 200)",
              [(f"ef_search={e}", [f"SET hnsw.ef_search = {e}"]) for e in (40, 80, 160, 320, 640, 1000)]),
+    # HNSW with pgvector's default ef_construction (64), iterative scan off (its default)
+    "hnsw_ef64": ("hnsw (embedding halfvec_cosine_ops) WITH (m = 16, ef_construction = 64)",
+                  [(f"ef_search={e}", [f"SET hnsw.ef_search = {e}", "SET hnsw.iterative_scan = off"]) for e in (40, 100, 200, 400, 800)]),
+    # pgvector's README approach for large tables: HNSW over the sign bits (binary_quantize), then the
+    # top `limit` candidates re-ranked by the exact cosine distance read from the table; a setting
+    # may carry its own query (a third element), here the candidate count; ef_search >= that count
+    "hnsw_bq": ("hnsw ((binary_quantize(embedding)::bit(768)) bit_hamming_ops) WITH (m = 16, ef_construction = 64)",
+                [(f"limit={n},ef_search={e}", [f"SET hnsw.ef_search = {e}", "SET hnsw.iterative_scan = off"],
+                  "SELECT id FROM (SELECT id, embedding FROM items ORDER BY binary_quantize(embedding)::bit(768) <~> binary_quantize(%s) "
+                  f"LIMIT {n}) s ORDER BY embedding <=> %s LIMIT 10")
+                 for n, e in ((40, 40), (100, 100), (200, 200), (400, 400), (800, 800), (40, 80), (100, 200), (200, 400), (400, 800), (800, 1000))]),
 }
+# settings for the CREATE INDEX of an engine (session-level), beyond postgresql.conf
+BUILD_SETTINGS = {e: ["SET maintenance_work_mem = '6GB'", "SET max_parallel_maintenance_workers = 3", "SET log_min_messages = notice"]
+                  for e in ("hnsw_ef64", "hnsw_bq")}
 SQL = "SELECT id FROM items ORDER BY embedding <=> %s LIMIT 10"
+
+
+def params(sql, q):
+    """The query vector once per placeholder (the re-ranking queries use it twice)."""
+    return (HalfVector(q),) * sql.count("%s")
 
 
 def pg(*args, check=True):
@@ -141,6 +160,8 @@ def build(engine, timeout_h):
         if c.execute("SELECT 1 FROM pg_class WHERE relname = %s", (f"items_{engine}",)).fetchone():
             return
         c.execute(f"SET statement_timeout = '{timeout_h}h'")
+        for s in BUILD_SETTINGS.get(engine, []):
+            c.execute(s)
         t0 = time.perf_counter()
         # peak memory: sample the backends while the build runs
         peak, base_mb = [0], used_mb()
@@ -150,11 +171,12 @@ def build(engine, timeout_h):
                 peak[0] = max(peak[0], used_mb() - base_mb)
         th = threading.Thread(target=sample, daemon=True)
         th.start()
-        ok, err = True, ""
+        ok, err, cancelled = True, "", False
         try:
             c.execute(f"CREATE INDEX items_{engine} ON items USING {using}")
         except psycopg.Error as e:
             ok, err = False, str(e).splitlines()[0]
+            cancelled = "user request" in err
         stop_flag.set()
         th.join()
         seconds = time.perf_counter() - t0
@@ -162,7 +184,7 @@ def build(engine, timeout_h):
             size = c.execute(f"SELECT pg_relation_size('items_{engine}')").fetchone()[0]
             log("pg10m_build", LABEL, engine=engine, seconds=f"{seconds:.1f}", index_mb=size >> 20, machine_mb_above_idle_peak=peak[0])
         else:
-            log("pg10m_build", LABEL, engine=engine, seconds=f"{seconds:.1f}", result="did_not_finish", error=err.replace("\t", " "), machine_mb_above_idle_peak=peak[0])
+            log("pg10m_build", LABEL, engine=engine, seconds=f"{seconds:.1f}", result="cancelled" if cancelled else "did_not_finish", error=err.replace("\t", " "), machine_mb_above_idle_peak=peak[0])
 
 
 def used_mb():
@@ -172,17 +194,17 @@ def used_mb():
     return (m["MemTotal"] - m["MemAvailable"]) >> 10
 
 
-def client(settings, Q, ready, go, out):
+def client(settings, Q, ready, go, out, sql=SQL):
     with connect() as c:
         for s in settings:
             c.execute(s)
         cur = c.cursor(binary=True)
-        cur.execute(SQL, (HalfVector(Q[0]),), prepare=True).fetchall()
+        cur.execute(sql, params(sql, Q[0]), prepare=True).fetchall()
         ready.release()
         go.wait()
         t0 = time.perf_counter()
         for q in Q:
-            cur.execute(SQL, (HalfVector(q),), prepare=True).fetchall()
+            cur.execute(sql, params(sql, q), prepare=True).fetchall()
         out.put((t0, time.perf_counter()))
 
 
@@ -204,7 +226,8 @@ def run(engine, nq, clients, only):
 def sweep(c, engine, nq, clients, only, Q, gt):
     if True:
         c.execute(f"SELECT {'proven_prewarm' if engine.startswith('proven') else 'pg_prewarm'}('items_{engine}'::regclass)")
-        for label, settings in ENGINES[engine][1]:
+        for label, settings, *own in ENGINES[engine][1]:
+            sql = own[0] if own else SQL
             if only and only not in label:
                 continue
             n = min(nq, 50) if label == "exact" else nq
@@ -219,7 +242,7 @@ def sweep(c, engine, nq, clients, only, Q, gt):
                 ids, ms = [], np.empty(n)
                 for i in range(n):
                     t = time.perf_counter()
-                    rows = cur.execute(SQL, (HalfVector(Q[i]),), prepare=True).fetchall()
+                    rows = cur.execute(sql, params(sql, Q[i]), prepare=True).fetchall()
                     ms[i] = (time.perf_counter() - t) * 1e3
                     ids.append([r[0] for r in rows])
                 if timed:
@@ -230,7 +253,7 @@ def sweep(c, engine, nq, clients, only, Q, gt):
             if clients > 1 and label != "exact":
                 ctx = multiprocessing.get_context("spawn")
                 ready, go, out = ctx.Semaphore(0), ctx.Event(), ctx.Queue()
-                procs = [ctx.Process(target=client, args=(settings, Q[:n], ready, go, out)) for _ in range(clients)]
+                procs = [ctx.Process(target=client, args=(settings, Q[:n], ready, go, out, sql)) for _ in range(clients)]
                 for p in procs:
                     p.start()
                 for _ in procs:
