@@ -47,6 +47,11 @@ ENGINES = {
                     [("exact", ["SET proven.probes = 0"])] + [(f"probes={p}", [f"SET proven.probes = {p}"]) for p in (16, 32, 64, 128, 256, 512, 1024, 2048, 4096)]
                     + [(f"probes={p},tail=1", [f"SET proven.probes = {p}", "SET proven.tail = 1"]) for p in (128, 256, 512, 1024)]
                     + [(f"probes={p},hedge={h}", [f"SET proven.probes = {p}", f"SET proven.hedge = {h}"]) for h in (0.25, 0.4, 0.5) for p in (256, 512, 768, 1024, 2048)]),
+    # the same with codes for the first 384 coordinates only (smaller index, more rows for the executor)
+    "proven_sqrt_c384": ("proven (embedding halfvec_cosine_ops) WITH (lists = 12649, coded_dims = 384)",
+                    [("exact", ["SET proven.probes = 0"])] + [(f"probes={p}", [f"SET proven.probes = {p}"]) for p in (16, 32, 64, 128, 256, 512, 1024, 2048, 4096)]
+                    + [(f"probes={p},tail=1", [f"SET proven.probes = {p}", "SET proven.tail = 1"]) for p in (128, 256, 512, 1024)]
+                    + [(f"probes={p},hedge={h}", [f"SET proven.probes = {p}", f"SET proven.hedge = {h}"]) for h in (0.25, 0.4, 0.5) for p in (256, 512, 768, 1024, 2048)]),
     # VectorChord: lists about 3 x sqrt(rows) (its 1M runs used 2,000, 2 x sqrt); rerank_in_table keeps
     # the full vectors out of the index (they are read from the table), which is what lets it fit here
     "vchordrq": ("vchordrq (embedding halfvec_cosine_ops) WITH (options = $$\nresidual_quantization = true\nrerank_in_table = true\n"
