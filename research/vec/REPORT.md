@@ -56,7 +56,7 @@ The builds:
 | "It does not scale out." | Over four shards of 250k rows, scatter-gather gives 3.3 times HNSW's throughput at recall 0.99. Through a postgres_fdw coordinator the merged answer is exact (0 of 100 queries differ). A function that queries each shard alone, `nearest(q, k)`, sends the LIMIT to each shard: 29.6 ms a query instead of 107. | Through postgres_fdw the shards are still queried one after another, and each sends its 10 rows' vectors as text. For low latency, query the shards from the application or a coordinator such as Citus (1.6 ms above). |
 | "It is hard to run." | `idx_scan` and EXPLAIN's index searches count proven scans. `pg_stat_progress_create_index` shows the build's phases. A cancel, `statement_timeout` or `pg_terminate_backend` stops CREATE INDEX within about 0.2 s (terminated on a 10M build: no files left). `ALTER EXTENSION pg_proven UPDATE` goes from 0.1.0 to 0.2.0; the catalog then equals a fresh install, and old indexes answer exactly. DROP INDEX, DROP TABLE, TRUNCATE and REINDEX give the cache file's disk back at commit. A 1M build takes 65 to 150 s, against 667 s for HNSW. | The index is stored twice (pages and cache file). A standby removes a dropped index's cache only when a backend there uses it, or at its next rebuild. |
 | "Filters are slow." | One proven index serves every filter value. With 1 row in 100 passing, proven gives the exact answer in 1.69 ms. HNSW's iterative scan over one index reaches 0.952 recall at best, in 46 ms. VectorChord's prefilter needs 18.8 ms for 0.965. A b-tree, then a sort, takes 62 ms. A partial HNSW index built for the one value is slower than proven at equal recall: 0.996 in 1.40 ms, against 0.995 in 0.82 ms. With 1 row in 10: 0.985 in 0.88 ms, against 2.55 ms for the partial index. | A filter on a column that is not in the index goes to the executor. Filter columns must be integers, booleans, dates or timestamps. |
-| "It does not scale past 1M rows." | In Postgres on Cohere 10M (halfvec), proven returns the exact answer in 175 to 229 ms, against 6.1 s for a sequential scan; no other engine has an exact mode. Measured side by side with PRISM, proven is 1.4 to 1.7 times faster near 0.985 recall, about 2 times near 0.993 and about 3 times at 0.997 and 0.999, and with 4 clients it serves up to 3.2 times PRISM's queries per second there. It is 2.7 to 17 times faster than VectorChord at every recall. pgvector's HNSW on full vectors would take about 10 hours to build here; its binary-quantized form builds in 32 minutes but stops at 0.95 recall (73 ms), where proven takes 3 ms. The build takes 1,060 s with 4.6 GB peak memory. Shards of 250k rows keep each index in its fastest range. | PRISM is ahead near 0.92 (1.3 to 1.5 times the queries per second) and level near 0.96. Its p95 is lower up to 0.993 (about 9 ms against 15 to 18 near 0.985). proven stores 14.4 GB (pages plus cache file) against PRISM's 2.4 GB. |
+| "It does not scale past 1M rows." | In Postgres on Cohere 10M (halfvec), proven returns the exact answer in 175 to 241 ms, against 6.1 s for a sequential scan; no other engine has an exact mode. Measured side by side with PRISM, proven is 1.4 to 1.7 times faster near 0.985 recall, about 2 times near 0.993 and about 3 times at 0.997 and 0.999, and with 4 clients it serves up to 3.2 times PRISM's queries per second there. It is 2.7 to 17 times faster than VectorChord at every recall. pgvector's HNSW on full vectors would take about 10 hours to build here; its binary-quantized form builds in 32 minutes but stops at 0.95 recall (73 ms), where proven takes 3 ms. The build takes 1,060 s with 4.6 GB peak memory. Shards of 250k rows keep each index in its fastest range. | PRISM is ahead near 0.92 (1.3 to 1.5 times the queries per second) and level near 0.96. Its p95 is lower up to 0.993 (about 9 ms against 15 to 18 near 0.985). proven stores 14.4 GB (pages plus cache file) against PRISM's 2.4 GB. |
 | "It runs only on the newest Postgres." | Postgres 17.12 and 18.7. On 17.12 (pg_proven 9997edf), `check.sql` passes with and without preloading the library, all 14 correctness tests pass with 0 differences, and `ALTER EXTENSION pg_proven UPDATE` from 0.1.0 leaves a catalog identical to a fresh install. | Nothing older than 17. On 17, EXPLAIN shows no "Index Searches" count (a Postgres 18 feature). Installing needs a superuser, so it cannot run on managed services that do not ship it. |
 
 ### Scorecard on 1M rows, x86
@@ -328,6 +328,24 @@ What this shows:
   - PRISM's index is a sixth of proven's two copies, and its build is no slower.
 - **proven against VectorChord:** faster at every recall, by 2.7 to 17 times, with a build that
   takes half the time and 40% of the memory.
+- **On the final build (pg_proven 92c8432), approximate search finds what the proof finds.** We
+  rebuilt the index (795 s, 1.9 GB peak memory) and swept it again, alone on the machine. At every
+  probe count from 128 to 2,048, and at hedge 0.25, 0.4 and 0.5, recall equals that of tail 1 (the
+  proof over the same lists): the stall at 0.987 is gone. A new index has new lists, so its recall
+  per probe count differs a little from the table above:
+
+  | `proven.probes` | recall | median (hedge 0.25 / 0.4 default / 0.5) | p95 at 0.4 | q/s at 0.4 (4 clients) | tail 1 |
+  |---|---|---|---|---|---|
+  | 256 | 0.9660 | 3.01 / 2.30-2.67 / 2.37 ms | 8.9 ms | 918-931 | 9.85 ms |
+  | 512 | 0.9907 | 3.82 / 4.14-4.43 / 3.65 ms | 17.3-18.1 ms | 635-657 | 18.3 ms |
+  | 768 | 0.9977 | 5.76 / 5.40 / 4.40 ms | 23.0 ms | 447 | |
+  | 1,024 | 0.9987 | 6.91 / 5.39-6.40 / 5.74 ms | 22.1-28.2 ms | 382-419 | 33.6 ms |
+  | 2,048 | 0.9993 | 12.2 / 10.5-10.7 / 9.35 ms | 37.9-38.1 ms | 252-268 | |
+  | exact | 1.0000 | 241 ms (50 queries; earlier runs 175 to 229) | 367 ms | | |
+
+  The hedges differ by less than the run-to-run noise. Against PRISM from the earlier session:
+  0.9977 in 4.4 to 5.8 ms against 0.9973 in 22 to 25 ms, and 0.9993 in 9.4 to 12.2 ms against 42
+  to 44 ms.
 - **pgvector HNSW at 10M cannot be built on this machine in usable time.** With pgvector's
   default `ef_construction` 64, `maintenance_work_mem` 6 GB and 3 parallel workers, the build added
   2,880 rows a second until its graph filled memory at 2.9M rows (16.6 minutes), then 204 a second
@@ -384,7 +402,8 @@ to the end, against about 80 at 1M. Three changes, each tested for exactness:
   and exact search returns the same bits.
 - The hedge, until now a fixed 0.25, is a setting (`proven.hedge`). It accounts for most of the
   recall that tail 0.5 gives up: at 512 probes, hedge 0.4 gives 0.9883 and hedge 0.5 gives 0.9890
-  (the same as tail 1), for about 5 to 8 more rows per query for the executor to check.
+  (the same as tail 1), for about 5 to 8 more rows per query for the executor to check. The
+  default is now 0.4, and recall no longer depends on it at 10M (see the final-build table above).
 - The same build ranks lists with no rows behind all others, so `proven.probes` counts only lists
   that hold rows. Before, a query far from the data could spend its probes on empty lists and
   return no rows at all: `LIMIT 10` on a non-empty table returned nothing (found by the ARM review,
@@ -420,8 +439,9 @@ proven 25ebfc0 makes three changes:
 - Each row keeps at least two standard deviations of its own code error, if that is more than the
   hedge. The deviation comes from the query's weights and the row's stored error, a few
   operations per row. On Cohere it stays below the hedge and changes nothing.
-- The default hedge is 0.4 (it was 0.25). On Cohere 10M, 0.25 stalled at 0.9870 at 2,048 lists;
-  0.4 gives 0.9983, against the proof's 0.9990.
+- The default hedge is 0.4 (it was 0.25). On Cohere 10M before this change, 0.25 stalled at 0.9870
+  at 2,048 lists, 0.4 gave 0.9983, and the proof 0.9990. With all three changes, every hedge from
+  0.25 to 0.5 gives the proof's recall at every probe count on 10M (see "Cohere 10M").
 - Tail and hedge move toward 1 by the cube of the share of the non-empty lists read. A search of
   every list is a proof whatever its settings, so recall converges on any data.
 
@@ -525,11 +545,20 @@ No input made a bound wrong or lost a true neighbour. It found that the kernel A
 `tail`, which dismissed every row; pg_proven's setting could not pass one, and the kernel now
 reads NaN as a proof (proven d20f1ff).
 
+A fifth review read the narrowed bar, the hedge and the empty-list ranking. It found two faults;
+neither gave a wrong exact answer:
+- Ranking empty lists last also applied to a search of every list, which changed the order the
+  proof reads lists in. It now applies only when a search reads some lists (proven 590ce1d).
+- At the default hedge, approximate recall on `check.sql`'s data stalled at 0.857 however many lists
+  were read. Fixed in proven 25ebfc0; see "Approximate recall that cannot stall".
+
 ### Not done in this round
 
 - pgvector HNSW on full vectors at 10M (its build would take about 10 hours here; see "Cohere
   10M"), DiskANN at 10M, and proven's default-lists index on the final build.
 - proven's p95 at 10M: the sketch's allowance for the hardest queries.
+- Faster convergence on tightly clustered data whose neighbours differ in the coordinates the codes
+  leave out: approximate recall there reaches 0.90 only at 256 of 312 lists.
 - Storing the index once. The cache file repeats the index pages; at 10M that is 7.1 GB more.
 - A standby removes a dropped index's cache file only when a backend there next uses the
   extension, or at its next rebuild.

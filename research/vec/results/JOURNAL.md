@@ -1744,3 +1744,34 @@ and what does proven still lose? The full results are in the REPORT under "Round
 
 Next: the sketch's allowance for the hardest queries (proven's p95 at 10M); one stored copy of
 the index; HNSW and DiskANN at 10M on a machine with more disk; the new kernels on ARM.
+
+## P31. Round 3, closing the excuses: HNSW at 10M, recall that cannot stall (2026-12-04)
+
+The question: which of P30's open points can we close, and what do the competitors still have?
+The full results are in the REPORT under "Round 3".
+
+- **pgvector HNSW at 10M.** On full halfvec vectors (m 16, `ef_construction` 64, 6 GB
+  `maintenance_work_mem`, 3 workers) the graph filled memory at 2.9M rows after 16.6 minutes;
+  then the build added 204 rows a second instead of 2,880. Cancelled at 3.06M rows: about 9.9 hours
+  in all. The binary-quantized form with re-ranking built in 32 minutes (3.8 GB) and stops at
+  0.9507 recall in 72.7 ms, because each candidate's re-rank is a random read of a table larger
+  than memory. proven: 0.957 in about 3 ms, 0.9993 in 9 to 12 ms, exact in 0.2 s.
+- **Recall that stalled.** A review found approximate recall at the default settings stuck at
+  0.857 on `check.sql`'s data (rank 3 in 16 dimensions) from 8 of 93 lists to 92. The hedge kept a
+  fixed share of each row's bounds, and on such data the truth lies anywhere in them. proven
+  25ebfc0: each row keeps two standard deviations of its own code error; the default hedge is 0.4;
+  tail and hedge move toward 1 by the cube of the share of lists read. Recall there is now 0.9955
+  at 2 lists and 1.0 from 4. On Cohere 1M recall is unchanged and timings overlap within noise.
+- **10M on the final build.** At every probe count and at every hedge from 0.25 to 0.5, recall
+  equals the proof's over the same lists (0.9907 at 512 probes in 3.7 to 4.4 ms; 0.9993 at 2,048 in
+  9.4 to 12.2 ms). The stall at 0.987 is gone.
+- **Correctness.** All 15 tests of `lab/vec/robust.py` pass on pg_proven 92c8432, and `check.sql`
+  passes with and without preload. Exact search returns the same bits as before.
+- **ARM.** Under qemu, all kernel tests pass and NEON gives the plain loops' bits. Its speed on
+  real ARM hardware with the new kernels is not measured.
+
+What competitors still have: PRISM is ahead near 0.92 recall and level near 0.96, its p95 is lower
+up to 0.993, and its index is a sixth of proven's two copies (2.4 GB against 14.4 GB at 10M).
+
+Next: one stored copy of the index; the p95 at 10M; faster convergence on tightly clustered data;
+timings on real ARM hardware.
