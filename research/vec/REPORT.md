@@ -55,7 +55,7 @@ The builds:
 | "It is hard to run." | `idx_scan` and EXPLAIN's index searches count proven scans. `pg_stat_progress_create_index` shows the build's phases. A cancel, `statement_timeout` or `pg_terminate_backend` stops CREATE INDEX within about 0.2 s (terminated on a 10M build: no files left). `ALTER EXTENSION pg_proven UPDATE` goes from 0.1.0 to 0.2.0; the catalog then equals a fresh install, and old indexes answer exactly. DROP INDEX, DROP TABLE, TRUNCATE and REINDEX give the cache file's disk back at commit. A 1M build takes 65 to 150 s, against 667 s for HNSW. | The index is stored twice (pages and cache file). A standby removes a dropped index's cache only when a backend there uses it, or at its next rebuild. |
 | "Filters are slow." | One proven index serves every filter value. With 1 row in 100 passing, proven gives the exact answer in 1.69 ms. HNSW's iterative scan over one index reaches 0.952 recall at best, in 46 ms. VectorChord's prefilter needs 18.8 ms for 0.965. A b-tree, then a sort, takes 62 ms. A partial HNSW index built for the one value is slower than proven at equal recall: 0.996 in 1.40 ms, against 0.995 in 0.82 ms. With 1 row in 10: 0.985 in 0.88 ms, against 2.55 ms for the partial index. | A filter on a column that is not in the index goes to the executor. Filter columns must be integers, booleans, dates or timestamps. |
 | "It does not scale past 1M rows." | In Postgres on Cohere 10M (halfvec), proven returns the exact answer in 206 ms, against 6.1 s for a sequential scan; no other engine has an exact mode. It is 2.3 to 4.8 times faster than VectorChord at every recall, and level with PRISM from 0.977 to 0.985 (0.9853 in 5.8 ms). The build takes 1,060 s with 4.6 GB peak memory. Shards of 250k rows keep each index in its fastest range. | PRISM is faster below 0.977 and above 0.985 (1.6 times near 0.99), its p95 is far lower (proven's is 4 to 6 times its median), and it serves 1.1 to 1.7 times proven's queries per second with 4 clients. proven stores 14.4 GB (pages plus cache file) against PRISM's 2.4 GB. HNSW was not run at 10M (disk). |
-| "It runs anywhere Postgres does." | | Postgres 17 and 18 only. The pg17 build of this round is untested. Installing it needs a superuser, so it cannot run on managed services that do not ship it. |
+| "It runs only on the newest Postgres." | Postgres 17.12 and 18.7. On 17.12 (pg_proven 9997edf), `check.sql` passes with and without preloading the library, all 14 correctness tests pass with 0 differences, and `ALTER EXTENSION pg_proven UPDATE` from 0.1.0 leaves a catalog identical to a fresh install. | Nothing older than 17. On 17, EXPLAIN shows no "Index Searches" count (a Postgres 18 feature). Installing needs a superuser, so it cannot run on managed services that do not ship it. |
 
 ### Scorecard on 1M rows, x86
 
@@ -438,7 +438,7 @@ reads NaN as a proof (proven d20f1ff).
 - If a cache sweep runs in the same transaction as `SAVEPOINT; REINDEX`, a later `ROLLBACK TO`
   may find the old cache file gone. The index then rebuilds it from its pages on the first search:
   extra work, never a wrong answer.
-- The pg17 build of this round, and the new kernels on ARM (NEON runs the one-term weights only).
+- The new kernels on ARM hardware (NEON runs the one-term weights only).
 - A real four-machine cluster, and Citus. postgres_fdw still queries shards one after another.
 
 ## Round 2 (2026-11-28)
