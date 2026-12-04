@@ -208,6 +208,9 @@ def sweep(c, engine, nq, clients, only, Q, gt):
             if only and only not in label:
                 continue
             n = min(nq, 50) if label == "exact" else nq
+            if engine.startswith("proven"):  # a setting must not carry over from the row before
+                for g in ("proven.tail", "proven.hedge", "proven.recall"):
+                    c.execute(f"RESET {g}")
             for s in settings:
                 c.execute(s)
             cur = c.cursor(binary=True)
