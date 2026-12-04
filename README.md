@@ -83,9 +83,9 @@ with positions off, 10 with positions on, a laptop that was swapping), is in
 | | positions off | positions on |
 |---|---|---|
 | clean top-10, qps ratio | 0.85-0.94 (fail) | 0.86-0.92 (fail) |
-| clean count, qps ratio | 0.79-0.97 (and: fail; or: inconclusive) | 0.78-0.99 |
-| churned top-10 / count | 0.90-1.01 / 0.97-1.06 (3 counts and one top-10 pass) | |
-| steady top-10 / count | 1.010 (pass) / 0.966 (fail) | inconclusive |
+| clean count, qps ratio | 0.79-0.97 (and: fail; or: inconclusive) | 0.78-0.99 (and: fail; or:c1 pass) |
+| churned top-10 / count | 0.90-1.01 / 0.97-1.06 (3 counts and one top-10 pass) | 0.89-0.92 (fail) / 0.95-0.98 (inconclusive) |
+| steady top-10 / count | 1.010 (pass) / 0.966 (fail) | 0.978 / 0.966 (inconclusive) |
 | cold first query, p99 | 379 vs 337 ms (inconclusive) | 1,481 vs 500 ms |
 | index bytes | +0.03% | |
 | build time | 1.48 (fail, one outlier) | |
