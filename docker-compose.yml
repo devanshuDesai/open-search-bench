@@ -2,7 +2,8 @@ services:
   paradedb:  # serves the `paradedb`, `gin` and `bitbm25-pg` engines
     # ParadeDB's image with pg_bitbm25 added (docker/pg_bitbm25.Dockerfile); the pin is the
     # pg_search release the published comparisons ran (0.26.6 on Postgres 18)
-    image: bench-paradedb-bitbm25:${PARADEDB_TAG:-0.26.6-pg18}
+    # (BITBM25_REF tags each gate side's image; a plain `docker compose build` keeps `local`)
+    image: bench-paradedb-bitbm25:${BITBM25_REF:-local}-${PARADEDB_TAG:-0.26.6-pg18}
     build:
       context: docker
       dockerfile: pg_bitbm25.Dockerfile
