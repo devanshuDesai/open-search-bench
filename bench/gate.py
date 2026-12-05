@@ -544,6 +544,10 @@ def _gate(args):
                 facts[side] = _setup(side, docs, cfg)
                 guard("measured")
                 measured[side] = _measured(side, qs, args.min_seconds)
+                if not args.skip_machine_check:
+                    # the setup's one-time load (the corpus, a side's tables) is no run's growth: the
+                    # next run is compared with the machine as this side's timed runs found it
+                    machine = machine_ok(None)[1]
             guard("size")
             sizes[side].append(_size_build(side, cfg))
             for (table, clients, w, p), name in zip(judged, names):
