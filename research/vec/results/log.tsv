@@ -2614,3 +2614,4 @@ levels=128,128,256,256	clip=4	k=10	probe=316/316	recall=1.0000	identical=20/20	m
 2026-12-04T12:26:33	robust	cohere-100k	test=partition	result=pass	build=pg-bench	partitions=4	mismatched=0	merge_append=True
 2026-12-04T12:26:37	robust	cohere-100k	test=files	result=pass	build=pg-bench	tablespace_cache_files=1->1	mismatched=0	dropped_index_files=0	dropped_database_dir=removed
 2026-12-04T12:28:09	robust	cohere-100k	test=check_sql	result=pass	build=pg-bench	exit=0	tail=drop cascades to table proven_damage.cases | drop cascades to function proven_damage.damage(integer) | drop cascades to function proven_damage.after(integer)
+2026-12-05T18:56:09	pg10m_build	cohere-10m/halfvec	engine=hnsw_ef64	seconds=21373	result=killed	note=every process ended when the session worker restarted at 18:26; 6475654 of 10000000 rows in the graph; in memory to 2.9M rows (16.6 min); then on disk at 192 rows/s (13:30-14:30) falling to 158 rows/s (17:30-18:26); left a 13 GB orphan file
