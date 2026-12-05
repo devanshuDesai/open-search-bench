@@ -92,7 +92,8 @@ with positions off, 10 with positions on, a laptop that was swapping), is in
 
 Most of the top-10 gap was the client's prepared statements: a prepared top-10 replanned at every
 execution. With that fixed after the run, pgbench at 500k rows puts prepared top-10 at 0.97-1.00 of
-`main`; a prepared selective count still replans (0.83-0.86, 0.97-1.00 when forced generic).
+`main`. Prepared selective counts replanned too, until searches were costed by the postings they
+read; they now settle on the cached plan and run at 0.95-0.96 of `main` (medians of 4 runs, ABA).
 
 ## Vector search
 
