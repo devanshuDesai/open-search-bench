@@ -664,11 +664,13 @@ neither gave a wrong exact answer:
 - If a cache sweep runs in the same transaction as `SAVEPOINT; REINDEX`, a later `ROLLBACK TO`
   may find the old cache file gone. The index then rebuilds it from its pages on the first search:
   extra work, never a wrong answer.
-- Speed of the new kernels on ARM hardware. Under qemu (aarch64 with the dot-product extension), all
-  19 kernel tests pass, and the NEON kernels give the plain loops' bits on every run length, width
-  and extreme value; six deliberate breaks in the NEON code each fail a test (proven de387ec). The
-  results match x86 builds that use FMA bit for bit. NEON reads two-term weights (data with one
-  dominant direction, such as Cohere 10M) one row at a time, not four: correct, but slower.
+- Speed of round 3's kernels on ARM hardware is not measured here, by decision: x86 is the target,
+  because most cloud database servers run on it. Rounds 1 and 2 measured ARM (an M4) and their
+  numbers stand. Under qemu (aarch64 with the dot-product extension), all 19 kernel tests pass, and
+  the NEON kernels give the plain loops' bits on every run length, width and extreme value; six
+  deliberate breaks in the NEON code each fail a test (proven de387ec). NEON reads two-term weights
+  (data with one dominant direction, such as Cohere 10M) one row at a time, not four: correct, but
+  slower than it could be.
 - A real four-machine cluster, and Citus. postgres_fdw still queries shards one after another.
 
 ## Round 2 (2026-11-28)
