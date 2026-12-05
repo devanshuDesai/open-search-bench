@@ -19,13 +19,16 @@ TSOP = {"or": " | ", "and": " & ", "phrase": " <-> "}
 
 class _Postgres:
     table = index = ""
+    # psycopg's: a statement is prepared on the server from its fifth execution (0: the first;
+    # None: never)
+    prepare_threshold: int | None = 5
 
     @property
     def con(self):
         """One connection per client thread; a shared connection would serialize concurrent clients."""
         local = self.__dict__.setdefault("_local", threading.local())
         if not hasattr(local, "con"):
-            local.con = psycopg.connect(DSN, autocommit=True)
+            local.con = psycopg.connect(DSN, autocommit=True, prepare_threshold=self.prepare_threshold)
             local.con.execute("SET statement_timeout = '60s'")
             self.__dict__.setdefault("_all", []).append(local.con)
         return local.con

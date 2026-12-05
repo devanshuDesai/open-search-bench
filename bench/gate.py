@@ -19,6 +19,9 @@ import time
 
 QPS_FAIL, QPS_PASS, QPS_LOW, P99_MAX = 0.98, 0.98, 0.95, 1.10
 JUDGED = [f"{m}:{k}" for m in ("top10", "count") for k in ("or", "and")]
+# each judged term workload twice: every statement prepared from its first execution, and never
+# prepared (Codex r5: a client's prepared statements and plain ones cost differently)
+PREPARE = {"prep": 0, "plain": None}
 MEASURED = ["two-field:order", "two-field:other", "sparse", "filter-top10", "sort-col", "agg-group"]
 
 
@@ -124,8 +127,9 @@ def pair_order(i: int) -> tuple[str, str]:
 
 
 def steps(workload: str) -> list[str]:
-    """A workload's steps in a run: the cold one restarts with the cache removed and never warms."""
-    if workload == "cold":
+    """A workload's steps in a run: the cold ones restart (cold:rm with the cache removed) and never
+    warm."""
+    if workload.startswith("cold"):
         return ["restart", "timed"]
     return ["warmup", "timed"]
 
@@ -155,13 +159,17 @@ MIN_FREE_DISK = 10 * 2**30
 
 
 def guard(step: str):
-    """Before every step: under 10 GB free on the system disk, the containers stop and the gate exits."""
+    """Before every step: under 10 GB free on the system disk, or at memory pressure level 4
+    (critical), the containers stop and the gate exits."""
     import shutil
 
     free = shutil.disk_usage("/System/Volumes/Data").free
     if free < MIN_FREE_DISK:
         subprocess.run(["docker", "compose", "down"], capture_output=True)
         raise GateStop(f"stop: disk: {free / 2**30:.1f} GB free before {step}")
+    if _sh("sysctl -n kern.memorystatus_vm_pressure_level").strip() == "4":
+        subprocess.run(["docker", "compose", "down"], capture_output=True)
+        raise GateStop(f"stop: memory pressure level 4 before {step}")
 
 
 # ---- orchestration ----
@@ -205,9 +213,11 @@ def _up(side: str):
     _wait_ready()
 
 
-def _restart_cold(side: str):
-    """The cold workload's start: the index's cache files removed, the server restarted."""
-    _compose("exec", "-T", "paradedb", "sh", "-c", 'rm -rf "$PGDATA"/bitbm25_cache', env=_side_env(side))
+def _restart_cold(side: str, remove_cache: bool):
+    """A cold workload's start: the server restarted, the index's cache files removed first or kept
+    (as a restart finds them: written by the build, or by the queries before)."""
+    if remove_cache:
+        _compose("exec", "-T", "paradedb", "sh", "-c", 'rm -rf "$PGDATA"/bitbm25_cache', env=_side_env(side))
     _compose("restart", "paradedb", env=_side_env(side))
     _wait_ready()
 
@@ -505,9 +515,9 @@ def _gate(args):
 
     RESULTS.mkdir(exist_ok=True)
     jsonl = open(RESULTS / f"gate-{stamp}.jsonl", "w")
-    judged = [(t, c, w) for t in ("clean", "churned") for c in args.clients for w in JUDGED]
-    names = [f"{t}:{w}:c{c}" for t, c, w in judged] + ["cold", "steady:top10", "steady:count"]
-    res = {side: {n: [] for n in names} for side in sides}
+    judged = [(t, c, w, p) for t in ("clean", "churned") for c in args.clients for w in JUDGED for p in PREPARE]
+    names = [f"{t}:{w}:c{c}:{p}" for t, c, w, p in judged] + ["cold:restart", "steady:top10", "steady:count"]
+    res = {side: {n: [] for n in names + ["cold:rm"]} for side in sides}
     sizes = {side: [] for side in sides}
     measured, facts, inserted, machines = {}, {}, {}, []
     CANDIDATE_OPTS["value"] = args.candidate_opts
@@ -536,10 +546,11 @@ def _gate(args):
                 measured[side] = _measured(side, qs, args.min_seconds)
             guard("size")
             sizes[side].append(_size_build(side, cfg))
-            for (table, clients, w), name in zip(judged, names):
+            for (table, clients, w, p), name in zip(judged, names):
                 guard(name)
                 mode, kind = w.split(":")
                 e = _bb("docs_bb", "docs_bb_idx") if table == "clean" else _bb("docs_churn", "docs_churn_idx")
+                e.prepare_threshold = PREPARE[p]
                 run, lat = _timed(e, mode, kind, [q for q in qs if q["kind"] == kind], clients, args.min_seconds)
                 e.close()
                 run.workload = name
@@ -553,12 +564,15 @@ def _gate(args):
                 check_run(run)
                 res[side][f"steady:{m}"].append(run)
                 jsonl.write(json.dumps({"pair": pair, "side": side, **dataclasses.asdict(run), "latencies_ms": lat}) + "\n")
-            guard("cold")
-            _restart_cold(side)
-            run, lat = _cold([q for q in qs if q["kind"] == "or"], docs)
-            check_run(run)
-            res[side]["cold"].append(run)
-            jsonl.write(json.dumps({"pair": pair, "side": side, **dataclasses.asdict(run), "latencies_ms": lat}) + "\n")
+            # judged: a restart that finds the cache; measured only: the cache removed first
+            for name, remove in (("cold:restart", False), ("cold:rm", True)):
+                guard(name)
+                _restart_cold(side, remove)
+                run, lat = _cold([q for q in qs if q["kind"] == "or"], docs)
+                run.workload = name
+                check_run(run)
+                res[side][name].append(run)
+                jsonl.write(json.dumps({"pair": pair, "side": side, **dataclasses.asdict(run), "latencies_ms": lat}) + "\n")
             jsonl.flush()
         pair += 1
         if pair < args.pairs:
@@ -585,9 +599,11 @@ def _gate(args):
     lines += ["", f"size and build: {size} (bytes {sizes['baseline'][0][0]:,} → {sizes['candidate'][0][0]:,}; build s {[round(b, 2) for _, b in sizes['baseline']]} → {[round(c, 2) for _, c in sizes['candidate']]}, paired mean ratio {build_ratio:.3f})", ""]
     # the first plan after a flush builds that segment's cache file: steady's and cold's slowest
     # queries, reported apart from the verdicts
-    for n in ("steady:top10", "steady:count", "cold"):
+    for n in ("steady:top10", "steady:count", "cold:restart", "cold:rm"):
         for side in sides:
             lines.append(f"{n} {side}: p99 {statistics.mean(r.p99_ms for r in res[side][n]):.1f} ms over {len(res[side][n])} runs")
+    rm = paired_verdict(res["baseline"]["cold:rm"], res["candidate"]["cold:rm"], args.max_pairs)
+    lines.append(f"cold:rm (measured, not judged): qps ratio {rm.mean:.3f} [{rm.ci[0]:.3f}, {rm.ci[1]:.3f}], p99 ratio {rm.p99_mean:.3f} [{rm.p99_ci[0]:.3f}, {rm.p99_ci[1]:.3f}]")
     lines.append("")
     lines += ["| measured | candidate qps | baseline qps | ratio |", "|---|---|---|---|"]
     for n in MEASURED:

@@ -76,7 +76,8 @@ def test_pair_order_alternates():
 
 
 def test_cold_has_no_warmup():
-    steps = gate.steps("cold")
+    assert gate.steps("cold:rm") == gate.steps("cold:restart")
+    steps = gate.steps("cold:restart")
     assert "warmup" not in steps and steps.index("restart") < steps.index("timed")
     assert gate.steps("top10:or")[:1] == ["warmup"]
 
