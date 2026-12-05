@@ -521,24 +521,27 @@ def _gate(args):
     sizes = {side: [] for side in sides}
     measured, facts, inserted, machines = {}, {}, {}, []
     CANDIDATE_OPTS["value"] = args.candidate_opts
-    machine, pair = None, 0
+    machine, pair, grew = None, 0, False
     while True:
+        grew = False  # this pair's: past SWAP_GROWTH_MB in a run, the gate doesn't extend
         for side in pair_order(pair):
             SIDE["value"] = side
             guard(f"pair {pair} {side}")
             for attempt in range(4):
                 if attempt == 3:
-                    raise GateStop("inconclusive: machine: swap grew or memory pressure is critical")
+                    raise GateStop("inconclusive: machine: memory pressure is critical")
                 _up(side)
                 if args.skip_machine_check:
                     break
-                # compared with the last accepted run, never with a refused attempt
+                # memory pressure level 4 refuses a run; swap growth (compared with the last accepted
+                # run) only stops the gate from extending past --pairs
                 ok, state = machine_ok(machine)
-                if ok:
+                if state[2] != "4":
+                    grew = grew or not ok
                     machine = state
                     break
                 time.sleep(60)
-            machines.append({"pair": pair, "side": side, "swap_used_mb": machine and machine[0], "vm_swap_kb": machine and machine[1], "pressure": machine and machine[2]})
+            machines.append({"pair": pair, "side": side, "swap_used_mb": machine and machine[0], "vm_swap_kb": machine and machine[1], "pressure": machine and machine[2], "grew": grew})
             if pair == 0:
                 guard("setup")
                 facts[side] = _setup(side, docs, cfg)
@@ -582,8 +585,10 @@ def _gate(args):
         if pair < args.pairs:
             continue
         verdicts = {n: paired_verdict(res["baseline"][n], res["candidate"][n], args.max_pairs) for n in names}
-        if all(v.verdict != "more" for v in verdicts.values()) or pair >= args.max_pairs:
+        if all(v.verdict != "more" for v in verdicts.values()) or pair >= args.max_pairs or grew:
             break
+    # no pair follows: a straddle is inconclusive
+    verdicts = {n: paired_verdict(res["baseline"][n], res["candidate"][n], pair) for n in names}
     _compose("down")
     size = size_build_verdict(
         statistics.mean(s for s, _ in sizes["baseline"]), statistics.mean(s for s, _ in sizes["candidate"]),
