@@ -3,7 +3,10 @@
 The whitespace tokenizer's analysis is reproduced independently here (split on whitespace, fold
 case, drop stopwords and short words), so the extension's `stopwords`, `stopword_list` and
 `min_token_bytes` are checked by row counts and BM25 scores, and `bitbm25.expand_synonyms` by
-its exact output against a separate implementation of the spec's rules ("Synonyms"). Other
+its exact output against a Python implementation of the spec's rules ("Synonyms"). That one
+follows the engine's algorithm closely (longest left side, union, no-op fallback), so it checks
+the SQL plumbing, quoting, analysis and modes more than the algorithm, which the engine's own
+brute-force test covers; max_alternatives, positions and rule errors are pg regression tests. Other
 tokenizers are checked by fixtures in the engine: a Python copy of ICU or Jieba would prove nothing
 more.
 """
