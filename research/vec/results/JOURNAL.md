@@ -2211,5 +2211,11 @@ safe? And does robust.py check what it says it does?
   earlier runs compared the index with itself). robust.py's check_sql step runs pg_proven
   b26d97f's check.sql: the current one announces 7 deliberate ERRORs, and robust.py stops at an
   ERROR.
+- **ops.py's backup test on 3b33f4e: pass.** Four base backups while a racer folded a 300k-row
+  index about once a second (folds during the backups: 13, 38, 2 and 20). With caches in
+  backups, each backup held 1 or 2 cache files and no temporary file; each restored node folded
+  forward from the backup's file (6 to 18, 50 to 87, 123 to 124) in 0.7 to 1.0 s, without reading
+  the table, and gave 0 differences. With `cache_in_backups = off`, the restored node made its
+  cache from the table (6.0 s). Before the fix, a backup could hold only a 355 MB temporary file.
 - **Not done.** A Citus cluster: the agent asked to set one up was stopped by the session's
   permission check before it started.

@@ -991,7 +991,12 @@ Faults found in the harness and in operations, and fixed:
   one, so the backup held a half-written temporary file and no cache. The restored node then made
   the cache again from the table. Now a file being written is named `pgsql_tmp...`, which base
   backups skip. A fold also keeps the file it replaced for `proven.replaced_cache_keep` (one hour
-  by default). check.sql checks both.
+  by default). check.sql checks both. On 3b33f4e, `ops.py`'s backup test passes: during four base
+  backups of a 300k-row table, the primary folded 13, 38, 2 and 20 times. Each backup with caches
+  in backups held 1 or 2 cache files and no temporary file. Each restored node folded its cache
+  forward over the WAL without reading the table (from fold 6 to 18 in 0.7 s, for example), and
+  its answers had 0 differences. With `proven.cache_in_backups = off`, the restored node made the
+  cache from the table in 6 s, as designed.
 - **Operations** (`lab/vec/ops.py`, Cohere 100k, an agent wrote it): point-in-time recovery to a
   restore point, to an LSN and to the end of the archive, row by row against the writers' log;
   logical replication to two subscribers; pgbouncer in transaction mode, with prepared statements
