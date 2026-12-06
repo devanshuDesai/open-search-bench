@@ -976,11 +976,12 @@ What a competitor can still say:
 
 **`four_bit_levels` with less memory** (pg_proven 3b33f4e; the same 10M table, 256-bit sketches,
 ordered rows; two runs at 4 and 3 GB, one at 6 GB and with all memory; PRISM in the same session;
-median ms). The int8 columns are from the table above.
+median ms). The int8 columns are from the table above, except with all memory: that row was
+measured after the int8 index was built again on 3b33f4e, with PRISM again (PRISM's two numbers).
 
 | memory left | 4-bit 512 / 1,024 / 2,048 | 4-bit at 0.35: 768 / 1,536 | int8 512 / 1,024 / 2,048 | int8 at 0.35 | PRISM 160 / 320 / 640 / 1,280 |
 |---|---|---|---|---|---|
-| all | 3.35 / 5.59 / 9.32 | 3.70 / 6.37 | | | 4.92 / 11.65 / 20.95 / 37.78 |
+| all | 3.35 / 5.59 / 9.32 | 3.70 / 6.37 | 3.23 / 5.29 / 8.90 | 3.96 / 7.02 | 4.92, 5.00 / 11.65, 11.50 / 20.95, 20.32 / 37.78, 36.75 |
 | 6 GB | 16.85 (8.18 in the second pass) / 7.97 / 11.11 | 4.33 / 7.40 | 7.1 / 7.7 / 11.9 | | 8.60 / 15.54 / 22.19 / 41.03 |
 | 4 GB | 21.3, 22.7 / 27.5, 30.2 / 32.4, 41.3 | 12.1, 13.9 / 16.0, 17.8 | 20.5, 23.0 / 26.0, 29.9 / 35.6, 34.2 | 15.1 / 17.0 | 8.3, 5.5 / 15.4, 19.0 / 22.7, 39.1 / 45.5, 68.4 |
 | 3 GB | 31.5, 40.3 / 40.2, 41.9 / 48.7, 50.8 | 17.5, 18.1 / 21.0, 21.9 | 34.1, 34.7 / 40.6, 41.5 / 47.9, 45.7 | 16.9 / 21.2 | 8.3, 8.5 / 16.8, 17.6 / 35.5, 34.0 / 60.6, 61.2 |
@@ -989,7 +990,9 @@ The 4-bit cache is 6.3 GB against 7.2 (12.5% smaller), with the same recall at e
 With less memory, its medians and its p95 (at 4 GB, 83 to 274 ms with a share of 0.5 and 54 to 91
 with 0.35) are those of the int8 index, within the spread of the runs. More of the smaller file
 stays in memory (36% against 30% at 4 GB), and the time does not change. With all memory, 4-bit
-levels were 5% to 12% slower in median on the 192-bit build (see "Storing the index once"). In
+levels are 4% to 6% slower in median at the default share and no slower at 0.35 (PRISM moved by 3%
+or less between the two sessions); on the 192-bit build they were 5% to 12% slower (see "Storing
+the index once"). In
 this session, with 6 GB, proven with a share of 0.35 gave 0.994 recall in 7.40 ms against PRISM's
 0.995 in 15.54 ms.
 
@@ -999,7 +1002,7 @@ Defaults, and why:
   14.4) at the same speed. The cost: a node without a cache answers from the table, exactly and
   at sequential-scan speed, for about 3 minutes at 10M while a worker makes the cache.
   `codes_in_pages = true` builds format 4, which keeps the codes in the pages too.
-- **`four_bit_levels` off.** It saves 12% of the cache, costs 5% to 12% of the median with all
+- **`four_bit_levels` off.** It saves 12% of the cache, costs 4% to 12% of the median with all
   memory, and gains no time with less.
 - **`sketch_dims` 0** (the kernel's choice: 192 bits on Cohere). At 1M, 256 bits cost 10% to 25%
   in median at high recall. At 10M, 256 bits with ordered rows, against 192 bits on the build

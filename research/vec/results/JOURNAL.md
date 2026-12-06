@@ -2212,7 +2212,10 @@ safe? And does robust.py check what it says it does?
   45.7. The p95 is the same (at 4 GB 83 to 274 ms; 54 to 91 at 0.35). 36% of the 4-bit files stayed
   in memory at 4 GB against 30% of the int8 ones: about the same bytes. So it saves 12% of the
   cache and no time; it stays off by default. PRISM moved by up to 1.8 times between runs (nprobe
-  640 at 4 GB: 22.7 and 39.1 ms).
+  640 at 4 GB: 22.7 and 39.1 ms). With all memory (the int8 index built again on 3b33f4e, in 1,566 s,
+  and PRISM run again beside it): int8 3.23 / 5.29 / 8.90 ms against 4-bit 3.35 / 5.59 / 9.32, and
+  at 0.35 3.96 / 7.02 against 3.70 / 6.37; PRISM 5.00 / 11.50 / 20.32 / 36.75 against 4.92 / 11.65
+  / 20.95 / 37.78 in the 4-bit session.
 - **robust.py on 3b33f4e, the fixed harness: 14 of 14.** Two more faults of the harness showed on
   the way. The replica check counted exactly one cache file on the standby; it now allows the one
   a fold replaced (`proven.replaced_cache_keep`), which still fails a standby that keeps one per
