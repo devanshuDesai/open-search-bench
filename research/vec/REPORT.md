@@ -802,6 +802,27 @@ wasted the disk and pushed the hot level 0 and sketches (1.7 GB) out of memory. 
   earlier in the server's run, then evicted) took 72.6 s with 1.46 million major faults. While it
   folds, the backend now marks the whole map `MADV_SEQUENTIAL`, then the deeper sections random
   again: 30.1 s, 85,000 faults, the same 7.09 GiB read.
+- **A review of these changes** (an agent that read the code) found six faults, none of which
+  changed an answer; all are fixed (proven 1ecf4d9, pg_proven below):
+  - `proven_prewarm`, a scan with only filter quals (it reads every row's id) and the vacuum and
+    fold-forward verdicts read whole sections with random advice on. They now hold the same
+    sequential guard as a fold; the guard nests.
+  - The kernel also advised the rows added since the last fold, which pg_proven holds in its own
+    memory: wasted system calls. It now advises only the segment's rows and their copies; the
+    kernel test searches with such rows and fails if they are advised.
+  - Each section was advised apart, which split a map into about 29 regions. Sections that meet
+    are now advised as one range: about 9 (once.py's Q7 checks at most 9).
+  - `auto` counted faults per backend; now per cache, so a cache out of memory does not turn the
+    advice on for one in memory.
+  - Since Linux 6.3 the system ignores use through a map marked random when it frees pages, so
+    the deeper levels leave memory before level 0 and the sketches. The measurements include this.
+- **`proven_prewarm` read nothing.** Measuring the review's first fault at 10M showed that
+  `proven_prewarm` returned at once with 0 bytes read: its loop summed each byte times zero, and
+  the compiler dropped the reads. It has done so since pg_proven moved to its own repository. It
+  now reads each page (`read_volatile`); once.py's Q8 evicts a noted cache and checks that a
+  prewarm brings it back (3% in memory on the old loop, 100% now).
+- After the fixes, at 4 GB with the default `auto`: 59.2 ms a query at 512 lists (348 faults);
+  a cold fold 27.7 s.
 
 once.py's Q7 checks that the deeper sections are mapped for random reads and the file's head is
 not, also after a fold, and that a search with the advice returns the rows and distances of one

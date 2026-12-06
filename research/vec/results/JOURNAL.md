@@ -1997,9 +1997,20 @@ proven need in memory at 10M, against PRISM?
     At 6 GB proven is faster than PRISM at high recall (0.9963 in 9.4 to 11.9 ms against 0.9980
     in 20.5). At 4 and 3 GB PRISM is 1.9 to 5.9 times faster: its 2.4 GB index fits, proven's
     deeper levels do not.
+- **A review of the change** (an agent reading the code) found six faults, none changing an
+  answer, all fixed: whole-section reads under random advice (prewarm, a filter-only scan's ids,
+  the vacuum and fold-forward verdicts) now hold the fold's sequential guard; the kernel no longer
+  advises rows added since the fold (heap memory; kernel 1ecf4d9, its test now covers them);
+  sections that meet are advised as one range (9 map regions, not 29); `auto` counts faults per
+  cache; and since Linux 6.3 a map marked random loses its pages' recency at reclaim (documented).
+- **`proven_prewarm` read nothing**, found while measuring the review's first fault: 0 bytes read
+  at 10M, because its loop summed each byte times zero and the compiler dropped the reads. It now
+  reads each page with `read_volatile`; once.py Q8 fails on the old loop (3% in memory after) and
+  passes on the fix (100%).
 - **Checks.** The kernel's tests pass (70), including a new one: advice changes no answer and names
-  only bytes `read_by_row` gives (it fails if level 0 is advised); all 70 pass in the default
-  build, with overflow checks, and for baseline x86-64. once.py's new Q7: the deeper sections are
-  mapped `rr`, the file's head is not, also after a fold, and prefetch on returns what off returns.
+  only bytes `read_by_row` gives, also with rows added since (it fails if level 0 or those rows
+  are advised); all 70 pass in the default build, with overflow checks, and for baseline x86-64.
+  once.py's new Q7: the deeper sections are mapped `rr`, the file's head is not, at most 9
+  regions, also after a fold and a prewarm, and prefetch on returns what off returns.
 
 Next: the write-up of round 3's open items; `four_bit_levels` under memory pressure.
