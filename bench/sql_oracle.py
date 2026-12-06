@@ -47,12 +47,12 @@ def leaf_scores(values: dict, query: str | None, gaps: str = "collapse", transpo
     costing 1 when `transpositions`. BM25 with the field's
     own N, average length and df over its non-NULL values, Lucene idf, k1 1.2, b 0.75, over the
     leaf's scoring terms present in the row; contributions summed in f64. A term written n times
-    weighs n (foundation revision 5: its idf times n). NULL field or NULL query: UNKNOWN (None);
-    no match: False."""
+    weighs n, and a boosted occurrence its boost (TIN's additive rule, query-shape spec); a whole
+    text's `(q)^=c` scores c. NULL field or NULL query: UNKNOWN (None); no match: False."""
     if query is None:
         return {i: (None, 0.0) for i in values}
-    q = tinql.compile_query(query, an, gaps)
-    weight = tinql.scoring_terms(q)
+    q, constant = tinql.compile_leaf(query, an, gaps)
+    weight = tinql.scoring_weights(q)
     rows = {i: tinql.row_of(v, gaps, an) for i, v in values.items()}
     present = [r for r in rows.values() if r is not None]
     n = len(present)
@@ -66,6 +66,9 @@ def leaf_scores(values: dict, query: str | None, gaps: str = "collapse", transpo
         if not tinql.matches(q, r, transpositions):
             out[i] = (False, 0.0)
             continue
+        if constant is not None:  # `(q)^=c`: the leaf scores c wherever q matches
+            out[i] = (True, constant)
+            continue
         s = 0.0
         for t, w in weight.items():
             tf = len(r.pos.get(t, ()))
@@ -73,6 +76,28 @@ def leaf_scores(values: dict, query: str | None, gaps: str = "collapse", transpo
                 idf = math.log(1 + (n - df[t] + 0.5) / (df[t] + 0.5)) * w
                 s += idf * tf * (K1 + 1) / (tf + K1 * (1 - B + B * r.n / avg))
         out[i] = (True, s)
+    return out
+
+
+def any_leaf(values: dict, elements: list | None, gaps: str = "collapse", transpositions: bool = False, an: tinql.Analysis = tinql.PLAIN) -> dict:
+    """{id: (truth, score)} for `field ==> ANY (elements)`, SQL's `= ANY` three values (query-shape
+    spec): a NULL array is UNKNOWN on every row; an empty one FALSE on every row (NULL fields too);
+    else TRUE where the OR of the non-NULL elements matches, otherwise UNKNOWN where the field is
+    NULL or an element is NULL, else FALSE. A TRUE row scores as the OR of the elements, one leaf
+    (its terms weighed by the additive rule)."""
+    if elements is None:
+        return {i: (None, 0.0) for i in values}
+    if not elements:
+        return {i: (False, 0.0) for i in values}
+    kept = [e for e in elements if e is not None]
+    whole = leaf_scores(values, " OR ".join(f"({e})" for e in kept), gaps, transpositions, an) if kept else {i: (False, 0.0) for i in values}
+    out = {}
+    for i, v in values.items():
+        t, sc = whole[i]
+        if t:
+            out[i] = (True, sc)
+        else:
+            out[i] = (None if v is None or len(kept) < len(elements) else False, 0.0)
     return out
 
 
@@ -91,6 +116,7 @@ class Spec:
     icu: bool
     gaps: str = "collapse"  # the index's position_gaps
     transpositions: bool = False  # bitbm25.fuzzy_transposition_cost = 1
+    several: bool = False  # one bitbm25 index per searched column (query shape: several indexes)
 
 
 @dataclasses.dataclass
@@ -120,8 +146,15 @@ def _parts(stmt: Stmt, score: str, idcol: str):
     return f"{idcol}, n, price", f" ORDER BY n DESC NULLS LAST, price, {idcol} LIMIT {stmt.k}", ""
 
 
+def _leaf(f: str, q) -> str:
+    """The extension's `==>` for a leaf: a query text, or a list of elements as `==> ANY`."""
+    if isinstance(q, list):
+        return f"{f} ==> ANY (ARRAY[{', '.join('NULL' if e is None else _q(e) for e in q)}]::text[])"
+    return f"{f} ==> {_q(q)}"
+
+
 def extension_sql(stmt: Stmt, table: str = "t", limit: bool = True) -> str:
-    where = stmt.where.format(**{f"L{i}": f"{f} ==> {_q(q)}" for i, (f, q) in enumerate(stmt.leaves)})
+    where = stmt.where.format(**{f"L{i}": _leaf(f, q) for i, (f, q) in enumerate(stmt.leaves)})
     sel, order, group = _parts(stmt, "bitbm25.score(ctid)", "id")
     if not limit:
         order = ""
@@ -171,10 +204,18 @@ def _query(rng: random.Random) -> str | None:
     return rng.choice([a, f"{a} {b}", f"{a} OR {b}"])
 
 
+def _elements(rng: random.Random) -> list:
+    """An `==> ANY` array: empty, or 1-3 elements, a NULL among them now and then."""
+    if rng.random() < 0.1:
+        return []
+    return [None if rng.random() < 0.15 else rng.choice(WORDS) for _ in range(rng.randint(1, 3))]
+
+
 def random_stmt(rng: random.Random, spec: Spec) -> Stmt:
     """1–3 leaves and 0–3 filters under AND/OR, NOT over single atoms only (a leaf a passing NOT
-    rejects contributes nothing either way), plus a residual on `note` half the time."""
-    leaves = [(rng.choice(FIELDS), _query(rng)) for _ in range(rng.randint(1, 3))]
+    rejects contributes nothing either way), plus a residual on `note` half the time. On a
+    table with several indexes, a leaf is an `==> ANY` a quarter of the time."""
+    leaves = [(rng.choice(FIELDS), _elements(rng) if spec.several and rng.random() < 0.25 else _query(rng)) for _ in range(rng.randint(1, 3))]
     atoms = [f"{{L{i}}}" for i in range(len(leaves))] + [rng.choice(FILTERS)(rng) for _ in range(rng.randint(0, 3))]
     if spec.icu and rng.random() < 0.2:
         atoms.append(f"category_ci = '{rng.choice(['ALPHA', 'beta'])}'")
@@ -202,7 +243,7 @@ def _text(rng: random.Random):
     return " ".join(rng.choices(VOCAB, weights=[1 / (i + 1) for i in range(len(VOCAB))], k=rng.randint(3, 25)))
 
 
-def make_table(con, name: str, seed: int, rows: int) -> Spec:
+def make_table(con, name: str, seed: int, rows: int, several: bool = False) -> Spec:
     rng = random.Random(seed)
     icu = bool(con.execute("SELECT count(*) FROM pg_collation WHERE collprovider = 'i'").fetchone()[0])
     if icu:
@@ -239,20 +280,30 @@ def make_table(con, name: str, seed: int, rows: int) -> Spec:
         ))
     with con.cursor() as cur:
         cur.executemany(f"INSERT INTO {name} VALUES ({', '.join(['%s'] * 20)})", vals)
-    con.execute(
-        f"""CREATE INDEX {name}_idx ON {name} USING bitbm25 (title, body, tags, category bitbm25_keyword_ops,
-            category_c bitbm25_keyword_ops, category_ci bitbm25_keyword_ops, n, big, price, huge, tiny, v, at, d, flag, u,
-            during, meta) WITH (tokenizer = 'whitespace')"""
-    )
+    if several:
+        # a bitbm25 index per searched column (the filters are Postgres's), and btree indexes
+        for col in ["title", "body", "tags", "meta"]:
+            con.execute(f"CREATE INDEX {name}_{col} ON {name} USING bitbm25 ({col}) WITH (tokenizer = 'whitespace')")
+        con.execute(f"CREATE INDEX {name}_n ON {name} (n)")
+        con.execute(f"CREATE INDEX {name}_category ON {name} (category)")
+    else:
+        con.execute(
+            f"""CREATE INDEX {name}_idx ON {name} USING bitbm25 (title, body, tags, category bitbm25_keyword_ops,
+                category_c bitbm25_keyword_ops, category_ci bitbm25_keyword_ops, n, big, price, huge, tiny, v, at, d, flag, u,
+                during, meta) WITH (tokenizer = 'whitespace')"""
+        )
     con.execute(f"ANALYZE {name}")
-    return Spec(name, rows, icu)
+    return Spec(name, rows, icu, several=several)
 
 
 def load_leaves(con, spec: Spec, stmt: Stmt):
     """Each leaf's oracle answer over the heap as the current snapshot sees it, in temp table l<i>."""
     for i, (field, query) in enumerate(stmt.leaves):
         values = dict(con.execute(f"SELECT id, {field} FROM {spec.name}").fetchall())
-        scores = leaf_scores(values, query, spec.gaps, spec.transpositions)
+        if isinstance(query, list):
+            scores = any_leaf(values, query, spec.gaps, spec.transpositions)
+        else:
+            scores = leaf_scores(values, query, spec.gaps, spec.transpositions)
         con.execute(f"CREATE TEMP TABLE l{i} (id bigint, m bool, s float8) ON COMMIT DROP")
         with con.cursor().copy(f"COPY l{i} (id, m, s) FROM STDIN") as cp:
             for id_, (m, s) in scores.items():
@@ -333,14 +384,14 @@ def compare(con, stmt: Stmt, spec: Spec, scores_valid: bool):
             assert not ours, ctx
 
 
-def run(dsn: str, seeds, rows: int, statements: int = 50, concurrent: bool = False):
+def run(dsn: str, seeds, rows: int, statements: int = 50, concurrent: bool = False, several: bool = False):
     """`statements` random statements on a fresh table per seed, each compared. With
     `concurrent`, a second connection updates and deletes rows between comparisons: the index's
     statistics then count row versions the heap oracle doesn't see, so scores aren't compared."""
     with psycopg.connect(dsn, autocommit=True) as con, psycopg.connect(dsn, autocommit=True) as writer:
         for seed in seeds:
             rng = random.Random(seed)
-            spec = make_table(con, f"so_{seed}", seed, rows)
+            spec = make_table(con, f"so_{seed}", seed, rows, several)
             for _ in range(statements):
                 if concurrent:
                     ids = [rng.randint(1, rows) for _ in range(20)]
