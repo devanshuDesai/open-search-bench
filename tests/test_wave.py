@@ -283,3 +283,33 @@ def test_module_workloads():
     assert all(sql.count("%s") == 1 for _, sql in functions.WAVE_WORKLOADS)
     assert callable(functions.WAVE_SETUP)
     assert len(wave.judged_names([1, 8], functions.WAVE_WORKLOADS)) == 42 + 5
+
+
+def test_every_side_is_set_up_before_any_timed_pair(tmp_path, monkeypatch):
+    """A side timed right after its own setup (building, VACUUM, CHECKPOINT) runs slower than one that
+    wasn't: every side is set up in its own session before pair 0, so no timed session follows one."""
+    from bench import corpus
+
+    (tmp_path / "data" / "synthetic-10000").mkdir(parents=True)
+    (tmp_path / "data" / "synthetic-10000" / "queries.jsonl").write_text(json.dumps({"kind": "or", "terms": ["w1"]}) + "\n")
+    monkeypatch.setattr(corpus, "DATA", tmp_path / "data")
+    monkeypatch.setattr(corpus, "load", lambda name: ["w1 w2"])
+    monkeypatch.setattr(gate, "machine_ok", lambda prev, sh=None: (True, (0.0, 0, "1")))
+    events = []
+
+    def start(side):
+        side.data.mkdir(exist_ok=True)
+        return "postgresql://bench@localhost:1/postgres"
+
+    def run_pair(pair, baselines, names, runner, res, errors, session, guard):
+        events.append(("pair", pair))
+        errors.update({("head", n): "stub" for n in names})
+
+    monkeypatch.setattr(wave, "start", start)
+    monkeypatch.setattr(wave, "stop", lambda side: None)
+    monkeypatch.setattr(wave, "_running", lambda pg, data: data != wave.SHARED_DATA)
+    monkeypatch.setattr(gate, "_setup", lambda side, docs, cfg, pg_search=True, post_foundation=None: events.append(("setup", side)) or {})
+    monkeypatch.setattr(wave, "run_pair", run_pair)
+    rc = wave.main(sides_argv(tmp_path) + ["--pairs", "1", "--report", str(tmp_path / "r.md")], lock=tmp_path / "l", quiet=tmp_path / "q")
+    assert events == [("setup", "prev"), ("setup", "head"), ("pair", 0)]
+    assert rc == 1  # the stub failed every workload on head

@@ -446,6 +446,11 @@ def _gate(a, sides: dict) -> int:
     if shared:
         _cmd("sh", PG_SH, "stop")
     try:
+        # every side set up in a session of its own first: a session timed right after its side's
+        # setup (builds, VACUUM, CHECKPOINT) runs slower than its pair's other side
+        for s in [*baselines, "head"]:
+            with session(s):
+                pass
         while True:
             state["pair"] = pair
             run_pair(pair, baselines, names, workload, res, errors, session, _guard)
