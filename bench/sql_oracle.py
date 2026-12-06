@@ -47,12 +47,12 @@ def leaf_scores(values: dict, query: str | None, gaps: str = "collapse", transpo
     costing 1 when `transpositions`. BM25 with the field's
     own N, average length and df over its non-NULL values, Lucene idf, k1 1.2, b 0.75, over the
     leaf's scoring terms present in the row; contributions summed in f64. A term written n times
-    weighs n (foundation revision 5: its idf times n). NULL field or NULL query: UNKNOWN (None);
-    no match: False."""
+    weighs n, and a boosted occurrence its boost (TIN's additive rule, query-shape spec); a whole
+    text's `(q)^=c` scores c. NULL field or NULL query: UNKNOWN (None); no match: False."""
     if query is None:
         return {i: (None, 0.0) for i in values}
-    q = tinql.compile_query(query, an, gaps)
-    weight = tinql.scoring_terms(q)
+    q, constant = tinql.compile_leaf(query, an, gaps)
+    weight = tinql.scoring_weights(q)
     rows = {i: tinql.row_of(v, gaps, an) for i, v in values.items()}
     present = [r for r in rows.values() if r is not None]
     n = len(present)
@@ -66,6 +66,9 @@ def leaf_scores(values: dict, query: str | None, gaps: str = "collapse", transpo
         if not tinql.matches(q, r, transpositions):
             out[i] = (False, 0.0)
             continue
+        if constant is not None:  # `(q)^=c`: the leaf scores c wherever q matches
+            out[i] = (True, constant)
+            continue
         s = 0.0
         for t, w in weight.items():
             tf = len(r.pos.get(t, ()))
@@ -73,6 +76,28 @@ def leaf_scores(values: dict, query: str | None, gaps: str = "collapse", transpo
                 idf = math.log(1 + (n - df[t] + 0.5) / (df[t] + 0.5)) * w
                 s += idf * tf * (K1 + 1) / (tf + K1 * (1 - B + B * r.n / avg))
         out[i] = (True, s)
+    return out
+
+
+def any_leaf(values: dict, elements: list | None, gaps: str = "collapse", transpositions: bool = False, an: tinql.Analysis = tinql.PLAIN) -> dict:
+    """{id: (truth, score)} for `field ==> ANY (elements)`, SQL's `= ANY` three values (query-shape
+    spec): a NULL array is UNKNOWN on every row; an empty one FALSE on every row (NULL fields too);
+    else TRUE where the OR of the non-NULL elements matches, otherwise UNKNOWN where the field is
+    NULL or an element is NULL, else FALSE. A TRUE row scores as the OR of the elements, one leaf
+    (its terms weighed by the additive rule)."""
+    if elements is None:
+        return {i: (None, 0.0) for i in values}
+    if not elements:
+        return {i: (False, 0.0) for i in values}
+    kept = [e for e in elements if e is not None]
+    whole = leaf_scores(values, " OR ".join(f"({e})" for e in kept), gaps, transpositions, an) if kept else {i: (False, 0.0) for i in values}
+    out = {}
+    for i, v in values.items():
+        t, sc = whole[i]
+        if t:
+            out[i] = (True, sc)
+        else:
+            out[i] = (None if v is None or len(kept) < len(elements) else False, 0.0)
     return out
 
 
