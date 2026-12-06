@@ -1096,6 +1096,21 @@ def t_rebuildfo(ds):
         c.execute(f"VACUUM {T}")
         copy_rows(c, np.arange(52_000_100, 52_000_110, dtype=np.int32), np.asarray(ds.queries[50:60]) * np.float32(1.0001))
         steps.append(("again", c.execute("SELECT state, phase, rows_done FROM proven_rebuilds").fetchall(), ops.info(c)["fold"]))
+        # and on while the rebuild reads: a true nearest row deleted and VACUUMed, a query's copy inserted, every third
+        # round a fold, every 0.25 s
+        extra_gone, extra_new, r = [], [], 0
+        while r < 60 and any(x[0] == "running" for x in c.execute("SELECT state FROM proven_rebuilds").fetchall()):
+            g = int(ds.gt[100 + r][0])
+            c.execute(f"DELETE FROM {T} WHERE id = %s", (g,))
+            c.execute(f"VACUUM {T}")
+            copy_rows(c, np.array([52_001_000 + r], dtype=np.int32), np.asarray(ds.queries[160 + r:161 + r]))
+            if r % 3 == 2:
+                c.execute(f"SELECT proven_fold('{IDX}'::regclass)")
+            extra_gone.append((100 + r, g))
+            extra_new.append((160 + r, 52_001_000 + r))
+            r += 1
+            time.sleep(0.25)
+        steps.append(("rounds during the rebuild", r, c.execute("SELECT state, phase, rows_done FROM proven_rebuilds").fetchall(), ops.info(c)["fold"]))
     writes_s = time.time() - t_prom
     slow.unlink()
     ex = exact_on(link_ci(s_cli), ds.queries[:200], wait_index=600)
@@ -1113,6 +1128,14 @@ def t_rebuildfo(ds):
             st, ia, *_ = one_check(c, ds.queries[i])
             if g in ia:
                 fails.append(f"deleted row {g} returned")
+        for qi, g in extra_gone:
+            st, ia, *_ = one_check(c, ds.queries[qi])
+            if st != "ok" or g in ia:
+                fails.append(f"row {g} deleted during the rebuild: {st}, returned {g in ia}")
+        for qi, nid in extra_new:
+            st, ia, *_ = one_check(c, ds.queries[qi])
+            if st != "ok" or ia[0] != nid:
+                fails.append(f"copy {nid} of query {qi} inserted during the rebuild: {st} {ia[:2]}")
         final = c.execute("SELECT state, phase, rows_done, rows_total, failures FROM proven_rebuilds").fetchall()
         m = ops.info(c)
     lines = node_log(S, pos)
@@ -1120,8 +1143,10 @@ def t_rebuildfo(ds):
     say(f"rebuildfo: writes on the new primary took {writes_s:.1f} s: {steps}\n    exact {ex[:3] if ex else None} (index after {ex[3] if ex else None} s); "
         f"fails {fails[:5]}; rebuilds {final}; fold {m['fold']}\n    log:\n      " + "\n      ".join(lines[-20:]))
     record("rebuild_during_failover", ex is not None and ex[1] == 0 and not fails and not issues, rebuild_at_promotion=str(steps[0][1])[:80],
-           writes_s=f"{writes_s:.1f}", exact_checked=ex[0] if ex else "no index", exact_mismatched=ex[1] if ex else "no index",
+           writes_s=f"{writes_s:.1f}", rounds_during_rebuild=len(extra_new), targeted_checks=100 + len(extra_gone) + len(extra_new),
+           exact_checked=ex[0] if ex else "no index", exact_mismatched=ex[1] if ex else "no index",
            index_wait_s=f"{ex[3]:.1f}" if ex else "", targeted_failures=len(fails), fold=m["fold"], log_issues=len(issues),
+           log_issue_kinds=";".join(sorted({l.split("ERROR:")[-1].strip()[:60] for l in issues}))[:200],
            rebuild_lines=len([l for l in lines if "rebuil" in l or "from the table" in l]))
     stop(P, "immediate")  # (the old primary, cut off: not used again)
     NET.heal(s_up)
