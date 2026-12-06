@@ -338,13 +338,37 @@ def cache_files(node):
     return sorted(p for p in (node[0] / "pg_proven").rglob("*") if p.is_file()) if (node[0] / "pg_proven").exists() else []
 
 
+def rebuilt(node, timeout=300):
+    """Waits until the planner takes the index again (format 5: a node with no cache prices it out while a worker
+    makes the cache from the table; the EXPLAIN starts that worker). Seconds waited; exits on timeout."""
+    t0 = time.time()
+    while time.time() - t0 < timeout:
+        with connect(node) as c:
+            if uses_index(c)[0]:
+                return time.time() - t0
+        time.sleep(0.5)
+    sys.exit(f"the index is not used {timeout} s after its cache was lost")
+
+
+def rebuild_worker(node):
+    with connect(node) as c:
+        r = c.execute("SELECT pid FROM pg_stat_activity WHERE backend_type LIKE 'proven rebuild%'").fetchone()
+    return r[0] if r else None
+
+
 def t_cache(ds):
-    """The derived cache: deleted (a node without one must make it again from the pages), then damaged."""
+    """The derived cache: deleted (a worker makes it again from the table, and the planner takes a sequential scan
+    meanwhile), damaged (the file that fails its checksum is not used), and its rebuild killed part way (no
+    temporary file is left, and the next rebuild completes)."""
+    qs = ds.queries[:100]
     stop(PRIMARY)
     files = cache_files(PRIMARY)
     shutil.rmtree(PRIMARY[0] / "pg_proven", ignore_errors=True)
     start(PRIMARY)
-    bad1 = exact(PRIMARY, ds.queries[:100])
+    with connect(PRIMARY) as c:
+        first_plan = "index" if uses_index(c)[0] else "seq scan"
+    took = rebuilt(PRIMARY)
+    bad1 = exact(PRIMARY, qs)
     remade = cache_files(PRIMARY)
     # damaged: overwrite 64 KiB in the middle of the largest cache file with zeros
     stop(PRIMARY)
@@ -356,39 +380,48 @@ def t_cache(ds):
             f.write(bytes(65536))
         note = f"zeroed 64 KiB of {big.name} ({big.stat().st_size >> 20} MiB)"
     start(PRIMARY)
+    err = ""
     try:
-        bad2 = exact(PRIMARY, ds.queries[:100])
-        err = ""
+        bad2 = exact(PRIMARY, qs)  # (the index plan, if the planner still takes it: the scan finds the damage)
+    except SystemExit:
+        bad2 = []  # (the planner already prices the index out: its sequential scan is exact)
     except psycopg.Error as e:
         bad2, err = ["error"], str(e).splitlines()[0]
     if not running(PRIMARY):
         start(PRIMARY)
+    rebuilt(PRIMARY)
+    bad2 += exact(PRIMARY, qs)
     # the damaged bytes must not stay in use: the file is made again (or gone), not mapped as it is
     still_damaged = False
     if big is not None and big.exists():
         with open(big, "rb") as f:
             f.seek(big.stat().st_size // 2)
             still_damaged = f.read(65536) == bytes(65536)
-    # a rebuild cancelled part way (statement_timeout) leaves no temporary file behind
+    # a rebuild killed part way (its chunks slowed by the test hook) leaves no temporary file behind
     stop(PRIMARY)
     shutil.rmtree(PRIMARY[0] / "pg_proven", ignore_errors=True)
+    slow = PRIMARY[0] / "proven_slow_chunks"
+    slow.write_text("")
+    shutil.chown(slow, "vecbench") if os.geteuid() == 0 else None
     start(PRIMARY)
-    cancelled = False
-    with connect(PRIMARY, autocommit=False) as c:
-        try:
-            c.execute("SET LOCAL statement_timeout = '50ms'")
-            topk(c, ds.queries[0])
-        except psycopg.errors.QueryCanceled:
-            cancelled = True
-        c.rollback()
-        temps = [p.name for p in cache_files(PRIMARY) if "tmp" in p.name]
-    # leave a good cache behind for the next tests
-    stop(PRIMARY)
-    shutil.rmtree(PRIMARY[0] / "pg_proven", ignore_errors=True)
-    start(PRIMARY)
-    record("cache_deleted", not bad1 and bool(remade), files_before=len(files), files_remade=len(remade), mismatched=len(bad1))
+    with connect(PRIMARY) as c:
+        uses_index(c)  # (starts the worker)
+    pid, t0 = None, time.time()
+    while pid is None and time.time() - t0 < 30:
+        time.sleep(0.2)
+        pid = rebuild_worker(PRIMARY)
+    time.sleep(1.0)
+    with connect(PRIMARY) as c:
+        killed = pid is not None and c.execute("SELECT pg_terminate_backend(%s)", (pid,)).fetchone()[0]
+    time.sleep(1.0)
+    temps = [p.name for p in cache_files(PRIMARY) if "tmp" in p.name]
+    slow.unlink()
+    rebuilt(PRIMARY)
+    bad3 = exact(PRIMARY, qs[:20])
+    record("cache_deleted", not bad1 and bool(remade) and first_plan == "seq scan", files_before=len(files), files_remade=len(remade),
+           first_plan=first_plan, rebuilt_s=f"{took:.1f}", mismatched=len(bad1))
     record("cache_damaged", not bad2 and not still_damaged, damage=note, mismatched=len(bad2), error=err or "none", still_damaged=still_damaged)
-    record("cache_cancelled", cancelled and not temps, cancelled=cancelled, temporary_files=" ".join(temps) or "none")
+    record("cache_killed", bool(killed) and not temps and not bad3, killed=bool(killed), temporary_files=" ".join(temps) or "none", mismatched_after=len(bad3))
 
 
 def t_replica(ds):
