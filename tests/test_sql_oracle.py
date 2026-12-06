@@ -4,6 +4,9 @@ Postgres's own evaluation under one snapshot.
 The server tests need `docker compose up -d` with the pg_bitbm25 image; they are skipped when it
 is not reachable."""
 
+import functools
+import math
+import operator
 import random
 
 import numpy as np
@@ -113,3 +116,82 @@ def test_repeated_term_weighs_twice():
     assert all(twice[i][1] == 2 * once[i][1] for i in vals)
     mixed = leaf_scores(vals, "a OR a OR b")
     assert mixed[1][1] == leaf_scores(vals, "a OR b")[1][1] + once[1][1]
+
+
+# ---- the covering surface (covering plan Task 14; revision A2's B9) ----
+
+
+def test_random_cv_stmt_shapes():
+    rng = random.Random(5)
+    stmts = [so.random_stmt(rng, so.Spec("t", 100, icu=False, cv=True)) for _ in range(1000)]
+    assert {s.kind for s in stmts} == {"cv"} and {s.shape for s in stmts} == {"agg", "win"}
+    ext = [so.cv_extension_sql(s) for s in stmts]
+    ora = [so.cv_oracle_sql(s) for s in stmts]
+    text = "\n".join(ext)
+    for needle in [
+        # aggregates, DISTINCT, FILTER, HAVING, keys and key expressions, facets, windows
+        "count(DISTINCT", "sum(DISTINCT", "avg(DISTINCT", "bool_and(ok)", "stddev_samp(", "var_pop(", "percentile_cont(ARRAY[0, 0.25, NULL, 1])",
+        "percentile_disc(", "array_agg(", ")[1:", "string_agg(", "bitbm25.facet(ia", "bitbm25.facet(ta, ", "FILTER (WHERE", "HAVING", "GROUP BY",
+        "date_trunc('century', ts)", "date_bin(", "width_bucket(v,", "floor((v - 3) / 7) * 7 + 3", "(b - 3) / 5", "coalesce(cat, 'none')",
+        "OVER ()", "OVER w", "WINDOW w AS ()", "ORDER BY bitbm25.score(ctid) DESC, id LIMIT", "ORDER BY nr", "OFFSET",
+        # array predicates: NaN, -0, NULL elements and constants, other lower bounds
+        "fa @> '{NaN}'", "fa @> '{0}'", "fa = '{-0}'", "ia @> '{1,NULL}'", "ia = '[0:1]={1,2}'", "(SELECT NULL::int[])", "NULL::int = ALL(ia)",
+        # ranges of every type, numrange constants of other scales and 38 digits
+        "ir -|- ", "i8r ", "dr ", "tr ", "tzr ", "nr @> 1.50", "nr = '[1.0,2.0)'", "lower(nr) > 12345678901234567890123456789012345677",
+        "NOT (", " OR ", "==> (SELECT NULL::text)",
+    ]:
+        assert needle in text, needle
+    assert any(s.tail.count(",") >= 2 and "GROUP BY" in s.tail for s in stmts), "three keys"
+    assert any(t == "r" for s in stmts for _, t in s.cols), "a numrange key"
+    assert any(isinstance(t, tuple) for s in stmts for _, t in s.cols), "a float sum or avg"
+    assert any(len(so._where_leaves(s)) < len(s.leaves) for s in stmts), "a leaf in a FILTER"
+    assert any(not so._where_leaves(s) for s in stmts), "a filter-only statement"
+    assert not any("{S}" in s.tail + str(s.cols) and not so._where_leaves(s) for s in stmts), "a score needs a leaf"
+    for e, o in zip(ext, ora):
+        assert "{L" not in e and "{S}" not in e and "{L" not in o and "{S}" not in o
+        assert "==>" not in o and "bitbm25.score" not in o and "WITH h AS MATERIALIZED" in o
+
+
+def test_cv_comparisons():
+    # the documented display exceptions: a float zero's sign, a numrange key's display scale
+    assert so._cv_norm("-0", "z") == "0" and so._cv_norm("{-0,1,-0}", "z") == "{0,1,0}"
+    assert so._cv_norm("-0.5", "z") == "-0.5" and so._cv_norm("1e-05", "z") == "1e-05" and so._cv_norm("-0", "x") == "-0"
+    assert so._cv_norm("[1.0,2)", "r") == so._cv_norm("[1.00,2.0)", "r") != so._cv_norm("[1.0,2]", "r")
+    assert so._cv_norm("(,1.0]", "r") == "(,1]" and so._cv_norm("empty", "r") == "empty" and so._cv_norm(None, "r") is None
+    # R3's bound: a reordered sum is within it, a different one is not; non-finite values exact
+    r = random.Random(3)
+    xs = [r.uniform(-1e3, 1e3) for _ in range(999)]
+    rowwise = functools.reduce(operator.add, xs)  # Postgres's recursive sum (Python's sum compensates)
+    exact, n, abs_sum = repr(math.fsum(xs)), str(len(xs)), repr(math.fsum(map(abs, xs)))
+    tag = ("f", "sum", "v", False, "", "")
+    assert rowwise != math.fsum(xs)
+    assert so._float_ok(exact, repr(rowwise), n, abs_sum, tag)
+    assert not so._float_ok(repr(math.fsum(xs) + 1e-6), repr(rowwise), n, abs_sum, tag)
+    assert so._float_ok("NaN", "NaN", "3", "NaN", tag) and not so._float_ok("Infinity", "NaN", "3", "Infinity", tag)
+    assert so._float_ok("-0", "0", "2", "0", tag) and so._float_ok(None, None, "0", None, tag) and not so._float_ok("0", None, "0", None, tag)
+    # groups pair by their exact values, in any order
+    cols = [("cat", "x"), ("sum(v)", tag)]
+    ours = sorted([so._cv_parts(("b", "2"), cols, False), so._cv_parts(("a", "1"), cols, False)], key=so._cv_key)
+    want = sorted([so._cv_parts(("a", "1", "1", "1"), cols, True), so._cv_parts(("b", "2", "1", "2"), cols, True)], key=so._cv_key)
+    assert so._cv_same(ours, want, cols) is None
+    assert so._cv_same(ours, want[:1], cols) is not None
+
+
+def _covering_up():
+    try:
+        with psycopg.connect(DSN, connect_timeout=2) as con:
+            return con.execute("SELECT count(*) FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace WHERE n.nspname = 'bitbm25' AND p.proname = 'facet'").fetchone()[0] > 0
+    except psycopg.Error:
+        return False
+
+
+@pytest.mark.skipif(not _covering_up(), reason="needs a server with the covering pg_bitbm25 (bitbm25.facet): BENCH_PG_DSN")
+def test_covering_oracle():
+    for seeds, churn in [(range(20), False), (range(100, 103), True)]:
+        stats = so.run_cv(DSN, seeds=seeds, rows=2000, statements=40, churn=churn)
+        pushed = stats["pushed"] / stats["statements"]
+        print(f"\ncovering oracle{' under churn' if churn else ''}: {stats['statements']} statements, {pushed:.0%} through the bitbm25 "
+              f"aggregate/count/window path; by shape {dict(stats['pushed_shapes'])} of {dict(stats['shapes'])}; outcomes {dict(stats['outcomes'])}")
+        assert stats["statements"] == 40 * len(seeds)
+        # a statement that never takes the pushed path proves nothing about it
+        assert pushed >= 0.4 and stats["pushed_shapes"]["win"] > 0, stats["notes"].most_common(10)
