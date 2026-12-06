@@ -1827,3 +1827,33 @@ list was read. pgvector HNSW on full vectors at 10M had never finished. Can eith
   could not take the lock to truncate, and the disk nearly filled.
 
 Next: HNSW's recall and latency at 10M when the build finishes; the robust suite on 04b7266.
+
+## P34. HNSW at 10M finished; storing the index once (2026-12-06)
+
+The question: what does pgvector HNSW on full vectors give at 10M once its build finishes, and can
+proven's index be stored once (codes only in the cache) without losing exactness or availability?
+
+- **HNSW at 10M.** The stepwise build finished: 720 batches, 10.9 hours from the first move to the
+  swap, about 154 rows a second past the in-memory part. The index is 19.5 GB on a machine with 15
+  GB of memory. Run alone: 0.871 recall in 1.46 ms (ef_search 40), 0.924 in 9.4, 0.950 in 17.5,
+  0.963 in 35 and 0.972 in 131 ms (ef_search 800). A first run beside a test suite was within 10%,
+  except ef_search 400 (44 ms). proven on the same machine: 0.966 in 2.3 to 2.7 ms, 0.991 in 4.1 to
+  4.4. The gap is partly memory: HNSW's graph does not fit here, proven's index does. The index
+  was then dropped to make room for the store-once builds.
+- **Store once (pg_proven format 5).** The pages keep the model, each row's ctid and a keyed hash
+  of its vector, the filter columns, dead bits and the delta; the codes live only in the cache. A
+  node without a cache folds an older one forward, or a background worker makes it from the table
+  (by hash along HOT chains). An adversarial review found two privilege escalations (index
+  expressions run as the bootstrap superuser in the worker; the preload check ran under the
+  database owner's search_path), a planner note that outlived its cache (queries failed with an
+  ERROR; SET TABLESPACE deleted the cache), a lock held while the whole cache was written, a
+  rebuild of a replaced build that kept reading, and a quadratic warning path. All six are fixed
+  with tests that fail before the fix.
+- **4-bit levels by default.** The kernel's `four_bit_tail` makes the last two levels one block
+  and keeps half of it at 4 bits; on 768 dimensions that is the reviewed layout (128, 192, 192 at
+  8, 8, 4 bits; 512 bytes a row against 608). pg_proven turns it on for format 5
+  (`four_bit_levels`); format 4 keeps 0.2.0's int8 layout. `check_damage.sql` now makes a 4-bit
+  cache again from the table, byte for byte, in all eight damage cases.
+
+Next: the store-once index at 10M, 4-bit against int8 side by side; a rebuild from the table and
+a restart with and without preload at 10M.

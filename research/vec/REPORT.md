@@ -61,7 +61,7 @@ The builds:
 | "It does not scale out." | Over four shards of 250k rows, scatter-gather gives 3.3 times HNSW's throughput at recall 0.99. Through a postgres_fdw coordinator the merged answer is exact (0 of 100 queries differ). A function that queries each shard alone, `nearest(q, k)`, sends the LIMIT to each shard: 29.6 ms a query instead of 107. | Through postgres_fdw the shards are still queried one after another, and each sends its 10 rows' vectors as text. For low latency, query the shards from the application or a coordinator such as Citus (1.6 ms above). |
 | "It is hard to run." | `idx_scan` and EXPLAIN's index searches count proven scans. `pg_stat_progress_create_index` shows the build's phases. A cancel, `statement_timeout` or `pg_terminate_backend` stops CREATE INDEX within about 0.2 s (terminated on a 10M build: no files left). `ALTER EXTENSION pg_proven UPDATE` goes from 0.1.0 to 0.2.0; the catalog then equals a fresh install, and old indexes answer exactly. DROP INDEX, DROP TABLE, TRUNCATE and REINDEX give the cache file's disk back at commit. A 1M build takes 65 to 150 s, against 667 s for HNSW. | By default the index is stored twice (pages and cache file); `proven.cache_dir` on tmpfs stores it once on disk but pins the cache in memory (see "Tail latency, storage and cold connections"). The first connection after a restart verifies the cache file once (6.1 s at 10M); later ones take 15 to 54 ms. A standby removes a dropped index's cache only when a backend there uses it, or at its next rebuild. |
 | "Filters are slow." | One proven index serves every filter value. With 1 row in 100 passing, proven gives the exact answer in 1.69 ms. HNSW's iterative scan over one index reaches 0.952 recall at best, in 46 ms. VectorChord's prefilter needs 18.8 ms for 0.965. A b-tree, then a sort, takes 62 ms. A partial HNSW index built for the one value is slower than proven at equal recall: 0.996 in 1.40 ms, against 0.995 in 0.82 ms. With 1 row in 10: 0.985 in 0.88 ms, against 2.55 ms for the partial index. | A filter on a column that is not in the index goes to the executor. Filter columns must be integers, booleans, dates or timestamps. |
-| "It does not scale past 1M rows." | In Postgres on Cohere 10M (halfvec), proven returns the exact answer in 175 to 241 ms, against 6.1 s for a sequential scan; no other engine has an exact mode. Measured side by side with PRISM, proven is 1.4 to 1.7 times faster near 0.985 recall, about 2 times near 0.993 and about 3 times at 0.997 and 0.999, and with 4 clients it serves up to 3.2 times PRISM's queries per second there. It is 2.7 to 17 times faster than VectorChord at every recall. pgvector's HNSW on full vectors would take about 10 hours to build here; its binary-quantized form builds in 32 minutes but stops at 0.95 recall (73 ms), where proven takes 3 ms. The build takes 1,060 s with 4.6 GB peak memory. Shards of 250k rows keep each index in its fastest range. | PRISM is level near 0.92 and 0.96 in median, and its p95 is lower there (2.1 to 2.4 ms against 3.5 near 0.92; 3.7 to 4.2 against 5.5 near 0.966). From 0.99 up, proven's p95 is lower (8.8 ms at 0.9907 against PRISM's 15.8 to 16.2 at 0.992). proven stores 14.4 GB by default (7.3 GB of pages with the cache on tmpfs) against PRISM's 2.4 GB. |
+| "It does not scale past 1M rows." | In Postgres on Cohere 10M (halfvec), proven returns the exact answer in 175 to 241 ms, against 6.1 s for a sequential scan; no other engine has an exact mode. Measured side by side with PRISM, proven is 1.4 to 1.7 times faster near 0.985 recall, about 2 times near 0.993 and about 3 times at 0.997 and 0.999, and with 4 clients it serves up to 3.2 times PRISM's queries per second there. It is 2.7 to 17 times faster than VectorChord at every recall. pgvector's HNSW on full vectors took about 11 hours to build here (19.5 GB, more than the machine's memory) and reaches 0.963 recall in 35 ms and 0.972 at best (131 ms), where proven gives 0.966 in 2.3 to 2.7 ms and 0.991 in 4.1 to 4.4; its binary-quantized form builds in 32 minutes but stops at 0.95 recall (73 ms), where proven takes 3 ms. The build takes 1,060 s with 4.6 GB peak memory. Shards of 250k rows keep each index in its fastest range. | PRISM is level near 0.92 and 0.96 in median, and its p95 is lower there (2.1 to 2.4 ms against 3.5 near 0.92; 3.7 to 4.2 against 5.5 near 0.966). From 0.99 up, proven's p95 is lower (8.8 ms at 0.9907 against PRISM's 15.8 to 16.2 at 0.992). proven stores 14.4 GB by default (7.3 GB of pages with the cache on tmpfs) against PRISM's 2.4 GB. |
 | "It runs only on the newest Postgres." | Postgres 17.12 and 18.7. On 17.12 (pg_proven 9997edf), `check.sql` passes with and without preloading the library, all 14 correctness tests pass with 0 differences, and `ALTER EXTENSION pg_proven UPDATE` from 0.1.0 leaves a catalog identical to a fresh install. | Nothing older than 17. On 17, EXPLAIN shows no "Index Searches" count (a Postgres 18 feature). Installing needs a superuser, so it cannot run on managed services that do not ship it. |
 
 ### Scorecard on 1M rows, x86
@@ -351,12 +351,33 @@ What this shows:
   The hedges differ by less than the run-to-run noise. Against PRISM from the earlier session:
   0.9977 in 4.4 to 5.8 ms against 0.9973 in 22 to 25 ms, and 0.9993 in 9.4 to 12.2 ms against 42
   to 44 ms.
-- **pgvector HNSW at 10M cannot be built on this machine in usable time.** With pgvector's
-  default `ef_construction` 64, `maintenance_work_mem` 6 GB and 3 parallel workers, the build added
-  2,880 rows a second until its graph filled memory at 2.9M rows (16.6 minutes), then 204 a second
-  on disk. We cancelled it at 3.06M rows after 30.6 minutes; the rest would take 9.4 hours more
-  (9.9 in all, a lower bound, since the on-disk graph outgrows the page cache). Its peak memory was
-  12.1 GB above idle. proven builds in 1,060 s, PRISM in 754 to 1,509 s.
+- **pgvector HNSW on full vectors at 10M: 19.5 GB, built in about 11 hours, and 0.97 recall at
+  best.** A plain CREATE INDEX (`ef_construction` 64, `maintenance_work_mem` 6 GB, 3 parallel
+  workers) added 2,880 rows a second until its graph filled memory at 2.9M rows, then 204 a second
+  on disk; a restart of this session's machine killed the first attempt after 5.9 hours at 6.5M
+  rows. The index we measured was built in steps that survive a restart (`resume.py` in the
+  journal, P34): CREATE INDEX on the 2.8M rows with the highest ids (959 s, in memory), then the
+  other 7.2M inserted in batches of 10,000, 4 sessions at a time, through pgvector's insert path
+  (the code its build uses once the graph outgrows memory), about 154 rows a second. Same graph
+  parameters; the batches add no step a plain build does not take. The index is 19.5 GB on a
+  machine with 15 GB of memory, so a search reads part of the graph from disk. Run alone on the
+  machine (a first run beside a test suite agreed within 10%):
+
+  | `ef_search` | recall | median | p95 | q/s (4 clients) |
+  |---|---|---|---|---|
+  | 40 | 0.8710 | 1.46 ms | 2.37 ms | 579 |
+  | 100 | 0.9240 | 9.37 ms | 12.2 ms | 296 |
+  | 200 | 0.9497 | 17.5 ms | 22.6 ms | 155 |
+  | 400 | 0.9630 | 34.8 ms | 46.1 ms | 86 |
+  | 800 | 0.9720 | 131 ms | 183 ms | 26 |
+
+  proven at about the same recall on the same machine (final-build table above): 0.9660 in 2.3 to
+  2.7 ms against HNSW's 0.9630 in 35 ms (13 to 15 times faster, about 11 times the queries per
+  second), and 0.9907 in 4.1 to 4.4 ms, a recall HNSW does not reach here at any `ef_search`. At
+  0.92 the gap is smaller: proven's 0.9167 in 1.8 ms against 0.9240 in 9.4 ms. What this does not
+  show: HNSW on a machine whose memory holds its 19.5 GB graph and the 15.6 GB table. There its
+  searches would not wait on the disk; proven's index (7.3 GB of pages and 7.1 GB of cache in that
+  table, and less since: see "Storing the index once") is what lets it run in memory on this one.
 - **HNSW over binary-quantized vectors stops at 0.95.** pgvector's README way to fit 10M rows:
   `hnsw ((binary_quantize(embedding)::bit(768)) bit_hamming_ops)`, then the nearest n by Hamming
   distance re-ordered by `embedding <=> q`. It builds in 1,907 s (8 GB `maintenance_work_mem`; the
@@ -683,8 +704,8 @@ neither gave a wrong exact answer:
 
 ### Not done in this round
 
-- pgvector HNSW on full vectors at 10M (its build would take about 10 hours here; see "Cohere
-  10M"), DiskANN at 10M, and proven's default-lists index on the final build.
+- pgvector HNSW at 10M on a machine whose memory holds its graph (19.5 GB) and the table, DiskANN
+  at 10M, and proven's default-lists index on the final build.
 - proven's p95 near 0.92 and 0.96 recall at 10M, where PRISM's is still lower. What is left of
   the tail there is rows that pass the sketch; a tighter cap lost neighbours.
 - Recall on clustered data where one list holds two clusters: 780 of the proof's 977 at 8 of 40

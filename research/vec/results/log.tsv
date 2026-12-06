@@ -2622,3 +2622,9 @@ levels=128,128,256,256	clip=4	k=10	probe=316/316	recall=1.0000	identical=20/20	m
 2026-12-06T06:03:18	pg10m_run	cohere-10m/halfvec	engine=hnsw_ef64	setting=ef_search=200	recall=0.9497	ms_median=17.820	ms_p95=23.165	pass_medians=17.73/17.82/20.68	nq=300	clients=4	qps_clients=100
 2026-12-06T06:04:40	pg10m_run	cohere-10m/halfvec	engine=hnsw_ef64	setting=ef_search=400	recall=0.9630	ms_median=44.044	ms_p95=60.795	pass_medians=34.55/44.04/53.84	nq=300	clients=4	qps_clients=67
 2026-12-06T06:08:37	pg10m_run	cohere-10m/halfvec	engine=hnsw_ef64	setting=ef_search=800	recall=0.9720	ms_median=141.804	ms_p95=253.461	pass_medians=136.07/141.80/149.86	nq=300	clients=4	qps_clients=20
+2026-12-06T06:27:52	pg10m_run	cohere-10m/halfvec	engine=hnsw_ef64	setting=ef_search=40	recall=0.8710	ms_median=1.458	ms_p95=2.365	pass_medians=1.41/1.46/4.30	nq=300	clients=4	qps_clients=579	build=idle-rerun
+2026-12-06T06:28:08	pg10m_run	cohere-10m/halfvec	engine=hnsw_ef64	setting=ef_search=100	recall=0.9240	ms_median=9.365	ms_p95=12.152	pass_medians=9.25/9.36/9.61	nq=300	clients=4	qps_clients=296	build=idle-rerun
+2026-12-06T06:28:39	pg10m_run	cohere-10m/halfvec	engine=hnsw_ef64	setting=ef_search=200	recall=0.9497	ms_median=17.499	ms_p95=22.571	pass_medians=16.58/17.50/17.98	nq=300	clients=4	qps_clients=155	build=idle-rerun
+2026-12-06T06:29:47	pg10m_run	cohere-10m/halfvec	engine=hnsw_ef64	setting=ef_search=400	recall=0.9630	ms_median=34.779	ms_p95=46.111	pass_medians=34.02/34.78/51.80	nq=300	clients=4	qps_clients=86	build=idle-rerun
+2026-12-06T06:33:08	pg10m_run	cohere-10m/halfvec	engine=hnsw_ef64	setting=ef_search=800	recall=0.9720	ms_median=131.425	ms_p95=182.661	pass_medians=122.80/131.42/131.55	nq=300	clients=4	qps_clients=26	build=idle-rerun
+2026-12-06T06:34:40	pg10m_drop	cohere-10m/halfvec	engine=hnsw_ef64	note=dropped after its build and runs, to make room for the store-once builds
