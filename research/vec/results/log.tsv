@@ -2697,3 +2697,17 @@ levels=128,128,256,256	clip=4	k=10	probe=316/316	recall=1.0000	identical=20/20	m
 2026-12-06T09:19:44	pg10m_once_planned_no_cache	cohere-10m/halfvec	engine=items_proven_sqrt_int8	build=pg_proven 44ae8bd table fallback	query=0	ms=22300	recall=1.0	plan_index=True	rebuild=running	seq_scan_ms=9013
 2026-12-06T09:19:44	pg10m_once_planned_no_cache	cohere-10m/halfvec	engine=items_proven_sqrt_int8	build=pg_proven 44ae8bd table fallback	query=1	ms=23491	recall=1.0	plan_index=True	rebuild=running	seq_scan_ms=9013
 2026-12-06T09:19:44	pg10m_once_planned_no_cache	cohere-10m/halfvec	engine=items_proven_sqrt_int8	build=pg_proven 44ae8bd table fallback	query=2	ms=23164	recall=1.0	plan_index=True	rebuild=running	seq_scan_ms=9013
+2026-12-06T10:01:27	robust	cohere-100k	test=setup	result=pass	build=pg_proven 522efd5	rows=100000	build_s=7.0
+2026-12-06T10:01:28	robust	cohere-100k	test=exact	result=pass	build=pg_proven 522efd5	queries=200	mismatched=0
+2026-12-06T10:01:29	robust	cohere-100k	test=mvcc	result=pass	build=pg_proven 522efd5	failures=none	mismatched=0
+2026-12-06T10:03:49	robust	cohere-100k	test=concurrent	result=pass	build=pg_proven 522efd5	insert=533373	update=178202	delete=177225	error=0	reader_checked=3800	reader_mismatched=0	reader_errors=0	after_mismatched=0	after_vacuum_mismatched=0
+2026-12-06T10:04:22	robust	cohere-100k	test=crash	result=pass	build=pg_proven 522efd5	inserts_before_kill=96847	rows_after=647165	mismatched=0	insert_after_recovery=found
+2026-12-06T10:04:57	robust	cohere-100k	test=cache_deleted	result=pass	build=pg_proven 522efd5	files_before=1	files_remade=1	first_plan=seq scan	rebuilt_s=4.1	mismatched=0
+2026-12-06T10:04:57	robust	cohere-100k	test=cache_damaged	result=pass	build=pg_proven 522efd5	damage=zeroed 64 KiB of 16898-0-16898-e28730e0f4d11a22-36.81137c02283a0d50.seg (357 MiB)	mismatched=0	error=none	still_damaged=False
+2026-12-06T10:04:57	robust	cohere-100k	test=cache_killed	result=pass	build=pg_proven 522efd5	killed=True	temporary_files=none	mismatched_after=0
+2026-12-06T10:05:33	robust	cohere-100k	test=replica	result=pass	build=pg_proven 522efd5	before_mismatched=0	after_mismatched=0	after_second_fold_mismatched=0	failures=none	standby_cache_files=1
+2026-12-06T10:05:39	robust	cohere-100k	test=promote	result=pass	build=pg_proven 522efd5	failures=none	mismatched=0	fold_result=1
+2026-12-06T10:13:44	robust	cohere-100k	test=dump_restore	result=pass	build=pg_proven 522efd5	mismatched=0	restore_s=123.7
+2026-12-06T10:13:56	robust	cohere-100k	test=partition	result=pass	build=pg_proven 522efd5	partitions=4	mismatched=0	merge_append=True
+2026-12-06T10:13:59	robust	cohere-100k	test=files	result=pass	build=pg_proven 522efd5	tablespace_cache_files=1->1	mismatched=0	dropped_index_files=0	dropped_database_dir=removed
+2026-12-06T10:14:13	robust	cohere-100k	test=check_sql	result=pass	build=pg_proven 522efd5	exit=0	tail=psql:/root/vecbench/src/pg_proven/sql/check.sql:4: NOTICE:  extension "vector" already exists, skipping | psql:/root/vecbench/src/pg_proven/sql/check.sql:6: NOTICE:  table "proven_check" does not exist, skipping | psql:/root/vecbench/src/pg_proven/sql/check.sql:71: NOTICE:  table "proven_photos" doe
