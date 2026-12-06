@@ -242,8 +242,10 @@ def sweep(c, engine, nq, clients, only, Q, gt, build=""):
         c.execute(f"SELECT {'proven_prewarm' if engine.startswith('proven') else 'pg_prewarm'}('items_{engine}'::regclass)")
         for label, settings, *own in ENGINES[engine][1]:
             sql = own[0] if own else SQL
-            # --only: a setting's label contains it, or, given as a comma list, is one of them
-            if only and (label not in only.split(",") if "," in only else only not in label):
+            # --only: a setting's label contains it, or, given as a list (";" between labels, or "," for
+            # labels without commas), is one of them
+            sep = ";" if ";" in only else ","
+            if only and (label not in only.split(sep) if sep in only else only not in label):
                 continue
             n = min(nq, 50) if label == "exact" else nq
             if engine.startswith("proven"):  # a setting must not carry over from the row before
