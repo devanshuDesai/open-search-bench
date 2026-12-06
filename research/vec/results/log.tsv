@@ -2996,3 +2996,9 @@ levels=128,128,256,256	clip=4	k=10	probe=316/316	recall=1.0000	identical=20/20	m
 2026-12-06T17:55:59	robust	cohere-100k	test=setup	result=pass	build=pg_proven 3b33f4e (first level by row, keep, sketch_dims)	rows=100000	build_s=6.9
 2026-12-06T17:56:23	robust	cohere-100k	test=exact	result=pass	build=pg_proven 3b33f4e (first level by row, keep, sketch_dims)	queries=200	mismatched=0
 2026-12-06T17:56:33	robust	cohere-100k	test=mvcc	result=pass	build=pg_proven 3b33f4e (first level by row, keep, sketch_dims)	failures=none	mismatched=0
+2026-12-06T18:01:18	robust	cohere-100k	test=concurrent	result=pass	build=pg_proven 3b33f4e (first level by row, keep, sketch_dims)	insert=411642	update=137567	delete=136724	error=0	reader_checked=402	reader_mismatched=0	reader_errors=0	after_mismatched=0	after_vacuum_mismatched=0
+2026-12-06T18:04:54	robust	cohere-100k	test=crash	result=pass	build=pg_proven 3b33f4e (first level by row, keep, sketch_dims)	inserts_before_kill=77363	rows_after=514528	mismatched=0	insert_after_recovery=found
+2026-12-06T18:08:53	robust	cohere-100k	test=cache_deleted	result=pass	build=pg_proven 3b33f4e (first level by row, keep, sketch_dims)	files_before=2	files_remade=1	first_plan=seq scan	rebuilt_s=2.0	mismatched=0
+2026-12-06T18:08:53	robust	cohere-100k	test=cache_damaged	result=pass	build=pg_proven 3b33f4e (first level by row, keep, sketch_dims)	damage=zeroed 64 KiB of 16898-0-16898-f0513ccda33dcd3a-36.48fd9a124271232b.seg (284 MiB)	mismatched=0	error=none	still_damaged=False
+2026-12-06T18:08:53	robust	cohere-100k	test=cache_killed	result=pass	build=pg_proven 3b33f4e (first level by row, keep, sketch_dims)	killed=True	temporary_files=none	mismatched_after=0
+2026-12-06T18:14:27	robust	cohere-100k	test=replica	result=FAIL	build=pg_proven 3b33f4e (first level by row, keep, sketch_dims)	before_mismatched=0	after_mismatched=0	after_second_fold_mismatched=0	failures=none	standby_cache_files=2

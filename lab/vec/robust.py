@@ -496,9 +496,10 @@ def t_replica(ds):
         c.execute(f"VACUUM {T}")
     wait_replay()
     bad2 = exact(STANDBY, ds.queries[:50])
-    # one proven index: the standby keeps one cache of it, not one per fold it replayed
+    # one proven index: the standby keeps its cache and at most the one file a fold replaced (proven.replaced_cache_keep,
+    # so that a base backup taken meanwhile holds a cache), not one per fold it replayed (two or more here)
     files = cache_files(STANDBY)
-    record("replica", not bad0 and not bad1 and not bad2 and not fails and len(files) == 1, before_mismatched=len(bad0), after_mismatched=len(bad1),
+    record("replica", not bad0 and not bad1 and not bad2 and not fails and 1 <= len(files) <= 2, before_mismatched=len(bad0), after_mismatched=len(bad1),
            after_second_fold_mismatched=len(bad2), failures="; ".join(fails[:5]) or "none", standby_cache_files=len(files))
 
 
