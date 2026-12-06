@@ -797,9 +797,15 @@ wasted the disk and pushed the hot level 0 and sketches (1.7 GB) out of memory. 
   asks only in a backend whose searches had more than 128 major faults, and stops after 128
   searches with fewer (3.37 ms with all memory). Asking ahead for the lists' level 0 and sketches
   as well gained nothing and was dropped.
+- **A fold reads the map ahead in order.** A fold reads every section of the old cache. With the
+  deeper levels read at random, a fold at 10M of a cache whose pages had left memory (checked
+  earlier in the server's run, then evicted) took 72.6 s with 1.46 million major faults. While it
+  folds, the backend now marks the whole map `MADV_SEQUENTIAL`, then the deeper sections random
+  again: 30.1 s, 85,000 faults, the same 7.09 GiB read.
 
 once.py's Q7 checks that the deeper sections are mapped for random reads and the file's head is
-not, and that a search with the advice returns the rows and distances of one without it; the
+not, also after a fold, and that a search with the advice returns the rows and distances of one
+without it; the
 kernel's tests check that the advice changes no answer and names only bytes of those sections
 (the test fails if level 0 is advised).
 

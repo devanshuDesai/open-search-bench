@@ -1989,13 +1989,17 @@ proven need in memory at 10M, against PRISM?
     `MADV_WILLNEED` before the next level reads them (`Scratch::advise`, `proven.prefetch`): 58
     against 103 ms at 4 GB, 94 against 205 at 3 GB. It costs a system call a row (8.97 against
     2.87 ms with all memory), so `auto` asks only after a search with more than 128 major faults.
+  - A fold reads every section of the old cache. With random reads, a fold at 10M of a cache
+    evicted after it was checked took 72.6 s (1.46 million faults). The fold now marks the whole
+    map `MADV_SEQUENTIAL` while it reads, then the deeper sections random again: 30.1 s.
   - memtight on the new build: 26.7 (10.3 in the second pass), 61.7 and 98.0 ms at 512 lists;
     1.2 to 3.5 times faster than d17c0b2 across settings and budgets, the same with all memory.
     At 6 GB proven is faster than PRISM at high recall (0.9963 in 9.4 to 11.9 ms against 0.9980
     in 20.5). At 4 and 3 GB PRISM is 1.9 to 5.9 times faster: its 2.4 GB index fits, proven's
     deeper levels do not.
 - **Checks.** The kernel's tests pass (70), including a new one: advice changes no answer and names
-  only bytes `read_by_row` gives (it fails if level 0 is advised). once.py's new Q7: the deeper
-  sections are mapped `rr`, the file's head is not, and prefetch on returns what off returns.
+  only bytes `read_by_row` gives (it fails if level 0 is advised); all 70 pass in the default
+  build, with overflow checks, and for baseline x86-64. once.py's new Q7: the deeper sections are
+  mapped `rr`, the file's head is not, also after a fold, and prefetch on returns what off returns.
 
 Next: the write-up of round 3's open items; `four_bit_levels` under memory pressure.
