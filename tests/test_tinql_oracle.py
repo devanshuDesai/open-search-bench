@@ -207,3 +207,19 @@ def test_tinql_against_extension(gaps, cost):
             stmt.leaves = [(f, None if q is None else random_tinql(rng)) for f, q in stmt.leaves]
             so.compare(con, stmt, spec, scores_valid=True)
         con.execute(f"DROP TABLE {spec.name}")
+
+
+def test_parser_edges():
+    # a ^ or ~ left over (a boost, a bare ~) is an error, not a hang
+    for bad in ["a^2", "t1~", '"x"^1.5']:
+        with pytest.raises(tinql.TinqlError):
+            tinql.parse(bad)
+    with pytest.raises(tinql.TinqlError, match="tinql-empty"):
+        tinql.compile_query('""')
+    assert not hit("", "a b")  # empty text matches nothing
+
+
+def test_null_array_elements_dropped():
+    # the extension drops NULL elements before placing (pg/src/row.rs text_array)
+    assert tinql.row_of([None, "t1 t2"], "preserve").pos == {"t1": [0], "t2": [1]}
+    assert hit("t1 IN FIRST 1 WORDS", [None, "t1"], "preserve")

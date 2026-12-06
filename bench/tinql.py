@@ -58,6 +58,8 @@ def lex(text: str) -> list[Tok]:
         elif c == '"':
             j = text.index('"', i + 1)
             body, i = text[i + 1 : j], j + 1
+            if not body.strip():
+                raise TinqlError("tinql-empty")
             if "\\" in body:
                 raise NotImplementedError("escapes")
             slop = -1
@@ -70,6 +72,8 @@ def lex(text: str) -> list[Tok]:
             while j < len(text) and text[j] not in STOP:
                 j += 1
             word, i = text[i:j], j
+            if not word:  # a ~ or ^ no term or phrase took (a boost, a bare ~)
+                raise TinqlError(f"unexpected {text[i]!r}")
             if "\\" in word:
                 raise NotImplementedError("escapes")
             m = re.fullmatch(r"(THEN|NEAR)/(\d+)", word)
@@ -132,6 +136,8 @@ class Parser:
         self.take()
 
     def parse(self):
+        if not self.t:
+            return ("or", [])  # empty text matches nothing
         q = self.or_()
         if self.peek() is not None:
             raise TinqlError(f"unexpected {self.peek()}")
@@ -469,11 +475,10 @@ def row_of(value, gaps: str) -> Row | None:
     folded; array elements follow on under collapse and stand 100 positions apart under preserve."""
     if value is None:
         return None
-    elements = value if isinstance(value, list) else [value]
+    # NULL elements are dropped before placing, as the extension drops them
+    elements = [e for e in value if e is not None] if isinstance(value, list) else [value]
     pos, last, n = {}, -1, 0
     for k, e in enumerate(elements):
-        if e is None:
-            continue
         for j, t in enumerate(e.lower().split()):
             last += 100 if gaps == "preserve" and j == 0 and k > 0 else 1
             pos.setdefault(t, []).append(last)
