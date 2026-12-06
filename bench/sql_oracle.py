@@ -18,6 +18,8 @@ from collections import Counter
 import numpy as np
 import psycopg
 
+from . import tinql
+
 VOCAB = [f"w{i}" for i in range(300)]
 K1, B = 1.2, 0.75
 REL = 1e-5  # the engine's own ranking tolerance (each term in f32), as check_ranking allows
@@ -38,44 +40,37 @@ def field_len(value) -> int:
     return len(tokens(value))
 
 
-def parse(query: str) -> tuple[list[str], str]:
-    """The TINQL subset the oracle reads: `a b` (AND) and `a OR b`."""
-    words = query.lower().split()
-    if "or" in words:
-        return [w for w in words if w != "or"], "or"
-    return words, "and"
-
-
-def leaf_scores(values: dict, query: str | None) -> dict:
-    """{id: (truth, score)} for `field ==> query` over a field's values (None: NULL): BM25 with the
-    field's own N, average length and df over its non-NULL values, Lucene idf, k1 1.2, b 0.75;
-    contributions summed in f64. A term written n times weighs n (foundation revision 5: its idf
-    times n). NULL field or NULL query: UNKNOWN (None); no match: False."""
-    present = {i: tokens(v) for i, v in values.items() if v is not None}
+def leaf_scores(values: dict, query: str | None, gaps: str = "collapse", transpositions: bool = False) -> dict:
+    """{id: (truth, score)} for `field ==> query` over a field's values (None: NULL): the query read
+    as TINQL by `bench.tinql` (written from the query-language spec, not the engine), positions
+    placed by the field's `gaps`, fuzzy swaps costing 1 when `transpositions`. BM25 with the field's
+    own N, average length and df over its non-NULL values, Lucene idf, k1 1.2, b 0.75, over the
+    leaf's scoring terms present in the row; contributions summed in f64. A term written n times
+    weighs n (foundation revision 5: its idf times n). NULL field or NULL query: UNKNOWN (None);
+    no match: False."""
     if query is None:
         return {i: (None, 0.0) for i in values}
-    terms, mode = parse(query)
-    weight = Counter(terms)
-    terms = list(dict.fromkeys(terms))
+    q = tinql.compile_query(query)
+    weight = tinql.scoring_terms(q)
+    rows = {i: tinql.row_of(v, gaps) for i, v in values.items()}
+    present = [r for r in rows.values() if r is not None]
     n = len(present)
-    avg = sum(len(t) for t in present.values()) / n if n else 0.0
-    df = Counter(t for toks in present.values() for t in set(toks) if t in terms)
+    avg = sum(r.n for r in present) / n if n else 0.0
+    df = Counter(t for r in present for t in r.pos if t in weight)
     out = {}
-    for i, v in values.items():
-        if v is None:
+    for i, r in rows.items():
+        if r is None:
             out[i] = (None, 0.0)
             continue
-        toks = present[i]
-        tf = Counter(t for t in toks if t in terms)
-        hit = all(tf[t] for t in terms) if mode == "and" else any(tf[t] for t in terms)
-        if not terms or not hit:
+        if not tinql.matches(q, r, transpositions):
             out[i] = (False, 0.0)
             continue
         s = 0.0
-        for t in terms:
-            if tf[t]:
-                idf = math.log(1 + (n - df[t] + 0.5) / (df[t] + 0.5)) * weight[t]
-                s += idf * tf[t] * (K1 + 1) / (tf[t] + K1 * (1 - B + B * len(toks) / avg))
+        for t, w in weight.items():
+            tf = len(r.pos.get(t, ()))
+            if tf:
+                idf = math.log(1 + (n - df[t] + 0.5) / (df[t] + 0.5)) * w
+                s += idf * tf * (K1 + 1) / (tf + K1 * (1 - B + B * r.n / avg))
         out[i] = (True, s)
     return out
 
@@ -93,6 +88,8 @@ class Spec:
     name: str
     rows: int
     icu: bool
+    gaps: str = "collapse"  # the index's position_gaps
+    transpositions: bool = False  # bitbm25.fuzzy_transposition_cost = 1
 
 
 @dataclasses.dataclass
@@ -254,7 +251,7 @@ def load_leaves(con, spec: Spec, stmt: Stmt):
     """Each leaf's oracle answer over the heap as the current snapshot sees it, in temp table l<i>."""
     for i, (field, query) in enumerate(stmt.leaves):
         values = dict(con.execute(f"SELECT id, {field} FROM {spec.name}").fetchall())
-        scores = leaf_scores(values, query)
+        scores = leaf_scores(values, query, spec.gaps, spec.transpositions)
         con.execute(f"CREATE TEMP TABLE l{i} (id bigint, m bool, s float8) ON COMMIT DROP")
         with con.cursor().copy(f"COPY l{i} (id, m, s) FROM STDIN") as cp:
             for id_, (m, s) in scores.items():
