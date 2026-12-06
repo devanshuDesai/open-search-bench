@@ -11,8 +11,8 @@ baseline in `gate.pair_order`, a server per side, and the docker gate's workload
 today's eight on clean and churned heaps at each client count, prepared and plain, steady insert
 and `cold:restart` judged against both baselines; two-field, sparse and the wave-2 workloads
 judged against `prev`, reported against `pre` (0b's R4); the size and build check against both;
-each module's `WAVE_WORKLOADS` (name, SQL with `%s` for a query: the dataset's OR queries, one
-client), `COLD_WORKLOADS` (name, SQL run after a restart; then the cold queries) and
+each module's `WAVE_WORKLOADS` (name, SQL with `%s` for a query, each `%s` the same: the dataset's
+OR queries, one client), `COLD_WORKLOADS` (name, SQL run after a restart; then the cold queries) and
 `BUILD_WORKLOADS` (name, a `CREATE INDEX` over its own table) judged against `prev`, reported
 against `pre`. A workload that fails on `head` fails the gate; one a baseline can't run (it never
 ran it, and it isn't one of the workloads judged against both) reads "reported (baseline can't run
@@ -296,19 +296,21 @@ def _p99(lat: list[float]) -> float:
 
 
 def _sql_timed(sql: str, texts: list[str], min_s: float):
-    """A SQL workload on one connection: an untimed pass, then passes until `min_s` of query time."""
+    """A SQL workload on one connection: an untimed pass, then passes until `min_s` of query time.
+    Each `%s` in the SQL is the query."""
     import psycopg
 
     from .engines import postgres
 
+    n = sql.count("%s")
     with psycopg.connect(postgres.DSN, autocommit=True) as c:
         for t in texts:
-            c.execute(sql, [t]).fetchall()
+            c.execute(sql, [t] * n).fetchall()
         lat = []
         while sum(lat) < min_s * 1000 or not lat:
             for t in texts:
                 t0 = time.perf_counter_ns()
-                c.execute(sql, [t]).fetchall()
+                c.execute(sql, [t] * n).fetchall()
                 lat.append((time.perf_counter_ns() - t0) / 1e6)
     return gate.Run("", len(lat) / (sum(lat) / 1000), _p99(lat)), lat
 

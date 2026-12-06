@@ -4,6 +4,7 @@ instruction counts with bitbm25's bench/det/ab.py (`STDIN=<file> postgres --sing
     uv run python -m bench.qs_det setup DSN    # the tables, built on a running server
     uv run python -m bench.qs_det sql DIR      # the workload files
     uv run python -m bench.qs_det check DSN DIR  # every file runs with no error; each plans its node
+    uv run python -m bench.wave ... --modules bench.qs_det  # WAVE_WORKLOADS in the per-wave gate
 
 The gate tables are gate.py's (clean, churned, two_field, sparse_t) from synthetic-500000 at
 100,000 docs; query shape's own tables are 100,000 Wikipedia docs: `docs` with one bitbm25
@@ -18,7 +19,7 @@ import random
 import subprocess
 import sys
 
-from . import corpus
+from . import corpus, functions, ql
 
 N = 100_000
 QUERIES = 50  # the first 50 gate queries of each kind
@@ -70,19 +71,26 @@ def setup(dsn: str):
         if len(wiki) >= N:
             break
     wiki = wiki[:N]
-    for t in ("docs", "docs2"):
-        c.execute(f"CREATE TABLE {t} (id bigint, title text, body text, author_id int)")
-        _copy(c, t, "id, title, body, author_id", ((i, " ".join(b.split()[:8]), b, i % 10_000) for i, b in enumerate(wiki)))
-        c.execute(f"CREATE INDEX {t}_author ON {t} (author_id)")
-        c.execute(f"CREATE INDEX {t}_id ON {t} (id)")
-    c.execute("CREATE INDEX docs_tb ON docs USING bitbm25 (title, body)")
-    c.execute("CREATE INDEX docs2_title ON docs2 USING bitbm25 (title)")
-    c.execute("CREATE INDEX docs2_body ON docs2 USING bitbm25 (body)")
+    _shape_tables(c, wiki)
     words = [w for b in wiki[:2_000] for w in b.split()[:3] if w.isalpha()]
     c.execute("CREATE TABLE authors (id int, topics text)")
     _copy(c, "authors", "id, topics", ((i, " ".join(rng.sample(words, 2))) for i in range(1_000)))
     c.execute("VACUUM ANALYZE")
     c.execute("CHECKPOINT")
+
+
+def _shape_tables(c, texts, p: str = ""):
+    """`{p}docs` with one bitbm25 index on (title, body) and `{p}docs2` with one on title and one on
+    body, over `texts`: a title of each text's first 8 words, author_id = id % 10,000, btrees on
+    author_id and id."""
+    for t in (f"{p}docs", f"{p}docs2"):
+        c.execute(f"CREATE TABLE {t} (id bigint, title text, body text, author_id int)")
+        _copy(c, t, "id, title, body, author_id", ((i, " ".join(b.split()[:8]), b, i % 10_000) for i, b in enumerate(texts)))
+        c.execute(f"CREATE INDEX {t}_author ON {t} (author_id)")
+        c.execute(f"CREATE INDEX {t}_id ON {t} (id)")
+    c.execute(f"CREATE INDEX {p}docs_tb ON {p}docs USING bitbm25 (title, body)")
+    c.execute(f"CREATE INDEX {p}docs2_title ON {p}docs2 USING bitbm25 (title)")
+    c.execute(f"CREATE INDEX {p}docs2_body ON {p}docs2 USING bitbm25 (body)")
 
 
 def _queries(kind: str) -> list[list[str]]:
@@ -127,7 +135,7 @@ def reported() -> dict:
         "qs-two-index-and": ["SELECT id FROM docs2 WHERE title ==> 'history' AND body ==> 'war' ORDER BY bitbm25.score(ctid) DESC LIMIT 10;"],
         "qs-btree-and": ["SELECT id FROM docs WHERE body ==> 'history' AND author_id = 42 ORDER BY bitbm25.score(ctid) DESC LIMIT 10;"],
         "qs-btree-or": ["SELECT id FROM docs WHERE body ==> 'history' OR id = 7 ORDER BY bitbm25.score(ctid) DESC LIMIT 10;"],
-        # the same two with bitbm25.enable_index_probe on (off by default: ruling 23)
+        # the same two with bitbm25.enable_index_probe set on (the default since ruling 23)
         "qs-btree-and-on": ["SELECT id FROM docs WHERE body ==> 'history' AND author_id = 42 ORDER BY bitbm25.score(ctid) DESC LIMIT 10;"],
         "qs-btree-or-on": ["SELECT id FROM docs WHERE body ==> 'history' OR id = 7 ORDER BY bitbm25.score(ctid) DESC LIMIT 10;"],
         "qs-any": ["SELECT id FROM docs WHERE body ==> ANY (ARRAY['history', 'war', 'city', 'river', 'music']) ORDER BY bitbm25.score(ctid) DESC LIMIT 10;"],
@@ -145,6 +153,45 @@ def reported() -> dict:
             out[name] = stmts
             out[name + "-off"] = stmts
     return out
+
+
+# The per-wave gate's (`bench/wave.py --modules bench.qs_det`): the judged query-shape workloads over
+# the gate's corpus (`qs_docs`, `qs_docs2`: `_shape_tables`; author_id = 42 is 0.01% of rows,
+# author_id < 5000 half), the probe at its default; and the TINQL span rows that read about 1.010 by
+# instruction count (ledger Task 22 and round 2's gate) over `fn_docs`, their words the query's.
+TOP = "ORDER BY bitbm25.score(ctid) DESC LIMIT 10"
+_DISMAX = "bitbm25.disjunction_max(ARRAY[title ==> %s, body ==> %s], 0.1)"
+WAVE_WORKLOADS = [
+    ("qs-two-index-or", f"SELECT id FROM qs_docs2 WHERE title ==> %s OR body ==> %s {TOP}"),
+    ("qs-two-index-and", f"SELECT id FROM qs_docs2 WHERE title ==> %s AND body ==> %s {TOP}"),
+    ("qs-one-index-or", f"SELECT id FROM qs_docs WHERE title ==> %s OR body ==> %s {TOP}"),
+    ("qs-dismax-one", f"SELECT id FROM qs_docs WHERE {_DISMAX} {TOP}"),
+    ("qs-dismax-two", f"SELECT id FROM qs_docs2 WHERE {_DISMAX} {TOP}"),
+    ("qs-btree-or", f"SELECT id FROM qs_docs WHERE body ==> %s OR id = 7 {TOP}"),
+] + [
+    (f"qs-probe-{sel}-{kind}", f"SELECT id FROM qs_docs WHERE body ==> %s AND {cond} {TOP}" if kind == "top10"
+     else f"SELECT count(*) FROM qs_docs WHERE body ==> %s AND {cond}")
+    for sel, cond in (("eq", "author_id = 42"), ("lt", "author_id < 5000")) for kind in ("top10", "count")
+] + [
+    ("tin/allof5-near10/top10", ql.on_fn_docs("top10", r"ALL OF [\1 \2 \3 \4 \5] NEAR/10 \1")),
+    ("tin/then0-then3/count", ql.on_fn_docs("count", r"\1 THEN/0 \2 THEN/3 \3")),
+    ("tin/slop2/top10", ql.on_fn_docs("top10", r'"\1 \2"~2')),
+    ("tin/near10-in-first100/top10", ql.on_fn_docs("top10", r"(\1 NEAR/10 \2) IN FIRST 100 WORDS")),
+    # bench_v2's: the second word's first three letters
+    ("tin/phrase-prefix/count", ql.on_fn_docs("count", r'"\1 [\2*]"', r"^(\S+) OR (\S{1,3})\S* OR .*$")),
+]
+
+
+def WAVE_SETUP(con, docs, side: str) -> None:
+    """`qs_docs` and `qs_docs2` over the gate's corpus, and `fn_docs` for the TINQL rows, once."""
+    functions.WAVE_SETUP(con, docs, side)
+    if con.execute("SELECT to_regclass('qs_docs2_body') IS NOT NULL").fetchone()[0]:
+        return
+    con.execute("CREATE EXTENSION IF NOT EXISTS pg_bitbm25")
+    con.execute("DROP TABLE IF EXISTS qs_docs, qs_docs2")
+    _shape_tables(con, docs, "qs_")
+    con.execute("VACUUM ANALYZE qs_docs, qs_docs2")
+    con.execute("CHECKPOINT")
 
 
 PROBE_OFF = "SET bitbm25.enable_index_probe = off;\n"

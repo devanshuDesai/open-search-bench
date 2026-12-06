@@ -285,6 +285,53 @@ def test_module_workloads():
     assert len(wave.judged_names([1, 8], functions.WAVE_WORKLOADS)) == 42 + 5
 
 
+def test_every_piece_has_wave_workloads():
+    """Waves 2 and 3's pieces each bring a module (QL, Analysis, Covering, Query shape, Functions):
+    one run of all of them has no two workloads of one name, every query workload takes the query,
+    and every build names its own index on its own table."""
+    import importlib
+    import re
+
+    mods = [importlib.import_module(f"bench.{m}") for m in ("functions", "ql", "analysis", "covering", "qs_det")]
+    extra = [(n, sql) for m in mods for kind in ("WAVE_WORKLOADS", "COLD_WORKLOADS", "BUILD_WORKLOADS") for n, sql in getattr(m, kind, [])]
+    names = wave.judged_names([1, 8], extra)
+    assert len(set(names)) == len(names)
+    assert all(callable(m.WAVE_SETUP) for m in mods)
+    assert all("%s" in sql and "==>" in sql for m in mods[1:] for _, sql in m.WAVE_WORKLOADS)
+    builds = [sql for m in mods for _, sql in getattr(m, "BUILD_WORKLOADS", [])]
+    idx = [re.search(r"INDEX\s+(\w+)\s+ON\s+(\w+)", sql).groups() for sql in builds]
+    assert len({i for i, _ in idx}) == len(idx) and all(t.endswith("_build") for _, t in idx)
+    qs = dict(importlib.import_module("bench.qs_det").WAVE_WORKLOADS)
+    assert {"qs-two-index-or", "qs-two-index-and", "qs-one-index-or", "qs-dismax-one", "qs-dismax-two", "qs-btree-or",
+            "qs-probe-eq-top10", "qs-probe-eq-count", "qs-probe-lt-top10", "qs-probe-lt-count", "tin/allof5-near10/top10",
+            "tin/then0-then3/count", "tin/slop2/top10", "tin/near10-in-first100/top10", "tin/phrase-prefix/count"} <= set(qs)
+
+
+def test_sql_timed_binds_the_query_to_every_placeholder(monkeypatch):
+    """A workload may name the query more than once (`title ==> %s OR body ==> %s`)."""
+    import psycopg
+
+    seen = []
+
+    class Con:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            pass
+
+        def execute(self, sql, args):
+            seen.append(args)
+            return self
+
+        def fetchall(self):
+            return []
+
+    monkeypatch.setattr(psycopg, "connect", lambda *a, **k: Con())
+    wave._sql_timed("SELECT 1 WHERE %s = %s", ["a OR b"], 0.0)
+    assert seen and all(a == ["a OR b", "a OR b"] for a in seen)
+
+
 def test_every_side_is_set_up_before_any_timed_pair(tmp_path, monkeypatch):
     """A side timed right after its own setup (building, VACUUM, CHECKPOINT) runs slower than one that
     wasn't: every side is set up in its own session before pair 0, so no timed session follows one."""
