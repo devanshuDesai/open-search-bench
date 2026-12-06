@@ -82,6 +82,10 @@ def test_random_stmt_shapes():
     assert any(f == "tags" for s in stmts for f, _ in s.leaves)
     assert any(f == "meta->>'color'" for s in stmts for f, _ in s.leaves)
     assert any("note" in s.where for s in stmts), "a residual on note"
+    several = [so.random_stmt(rng, so.Spec("t", 100, icu=False, several=True)) for _ in range(200)]
+    arrays = [q for s in several for _, q in s.leaves if isinstance(q, list)]
+    assert [] in arrays and any(None in a for a in arrays), "ANY with an empty array and a NULL element"
+    assert so.extension_sql(so.Stmt("count", "{L0}", [("body", [None, "w1"])])) == "SELECT count(*) FROM t WHERE body ==> ANY (ARRAY[NULL, 'w1']::text[])"
 
 
 @server
@@ -101,6 +105,13 @@ def test_oracle_statement_has_no_bitbm25():
 def test_sql_oracle_against_extension():
     so.run(DSN, seeds=range(20), rows=5000, statements=50, concurrent=False)
     so.run(DSN, seeds=range(100, 102), rows=5000, statements=50, concurrent=True)
+
+
+@server
+def test_query_shape_against_extension():
+    """Query shape: a bitbm25 index per searched column (several indexes in one query), btree
+    indexes beside them, `==> ANY` with NULL elements and empty arrays."""
+    so.run(DSN, seeds=range(300, 304), rows=3000, statements=60, several=True)
 
 
 def test_repeated_term_weighs_twice():

@@ -116,6 +116,7 @@ class Spec:
     icu: bool
     gaps: str = "collapse"  # the index's position_gaps
     transpositions: bool = False  # bitbm25.fuzzy_transposition_cost = 1
+    several: bool = False  # one bitbm25 index per searched column (query shape: several indexes)
 
 
 @dataclasses.dataclass
@@ -145,8 +146,15 @@ def _parts(stmt: Stmt, score: str, idcol: str):
     return f"{idcol}, n, price", f" ORDER BY n DESC NULLS LAST, price, {idcol} LIMIT {stmt.k}", ""
 
 
+def _leaf(f: str, q) -> str:
+    """The extension's `==>` for a leaf: a query text, or a list of elements as `==> ANY`."""
+    if isinstance(q, list):
+        return f"{f} ==> ANY (ARRAY[{', '.join('NULL' if e is None else _q(e) for e in q)}]::text[])"
+    return f"{f} ==> {_q(q)}"
+
+
 def extension_sql(stmt: Stmt, table: str = "t", limit: bool = True) -> str:
-    where = stmt.where.format(**{f"L{i}": f"{f} ==> {_q(q)}" for i, (f, q) in enumerate(stmt.leaves)})
+    where = stmt.where.format(**{f"L{i}": _leaf(f, q) for i, (f, q) in enumerate(stmt.leaves)})
     sel, order, group = _parts(stmt, "bitbm25.score(ctid)", "id")
     if not limit:
         order = ""
@@ -196,10 +204,18 @@ def _query(rng: random.Random) -> str | None:
     return rng.choice([a, f"{a} {b}", f"{a} OR {b}"])
 
 
+def _elements(rng: random.Random) -> list:
+    """An `==> ANY` array: empty, or 1-3 elements, a NULL among them now and then."""
+    if rng.random() < 0.1:
+        return []
+    return [None if rng.random() < 0.15 else rng.choice(WORDS) for _ in range(rng.randint(1, 3))]
+
+
 def random_stmt(rng: random.Random, spec: Spec) -> Stmt:
     """1–3 leaves and 0–3 filters under AND/OR, NOT over single atoms only (a leaf a passing NOT
-    rejects contributes nothing either way), plus a residual on `note` half the time."""
-    leaves = [(rng.choice(FIELDS), _query(rng)) for _ in range(rng.randint(1, 3))]
+    rejects contributes nothing either way), plus a residual on `note` half the time. On a
+    table with several indexes, a leaf is an `==> ANY` a quarter of the time."""
+    leaves = [(rng.choice(FIELDS), _elements(rng) if spec.several and rng.random() < 0.25 else _query(rng)) for _ in range(rng.randint(1, 3))]
     atoms = [f"{{L{i}}}" for i in range(len(leaves))] + [rng.choice(FILTERS)(rng) for _ in range(rng.randint(0, 3))]
     if spec.icu and rng.random() < 0.2:
         atoms.append(f"category_ci = '{rng.choice(['ALPHA', 'beta'])}'")
@@ -227,7 +243,7 @@ def _text(rng: random.Random):
     return " ".join(rng.choices(VOCAB, weights=[1 / (i + 1) for i in range(len(VOCAB))], k=rng.randint(3, 25)))
 
 
-def make_table(con, name: str, seed: int, rows: int) -> Spec:
+def make_table(con, name: str, seed: int, rows: int, several: bool = False) -> Spec:
     rng = random.Random(seed)
     icu = bool(con.execute("SELECT count(*) FROM pg_collation WHERE collprovider = 'i'").fetchone()[0])
     if icu:
@@ -264,20 +280,30 @@ def make_table(con, name: str, seed: int, rows: int) -> Spec:
         ))
     with con.cursor() as cur:
         cur.executemany(f"INSERT INTO {name} VALUES ({', '.join(['%s'] * 20)})", vals)
-    con.execute(
-        f"""CREATE INDEX {name}_idx ON {name} USING bitbm25 (title, body, tags, category bitbm25_keyword_ops,
-            category_c bitbm25_keyword_ops, category_ci bitbm25_keyword_ops, n, big, price, huge, tiny, v, at, d, flag, u,
-            during, meta) WITH (tokenizer = 'whitespace')"""
-    )
+    if several:
+        # a bitbm25 index per searched column (the filters are Postgres's), and btree indexes
+        for col in ["title", "body", "tags", "meta"]:
+            con.execute(f"CREATE INDEX {name}_{col} ON {name} USING bitbm25 ({col}) WITH (tokenizer = 'whitespace')")
+        con.execute(f"CREATE INDEX {name}_n ON {name} (n)")
+        con.execute(f"CREATE INDEX {name}_category ON {name} (category)")
+    else:
+        con.execute(
+            f"""CREATE INDEX {name}_idx ON {name} USING bitbm25 (title, body, tags, category bitbm25_keyword_ops,
+                category_c bitbm25_keyword_ops, category_ci bitbm25_keyword_ops, n, big, price, huge, tiny, v, at, d, flag, u,
+                during, meta) WITH (tokenizer = 'whitespace')"""
+        )
     con.execute(f"ANALYZE {name}")
-    return Spec(name, rows, icu)
+    return Spec(name, rows, icu, several=several)
 
 
 def load_leaves(con, spec: Spec, stmt: Stmt):
     """Each leaf's oracle answer over the heap as the current snapshot sees it, in temp table l<i>."""
     for i, (field, query) in enumerate(stmt.leaves):
         values = dict(con.execute(f"SELECT id, {field} FROM {spec.name}").fetchall())
-        scores = leaf_scores(values, query, spec.gaps, spec.transpositions)
+        if isinstance(query, list):
+            scores = any_leaf(values, query, spec.gaps, spec.transpositions)
+        else:
+            scores = leaf_scores(values, query, spec.gaps, spec.transpositions)
         con.execute(f"CREATE TEMP TABLE l{i} (id bigint, m bool, s float8) ON COMMIT DROP")
         with con.cursor().copy(f"COPY l{i} (id, m, s) FROM STDIN") as cp:
             for id_, (m, s) in scores.items():
@@ -358,14 +384,14 @@ def compare(con, stmt: Stmt, spec: Spec, scores_valid: bool):
             assert not ours, ctx
 
 
-def run(dsn: str, seeds, rows: int, statements: int = 50, concurrent: bool = False):
+def run(dsn: str, seeds, rows: int, statements: int = 50, concurrent: bool = False, several: bool = False):
     """`statements` random statements on a fresh table per seed, each compared. With
     `concurrent`, a second connection updates and deletes rows between comparisons: the index's
     statistics then count row versions the heap oracle doesn't see, so scores aren't compared."""
     with psycopg.connect(dsn, autocommit=True) as con, psycopg.connect(dsn, autocommit=True) as writer:
         for seed in seeds:
             rng = random.Random(seed)
-            spec = make_table(con, f"so_{seed}", seed, rows)
+            spec = make_table(con, f"so_{seed}", seed, rows, several)
             for _ in range(statements):
                 if concurrent:
                     ids = [rng.randint(1, rows) for _ in range(20)]
