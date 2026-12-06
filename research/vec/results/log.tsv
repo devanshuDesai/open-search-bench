@@ -3004,3 +3004,4 @@ levels=128,128,256,256	clip=4	k=10	probe=316/316	recall=1.0000	identical=20/20	m
 2026-12-06T18:14:27	robust	cohere-100k	test=replica	result=FAIL	build=pg_proven 3b33f4e (first level by row, keep, sketch_dims)	before_mismatched=0	after_mismatched=0	after_second_fold_mismatched=0	failures=none	standby_cache_files=2
 2026-12-06T18:15:47	robust	cohere-100k	test=promote	result=pass	build=pg_proven 3b33f4e (first level by row, keep, sketch_dims)	failures=none	mismatched=0	fold_result=1
 2026-12-06T18:23:04	robust	cohere-100k	test=dump_restore	result=pass	build=pg_proven 3b33f4e (first level by row, keep, sketch_dims)	mismatched=0	restore_s=93.4
+2026-12-06T18:24:10	robust	cohere-100k	test=setup	result=pass	build=pg_proven 3b33f4e (first level by row, keep, sketch_dims)	rows=100000	build_s=6.9
