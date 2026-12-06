@@ -1038,14 +1038,17 @@ Faults found in the harness and in operations, and fixed:
 - **Operations** (`lab/vec/ops.py`, Cohere 100k, an agent wrote it): point-in-time recovery to a
   restore point, to an LSN and to the end of the archive, row by row against the writers' log;
   logical replication to two subscribers; pgbouncer in transaction mode, with prepared statements
-  and `SET LOCAL`; pg_upgrade from Postgres 17. All pass. A subscriber whose index was built before
+  and `SET LOCAL`; pg_upgrade from Postgres 17. All 17 of its results pass on 3b33f4e. A restore
+  past a REINDEX (the end of the archive here) makes the new build's cache from the table, since the
+  backup holds only the old build's: 1.3 s at 100k rows. A subscriber whose index was built before
   the initial copy has a model made from 10,000 rows, and it searches 1.7 times slower until a
   REINDEX. Create the index after the copy, or run REINDEX CONCURRENTLY.
 
 On 3b33f4e, once.py passes 63 of 63, and check.sql passes with and without the preload library:
 all 144 counts of queries that differ from a sequential scan are 0, and the only ERRORs are the 7
 the script announces. (once.py and check.sql ran on a build whose source differs from 3b33f4e
-only in one setting's description.) The kernel's 70 tests pass.
+only in one setting's description.) The kernel's 70 tests pass in the default, overflow-checked
+and baseline x86-64 builds.
 
 ### New SQL features
 

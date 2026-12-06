@@ -2202,7 +2202,10 @@ safe? And does robust.py check what it says it does?
 - **Checks on the committed build** (pg_proven 3b33f4e, proven a2ef016): once.py 63 of 63;
   check.sql with and without preload, 0 in all 144 counts of queries that differ, and only the 7
   ERRORs it announces (on a build whose source differs only in `proven.tail`'s description); the
-  kernel's 70 tests pass.
+  kernel's 70 tests pass in the default, overflow-checked and baseline x86-64 builds; ops.py's 17
+  results pass (PITR to a restore point, an LSN and the end of the archive; logical replication;
+  pgbouncer; pg_upgrade from 17; the backup test). The end of the archive lies past a REINDEX
+  CONCURRENTLY, so that restore makes the new build's cache from the table (1.3 s), as on 3a7d34b.
 - **`four_bit_levels` with less memory** (pg_proven 3b33f4e; 10M, 256-bit sketches, ordered rows;
   built in about 24 min; cache 6,727,968,952 bytes against 7,687,968,952). memtight with PRISM in
   the same session: one run with all memory and at 6, 4 and 3 GB, a second at 4 and 3 GB. At 4 GB,
