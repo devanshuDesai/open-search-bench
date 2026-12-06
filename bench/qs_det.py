@@ -127,12 +127,37 @@ def reported() -> dict:
         "qs-two-index-and": ["SELECT id FROM docs2 WHERE title ==> 'history' AND body ==> 'war' ORDER BY bitbm25.score(ctid) DESC LIMIT 10;"],
         "qs-btree-and": ["SELECT id FROM docs WHERE body ==> 'history' AND author_id = 42 ORDER BY bitbm25.score(ctid) DESC LIMIT 10;"],
         "qs-btree-or": ["SELECT id FROM docs WHERE body ==> 'history' OR id = 7 ORDER BY bitbm25.score(ctid) DESC LIMIT 10;"],
+        # the same two with bitbm25.enable_index_probe on (off by default: ruling 23)
+        "qs-btree-and-on": ["SELECT id FROM docs WHERE body ==> 'history' AND author_id = 42 ORDER BY bitbm25.score(ctid) DESC LIMIT 10;"],
+        "qs-btree-or-on": ["SELECT id FROM docs WHERE body ==> 'history' OR id = 7 ORDER BY bitbm25.score(ctid) DESC LIMIT 10;"],
         "qs-any": ["SELECT id FROM docs WHERE body ==> ANY (ARRAY['history', 'war', 'city', 'river', 'music']) ORDER BY bitbm25.score(ctid) DESC LIMIT 10;"],
         "qs-lateral": ["SELECT a.id, s.id FROM authors a CROSS JOIN LATERAL (SELECT p.id FROM docs p WHERE p.body ==> a.topics ORDER BY bitbm25.score(p.ctid) DESC LIMIT 3) s;"],
         "qs-dismax-one": ["SELECT id FROM docs WHERE bitbm25.disjunction_max(ARRAY[title ==> 'history', body ==> 'history'], 0.1) ORDER BY bitbm25.score(ctid) DESC LIMIT 10;"],
         "qs-dismax-two": ["SELECT id FROM docs2 WHERE bitbm25.disjunction_max(ARRAY[title ==> 'history', body ==> 'history'], 0.1) ORDER BY bitbm25.score(ctid) DESC LIMIT 10;"],
     }
+    # ruling 23: a btree conjunct at 0.01% (author_id = 42: 10 rows) and at 50%, top 10 and count,
+    # with bitbm25.enable_index_probe on and off (each file sets it first)
+    words = ["history", "war", "city", "river", "music"]
+    for sel, cond in (("eq", "author_id = 42"), ("lt", "author_id < 5000")):
+        top = [f"SELECT id FROM docs WHERE body ==> {_lit(x)} AND {cond} ORDER BY bitbm25.score(ctid) DESC LIMIT 10;" for x in words]
+        cnt = [f"SELECT count(*) FROM docs WHERE body ==> {_lit(x)} AND {cond};" for x in words]
+        for name, stmts in ((f"qs-probe-{sel}-top10", top), (f"qs-probe-{sel}-count", cnt)):
+            out[name] = stmts
+            out[name + "-off"] = stmts
     return out
+
+
+PROBE_OFF = "SET bitbm25.enable_index_probe = off;\n"
+PROBE_ON = "SET bitbm25.enable_index_probe = on;\n"
+
+
+def _probe(name: str) -> str:
+    """The setting a workload's files begin with: ruling 23's runs and the `-on` ones set it."""
+    if name.endswith("-off"):
+        return PROBE_OFF
+    if name.startswith("qs-probe-") or name.endswith("-on"):
+        return PROBE_ON
+    return ""
 
 
 def sql(dirname: str):
@@ -140,10 +165,9 @@ def sql(dirname: str):
     d.mkdir(parents=True, exist_ok=True)
     for name, stmts in {**workloads(), **reported()}.items():
         reps = REPS if len(stmts) > 1 else REPS * QUERIES  # a one-statement workload: 1,000 runs too
-        if _node(name) == MATCHER:
-            reps = 2  # several indexes run the matcher (a heap scan analyzing every row): 2 runs
-        (d / f"{name}.sql").write_text("\n".join(stmts * reps) + "\n")
-        (d / f"{name}.open.sql").write_text(stmts[0] + "\n")
+        first = _probe(name)
+        (d / f"{name}.sql").write_text(first + "\n".join(stmts * reps) + "\n")
+        (d / f"{name}.open.sql").write_text(first + stmts[0] + "\n")
         plans = [f"EXPLAIN (COSTS OFF) {s}" for s in stmts]
         (d / f"plan-{name}.sql").write_text("\n".join(plans * (PLAN_REPS * (QUERIES if len(stmts) == 1 else 1))) + "\n")
         (d / f"plan-{name}.open.sql").write_text(plans[0] + "\n")
@@ -155,15 +179,15 @@ def sql(dirname: str):
     (d / "build.open.sql").write_text("SELECT 1;\n")
 
 
-MATCHER = "Sources:"  # several indexes: the matcher over each (EXPLAIN lists its sources)
+MULTI = "Custom Scan (bitbm25 multi)"  # several indexes in one scan (round 2: intersect, union)
 
 
-# the node each workload measures (judged workloads: the single-index scan; docs2's: the matcher)
+# the node each workload measures (judged workloads: the single-index scan; docs2's: the multi scan)
 def _node(name: str) -> str | None:
     if name.startswith("count-"):
         return "bitbm25 count"
     if name.startswith("qs-two-index") or name == "qs-dismax-two":
-        return MATCHER
+        return MULTI
     if name.startswith(("top10-", "two-field", "sparse", "qs-")):
         return "Custom Scan (bitbm25"
     return None
@@ -183,6 +207,7 @@ def check(dsn: str, dirname: str, which: str = "all"):
     c = _con(dsn)
     for name, stmts in ({**workloads(), **reported()} if which != "judged" else workloads()).items():
         want = _node(name)
+        c.execute(_probe(name) or "RESET bitbm25.enable_index_probe")
         plan = "\n".join(r[0] for r in c.execute(f"EXPLAIN (COSTS OFF) {stmts[0]}").fetchall())
         if want and want not in plan:
             bad.append(f"{name}: no {want!r} in\n{plan}")
