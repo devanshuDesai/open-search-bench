@@ -29,18 +29,21 @@ below is from one cloud machine: an Intel Xeon at 2.3 GHz with AVX-512 and VNNI,
 of memory, Postgres 18.7. Nothing else ran during the timings.
 
 The builds:
-- **pg_proven** [e4ddfba](https://github.com/devanshuDesai/pg_proven/pull/1) has the durability
+- **pg_proven** [04b7266](https://github.com/devanshuDesai/pg_proven/pull/1) has the durability
   fixes, the new SQL features, the fixes from their reviews, faster filter bitmaps, Postgres 17
   support, `proven.hedge`, approximate recall that keeps rising with the lists read,
   `proven.cache_dir`, `coded_dims`, and a cache checksum read once per server run. The 1M
   scorecard below was measured on 9d432c3; the filters at 1 in 100 on 1f580a4; the final 1M sweep
   on 2b958f4; the 10M side-by-side table on f92b95c; the tail-latency tables on 5d022b8 and e4ddfba.
-  The correctness suite passes on e4ddfba.
-- **proven** [f7d1000](https://github.com/devanshuDesai/proven/pull/1) has x86 kernels that it
+  The correctness suite passes on e4ddfba; `check.sql` passes on 04b7266, which only moves proven
+  to 67029a5.
+- **proven** [67029a5](https://github.com/devanshuDesai/proven/pull/1) has x86 kernels that it
   chooses at run time, so the default build uses AVX-512 VNNI or AVX2 where the CPU has them,
   two-term int8 query weights for data with one dominant direction (see "Cohere 10M"), the recall
   fix, and a bounded share of rows past the sketches (see "Tail latency, storage and cold
-  connections").
+  connections"), and, for rows of 128 dimensions or fewer, a guess that follows how far a list's
+  centre leans toward the query (see "Approximate recall that cannot stall"). On rows of more
+  dimensions, such as every Cohere table here, 67029a5 returns f7d1000's results bit for bit.
 - pg_proven is built without a `target-cpu` flag. pgvectorscale is built with
   `-C target-cpu=native`. The competitors are pgvector 0.8.7 HNSW (m 16, ef_construction 200),
   VectorChord (2,000 lists, epsilon 1.9), pg_vectorsearch's PRISM and pgvectorscale's DiskANN, as
@@ -468,9 +471,43 @@ probe count with both the default and 3,903 lists. The timings overlap within no
 13.0. On data with few dimensions the executor gets 1.4 to 2 times as many rows as before, because
 there the bounds are loose; that is the price of the recall.
 
-One case remains slow to converge: 20,000 rows in 40 tight clusters, whose neighbours differ in
-the coordinates the codes leave out. There even hedge 1 stalled at 0.37; now recall reaches 0.90 at
-256 of 312 lists and 1.0 at all of them, at up to 500 rows a query.
+One case was slow to converge: 20,000 rows in 40 tight clusters, whose neighbours differ in the
+coordinates the codes leave out. A search that guesses weighs the part of a row it has not read as
+`tail` times its worst case, as if it could point any way. In a tight cluster it cannot: past the
+first level, the unread part of a query and of each of its neighbours point the same way (aligned
+0.999 or more on 50 queries). So the first level dismissed most neighbours at any list count short
+of all of them, and the hedge, which acts only on rows that reach the end, could not bring them
+back. proven 67029a5 uses each list's centre: where the centre's unread part points along the
+query's, the share rises to sqrt(cos² + share²), at most 1. It does this only where the centres
+keep every coded coordinate (rows of 128 dimensions or fewer), and only for the lists nearest the
+query; elsewhere it runs f7d1000's code.
+
+Self-queries, k = 10, 200 per set, 312 lists:
+
+| lists read | 2 | 8 | 16 | 32 | 64 | 256 |
+|---|---|---|---|---|---|---|
+| recall, f7d1000 | 0.0935 | 0.3315 | 0.3545 | 0.3530 | 0.3580 | 0.8795 |
+| recall, 67029a5 | 0.2585 | 0.9125 | 1.0 | 1.0 | 1.0 | 1.0 |
+| rows a query, 67029a5 | 128 | 454 | 501 | 501 | 501 | 501 |
+
+The proof of the same lists reads the same rows: about 500, the whole cluster. The int8 step in the
+leading coordinates (0.29) is larger than the cluster's noise (0.05), so no bound on the codes can
+rank rows inside a cluster.
+
+- **Other data.** Over 39 data sets from the review, k = 10, the true neighbours found rise from
+  711,306 to 926,734 and are never lower than f7d1000's at any probe count. The gains are at 32 to
+  96 dimensions (for example tight clusters at 64 d: 7,052 to 23,742). Data at 384 d gained nothing,
+  which is why the change stops at 128.
+- **Cost.** On Cohere 1M cut to 384 coordinates, 300 of 300 queries return the same hits as f7d1000,
+  bit for bit, and time per query is within 1% (paired, 7 alternating rounds, twice). An earlier
+  version leaned at 384 d too and cost 2 to 5% there for no recall; a review also found it 2.5 to 5
+  times slower on lists of two rows. Both are gone.
+- **Shortfall.** When one list holds two clusters, its centre leans toward neither. With 40 lists over
+  the same 40 clusters, 8 lists read find 780 of the proof's 977 (f7d1000: 221). A bound for that case
+  needs a per-list radius stored at build time, a change to the index format; not done.
+- **Review.** A separate review compared the change with f7d1000 on about 780,000 searches per build
+  (40 data shapes, filters, cosine, k of 1, 10 and 100): no lost neighbour, no wrong bound. Exact
+  search and searches of some lists at tail 1 give identical bits on 44,640 and 57,600 checks.
 
 Tests: a kernel test checks that recall on the stalling data rises with lists and reaches 0.99 by
 an eighth of them; `check.sql` checks both recall tables and finds 297 / 300 / 300 / 300 of the
@@ -650,8 +687,8 @@ neither gave a wrong exact answer:
   10M"), DiskANN at 10M, and proven's default-lists index on the final build.
 - proven's p95 near 0.92 and 0.96 recall at 10M, where PRISM's is still lower. What is left of
   the tail there is rows that pass the sketch; a tighter cap lost neighbours.
-- Faster convergence on tightly clustered data whose neighbours differ in the coordinates the codes
-  leave out: approximate recall there reaches 0.90 only at 256 of 312 lists.
+- Recall on clustered data where one list holds two clusters: 780 of the proof's 977 at 8 of 40
+  lists. It needs a per-list radius in the index format.
 - Storing the index once by default. `proven.cache_dir` on tmpfs does it at the cost of pinned
   memory; a default would need the codes rebuilt from the table after a restore, or pages the
   kernel can search in place.

@@ -1803,3 +1803,27 @@ connection's first answer. Which of them close, and at what price?
   with and without preload.
 
 Next: storing the index once by default; PRISM's p95 near 0.92; an index nearer PRISM's size.
+
+## P33. Clustered data, and HNSW at 10M built in steps (2026-12-05)
+
+The question: two items were still open. Recall on tight clusters stopped near 0.35 until nearly every
+list was read. pgvector HNSW on full vectors at 10M had never finished. Can either close?
+
+- **Clusters.** The guess weighs a row's unread part as if it could point any way; in a tight
+  cluster it points along the query's (aligned 0.999 or more), so the first level dismissed most
+  neighbours. proven 67029a5 raises the share by how far the list's centre leans toward the query:
+  sqrt(cos² + share²). On 20k rows in 40 clusters, 16 of 312 lists now give 1.0 (was 0.35). On 39
+  review sets the neighbours found rise from 711k to 927k, never below the old build at any setting.
+- **Cost, and where it stops.** The first version cost 2.5 to 5 times on lists of two rows and 2 to
+  5% at 384 d, with no recall gain at 384 d. A review found the cost; a second pass removed it and
+  limited the change to rows of 128 dimensions or fewer, where all the gains were. At 384 and 768 d
+  the results are f7d1000's bit for bit at the same speed. A list that holds two clusters still falls
+  short of the proof (780 against 977); that needs a radius in the index format.
+- **HNSW.** The single CREATE INDEX ran 5.9 hours to 6.48M rows (192 falling to 158 rows/s once
+  the graph left memory) and died with every other process when the session's worker restarted. It
+  left a 13 GB file that crash recovery does not remove. A second build runs in steps that survive a
+  kill: CREATE INDEX on 2.8M rows in memory (959 s), then the rest in committed batches of 10,000 by
+  four sessions. A VACUUM between rounds gives the old table's tail back; while the writers ran, it
+  could not take the lock to truncate, and the disk nearly filled.
+
+Next: HNSW's recall and latency at 10M when the build finishes; the robust suite on 04b7266.
