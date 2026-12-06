@@ -7,14 +7,16 @@ Two halves:
   and count of OR and AND queries, their planning (`EXPLAIN`), and a `REINDEX`. Part A adds only
   functions nobody calls on these paths, so a difference is a layout effect.
 - `timed`: the spec's added workloads (top 10 with `snippet`, `snippets`, a bound `highlight`,
-  `highlight_ansi`; `tokenize` of a 10 kB text), timed with 1 and 8 clients on the release
+  `highlight_ansi`; `tokenize` of a 10 kB text; part B's `explain_score`, `more_like_this`, the
+  `dense_ratio` and `k1` variants, `score / max_score` and `score_inspect` of 20 terms), timed with 1 and 8 clients on the release
   server and reported against the default top 10. `PG_SEARCH` holds pg_search's counterparts,
   which the per-wave gate runs against ParadeDB.
 
 Usage (from the repo root, `uv run python -m bench.functions ...`):
     det-setup <dsn> [docs]            tables of the det gate (Wikipedia prefix, default 100,000)
     det-sql <dir>                     one .sql and .open.sql per workload
-    timed <dsn> [docs] [seconds]      the spec's workloads (Wikipedia prefix, default 250,000)
+    timed <dsn> [docs] [seconds] [names]  the spec's workloads (Wikipedia prefix, default 250,000;
+                                      names: comma-separated, the top 10 always runs)
 """
 
 import json
@@ -39,6 +41,13 @@ OURS = {
     "highlight": "SELECT id, bitbm25.highlight(body) FROM {t} WHERE body ==> %s ORDER BY bitbm25.score(ctid) DESC LIMIT 10",
     "highlight_ansi": "SELECT id, bitbm25.highlight_ansi(body, 80) FROM {t} WHERE body ==> %s ORDER BY bitbm25.score(ctid) DESC LIMIT 10",
     "tokenize": "SELECT count(*) FROM bitbm25.tokenize(%s)",
+    # part B (plan Task B10 Step 4)
+    "explain_score": "SELECT id, bitbm25.explain_score(ctid) FROM {t} WHERE body ==> %s ORDER BY bitbm25.score(ctid) DESC LIMIT 10",
+    "more_like_this": "SELECT id FROM {t} WHERE body ==> bitbm25.more_like_this('{t}_idx', (SELECT body FROM {t} WHERE id = %s)) ORDER BY bitbm25.score(ctid) DESC LIMIT 10",
+    "dense_ratio": "SELECT id, bitbm25.score(ctid, dense_ratio => 0.1) AS s FROM {t} WHERE body ==> %s ORDER BY s DESC LIMIT 10",
+    "k1": "SELECT id, bitbm25.score(ctid, dense_ratio => NULL, k1 => 2) AS s FROM {t} WHERE body ==> %s ORDER BY s DESC LIMIT 10",
+    "max_score": "SELECT id, bitbm25.score(ctid) / bitbm25.max_score(ctid) FROM {t} WHERE body ==> %s ORDER BY bitbm25.score(ctid) DESC LIMIT 10",
+    "score_inspect": "SELECT * FROM bitbm25.score_inspect('{t}_idx', %s, dense_ratio => 0.1)",
 }
 
 
@@ -112,6 +121,7 @@ def det_sql(out: str):
     shapes = {
         "top10": "SELECT id FROM gate_docs WHERE body ==> {q} ORDER BY bitbm25.score(ctid) DESC LIMIT 10;",
         "count": "SELECT count(*) FROM gate_docs WHERE body ==> {q};",
+        "snippet": "SELECT id, bitbm25.snippet(body) FROM gate_docs WHERE body ==> {q} ORDER BY bitbm25.score(ctid) DESC LIMIT 10;",
     }
     for kind in ("or", "and"):
         qs = queries(kind, 50)
@@ -127,8 +137,15 @@ def det_sql(out: str):
     (d / "build.open.sql").write_text("SELECT 1;\n")
 
 
-def timed(dsn: str, n: int = 250_000, seconds: float = 10.0):
-    """Each workload's queries per second with 1 and 8 clients, and its ratio to the default top 10."""
+def twenty_terms(k: int) -> list[str]:
+    """`k` OR queries of 20 distinct gate-query words each (score_inspect's workload)."""
+    words = list(dict.fromkeys(w for q in queries("or", 500) for w in q.split(" OR ")))
+    return [" OR ".join(words[i * 20 : i * 20 + 20]) for i in range(k)]
+
+
+def timed(dsn: str, n: int = 250_000, seconds: float = 10.0, names: list[str] | None = None):
+    """Each workload's queries per second with 1 and 8 clients, and its ratio to the default top 10
+    (`names`: those workloads and the top 10; all by default)."""
     import psycopg
 
     with psycopg.connect(dsn) as c:
@@ -138,8 +155,11 @@ def timed(dsn: str, n: int = 250_000, seconds: float = 10.0):
     qs = queries("or", 50) + queries("and", 50)
     ten_kb = " ".join(docs(200))[:10_000]
     results = {}
+    special = {"tokenize": [(ten_kb,)], "more_like_this": [(i,) for i in range(100)], "score_inspect": [(q,) for q in twenty_terms(50)]}
     for wl, sql in OURS.items():
-        args = [(ten_kb,)] if wl == "tokenize" else [(q,) for q in qs]
+        if names and wl != "top10" and wl not in names:
+            continue
+        args = special.get(wl, [(q,) for q in qs])
         for clients in (1, 8):
             done = [0] * clients
             stop = time.perf_counter() + seconds
@@ -169,6 +189,6 @@ if __name__ == "__main__":
     elif cmd == "det-sql":
         det_sql(rest[0])
     elif cmd == "timed":
-        timed(rest[0], int(rest[1]) if len(rest) > 1 else 250_000, float(rest[2]) if len(rest) > 2 else 10.0)
+        timed(rest[0], int(rest[1]) if len(rest) > 1 else 250_000, float(rest[2]) if len(rest) > 2 else 10.0, rest[3].split(",") if len(rest) > 3 else None)
     else:
         sys.exit(__doc__)
