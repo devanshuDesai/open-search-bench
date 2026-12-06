@@ -2621,3 +2621,4 @@ levels=128,128,256,256	clip=4	k=10	probe=316/316	recall=1.0000	identical=20/20	m
 2026-12-06T06:02:39	pg10m_run	cohere-10m/halfvec	engine=hnsw_ef64	setting=ef_search=100	recall=0.9240	ms_median=10.190	ms_p95=13.266	pass_medians=9.92/10.19/11.82	nq=300	clients=4	qps_clients=273
 2026-12-06T06:03:18	pg10m_run	cohere-10m/halfvec	engine=hnsw_ef64	setting=ef_search=200	recall=0.9497	ms_median=17.820	ms_p95=23.165	pass_medians=17.73/17.82/20.68	nq=300	clients=4	qps_clients=100
 2026-12-06T06:04:40	pg10m_run	cohere-10m/halfvec	engine=hnsw_ef64	setting=ef_search=400	recall=0.9630	ms_median=44.044	ms_p95=60.795	pass_medians=34.55/44.04/53.84	nq=300	clients=4	qps_clients=67
+2026-12-06T06:08:37	pg10m_run	cohere-10m/halfvec	engine=hnsw_ef64	setting=ef_search=800	recall=0.9720	ms_median=141.804	ms_p95=253.461	pass_medians=136.07/141.80/149.86	nq=300	clients=4	qps_clients=20
