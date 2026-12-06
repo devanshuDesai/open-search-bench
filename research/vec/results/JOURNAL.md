@@ -2320,3 +2320,15 @@ beyond shards and restores?
   past the sketch 559, 292 and 274 a query at 256, 384 and 512 bits; scattered pages 290, 168 and
   154 (p95 1,018, 546 and 481); list-scan pages 2,025, 2,659 and 3,348; median in memory 0.84,
   1.29 and 1.63 ms. 384 bits halve the rows read at random, at about 1.5 times the CPU in memory.
+- **384-bit sketches at 10M** (`sketch_dims = 384`, 1,154 s; memfresh, true budgets). At 4 GiB:
+  768 lists at a share of 0.35 (0.986) 8.31 ms, p95 18.9 (PRISM nprobe 160, 0.984: 13.0, p95 22.1);
+  2,048 (0.998) 17.4, p95 45.3 (PRISM 640, 0.998: 31.0, p95 43.6); 3,072 at 0.6 (0.9993) 26.3, p95
+  80.5 (PRISM 1,280: 54.4, p95 72.0). At 3 GiB the p95 is 10% to 18% above PRISM's. proven reads
+  1.1 to 4.5 MiB a query from disk, PRISM 2.3 to 16.6 (PRISM's shared buffers hold 2 GB of its
+  index, which the page cache then does not need to). With 384 bits at a share of 0.5, recall stops
+  near 0.9987 (all memory, 2,048 and 4,096 lists alike); 0.6 gives 0.9997 at 2,048 lists in 13.6 ms,
+  0.75 gives the same recall with 3 times the rows past their sketches (p95 153 ms at 4 GiB).
+- **The near and far records** (a row's levels 0 and 1 in one record, levels 2 and 3 in another): an
+  LRU replay of the lab's page streams (Cohere 1M, 1,000 queries, the second 500 counted) gave 0% to
+  12% fewer misses than one record a row at caches of 20% to 70% of the file. Of the rows read at
+  level 0, 99% go on to level 1 and 28% to level 2, so the near record is half the record. Not built.

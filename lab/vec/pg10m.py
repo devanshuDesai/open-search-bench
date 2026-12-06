@@ -54,7 +54,7 @@ ENGINES = {
                     # (a smaller share drops more rows a list: more lists for the same recall, a shorter tail)
                     + [(f"probes={p},tail={t}", [f"SET proven.probes = {p}", f"SET proven.tail = {t}"]) for t in (0.25, 0.35) for p in (128, 192, 256, 384, 512, 768, 1024, 1536, 2048)]
                     # (a larger share for the top recall: with 384-bit sketches, 2,048 lists at 0.5 give 0.998)
-                    + [(f"probes={p},tail=0.75", [f"SET proven.probes = {p}", "SET proven.tail = 0.75"]) for p in (1024, 2048, 4096)]),
+                    + [(f"probes={p},tail={t}", [f"SET proven.probes = {p}", f"SET proven.tail = {t}"]) for t in (0.6, 0.75) for p in (1024, 2048, 3072, 4096)]),
     # the same with codes for the first 384 coordinates only (smaller index, more rows for the executor)
     "proven_sqrt_c384": ("proven (embedding halfvec_cosine_ops) WITH (lists = 12649, coded_dims = 384)",
                     [("exact", ["SET proven.probes = 0"])] + [(f"probes={p}", [f"SET proven.probes = {p}"]) for p in (16, 32, 64, 128, 256, 512, 1024, 2048, 4096)]
