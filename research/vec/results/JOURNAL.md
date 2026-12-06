@@ -2035,9 +2035,11 @@ safe? And does robust.py check what it says it does?
     down to 16 rows). The same rows and answers; 12% to 20% fewer pages (1,692 to 1,484 a query).
   - Other layouts of the same bytes (one record a row for some or all levels) would cut pages by
     up to 34%, but each needs a new format. Not done.
-  - `four_bit_levels` (8, 8, 4 bits): 410 bytes a row against 602, but 3,317 / 2,647 / 558 rows
-    read at the three levels against 2,507 / 1,769 / 173, and 27.6 rows checked in the table
-    against 14.6: 2,019 pages a query against 1,484. Smaller, but more reads.
+  - Levels of 128, 128 and 256 coordinates at 8, 4 and 4 bits (more 4-bit codes than
+    `four_bit_levels`, which keeps 128, 192 and 192 at 8, 8 and 4): 410 bytes a row against 602,
+    but 3,317 / 2,647 / 558 rows read at the three levels against 2,507 / 1,769 / 173, and 27.6
+    rows checked in the table against 14.6: 2,019 pages a query against 1,484. Smaller, but more
+    reads. (`four_bit_levels` itself is measured at 10M below.)
   - **Sketch bits.** 256 against 192 at 160 lists: 441 rows past their sketches against 1,253, 787
     pages against 1,484, the same recall; median 0.79 to 0.82 ms against 0.64 to 0.69, p95 1.06
     to 1.09 against 1.25 to 1.31. At 40 lists 256 was faster in both (0.34 against 0.39 ms); at
@@ -2201,6 +2203,16 @@ safe? And does robust.py check what it says it does?
   check.sql with and without preload, 0 in all 144 counts of queries that differ, and only the 7
   ERRORs it announces (on a build whose source differs only in `proven.tail`'s description); the
   kernel's 70 tests pass.
+- **`four_bit_levels` with less memory** (pg_proven 3b33f4e; 10M, 256-bit sketches, ordered rows;
+  built in about 24 min; cache 6,727,968,952 bytes against 7,687,968,952). memtight with PRISM in
+  the same session: one run with all memory and at 6, 4 and 3 GB, a second at 4 and 3 GB. At 4 GB,
+  512 / 1,024 / 2,048 lists: 21.3, 22.7 / 27.5, 30.2 / 32.4, 41.3 ms against the int8 index's
+  20.5, 23.0 / 26.0, 29.9 / 35.6, 34.2; at a share of 0.35, 12.1, 13.9 and 16.0, 17.8 against 15.1
+  and 17.0. At 3 GB, 31.5, 40.3 / 40.2, 41.9 / 48.7, 50.8 against 34.1, 34.7 / 40.6, 41.5 / 47.9,
+  45.7. The p95 is the same (at 4 GB 83 to 274 ms; 54 to 91 at 0.35). 36% of the 4-bit files stayed
+  in memory at 4 GB against 30% of the int8 ones: about the same bytes. So it saves 12% of the
+  cache and no time; it stays off by default. PRISM moved by up to 1.8 times between runs (nprobe
+  640 at 4 GB: 22.7 and 39.1 ms).
 - **robust.py on 3b33f4e, the fixed harness: 14 of 14.** Two more faults of the harness showed on
   the way. The replica check counted exactly one cache file on the standby; it now allows the one
   a fold replaced (`proven.replaced_cache_keep`), which still fails a standby that keeps one per
