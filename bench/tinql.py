@@ -1,6 +1,8 @@
 """TINQL for the SQL oracle, written from pg_bitbm25's query-language spec
 (docs/superpowers/specs/2026-12-03-query-language-design.md, revision 9: "Syntax", "Semantics",
-the span table and the positional-filter formulas), sharing no code with the engine.
+the span table and the positional-filter formulas) and the query-shape spec
+(2026-12-04-query-shape-design.md: boosts `^N`, a whole query's constant `^=c`, `AT LEAST n[%] OF`
+and TIN's additive weights), sharing no code with the engine.
 
 The analysis is the oracle tables' (`tokenizer = 'whitespace'`, case and accent folding on
 lowercase ASCII words): a word is its lowercased self, unless the field's `Analysis` (stopwords,
@@ -10,10 +12,12 @@ dropped word only moves positions). Escapes are not read (NotImplementedError).
 Spans are evaluated by brute force: every witness per the table, then the minimal ones.
 """
 
+import math
 import re
+import struct
 from collections import Counter
 from dataclasses import dataclass
-from itertools import permutations, product
+from itertools import combinations, permutations, product
 
 U32 = 2**32 - 1
 RESERVED = {"AND", "OR", "NOT", "TO", "IN", "WITHIN", "THEN", "NEAR", "ALL", "AT", "MATCHES", "CONTAINS", "ENCLOSES", "ENCLOSED", "OVERLAPPING", "BEFORE", "AFTER"}
@@ -34,6 +38,7 @@ class Tok:
     n: int = 0  # prox distance; phrase slop (-1 none)
     then: bool = False
     fuzzy: tuple | None = None  # (prefix, distance)
+    boost: tuple | None = None  # a "boost" token: (factor, constant)
 
 
 def _num(s: str) -> int:
@@ -45,11 +50,28 @@ def _num(s: str) -> int:
     return v
 
 
+BOOST = re.compile(r"\^(=?)(-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)")
+
+
 def lex(text: str) -> list[Tok]:
     toks, i, depth = [], 0, []
     while i < len(text):
         c = text[i]
-        if c.isspace():
+        if c == "^":
+            # a boost touches what it boosts (a word, a phrase, ")" or "]") and its number
+            m = BOOST.match(text, i)
+            touches = i > 0 and not text[i - 1].isspace() and toks and toks[-1].kind in ("word", "phrase", ")", "]")
+            if not m or not touches:
+                raise TinqlError("tinql-syntax-error")
+            v = float(m.group(2))
+            f = struct.unpack("f", struct.pack("f", v))[0] if abs(v) < 1e30 else math.inf  # read as f32
+            if not math.isfinite(f) or abs(f) > 10000:
+                raise TinqlError("tinql-boost-out-of-range")
+            i = m.end()
+            if i < len(text) and not (text[i].isspace() or text[i] in ")]" or (text[i] == "," and depth and depth[-1] == "[")):
+                raise TinqlError("tinql-syntax-error")
+            toks.append(Tok("boost", boost=(f, m.group(1) == "=")))
+        elif c.isspace():
             i += 1
         elif c in "()[]":
             toks.append(Tok(c))
@@ -148,7 +170,7 @@ class Parser:
 
     def starts_primary(self):
         p = self.peek()
-        return p is not None and (p.kind in ("(", "[", "phrase", "word") or (p.kind == "kw" and p.text in ("ALL", "MATCHES", "CONTAINS")))
+        return p is not None and (p.kind in ("(", "[", "phrase", "word") or (p.kind == "kw" and p.text in ("ALL", "AT", "MATCHES", "CONTAINS")))
 
     def or_(self, juxt=True):
         kids = [self.and_(juxt)]
@@ -220,13 +242,31 @@ class Parser:
         return x
 
     def atomexpr(self):
-        x = self.base()
+        x = self.primary()
         if self.kw("WITHIN"):
             self.take()
             x = ("within", _num(self.take().text), x)
         return x
 
+    def primary(self):
+        x = self.base()
+        p = self.peek()
+        if p is not None and p.kind == "boost":
+            self.take()
+            f, constant = p.boost
+            return ("constant" if constant else "boost", f, x)
+        return x
+
     def base(self):
+        if self.kw("AT") and self.kw("LEAST", 1):
+            self.take(), self.take()
+            n = self.take().text
+            pct = n.endswith("%")
+            n = _num(n[:-1] if pct else n)
+            self.expect_kw("OF")
+            if self.take().kind != "[":
+                raise TinqlError("AT LEAST n OF needs a [list]")
+            return ("atleast", pct, n, self.list_items())
         p = self.take()
         if p.kind == "(":
             x = self.or_()
@@ -433,10 +473,78 @@ def _phrase(text, slop, an, gaps):
     return x
 
 
+def _min(pct: bool, n: int, items: int) -> int:
+    """The kids an AT LEAST needs: n, or ceil(n% of the items)."""
+    return -(-n * items // 100) if pct else n
+
+
+def tokenless(node, an) -> bool:
+    """Whether a written item analyzes to no token at all (stopwords, filtered words): such an AT
+    LEAST item drops out before counting, as in every list (query-shape lead decision 2)."""
+    k = node[0]
+    if k == "word":
+        return node[2] is None and "*" not in node[1] and "?" not in node[1] and an.kept(node[1].lower()) is None
+    if k == "phrase":
+        return all(an.kept(w) is None for w in re.sub(r"\[[^\]]*\]", " ", node[1]).split() if set(w) != {"_"}) and "[" not in node[1]
+    if k in ("or", "and"):
+        return all(tokenless(x, an) for x in node[1])
+    if k == "list":
+        return all(tokenless(x, an) for x in node[2])
+    if k == "atleast":
+        return all(tokenless(x, an) for x in node[3])
+    if k == "andnot":
+        return tokenless(node[1], an) and all(tokenless(x, an) for x in node[2])
+    if k in ("boost", "constant", "within", "in"):
+        return tokenless(node[2], an)
+    if k == "prox":
+        return tokenless(node[3], an) and tokenless(node[4], an)
+    if k == "rel":
+        return tokenless(node[2], an) and tokenless(node[3], an)
+    return False  # *, MATCHES, ranges
+
+
+def _counted(items, low, nothing, an):
+    """(kids, len): each item lowered; one that dropped out, or analyzes to no token, leaves
+    before counting; one with tokens that lowers to nothing counts, then leaves the kids."""
+    kids, n = [], 0
+    for x in items:
+        q = low(x)
+        if q is None:
+            continue
+        if q == nothing:
+            n += not tokenless(x, an)
+            continue
+        kids.append(q)
+        n += 1
+    return kids, n
+
+
 def lower_span(node, an, gaps, rel_left=False):
     """A span; None where it dropped out (stopwords alone), as the engine's `Lower::span`."""
     k = node[0]
     sp = lambda x: lower_span(x, an, gaps)
+    if k == "boost":
+        s = lower_span(node[2], an, gaps, rel_left)
+        return None if s is None else ("sboost", node[1], s)
+    if k == "constant":
+        raise TinqlError("tinql-constant-not-whole-query")
+    if k == "atleast":
+        _, pct, n, items = node
+        kids, length = _counted(items, sp, ("or", []), an)
+        if length == 0:
+            return None
+        m = _min(pct, n, length)
+        if m == 0 or m > len(kids):
+            return ("or", [])
+        if m == 1:
+            return _join(kids, "or")
+        if m == len(kids):
+            return _join(kids, "unordered")
+        combos = list(combinations(range(len(kids)), m))
+        if len(combos) > 64:
+            raise TinqlError("tinql-at-least-too-wide")
+        # copies match as their items do; each written item weighs once (`satleast` keeps them)
+        return ("satleast", kids, ("or", [("unordered", [kids[i] for i in c]) for c in combos]))
     if k == "word":
         return _slot_of_word(node, an)
     if k == "matches":
@@ -483,6 +591,24 @@ def lower_span(node, an, gaps, rel_left=False):
 def lower(node, an, gaps):
     """A boolean; None where it dropped out (stopwords alone), as the engine's `Lower::boolean`."""
     k = node[0]
+    if k == "boost":
+        q = lower(node[2], an, gaps)
+        return None if q is None else ("boost", node[1], q)
+    if k == "constant":
+        raise TinqlError("tinql-constant-not-whole-query")
+    if k == "atleast":
+        _, pct, n, items = node
+        kids, length = _counted(items, lambda x: lower(x, an, gaps), ("or", []), an)
+        if length == 0:
+            return None
+        m = _min(pct, n, length)
+        if m == 0 or m > len(kids):
+            return ("atleast", m, kids)
+        if m == 1:
+            return _join(kids, "or")
+        if m == len(kids):
+            return _join(kids, "and")
+        return ("atleast", m, kids)
     if k == "word":
         return _slot_of_word(node, an)
     if k in ("matches", "range"):
@@ -508,8 +634,16 @@ def lower(node, an, gaps):
 def compile_query(text: str, an: Analysis = PLAIN, gaps: str = "collapse"):
     """The leaf for `text` on a field with analysis `an` and position gaps `gaps`; a query that
     drops out entirely (stopwords alone) matches nothing."""
-    q = lower(parse(text), an, gaps)
-    return ("or", []) if q is None else q
+    return compile_leaf(text, an, gaps)[0]
+
+
+def compile_leaf(text: str, an: Analysis = PLAIN, gaps: str = "collapse"):
+    """(the leaf's query, its constant score or None): `(q)^=c` around the whole text scores c."""
+    node, constant = parse(text), None
+    if node[0] == "constant":
+        constant, node = node[1], node[2]
+    q = lower(node, an, gaps)
+    return ("or", []) if q is None else q, constant
 
 
 # ---- spans by brute force ----
@@ -570,8 +704,21 @@ def row_of(value, gaps: str, an: Analysis = PLAIN) -> Row | None:
     return Row(pos, len(placed), max(len(placed), last + 1))
 
 
+def bare(s):
+    """`s` without its boosts (a boost never changes where a span matches)."""
+    if not isinstance(s, tuple):
+        return s
+    if s[0] == "sboost":
+        return bare(s[2])
+    if s[0] == "satleast":
+        return bare(s[2])
+    return tuple([bare(x) if isinstance(x, tuple) else [bare(y) for y in x] if isinstance(x, list) else x for x in s])
+
+
 def antichain(s, row: Row, swaps: bool, gap_read=False):
     k = s[0]
+    if k in ("sboost", "satleast"):
+        return antichain(s[2], row, swaps, gap_read)
     if k == "slot":
         test = term_test(s[1], s[2], swaps)
         return minimal((p, p, 0) for t, ps in row.pos.items() if test(t) for p in ps)
@@ -588,7 +735,7 @@ def antichain(s, row: Row, swaps: bool, gap_read=False):
         kids = [antichain(c, row, swaps) for c in s[1]]
         ws = []
         for choice in product(*kids):
-            if any(s[1][a] == s[1][b] and choice[a][:2] == choice[b][:2] for a in range(len(choice)) for b in range(a)):
+            if any(bare(s[1][a]) == bare(s[1][b]) and choice[a][:2] == choice[b][:2] for a in range(len(choice)) for b in range(a)):
                 continue  # structurally equal children choose distinct intervals
             ws.append((min(c[0] for c in choice), max(c[1] for c in choice), 0))
         return minimal(ws)
@@ -649,6 +796,11 @@ def matches(q, row: Row, swaps: bool) -> bool:
         return any(test(t) for t in row.pos)
     if k == "any":
         return row.n > 0
+    if k == "boost":
+        return matches(q[2], row, swaps)
+    if k == "atleast":
+        hits = sum(matches(c, row, swaps) for c in q[2])  # every kid, as the engine counts
+        return row.n > 0 if q[1] == 0 else hits >= q[1]
     if k == "and":
         return all(matches(c, row, swaps) for c in q[1])
     if k == "or":
@@ -658,6 +810,49 @@ def matches(q, row: Row, swaps: bool) -> bool:
     if k == "span":
         return bool(antichain(q[1], row, swaps))
     raise ValueError(q)
+
+
+def scoring_weights(q) -> dict:
+    """TIN's additive rule (query-shape spec, "Weights"): each positive scoring term's weight, the
+    sum over its occurrences of the product of the boosts above each: plain terms and phrase
+    words, a fuzzy term's literal; never patterns, ranges, MATCHES or *, nor the excluded side of
+    AND NOT and the NOT relations. A boolean AT LEAST weighs every kid; one in a span each written
+    item once."""
+    out = {}
+
+    def walk(x, w):
+        k = x[0]
+        if k == "slot":
+            if x[1] == "term":
+                out[x[2]] = out.get(x[2], 0.0) + w
+            elif x[1] == "fuzzy":
+                out[x[2][0]] = out.get(x[2][0], 0.0) + w
+        elif k in ("boost", "sboost"):
+            walk(x[2], w * x[1])
+        elif k == "atleast":
+            for c in x[2]:
+                walk(c, w)
+        elif k == "satleast":
+            for c in x[1]:
+                walk(c, w)
+        elif k in ("and", "or", "ordered", "unordered"):
+            for c in x[1]:
+                walk(c, w)
+        elif k == "andnot":
+            walk(x[1], w)
+        elif k == "span":
+            walk(x[1], w)
+        elif k == "gaps":
+            walk(x[3], w)
+        elif k in ("maxwidth", "window"):
+            walk(x[2], w)
+        elif k == "rel":
+            walk(x[2], w)
+            if not x[1].startswith("not "):
+                walk(x[3], w)
+
+    walk(q, 1.0)
+    return out
 
 
 def scoring_terms(q) -> Counter:

@@ -19,6 +19,46 @@ def hit(query: str, value, gaps: str = "collapse", swaps: bool = False, an: tinq
     return tinql.matches(tinql.compile_query(query, an, gaps), tinql.row_of(value, gaps, an), swaps)
 
 
+def test_at_least_counts():
+    # repeats count; a no-token item (a run of commas) drops out before counting, as in every list
+    assert hit("AT LEAST 2 OF [beer beer wine]", "beer") and not hit("AT LEAST 2 OF [beer wine]", "beer")
+    assert hit("AT LEAST 100% OF [, t1]", "t1") and not hit("AT LEAST 100% OF [, t1]", "t2")
+    assert hit("AT LEAST 67% OF [, t1 t2]", "t1 t2") and not hit("AT LEAST 67% OF [, t1 t2]", "t1")
+    assert not hit("AT LEAST 0 OF [t1]", "") and hit("AT LEAST 0 OF [t1]", "x")
+    assert not hit("AT LEAST 4 OF [a b c]", "a b c") and hit("x OR AT LEAST 4 OF [a b c]", "x")
+    assert hit("(AT LEAST 2 OF [a b c]) NEAR/1 d", "a c d") and not hit("(AT LEAST 2 OF [a b a]) NEAR/5 x", "a x")
+    assert hit("(AT LEAST 2 OF [a b a]) NEAR/5 x", "a a x")
+
+
+def test_boost_weights():
+    w = lambda text: tinql.scoring_weights(tinql.compile_query(text))
+    assert w('"craft beer"^3 OR (craft NEAR/5 beer)') == {"craft": 4.0, "beer": 4.0}
+    assert w("(AT LEAST 2 OF [be be or]) NEAR/3 to") == {"be": 2.0, "or": 1.0, "to": 1.0}
+    assert w("x OR AT LEAST 4 OF [a b c]") == {"x": 1.0, "a": 1.0, "b": 1.0, "c": 1.0}
+    assert w("t1 AND NOT t2^2") == {"t1": 1.0}
+    assert w("AT LEAST 2 OF [a^2 b a]") == {"a": 3.0, "b": 1.0}
+    assert w("(t1 t2)^-0.5") == {"t1": -0.5, "t2": -0.5}
+    for bad, err in [("t^10001", "tinql-boost-out-of-range"), ("t ^2", "tinql-syntax-error"), ("a OR b^=1", "tinql-constant-not-whole-query")]:
+        with pytest.raises(tinql.TinqlError, match=err):
+            tinql.compile_query(bad)
+
+
+def test_constant():
+    got = so.leaf_scores({1: "t1 t2", 2: "t2", 3: None}, "t1^=2")
+    assert got == {1: (True, 2.0), 2: (False, 0.0), 3: (None, 0.0)}
+
+
+def test_any_three_valued():
+    rows = {1: "apple pie", 2: "apple", 3: "pie", 4: "", 5: None}
+    truth = lambda arr: {i: t for i, (t, _) in so.any_leaf(rows, arr).items()}
+    assert truth(["apple"]) == {1: True, 2: True, 3: False, 4: False, 5: None}
+    assert truth(["apple", None]) == {1: True, 2: True, 3: None, 4: None, 5: None}
+    assert truth([]) == {1: False, 2: False, 3: False, 4: False, 5: False}
+    assert truth(None) == {i: None for i in rows}
+    # one leaf: apple weighs 2 in ANY(ARRAY['apple', 'apple pie'])
+    assert so.any_leaf(rows, ["apple", "apple pie"])[1] == so.leaf_scores(rows, "apple OR (apple pie)")[1]
+
+
 def test_analysis_lowering():
     # the query-language spec's "Parsing and matching per field" under the analysis piece's filters
     stop, short = tinql.Analysis(frozenset({"the", "a"})), tinql.Analysis(min_bytes=3)
@@ -234,8 +274,8 @@ def test_tinql_against_extension(gaps, cost):
 
 
 def test_parser_edges():
-    # a ^ or ~ left over (a boost, a bare ~) is an error, not a hang
-    for bad in ["a^2", "t1~", '"x"^1.5']:
+    # a ^ or ~ left over (a boost with no number, a spaced one, a bare ~) is an error, not a hang
+    for bad in ["a^", "a ^2", "t1~"]:
         with pytest.raises(tinql.TinqlError):
             tinql.parse(bad)
     with pytest.raises(tinql.TinqlError, match="tinql-empty"):
