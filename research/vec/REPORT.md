@@ -1160,10 +1160,32 @@ What this shows:
 - **Against 256 bits** at 4 GiB, the p95 at 0.998 falls from 96 ms (1,024 lists, 0.997) to 45 ms,
   and at 0.9993 from 150 to 81.
 - **With all memory, proven stays faster than PRISM** at every recall: 1.4 to 2.0 times, and 2.8
-  times at the top. The cost of 384 bits against 256 in memory is measured below.
+  times at the top.
 
-We recommend `sketch_dims = 384` for a table whose cache does not stay in memory, with
-`proven.tail = 0.6` for recall above 0.998. `proven.recall` still chooses lists for a share of 0.5.
+**The cost with all memory.** We built the 256-bit index again on the same build and ran the same
+settings twice, PRISM in the same session (the first 300 queries; median ms, p95 ms, and queries a
+second with 4 clients):
+
+| recall | 256-bit sketches | 384-bit sketches | PRISM |
+|---|---|---|---|
+| ~0.982 | 384 lists: 2.26 to 2.52, p95 6.7 to 7.3, 943 to 955 q/s | 384 (0.981): 2.74 to 3.05, p95 4.4 to 4.5, 1,065 to 1,190 q/s | nprobe 160: 4.92 to 5.48, p95 6.5 to 7.6, 726 to 816 q/s |
+| ~0.988 | 512: 2.64 to 2.90, p95 7.8 to 8.5, 862 to 904 | 512: 3.86 to 3.90, p95 5.4 to 5.6, 1,015 to 1,027 | |
+| ~0.994 | 768: 3.61 to 3.64, p95 10.9 to 11.7, 700 to 731 | 768 (0.993): 5.05 to 5.54, p95 7.2 to 7.6, 739 to 785 | 320 (0.995): 9.70 to 10.5, p95 13.2 to 13.9, 323 to 379 |
+| ~0.996 | 1,024: 4.36 to 4.57, p95 13.9 to 14.1, 607 to 621 | 1,024 (0.995): 6.55 to 7.29, p95 9.3, 571 to 604 | 640 (0.998): 19.2 to 21.0, p95 26.0 to 28.0, 150 to 160 |
+| 0.9997 | 2,048: 7.83 to 8.32, p95 19.6 to 19.7, 397 to 401 | 2,048 at 0.6: 13.6, p95 18.5, 312 | 1,280 (0.9987): 35.9 to 38.9, p95 45 to 48, 85 to 92 |
+
+With all memory, 384 bits raise the median by 20% to 65%, lower the p95 by 6% to 38%, and give the
+same or more queries a second with 4 clients up to 0.996 (up to 25% more at 0.982 and 0.988). The
+longer sweep reads the sketches in order; the rows it no longer lets past were random reads of
+memory, which 4 clients share. With either length, proven is 2 to 4.4 times faster than PRISM in
+median at equal or higher recall. (proven's 256-bit times here are 14% to 24% below those in "The
+memory gap and the low-recall tail, again", and PRISM's 7% to 15%: part of the change is the session,
+part is this build's row records and first list's front.)
+
+We recommend `sketch_dims = 384` for a table whose cache does not stay in memory, or where the
+p95 and the throughput of several clients matter more than one client's median, with
+`proven.tail = 0.6` for recall above 0.998. With 384 bits and a share of 0.5, recall stops near
+0.9987. `proven.recall` still chooses lists for a share of 0.5.
 
 What a competitor can still say: under memory pressure, proven's p95 is up to 18% higher than
 PRISM's (lower near 0.985 at 4 GiB), though its median is 1.3 to 2.3 times lower. proven's cache is 3.3 times the

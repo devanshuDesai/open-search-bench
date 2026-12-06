@@ -2332,3 +2332,8 @@ beyond shards and restores?
   LRU replay of the lab's page streams (Cohere 1M, 1,000 queries, the second 500 counted) gave 0% to
   12% fewer misses than one record a row at caches of 20% to 70% of the file. Of the rows read at
   level 0, 99% go on to level 1 and 28% to level 2, so the near record is half the record. Not built.
+- **384 against 256 bits with all memory** (the 256-bit index built again on the same build, 1,343 s;
+  two runs each, PRISM in each session). 384 bits: median 20% to 65% higher, p95 6% to 38% lower,
+  4-client throughput the same or up to 25% higher up to 0.996 recall (1,065 to 1,190 q/s at 0.981
+  against 943 to 955). 256 bits at 0.9997: 7.83 to 8.32 ms, p95 19.6; 384 at a share of 0.6: 13.6,
+  p95 18.5. PRISM's best (0.9987): 35.9 to 38.9 ms. The pg10m index is 256 bits again.
