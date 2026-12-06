@@ -2682,3 +2682,18 @@ levels=128,128,256,256	clip=4	k=10	probe=316/316	recall=1.0000	identical=20/20	m
 2026-12-06T09:10:26	robust	cohere-100k	test=cache_deleted	result=pass	build=pg_proven 44ae8bd	files_before=1	files_remade=1	first_plan=seq scan	rebuilt_s=1.5	mismatched=0
 2026-12-06T09:10:26	robust	cohere-100k	test=cache_damaged	result=pass	build=pg_proven 44ae8bd	damage=zeroed 64 KiB of 16898-0-16898-f74e023d28af4e93-0.seg (59 MiB)	mismatched=0	error=none	still_damaged=False
 2026-12-06T09:10:26	robust	cohere-100k	test=cache_killed	result=pass	build=pg_proven 44ae8bd	killed=True	temporary_files=none	mismatched_after=0
+2026-12-06T09:10:32	robust	cohere-100k	test=replica	result=pass	build=pg_proven 44ae8bd	before_mismatched=0	after_mismatched=0	after_second_fold_mismatched=0	failures=none	standby_cache_files=1
+2026-12-06T09:10:33	robust	cohere-100k	test=promote	result=pass	build=pg_proven 44ae8bd	failures=none	mismatched=0	fold_result=1
+2026-12-06T09:10:44	robust	cohere-100k	test=setup	result=pass	build=pg_proven 44ae8bd	rows=100000	build_s=6.7
+2026-12-06T09:10:45	robust	cohere-100k	test=exact	result=pass	build=pg_proven 44ae8bd	queries=200	mismatched=0
+2026-12-06T09:10:45	robust	cohere-100k	test=mvcc	result=pass	build=pg_proven 44ae8bd	failures=none	mismatched=0
+2026-12-06T09:13:05	robust	cohere-100k	test=concurrent	result=pass	build=pg_proven 44ae8bd	insert=665769	update=222477	delete=221381	error=0	reader_checked=3984	reader_mismatched=0	reader_errors=0	after_mismatched=0	after_vacuum_mismatched=0
+2026-12-06T09:13:37	robust	cohere-100k	test=crash	result=pass	build=pg_proven 44ae8bd	inserts_before_kill=103000	rows_after=779625	mismatched=0	insert_after_recovery=found
+2026-12-06T09:13:51	robust	cohere-100k	test=setup	result=pass	build=pg_proven 44ae8bd	rows=100000	build_s=6.9
+2026-12-06T09:14:58	robust	cohere-100k	test=dump_restore	result=pass	build=pg_proven 44ae8bd	mismatched=0	restore_s=15.9
+2026-12-06T09:15:09	robust	cohere-100k	test=partition	result=pass	build=pg_proven 44ae8bd	partitions=4	mismatched=0	merge_append=True
+2026-12-06T09:15:13	robust	cohere-100k	test=files	result=pass	build=pg_proven 44ae8bd	tablespace_cache_files=1->1	mismatched=0	dropped_index_files=0	dropped_database_dir=removed
+2026-12-06T09:17:02	robust	cohere-100k	test=check_sql	result=pass	build=pg_proven 44ae8bd	exit=0	tail=drop cascades to table proven_damage.cases | drop cascades to function proven_damage.damage(integer) | drop cascades to function proven_damage.after(integer)
+2026-12-06T09:19:44	pg10m_once_planned_no_cache	cohere-10m/halfvec	engine=items_proven_sqrt_int8	build=pg_proven 44ae8bd table fallback	query=0	ms=22300	recall=1.0	plan_index=True	rebuild=running	seq_scan_ms=9013
+2026-12-06T09:19:44	pg10m_once_planned_no_cache	cohere-10m/halfvec	engine=items_proven_sqrt_int8	build=pg_proven 44ae8bd table fallback	query=1	ms=23491	recall=1.0	plan_index=True	rebuild=running	seq_scan_ms=9013
+2026-12-06T09:19:44	pg10m_once_planned_no_cache	cohere-10m/halfvec	engine=items_proven_sqrt_int8	build=pg_proven 44ae8bd table fallback	query=2	ms=23164	recall=1.0	plan_index=True	rebuild=running	seq_scan_ms=9013

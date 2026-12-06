@@ -44,11 +44,11 @@ The builds:
   connections"), and, for rows of 128 dimensions or fewer, a guess that follows how far a list's
   centre leans toward the query (see "Approximate recall that cannot stall"). On rows of more
   dimensions, such as every Cohere table here, 67029a5 returns f7d1000's results bit for bit.
-- **pg_proven** [0ef1782](https://github.com/devanshuDesai/pg_proven/pull/2) (draft) stores the
+- **pg_proven** [44ae8bd](https://github.com/devanshuDesai/pg_proven/pull/2) (draft) stores the
   index once (format 5), maps caches under `proven.preload`, answers a scan planned before a cache
   was lost from the table, and adds `four_bit_levels`, on
   **proven** [acd5560](https://github.com/devanshuDesai/proven/pull/2) (draft). The 10M tables in
-  "Storing the index once" were measured on cf0b5e8, whose search code is 0ef1782's when the node
+  "Storing the index once" were measured on cf0b5e8, whose search code is 44ae8bd's when the node
   has a cache (cf0b5e8 had 4-bit levels on by default; the int8 index was built with them off).
 - pg_proven is built without a `target-cpu` flag. pgvectorscale is built with
   `-C target-cpu=native`. The competitors are pgvector 0.8.7 HNSW (m 16, ef_construction 200),
@@ -633,7 +633,7 @@ run instead of once per connection.
 Tests on the merged build: all 15 robust tests pass; `check.sql` passes with and without preload on
 Postgres 18.7 and 17.12 (117 comparisons with 0 differences, and the eight damage cases).
 
-### Storing the index once (pg_proven 0ef1782, proven acd5560)
+### Storing the index once (pg_proven 44ae8bd, proven acd5560)
 
 The objection: "proven stores its index twice: 14.4 GB at 10M, six times PRISM's 2.4 GB." That was
 true until this change. The pages held every code, and the cache file held them again in the one
@@ -672,9 +672,14 @@ before the fix:
 6. **Log flood:** rows that disagree with their index entries logged one warning each, at quadratic
    cost.
 
-`tests/once.py` (52 checks: HOT chains, pruning, TOAST, truncation, cancels, a full disk, recovery
-conflicts, standbys, PITR, other timelines, pg_upgrade, format 4 beside the 0.2.0 binary) and
-`check.sql` pass.
+On 44ae8bd these pass:
+- `tests/once.py`, 57 checks: HOT chains, pruning, TOAST, truncation, cancels, a full disk,
+  recovery conflicts, standbys, PITR, other timelines, pg_upgrade, format 4 beside the 0.2.0
+  binary, plans made before a cache was lost, and the table pass's limits.
+- `check.sql`, with and without the preload library: 0 of 143 counts differ.
+- `robust.py`, 15 of 15. The cache test now expects format 5's behavior: a sequential scan first,
+  then the index once a worker has made the cache again; it also kills a rebuild part way.
+- proven acd5560's kernel suite in all four build modes.
 
 **Cohere 10M** (halfvec, `lists = 12649`). The new indexes were measured alone on the machine,
 two sweeps each, one index after the other:
@@ -721,10 +726,22 @@ What this shows:
     there 172 s later, again byte for byte.
   - A plan made before the cache was lost (a prepared statement's generic plan) still starts an
     index scan. It used to fail with an ERROR until the rebuild ended. Since pg_proven 0ef1782 it
-    reads the table itself, under its own snapshot, as CREATE INDEX reads rows: at 10M it returned
-    the exact top 10 in 22.6 to 25.0 s a query, with the rebuild held so that it ran alone. The
-    planner's parallel sequential scan of the same query took 10.0 s; the fallback reads the table
-    in one process.
+    reads the table itself, under its own snapshot, as CREATE INDEX reads rows. On 44ae8bd, at 10M,
+    it returned the exact top 10 in 22.3 to 23.5 s a query, with the rebuild held so that it ran
+    alone (0ef1782: 22.6 to 25.0 s). The planner's parallel sequential scan of the same query took
+    9.0 s; the fallback reads the table in one process.
+  - A review of that pass found five faults, all fixed in 44ae8bd, each with a check (once.py Q4)
+    that fails on 0ef1782:
+    - It computed the index's expressions as the table's owner, in the reader's session, where the
+      reader's temporary objects come first on a function's search path. A user with only SELECT
+      could run code as the owner. It now computes them as the user running the query, as
+      Postgres does for that user's INSERT.
+    - Memory: a set index's pass kept each row's de-toasted members until the query ended (236 MB
+      over 6 rescans of 10,000 sets). Now flat.
+    - Time: 60,000 rows tied at the k-th distance took 3.2 s; now 19 ms.
+    - An ERROR inside a pass (a cancel, an index expression's) leaked what the Rust frames held
+      (62 MB over 100 errors). Now flat.
+    - Each rescan of a nested loop's inner side waited `proven.rebuild_wait` again; now once.
 - **The first query after a restart.** These queries are exact searches (proven's default), so
   they read the whole cache; a warm one takes about 0.2 s.
   - Without `proven.preload`, the first query reads and checks the whole 7.1 GB file: 1.9 to 2.1 s.
@@ -741,7 +758,7 @@ What a competitor can still say:
   a pg_upgrade) serves sequential scans for about 3 minutes at 10M. These are exact but slow.
   `codes_in_pages = true` avoids this at twice the disk.
 - A plan made before the cache was lost (a prepared statement's generic plan) answers exactly but
-  slowly until the rebuild ends: 23 to 25 s a query at 10M, against 10 s for a new plan's parallel
+  slowly until the rebuild ends: 22 to 24 s a query at 10M, against 9 s for a new plan's parallel
   sequential scan.
 
 ### New SQL features

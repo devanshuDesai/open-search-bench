@@ -1915,3 +1915,46 @@ with an ERROR until the rebuild ended (about 3 minutes at 10M). Can it answer in
   against 2 ms at 256 lists, about 170 ms more for an exact search.
 
 Next: the kernel's four-mode suite on acd5560; robust.py on 0ef1782.
+
+## P37. A review of the table pass, and its fixes (2026-12-06)
+
+The question: does the pass over the table (P36) hold up against a reviewer who tries to break it?
+
+- **Five faults found and fixed** (pg_proven 44ae8bd). once.py's new Q4 checks each one. All four
+  of its checks fail on 0ef1782 and pass on 44ae8bd.
+  - **Security.** The pass computed the index's expressions as the table's owner (as REINDEX
+    does), but in the reader's session. A function with `SET search_path = public` searches the
+    session's temporary schema first, so a reader with only SELECT could make the owner's function
+    read the reader's temporary view, which ran the reader's code as the owner. Q4 saw 31 calls as
+    the owner on 0ef1782 and none on 44ae8bd. The pass now computes expressions and the predicate
+    as the user running the query, as Postgres does for that user's INSERT. The rebuild worker
+    still runs them as the owner, in its own session.
+  - **Memory.** A set index's rows were de-toasted into the query's memory context and kept until
+    the query ended: 236 MB over 6 rescans of 10,000 sets of four 128-d vectors. Each row is now
+    read in a context that is reset after it: 0 MB.
+  - **Ties.** Rows within the k-th upper bound were sifted again on every push once there were
+    2k + 1024 of them; rows that tie with that bound never leave. 60,000 tied rows: 3.2 s. The room
+    now doubles with what a sifting keeps: 19 ms.
+  - **ERRORs.** The table AM's functions are called through pointers, which pgrx does not guard,
+    so an ERROR inside the pass (a cancel, an index expression's) jumped over the Rust frames: 62 MB
+    leaked over 100 caught errors. They now run inside `pg_guard_ffi_boundary`, which turns the
+    ERROR into a panic that unwinds them: 0.5 MB. CREATE INDEX's call gets the same fix.
+  - **Rescans.** Each rescan of a nested loop's inner side waited `proven.rebuild_wait` again
+    (6.3 s for 6 rescans at 1 s). A scan now waits once: 1.15 s.
+  - Also: the first pass prepares for at least 1,000 rows, so a LIMIT the planner did not see takes
+    one pass, not one for each factor of four; a historic snapshot keeps the old ERROR.
+- **A test that tested nothing.** The first tie check used 60,000 identical rows. The build keeps
+  such a table entirely in its pages (the kernel cannot make lists of identical rows), so there
+  was no cache to lose, and the check passed on the faulty build too. The check now adds 30,000
+  varied rows, confirms from the server's DEBUG1 line that the scan read the table, and fails on
+  0ef1782 (3.2 s).
+- **robust.py's cache test was outdated.** It deleted the cache and expected the next query to use
+  the index, as format 4 did. Format 5 prices the index out and makes the cache in a worker. The
+  test now expects a sequential scan first, then waits for the index (1.5 s at 100k), checks a
+  damaged file, and kills a rebuild part way (no temporary file is left). On 0ef1782 the group
+  stopped there, so replica and promote did not run; on 44ae8bd all 15 tests pass.
+- **Checks on 44ae8bd.** once.py 57 of 57; check.sql with and without the preload library (0 of
+  143 counts differ); robust.py 15 of 15.
+- **Cohere 10M on 44ae8bd.** Three cached plans with the rebuild held: the exact top 10 in 22.3 to
+  23.5 s (0ef1782: 22.6 to 25.0 s); the planner's parallel sequential scan took 9.0 s. Once let go,
+  the rebuild ended 216 s later and index scans resumed.
