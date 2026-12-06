@@ -29,7 +29,7 @@ below is from one cloud machine: an Intel Xeon at 2.3 GHz with AVX-512 and VNNI,
 of memory, Postgres 18.7. Nothing else ran during the timings.
 
 The builds:
-- **pg_proven** [04b7266](https://github.com/devanshuDesai/pg_proven/pull/1) has the durability
+- **pg_proven** [04b7266](https://github.com/devanshuDesai/pg_proven/pull/1) (merged to main) has the durability
   fixes, the new SQL features, the fixes from their reviews, faster filter bitmaps, Postgres 17
   support, `proven.hedge`, approximate recall that keeps rising with the lists read,
   `proven.cache_dir`, `coded_dims`, and a cache checksum read once per server run. The 1M
