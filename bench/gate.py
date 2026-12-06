@@ -547,12 +547,15 @@ def _gate(args):
                 facts[side] = _setup(side, docs, cfg)
                 guard("measured")
                 measured[side] = _measured(side, qs, args.min_seconds)
+                jsonl.write(json.dumps({"pair": pair, "side": side, "measured": measured[side]}) + "\n")
                 if not args.skip_machine_check:
                     # the setup's one-time load (the corpus, a side's tables) is no run's growth: the
                     # next run is compared with the machine as this side's timed runs found it
                     machine = machine_ok(None)[1]
             guard("size")
             sizes[side].append(_size_build(side, cfg))
+            jsonl.write(json.dumps({"pair": pair, "side": side, "size_bytes": sizes[side][-1][0], "build_s": sizes[side][-1][1]}) + "\n")
+            jsonl.flush()
             for (table, clients, w, p), name in zip(judged, names):
                 guard(name)
                 mode, kind = w.split(":")
