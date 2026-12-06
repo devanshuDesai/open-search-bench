@@ -68,12 +68,12 @@ The builds:
 
 | Objection | What we measured | Where proven still falls short |
 |---|---|---|
-| "It is fast only because it gives up consistency." | Each check compares the index's top 10 with a sequential scan in the same REPEATABLE READ snapshot. All checks give 0 differences. They run after the build, under MVCC, and during 120 s of concurrent writes (411,642 inserts, 137,567 updates, 136,724 deletes, while a reader made 402 checks, each against a full sequential scan; pg_proven 3b33f4e, with the harness fixed: see "Correctness under load"). They also run after vacuum, after a kill without a checkpoint, on a streaming replica, after its promotion, after dump and restore, and across partitions. The index pages are WAL-logged. The search cache is made from them. | |
+| "It is fast only because it gives up consistency." | Each check compares the index's top 10 with a sequential scan in the same REPEATABLE READ snapshot. All checks give 0 differences. They run after the build, under MVCC, and during 120 s of concurrent writes (411,642 inserts, 137,567 updates, 136,724 deletes, while a reader made 402 checks, each against a full sequential scan; pg_proven 3b33f4e, with the harness fixed: see "Correctness under load"). They also run after vacuum, after a kill without a checkpoint, on a streaming replica, after its promotion, after dump and restore, and across partitions, and on a synchronous standby 2 ms away during writes (540 checks; every write read back through the index on the standby right after its commit: 2,867 of 2,867). The index pages are WAL-logged. The search cache is made from them. | |
 | "It gives up concurrency." | Cohere 1M, recall about 0.99, 8 clients on 4 cores: proven 3,248 queries/s, HNSW 839, PRISM 1,233, VectorChord 534. A one-row insert into a 990k-row index takes 0.447 ms for proven and 8.84 ms for HNSW. | |
 | "It is fast only on Apple silicon." | At equal recall on Cohere 1M, proven is 2.5 to 9.0 times faster than HNSW on x86 (3.3 to 8 on ARM). Exact search takes 13.0 ms on the final build, before HNSW reaches 0.998 (19.2 ms). | Exact search is still 3.5 times slower than on ARM (3.7 ms): it reads about 7 GB/s, this machine's memory bandwidth for one thread. |
 | "It works only with limited data types." | `vector`, `halfvec`, `sparsevec` (up to 16,000 dimensions) and `bit` (Hamming, up to 16,000 bits), and arrays of `vector` and `halfvec`. L2, cosine and inner product (`<#>`), all exact. Filter columns of `int2`, `int4`, `int8`, `bool`, `date`, `timestamp` and `timestamptz`, with `=`, `<`, `<=`, `>`, `>=`, `<>`, `IN` and `= ANY`. | No Jaccard distance for `bit`. A `sparsevec` row is stored densely, so very wide sparse vectors (SPLADE-style, 30,000 dimensions) are refused. No text filter columns. `NOT IN` goes to the executor. |
 | "It is not crash safe." | After a kill without a checkpoint: 0 differences. After a fault injected between a fold's dead-row bits and its metapage: 0 differences. The old build returned wrong rows there in 107 of 200 queries. A cache file with 64 KiB zeroed fails its checksum, and proven rebuilds it from the pages. | |
-| "It does not scale out." | Over four shards of 250k rows, scatter-gather gives 3.3 times HNSW's throughput at recall 0.99. Through a postgres_fdw coordinator the merged answer is exact (0 of 100 queries differ). A function that queries each shard alone, `nearest(q, k)`, sends the LIMIT to each shard: 29.6 ms a query instead of 107. | Through postgres_fdw the shards are still queried one after another, and each sends its 10 rows' vectors as text. For low latency, query the shards from the application or a coordinator such as Citus (1.6 ms above). |
+| "It does not scale out." | Across simulated machines (2 ms links through a proxy that can cut them): a synchronous standby served 2,867 reads of the row just written with 0 failures; two failovers under writes lost 0 acknowledged writes, and the old primary, brought back with pg_rewind, answered exactly; a standby cut off for 80 s while the primary ran REINDEX CONCURRENTLY gave 0 wrong answers during and after (see "Several machines"). Over four shards of 250k rows, scatter-gather gives 3.3 times HNSW's throughput at recall 0.99. Through a postgres_fdw coordinator the merged answer is exact (0 of 100 queries differ). A function that queries each shard alone, `nearest(q, k)`, sends the LIMIT to each shard: 29.6 ms a query instead of 107. | Through postgres_fdw the shards are still queried one after another, and each sends its 10 rows' vectors as text. For low latency, query the shards from the application or a coordinator such as Citus (1.6 ms above). |
 | "It is hard to run." | `idx_scan` and EXPLAIN's index searches count proven scans. `pg_stat_progress_create_index` shows the build's phases. A cancel, `statement_timeout` or `pg_terminate_backend` stops CREATE INDEX within about 0.2 s (terminated on a 10M build: no files left). `ALTER EXTENSION pg_proven UPDATE` goes from 0.1.0 to 0.2.0; the catalog then equals a fresh install, and old indexes answer exactly. DROP INDEX, DROP TABLE, TRUNCATE and REINDEX give the cache file's disk back at commit. A 1M build takes 65 to 150 s, against 667 s for HNSW. | By default the index is stored twice (pages and cache file); `proven.cache_dir` on tmpfs stores it once on disk but pins the cache in memory (see "Tail latency, storage and cold connections"). The first connection after a restart verifies the cache file once (6.1 s at 10M); later ones take 15 to 54 ms. A standby removes a dropped index's cache only when a backend there uses it, or at its next rebuild. |
 | "Filters are slow." | One proven index serves every filter value. With 1 row in 100 passing, proven gives the exact answer in 1.69 ms. HNSW's iterative scan over one index reaches 0.952 recall at best, in 46 ms. VectorChord's prefilter needs 18.8 ms for 0.965. A b-tree, then a sort, takes 62 ms. A partial HNSW index built for the one value is slower than proven at equal recall: 0.996 in 1.40 ms, against 0.995 in 0.82 ms. With 1 row in 10: 0.985 in 0.88 ms, against 2.55 ms for the partial index. | A filter on a column that is not in the index goes to the executor. Filter columns must be integers, booleans, dates or timestamps. |
 | "It does not scale past 1M rows." | In Postgres on Cohere 10M (halfvec), proven returns the exact answer in 175 to 241 ms, against 6.1 s for a sequential scan; no other engine has an exact mode. Measured side by side with PRISM, proven is 1.4 to 1.7 times faster near 0.985 recall, about 2 times near 0.993 and about 3 times at 0.997 and 0.999, and with 4 clients it serves up to 3.2 times PRISM's queries per second there. It is 2.7 to 17 times faster than VectorChord at every recall. pgvector's HNSW on full vectors took about 11 hours to build here (19.5 GB, more than the machine's memory) and reaches 0.963 recall in 35 ms and 0.972 at best (131 ms), where proven gives 0.966 in 2.3 to 2.7 ms and 0.991 in 4.1 to 4.4; its binary-quantized form builds in 32 minutes but stops at 0.95 recall (73 ms), where proven takes 3 ms. The build takes 1,060 s with 4.6 GB peak memory. Shards of 250k rows keep each index in its fastest range. | With the default share (0.5), PRISM's p95 is lower near 0.91 and 0.96 recall. With `proven.tail = 0.35`, set by hand, proven's p95 equals PRISM's there and its median is 20% to 30% lower (see "The memory gap and the low-recall tail, again"). From 0.98 up, proven's p95 is lower. proven stored 14.4 GB at 0.2.0; stored once (pg_proven c2d7438), it is 7.3 GB (6.5 GB with `four_bit_levels`, 5% to 12% slower) against PRISM's 2.4 GB. |
@@ -1049,6 +1049,62 @@ all 144 counts of queries that differ from a sequential scan are 0, and the only
 the script announces. (once.py and check.sql ran on a build whose source differs from 3b33f4e
 only in one setting's description.) The kernel's 70 tests pass in the default, overflow-checked
 and baseline x86-64 builds.
+
+### Several machines: `lab/vec/multinode.py` (pg_proven 3b33f4e, fixes in 41e5f23)
+
+The question: does proven stay correct, and how fast is it, when its nodes are on different
+machines? An agent wrote `lab/vec/multinode.py`. Each "machine" is a cluster on loopback. Every
+link between them (replication, pg_basebackup, pg_rewind, postgres_fdw and the clients) goes
+through a TCP proxy that adds a one-way delay (2 ms unless noted) and can cut the link and heal
+it. Postgres listens on 127.0.0.1 only. Data: Cohere 100k. Each check compares the index's top 10
+with a sequential scan in the same REPEATABLE READ snapshot, and EXPLAIN in that snapshot must show
+a proven index scan on one side and a Seq Scan on the other. Each node is also checked row by row
+against the writers' committed transactions.
+
+| Test | Result |
+|---|---|
+| Synchronous standby (`remote_apply`), read your writes | 2 ms: 2,867 writes, each read back on the standby through the index (the written vector first, a deleted row absent): 0 failures; 540 exactness checks on the standby during the writes: 0 differ. A write took 11.8 ms at p50, 18.2 at p95 (round trip 4.9 ms). 20 ms: 482 writes read back, 367 checks, 0 failures. |
+| Failover under writes, then pg_rewind | Two rounds (A to B, then B to A). 1,484 + 2,134 and 1,482 + 2,135 transactions; 0 acknowledged writes lost; the new primary's rows equal the writers' log. Exactness 100 of 100 on the new primary and on the rewound node. |
+| A standby and its cascade cut off for 80 s | Meanwhile the primary folded and ran REINDEX CONCURRENTLY. 5,584 transactions, 0 lost. 881 checks on the standby during the cut: 0 differ. After the link healed, both nodes 100 of 100, rows identical. |
+| Promotion while the standby rebuilds its cache | 55 rounds of delete, VACUUM, insert and fold during the 15.7 s rebuild. 200 exactness checks and 210 checks of the rows written: 0 failures. |
+| Recovery conflicts (`hot_standby_feedback` off) | Only snapshot conflicts (52); no lock or buffer-pin conflicts. Index and sequential-scan transactions were cancelled at the same rate. |
+| Three shards behind a coordinator | proven's merged answer is exact (0 of 200 differ). |
+
+Three shards, 2 ms links, 200 queries, median and p95 ms:
+
+| Engine | Recall | Through postgres_fdw | Scatter from the client |
+|---|---|---|---|
+| proven (default, exact) | 1.000 | 84.7 / 89.4 | 7.84 / 9.15 |
+| HNSW, ef_search 40 | 0.9465 | 86.6 / 93.6 | 7.33 / 8.09 |
+| HNSW, ef_search 100 | 0.978 | 89.9 / 95.7 | 8.21 / 9.34 |
+
+Through postgres_fdw the time is the coordinator's: it queries the shards one after another and
+ships each row's 768 floats. Scattered from the client, proven's exact answer costs about what
+HNSW's approximate one does.
+
+Faults found, and fixed in pg_proven 41e5f23 (each test passes there):
+
+- **`proven.preload` stopped while a concurrent index build waited.** The check of a database was
+  one transaction over every proven index in it. An index that CREATE INDEX CONCURRENTLY has not
+  built yet has no pages, and reading its metapage raised an ERROR that ended the check. While such
+  a build waited, a standby made no cache for its other indexes: none after 60 s, against 3.5 s,
+  and its first query planned a sequential scan. Now the check passes over an index with no pages
+  and looks at each index in a subtransaction of its own: 1.5 s, 0 ERRORs, an index plan first.
+- **Standbys kept the caches of replaced files.** Replay runs no extension code, so a standby
+  removed the cache of an index dropped or built again on the primary only when a backend that had
+  it mapped committed a transaction afterwards. After a ROLLBACK, a disconnect or a restart, the
+  file stayed: one full cache per REINDEX per standby (59 MiB at 100k, about 6 GiB at 10M). Now the
+  database's cache directory is swept when a rebuild publishes, when a fold forward ends, at each
+  preload check and at a backend's first cache. After REINDEX, a restart, a fold and another build:
+  0 old files.
+- **The README was wrong about pg_rewind.** It said pg_rewind skips files in `pgsql_tmp`
+  directories. It removes them from the node it rewinds and does not copy them, so with
+  `proven.cache_in_backups = off` the rewound node makes its caches from the table. By default it
+  copies the other node's caches whole (on 100k rows, 5.5 s against 0.8 s). The README now says so.
+
+Not tested: bandwidth limits, packet loss and links that drop packets without a reset, a cache
+directory outside PGDATA, a standby more than 128 folds behind, 20 ms links for failover,
+partition and shards, and 10M rows across machines.
 
 ### New SQL features
 

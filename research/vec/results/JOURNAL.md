@@ -2237,3 +2237,61 @@ safe? And does robust.py check what it says it does?
   cache from the table (6.0 s). Before the fix, a backup could hold only a 355 MB temporary file.
 - **Not done.** A Citus cluster: the agent asked to set one up was stopped by the session's
   permission check before it started.
+
+## P40. Row records, the first list's front, and several machines (2026-12-06)
+
+The questions (from the review of P39): with 4 GB or less, is proven's p95 still 2 to 10 times
+PRISM's, and is PRISM faster up to 0.998 recall at 3 GB? Does proven stay correct across machines,
+beyond shards and restores?
+
+- **Row records** (kernel aef3d3e, format `PROVEN06`; `BuildOptions::records`, on by default). In
+  a segment whose rows have sketches, each row's numbers for every level (16 bytes each), then its
+  codes for every level, lie in one record (rounded to 16 bytes). A row read past its sketch costs
+  one page, not one page per level. Section entries still name each level's codes and numbers, as
+  strided views. Copies keep sections; a fold and a model rebuild write records when the segment
+  has sketches. The model's format is unchanged. pg_proven maps the record region for random reads
+  while its searches ask ahead. Cohere 1M, 1,000 lists, 256-bit sketches: the same answers;
+  row-data pages 30% to 38% fewer in the mean, 37% to 46% fewer at p95; the same speed in memory.
+  The 10M cache is the same size (7,687,968,952 bytes).
+- **Overflow** (kernel d708312). Found by the kernel tests with overflow checks on: a corrupt
+  `PROVEN06` header could overflow the sums of widths, record length and offsets. They are now
+  checked, and fail as a bad segment.
+- **The first list's front** (kernel 7e385ec). Before a search has a bar, it read the first list's
+  first level whole: in records, the whole list (about 113 pages a query at 1M, 160 at 10M, each a
+  separate fault where the records are mapped for random reads). Now it first reads, to every
+  level, the 2k rows (at least 16) its sketches allow most, then the rest of the list through its
+  sketches with the bar those rows set. The shares the sketches may let through do not count the
+  first list, as before. Lab, Cohere 1M, 200 queries, 40 to 320 lists: the same recall and the same
+  answers (141, 168, 190 and 198 of 200 identical, as before); rows past the first level 1,633 to
+  516 a query at 40 lists; pages a query in records 968 to 883 at 40 lists, 1,469 to 1,384 at 80:
+  scattered pages 203 to 230, list scans 766 to 653. In memory, 0.48 to 0.44 ms at 40 lists, 0.66
+  to 0.52 at 80, 1.59 to 1.44 at 320.
+- Kernel tests: 71 pass in the default, overflow-checked and baseline x86-64 builds.
+- **Several machines** (`lab/vec/multinode.py`, an agent wrote it; pg_proven 3b33f4e; Cohere 100k;
+  every link through a TCP proxy that adds a delay and can cut the link). Synchronous standby
+  (`remote_apply`): 2,867 writes read back through the standby's index, 0 failures; 540 exactness
+  checks there during the writes, 0 differ (20 ms: 482 and 367, 0 failures). Two failovers under
+  writes: 0 acknowledged writes lost, the new primary's rows equal the writers' log, and the old
+  primary, rewound, answers exactly. An 80 s cut of a standby and its cascade while the primary
+  folded and ran REINDEX CONCURRENTLY: 881 checks during the cut, 0 differ; 5,584 transactions, 0
+  lost. Promotion during the standby's cache rebuild: 410 checks, 0 failures. Three shards: exact
+  through postgres_fdw (84.7 ms median, which postgres_fdw spends) and from the client (7.84 ms,
+  HNSW at 0.978 recall 8.21).
+  - Fault: `proven.preload`'s check of a database was one transaction, and an index that CREATE
+    INDEX CONCURRENTLY had not built yet raised an ERROR in it (no pages to read the metapage
+    from). While such a build waited, a standby made no cache for its other indexes (none after
+    60 s). Fixed in 41e5f23: an index with no pages is passed over, each index in a subtransaction.
+    After: 1.5 s, as with no concurrent build.
+  - Fault: a standby removed a dropped or rebuilt index's cache only when a backend that had it
+    mapped committed afterwards. Fixed in 41e5f23: a sweep of the database's cache directory when
+    a rebuild publishes, when a fold forward ends, at each preload check and at a backend's first
+    cache. After: 0 old files after REINDEX, a restart, a fold and another build.
+  - README: pg_rewind removes files in `pgsql_tmp` directories from the node it rewinds (so with
+    `cache_in_backups = off` that node makes its caches from the table) and copies the other
+    caches whole.
+- **once.py S2 was timing-dependent.** It looked for one fold forward from fold 0 to fold 3 on a
+  standby with preload. The launcher checks a database 1, 3, 7, 15 and 30 s after it starts; a
+  check between the test's folds folds forward in two steps (0 to 2, then 2 to 3). It failed so
+  on the old build too. It now accepts a chain from fold 0 to the current fold. On 41e5f23:
+  once.py 62 of 63 before the fix, S2 passing three times after; check.sql gives the same counts
+  as the build before, with and without the preload library.
