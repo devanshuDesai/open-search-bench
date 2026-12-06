@@ -795,6 +795,17 @@ What a competitor can still say:
 
 ### When the cache is not all in memory: Cohere 10M (pg_proven 3a7d34b, proven 1ecf4d9)
 
+**Correction (2026-12-06): each memory budget in this section and the next was about 1.65 GiB too
+high.** `memtight.py` sized its memory holder from the machine's free memory (`MemAvailable`,
+about 15 GiB). But the shell that starts Postgres runs in a memory cgroup whose limit is 13.35
+GiB, and Postgres, its shared buffers and its page cache count against that limit. So "6 GB" gave
+Postgres about 4.4 GiB, "4 GB" about 2.4 GiB, and "3 GB" about 1.4 GiB. The share of proven's files
+in memory agrees: 58%, 32% and 18% of 7.1 GB is 3.8, 2.1 and 1.2 GiB. Both engines ran under the
+same limit in each session, so each comparison between them stands; only the labels are wrong.
+We keep the old labels in these two sections so that they match the journal and `log.tsv`. The
+harness now sizes the holder from the cgroup's limit. "Fresh queries at true budgets" below
+measures both engines again, with queries that the warm-up did not run.
+
 Every 10M table above has the 7.1 GB cache in memory. A competitor can say that proven needs that
 much memory, where PRISM's index is 2.4 GB. To measure it, `memtight.py` starts a process that
 holds most of the machine's memory (there is no swap, so it stays resident), until only 6, 4 or
