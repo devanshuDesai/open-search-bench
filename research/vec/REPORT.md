@@ -981,7 +981,10 @@ Faults found in the harness and in operations, and fixed:
   the initial copy has a model made from 10,000 rows, and it searches 1.7 times slower until a
   REINDEX. Create the index after the copy, or run REINDEX CONCURRENTLY.
 
-On 3b33f4e, once.py passes 63 of 63. The kernel's 70 tests pass.
+On 3b33f4e, once.py passes 63 of 63, and check.sql passes with and without the preload library:
+all 144 counts of queries that differ from a sequential scan are 0, and the only ERRORs are the 7
+the script announces. (once.py and check.sql ran on a build whose source differs from 3b33f4e
+only in one setting's description.) The kernel's 70 tests pass.
 
 ### New SQL features
 

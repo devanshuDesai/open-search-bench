@@ -2197,7 +2197,9 @@ safe? And does robust.py check what it says it does?
   replication to two subscribers; pgbouncer in transaction mode, with prepared statements and
   `SET LOCAL`; pg_upgrade from 17. All pass. A subscriber whose index was built before the initial
   copy has a model made from 10,000 rows and searches 1.7 times slower until a REINDEX.
-- **Checks on the committed build** (pg_proven 3b33f4e, proven a2ef016): once.py 63 of 63; the
+- **Checks on the committed build** (pg_proven 3b33f4e, proven a2ef016): once.py 63 of 63;
+  check.sql with and without preload, 0 in all 144 counts of queries that differ, and only the 7
+  ERRORs it announces (on a build whose source differs only in `proven.tail`'s description); the
   kernel's 70 tests pass.
 - **Not done.** A Citus cluster: the agent asked to set one up was stopped by the session's
   permission check before it started.

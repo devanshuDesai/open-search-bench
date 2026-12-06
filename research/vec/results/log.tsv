@@ -2993,3 +2993,6 @@ levels=128,128,256,256	clip=4	k=10	probe=316/316	recall=1.0000	identical=20/20	m
 2026-12-06T17:37:45	pg10m_faults	cohere-10m/halfvec	file=tail-4g.out	build_or_setting=tail 0.35, 768	budget_gb=4	note=fresh 300	ms_median=14.43	ms_p95=88.42	faults_median=20	faults_mean=32	mib_read=5.09
 2026-12-06T17:37:45	pg10m_faults	cohere-10m/halfvec	file=tail-4g.out	build_or_setting=tail 0.5, 512	budget_gb=4	note=fresh 300	ms_median=25.09	ms_p95=112.24	faults_median=20	faults_mean=43	mib_read=8.59
 2026-12-06T17:37:45	pg10m_faults	cohere-10m/halfvec	file=tail-4g.out	build_or_setting=tail 0.35, 768	budget_gb=4	note=fresh 300	ms_median=14.26	ms_p95=84.25	faults_median=20	faults_mean=34	mib_read=5.27
+2026-12-06T17:55:59	robust	cohere-100k	test=setup	result=pass	build=pg_proven 3b33f4e (first level by row, keep, sketch_dims)	rows=100000	build_s=6.9
+2026-12-06T17:56:23	robust	cohere-100k	test=exact	result=pass	build=pg_proven 3b33f4e (first level by row, keep, sketch_dims)	queries=200	mismatched=0
+2026-12-06T17:56:33	robust	cohere-100k	test=mvcc	result=pass	build=pg_proven 3b33f4e (first level by row, keep, sketch_dims)	failures=none	mismatched=0
