@@ -235,12 +235,12 @@ def _image(side: str, checkout: str):
         raise GateStop(f"inconclusive: image {side}: {r.stderr[-800:]}")
 
 
-def _con():
+def _con(dsn: str | None = None):
     import psycopg
 
     from .engines.postgres import DSN
 
-    c = psycopg.connect(DSN, autocommit=True)
+    c = psycopg.connect(dsn or DSN, autocommit=True)
     c.execute("SET statement_timeout = 0")
     return c
 
@@ -280,9 +280,13 @@ def _derived(docs, seed: int = 7):
     return titles, sparse
 
 
-def _setup(side: str, docs, cfg) -> dict:
+def _setup(side: str, docs, cfg, pg_search: bool = True, post_foundation: bool | None = None) -> dict:
     """The side's tables on its volume, built once (a later run finds them): clean, churned, and
-    the measured workloads' tables. Returns build facts for the report."""
+    the measured workloads' tables; pg_search's only when `pg_search`, the two-field, sparse and
+    feature tables only when `post_foundation` (by default the candidate). Returns build facts for
+    the report."""
+    if post_foundation is None:
+        post_foundation = side == "candidate"
     c, facts = _con(), {}
     if not _exists(c, "docs_bb"):
         facts["clean_build_s"] = _bb("docs_bb", "docs_bb_idx").build(docs, None)
@@ -295,7 +299,7 @@ def _setup(side: str, docs, cfg) -> dict:
         facts["churn_s"] = e.churn(cfg["churn"])
         e.close()
     titles, sparse = _derived(docs)
-    if side == "candidate":
+    if post_foundation:
         if not _exists(c, "two_field"):
             c.execute("CREATE TABLE two_field (id bigint, title text, body text)")
             with c.cursor().copy("COPY two_field FROM STDIN") as cp:
@@ -311,7 +315,7 @@ def _setup(side: str, docs, cfg) -> dict:
         if not _exists(c, "feat_bb"):
             c.execute("CREATE TABLE feat_bb AS SELECT id, body, (id % 1000)::int AS n, 'c' || (id % 20) AS cat FROM docs_bb")
             c.execute(f"CREATE INDEX feat_bb_idx ON feat_bb USING bitbm25 (body, n, cat bitbm25_keyword_ops) WITH (tokenizer = 'whitespace'{_opts()})")
-        if not _exists(c, "feat_pdb"):
+        if pg_search and not _exists(c, "feat_pdb"):
             c.execute("CREATE EXTENSION IF NOT EXISTS pg_search")
             c.execute("CREATE TABLE feat_pdb AS SELECT * FROM feat_bb")
             c.execute(
@@ -425,13 +429,16 @@ def _steady(qs, docs, cfg, min_s):
     return out, n[0]
 
 
-def _size_build(side: str, cfg) -> tuple[int, float]:
-    """The size check, as today's configuration: one field, the candidate without positions (the
-    baseline has no positions option); index plus cache bytes, and the build's seconds."""
+def _size_build(side: str, cfg, post_foundation: bool | None = None) -> tuple[int, float]:
+    """The size check, as today's configuration: one field, a post-foundation side (by default the
+    candidate) without positions (the baseline has no positions option); index plus cache bytes,
+    and the build's seconds."""
+    if post_foundation is None:
+        post_foundation = side == "candidate"
     c = _con()
     c.execute("DROP TABLE IF EXISTS sizecheck")
     c.execute(f"CREATE TABLE sizecheck AS SELECT * FROM docs_bb WHERE id < {cfg['size_rows']}")
-    opts = "tokenizer = 'whitespace', positions = false" if side == "candidate" else "tokenizer = 'whitespace'"
+    opts = "tokenizer = 'whitespace', positions = false" if post_foundation else "tokenizer = 'whitespace'"
     t0 = time.perf_counter()
     c.execute(f"CREATE INDEX sizecheck_idx ON sizecheck USING bitbm25 (body) WITH ({opts})")
     took = time.perf_counter() - t0

@@ -42,6 +42,19 @@ OURS = {
 }
 
 
+# The per-wave gate's (`bench/wave.py --modules bench.functions`): the spec's workloads over the
+# gate's corpus, each query as `%s`; tokenize over a 10 kB text made of the query.
+WAVE_WORKLOADS = [(wl, OURS[wl].format(t="fn_docs")) for wl in ("snippet", "snippets", "highlight", "highlight_ansi")] + [
+    ("tokenize", "SELECT count(*) FROM bitbm25.tokenize(left(repeat(%s || ' ', 1000), 10000))"),
+]
+
+
+def WAVE_SETUP(con, docs, side: str) -> None:
+    """`fn_docs` over the gate's corpus, with positions as `timed` builds it, once."""
+    if not con.execute("SELECT to_regclass('fn_docs') IS NOT NULL").fetchone()[0]:
+        load(con.info.dsn, "fn_docs", docs, "positions = true")
+
+
 def docs(n: int) -> list[str]:
     import pyarrow.parquet as pq
 
