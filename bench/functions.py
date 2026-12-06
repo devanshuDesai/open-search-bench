@@ -1,0 +1,161 @@
+"""Piece 4 (Functions) part A workloads (bitbm25 plan `2026-12-04-functions.md`, Task A15).
+
+Two halves:
+
+- `det-setup` / `det-sql`: the extension's default paths, for the per-piece instruction-count
+  gate (`bench/det/ab.py` over single-user backends, `STDIN=<file> postgres --single`): top 10
+  and count of OR and AND queries, their planning (`EXPLAIN`), and a `REINDEX`. Part A adds only
+  functions nobody calls on these paths, so a difference is a layout effect.
+- `timed`: the spec's added workloads (top 10 with `snippet`, `snippets`, a bound `highlight`,
+  `highlight_ansi`; `tokenize` of a 10 kB text), timed with 1 and 8 clients on the release
+  server and reported against the default top 10. `PG_SEARCH` holds pg_search's counterparts,
+  which the per-wave gate runs against ParadeDB.
+
+Usage (from the repo root, `uv run python -m bench.functions ...`):
+    det-setup <dsn> [docs]            tables of the det gate (Wikipedia prefix, default 100,000)
+    det-sql <dir>                     one .sql and .open.sql per workload
+    timed <dsn> [docs] [seconds]      the spec's workloads (Wikipedia prefix, default 250,000)
+"""
+
+import json
+import pathlib
+import sys
+import threading
+import time
+
+DATA = pathlib.Path("data") / "paradedb-wikipedia"
+
+# pg_search's counterparts of the spec's workloads ("Speed risks and gate workloads")
+PG_SEARCH = {
+    "snippet": "SELECT id, pdb.snippet(body) FROM {t} WHERE body @@@ %s ORDER BY pdb.score(id) DESC LIMIT 10",
+    "snippets": "SELECT id, pdb.snippets(body, max_num_chars => 50) FROM {t} WHERE body @@@ %s ORDER BY pdb.score(id) DESC LIMIT 10",
+    "tokenize": "SELECT count(*) FROM paradedb.tokenize(paradedb.tokenizer('default'), %s)",
+}
+
+OURS = {
+    "top10": "SELECT id, bitbm25.score(ctid) AS s FROM {t} WHERE body ==> %s ORDER BY s DESC LIMIT 10",
+    "snippet": "SELECT id, bitbm25.snippet(body) FROM {t} WHERE body ==> %s ORDER BY bitbm25.score(ctid) DESC LIMIT 10",
+    "snippets": "SELECT id, bitbm25.snippets(body, max_num_chars => 50) FROM {t} WHERE body ==> %s ORDER BY bitbm25.score(ctid) DESC LIMIT 10",
+    "highlight": "SELECT id, bitbm25.highlight(body) FROM {t} WHERE body ==> %s ORDER BY bitbm25.score(ctid) DESC LIMIT 10",
+    "highlight_ansi": "SELECT id, bitbm25.highlight_ansi(body, 80) FROM {t} WHERE body ==> %s ORDER BY bitbm25.score(ctid) DESC LIMIT 10",
+    "tokenize": "SELECT count(*) FROM bitbm25.tokenize(%s)",
+}
+
+
+def docs(n: int) -> list[str]:
+    import pyarrow.parquet as pq
+
+    f = pq.ParquetFile(DATA / "corpus.parquet")
+    out = []
+    for batch in f.iter_batches(batch_size=65_536, columns=["body"]):
+        out.extend(batch.column(0).to_pylist())
+        if len(out) >= n:
+            break
+    return out[:n]
+
+
+def queries(kind: str, k: int) -> list[str]:
+    """The first `k` Wikipedia gate queries of `kind` (`or`, `and`) as TINQL."""
+    out = []
+    for line in open(DATA / "queries.jsonl"):
+        q = json.loads(line)
+        if q["kind"] == kind:
+            words = [w for w in q["terms"] if w.isalnum()]
+            if words:
+                out.append(f" {kind.upper()} ".join(words))
+        if len(out) == k:
+            break
+    return out
+
+
+def load(dsn: str, table: str, rows: list[str], opts: str):
+    import psycopg
+
+    with psycopg.connect(dsn, autocommit=True) as c:
+        c.execute(f"CREATE EXTENSION IF NOT EXISTS pg_bitbm25; DROP TABLE IF EXISTS {table}; CREATE TABLE {table} (id int, body text)")
+        with c.cursor().copy(f"COPY {table} (id, body) FROM STDIN") as cp:
+            for i, t in enumerate(rows):
+                cp.write_row((i, t))
+        c.execute(f"CREATE INDEX {table}_idx ON {table} USING bitbm25 (body) WITH ({opts})")
+        c.execute(f"VACUUM ANALYZE {table}")
+        c.execute("CHECKPOINT")
+
+
+def det_setup(dsn: str, n: int = 100_000):
+    load(dsn, "gate_docs", docs(n), "positions = true")
+
+
+def sql_literal(s: str) -> str:
+    return "'" + s.replace("'", "''") + "'"
+
+
+def det_sql(out: str):
+    """Per workload `<wl>.sql` (50 queries x 20 repetitions, one statement a line), `<wl>.open.sql`
+    (its first statement once: the library load, view opens and cache mapping the workload's own
+    first statement does), `plan-<wl>.sql` (EXPLAIN x 100) and its open file; `build.sql`
+    (REINDEX) against `build.open.sql` (SELECT 1)."""
+    d = pathlib.Path(out)
+    d.mkdir(parents=True, exist_ok=True)
+    shapes = {
+        "top10": "SELECT id FROM gate_docs WHERE body ==> {q} ORDER BY bitbm25.score(ctid) DESC LIMIT 10;",
+        "count": "SELECT count(*) FROM gate_docs WHERE body ==> {q};",
+    }
+    for kind in ("or", "and"):
+        qs = queries(kind, 50)
+        for name, shape in shapes.items():
+            stmts = [shape.format(q=sql_literal(q)) for q in qs]
+            wl = f"{name}-{kind}"
+            (d / f"{wl}.sql").write_text("\n".join(stmts * 20) + "\n")
+            (d / f"{wl}.open.sql").write_text(stmts[0] + "\n")
+            plans = ["EXPLAIN (COSTS OFF) " + s for s in stmts]
+            (d / f"plan-{wl}.sql").write_text("\n".join(plans * 100) + "\n")
+            (d / f"plan-{wl}.open.sql").write_text(plans[0] + "\n")
+    (d / "build.sql").write_text("REINDEX INDEX gate_docs_idx;\n")
+    (d / "build.open.sql").write_text("SELECT 1;\n")
+
+
+def timed(dsn: str, n: int = 250_000, seconds: float = 10.0):
+    """Each workload's queries per second with 1 and 8 clients, and its ratio to the default top 10."""
+    import psycopg
+
+    with psycopg.connect(dsn) as c:
+        have = c.execute("SELECT count(*) FROM pg_class WHERE relname = 'fn_docs'").fetchone()[0]
+    if not have:
+        load(dsn, "fn_docs", docs(n), "positions = true")
+    qs = queries("or", 50) + queries("and", 50)
+    ten_kb = " ".join(docs(200))[:10_000]
+    results = {}
+    for wl, sql in OURS.items():
+        args = [(ten_kb,)] if wl == "tokenize" else [(q,) for q in qs]
+        for clients in (1, 8):
+            done = [0] * clients
+            stop = time.perf_counter() + seconds
+
+            def run(k):
+                with psycopg.connect(dsn) as c:
+                    i = k
+                    while time.perf_counter() < stop:
+                        c.execute(sql.format(t="fn_docs"), args[i % len(args)]).fetchall()
+                        done[k] += 1
+                        i += clients
+
+            ts = [threading.Thread(target=run, args=(k,)) for k in range(clients)]
+            [t.start() for t in ts]
+            [t.join() for t in ts]
+            results[f"{wl}:{clients}"] = sum(done) / seconds
+    for key, qps in results.items():
+        base = results[f"top10:{key.split(':')[1]}"]
+        print(f"{key:20s} {qps:10.1f} qps  {qps / base:6.3f} x default top 10")
+    return results
+
+
+if __name__ == "__main__":
+    cmd, *rest = sys.argv[1:]
+    if cmd == "det-setup":
+        det_setup(rest[0], *(int(x) for x in rest[1:]))
+    elif cmd == "det-sql":
+        det_sql(rest[0])
+    elif cmd == "timed":
+        timed(rest[0], int(rest[1]) if len(rest) > 1 else 250_000, float(rest[2]) if len(rest) > 2 else 10.0)
+    else:
+        sys.exit(__doc__)
