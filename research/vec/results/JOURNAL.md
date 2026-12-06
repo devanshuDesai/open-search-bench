@@ -2201,5 +2201,15 @@ safe? And does robust.py check what it says it does?
   check.sql with and without preload, 0 in all 144 counts of queries that differ, and only the 7
   ERRORs it announces (on a build whose source differs only in `proven.tail`'s description); the
   kernel's 70 tests pass.
+- **robust.py on 3b33f4e, the fixed harness: 14 of 14.** Two more faults of the harness showed on
+  the way. The replica check counted exactly one cache file on the standby; it now allows the one
+  a fold replaced (`proven.replaced_cache_keep`), which still fails a standby that keeps one per
+  fold. And the new plan guard found proven by its index's name, which a partitioned index's
+  partitions do not carry (`parts_0_embedding_idx`): it now checks each scanned index's access
+  method. The concurrent test: 411,642 inserts, 137,567 updates and 136,724 deletes in 120 s, and
+  the reader's 402 checks, each against a real sequential scan, 0 differ (the 4,530 checks of
+  earlier runs compared the index with itself). robust.py's check_sql step runs pg_proven
+  b26d97f's check.sql: the current one announces 7 deliberate ERRORs, and robust.py stops at an
+  ERROR.
 - **Not done.** A Citus cluster: the agent asked to set one up was stopped by the session's
   permission check before it started.

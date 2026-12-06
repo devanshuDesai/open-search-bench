@@ -68,7 +68,7 @@ The builds:
 
 | Objection | What we measured | Where proven still falls short |
 |---|---|---|
-| "It is fast only because it gives up consistency." | Each check compares the index's top 10 with a sequential scan in the same REPEATABLE READ snapshot. All checks give 0 differences. They run after the build, under MVCC, and during 120 s of concurrent writes (664,585 inserts, 222,161 updates, 220,900 deletes, while a reader made 4,530 checks). They also run after vacuum, after a kill without a checkpoint, on a streaming replica, after its promotion, after dump and restore, and across partitions. The index pages are WAL-logged. The search cache is made from them. | |
+| "It is fast only because it gives up consistency." | Each check compares the index's top 10 with a sequential scan in the same REPEATABLE READ snapshot. All checks give 0 differences. They run after the build, under MVCC, and during 120 s of concurrent writes (411,642 inserts, 137,567 updates, 136,724 deletes, while a reader made 402 checks, each against a full sequential scan; pg_proven 3b33f4e, with the harness fixed: see "Correctness under load"). They also run after vacuum, after a kill without a checkpoint, on a streaming replica, after its promotion, after dump and restore, and across partitions. The index pages are WAL-logged. The search cache is made from them. | |
 | "It gives up concurrency." | Cohere 1M, recall about 0.99, 8 clients on 4 cores: proven 3,248 queries/s, HNSW 839, PRISM 1,233, VectorChord 534. A one-row insert into a 990k-row index takes 0.447 ms for proven and 8.84 ms for HNSW. | |
 | "It is fast only on Apple silicon." | At equal recall on Cohere 1M, proven is 2.5 to 9.0 times faster than HNSW on x86 (3.3 to 8 on ARM). Exact search takes 13.0 ms on the final build, before HNSW reaches 0.998 (19.2 ms). | Exact search is still 3.5 times slower than on ARM (3.7 ms): it reads about 7 GB/s, this machine's memory bandwidth for one thread. |
 | "It works only with limited data types." | `vector`, `halfvec`, `sparsevec` (up to 16,000 dimensions) and `bit` (Hamming, up to 16,000 bits), and arrays of `vector` and `halfvec`. L2, cosine and inner product (`<#>`), all exact. Filter columns of `int2`, `int4`, `int8`, `bool`, `date`, `timestamp` and `timestamptz`, with `=`, `<`, `<=`, `>`, `>=`, `<>`, `IN` and `= ANY`. | No Jaccard distance for `bit`. A `sparsevec` row is stored densely, so very wide sparse vectors (SPLADE-style, 30,000 dimensions) are refused. No text filter columns. `NOT IN` goes to the executor. |
@@ -213,23 +213,40 @@ A filter value that a backend has not seen yet still costs about 0.35 ms for its
 
 Cohere 100k on a primary with fsync on and data checksums, and a streaming standby. Each check
 compares the index's top 10 with a sequential scan of the same snapshot (distances to within
-1e-6). The final build passes all 14 tests.
+1e-6). On pg_proven 3b33f4e, with the harness fixed (see the correction below the table), all 14
+tests pass.
 
 | test | what it does | result |
 |---|---|---|
 | exact | 200 queries after the build | 0 differ |
 | mvcc | snapshots, a transaction's own writes, rollback, update and delete, each found by a query at distance 0 | pass |
-| concurrent | 120 s: 3 writers insert, update and delete, past the fold line several times; 1 reader checks queries all the time; then vacuum | 664,585 / 222,161 / 220,900 writes, 4,530 checks, 0 differ |
+| concurrent | 120 s: 3 writers insert, update and delete, past the fold line several times; 1 reader checks queries all the time; then vacuum | 411,642 / 137,567 / 136,724 writes, 402 checks, 0 differ |
 | crash | the server killed while writers run, without a checkpoint; restart | 0 differ; an insert after recovery is found |
-| cache_deleted | delete the cache file | rebuilt from the pages, 0 differ |
-| cache_damaged | zero 64 KiB in the middle of the cache file | the checksum fails, the file is rebuilt, 0 differ |
-| cache_cancelled | cancel a cache rebuild by statement_timeout | no temporary file left |
-| replica | a pg_basebackup standby, before and after inserts, deletes of the true nearest rows, an update, vacuum and a second fold | 0 differ; the standby keeps 1 cache file |
+| cache_deleted | delete the cache file | the planner takes a sequential scan, and a worker makes the cache again from the table (2.0 s); 0 differ |
+| cache_damaged | zero 64 KiB in the middle of the cache file | the checksum fails, the file is made again, 0 differ |
+| cache_killed | kill a cache rebuild part way | no temporary file left; 0 differ after the next rebuild |
+| replica | a pg_basebackup standby, before and after inserts, deletes of the true nearest rows, an update, vacuum and a second fold | 0 differ; the standby keeps its cache and the one file a fold replaced (`proven.replaced_cache_keep`) |
 | promote | promote the standby, then write and query | 0 differ |
-| dump_restore | pg_dump and pg_restore | 0 differ (restore 149 s) |
+| dump_restore | pg_dump and pg_restore | 0 differ (restore 93 s) |
 | partition | a table in 4 partitions, each with its own proven index | 0 differ, through Merge Append |
 | files | an index in another tablespace; DROP INDEX; DROP DATABASE | caches kept and removed as they should be |
-| check_sql | the extension's own check.sql: 64 comparisons with a sequential scan | all 0 |
+| check_sql | the extension's check.sql as of pg_proven b26d97f: 64 comparisons with a sequential scan | all 0 |
+
+The current check.sql announces 7 deliberate ERRORs, so robust.py, which stops at an ERROR, runs the
+older copy. The current one passes on its own, with and without the preload library: all 144
+counts are 0.
+
+**A correction (2026-12-06).** Until pg_proven 3b33f4e, three of these checks compared the index
+with itself: exact, the concurrent test's reader, and the cache tests. The sequential side kept
+`enable_seqscan` off from the index side of the same transaction (SET LOCAL lasts to the end of the
+transaction), and with every scan type disabled, Postgres 18 takes the cheaper disabled path: the
+index scan. Also, psycopg prepares a statement it has run five times, and the prepared plan then
+ignores later settings. The 4,530 reader checks given here before were of that kind; a real
+sequential scan of 100k rows takes longer, so the reader now makes about 400 in the same 120 s. The
+checks by row id (MVCC, the replica's inserts and deletes, promotion) were sound. Each side now sets
+all three scan types and has its own SQL text, no connection prepares statements by itself, and the
+harness stops unless, in the check's own transaction, the index side plans only proven index scans
+and the other side a sequential scan. The table above is from the fixed harness.
 
 The first x86 run of these tests found five durability bugs in the build from before this round.
 Each has a test now that the old build fails:
@@ -966,8 +983,9 @@ Faults found in the harness and in operations, and fixed:
   then ignores later settings. So the exact, concurrent-reader and cache checks compared the index
   with itself. The checks by row id (MVCC, replica, promotion) were sound. Now each side sets all
   three scan types, each side has its own SQL text, no connection prepares statements by itself,
-  and the harness stops unless the index side plans a proven index scan and the other side a
-  sequential scan, in the check's own transaction.
+  and the harness stops unless the index side plans only proven index scans and the other side a
+  sequential scan, in the check's own transaction. On 3b33f4e all 14 tests pass on the fixed
+  harness (see "Correctness under load").
 - **A base backup could hold no cache.** pg_basebackup lists a directory, then copies its files.
   A fold between the two steps renamed its temporary file to the new cache and removed the old
   one, so the backup held a half-written temporary file and no cache. The restored node then made
