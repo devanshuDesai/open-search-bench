@@ -1958,3 +1958,44 @@ The question: does the pass over the table (P36) hold up against a reviewer who 
 - **Cohere 10M on 44ae8bd.** Three cached plans with the rebuild held: the exact top 10 in 22.3 to
   23.5 s (0ef1782: 22.6 to 25.0 s); the planner's parallel sequential scan took 9.0 s. Once let go,
   the rebuild ended 216 s later and index scans resumed.
+
+## P38. A fast table pass, and proven when its cache is not all in memory (2026-12-06)
+
+The questions: is the pass over the table (P36) as fast as the planner's own scan? And what does
+proven need in memory at 10M, against PRISM?
+
+- **A test that raced.** once.py's S2 (a standby folds its cache forward after the primary's
+  folds) failed once in about ten runs: the folded file was in place before the log line the test
+  waited for. The test now waits for that line (pg_proven 6853ff6).
+- **The table pass** (pg_proven d17c0b2). It measured each row with a scalar loop. It now measures
+  each row in one f64 pass of eight lanes (FMA where the CPU has it) and reads halves with F16C
+  (checked at start against the table for all 65,536 halves). At 1M it took 0.87 s against 0.72 s
+  for a one-process sequential scan. At 10M, taken in turn with the scan, three queries took 13.9,
+  11.9 and 12.4 s against 11.1, 12.4 and 12.3 s (2.5 times the scan before). The earlier note that
+  the planner's scan ran "in parallel" in 9.0 s was wrong: it ran in one process; with 3 workers
+  it took 10.9 to 11.6 s, as the disk bounds both. once.py's Q6 checks the pass against a
+  sequential scan under every distance, on vector and halfvec, at 768 and 100 dimensions.
+- **Memory.** `memtight.py` holds memory in another process until 6, 4 or 3 GB are left. On
+  d17c0b2, proven at 512 lists took 31, 81 and 136 ms (3.3 ms with all memory); PRISM 11.7, 13.3
+  and 16.7 ms at 0.995. Per query at 6 GB: about 193 major faults and 20 MiB read. Each fault in a
+  level past the first, read a row at a time, read a 128 KB read-ahead window.
+  - `MADV_WILLNEED` on the probed lists' level 0 and sketches did not help (30.4 ms against 25.7
+    at 6 GB, more read). Dropped.
+  - `MADV_RANDOM` on the levels past the first and the ids (proven 02ac720 names them,
+    `Segment::read_by_row`; pg_proven marks them when it maps a cache): at 6 GB, with the same
+    200 queries warmed and timed, 0 faults a query and 3.35 ms.
+  - Faults by address (`perf record -e major-faults -d`) at 4 GB, with random reads: 94% in the
+    deeper levels, 3% in level 0 and the sketches. So each list's survivors are now handed to
+    `MADV_WILLNEED` before the next level reads them (`Scratch::advise`, `proven.prefetch`): 58
+    against 103 ms at 4 GB, 94 against 205 at 3 GB. It costs a system call a row (8.97 against
+    2.87 ms with all memory), so `auto` asks only after a search with more than 128 major faults.
+  - memtight on the new build: 26.7 (10.3 in the second pass), 61.7 and 98.0 ms at 512 lists;
+    1.2 to 3.5 times faster than d17c0b2 across settings and budgets, the same with all memory.
+    At 6 GB proven is faster than PRISM at high recall (0.9963 in 9.4 to 11.9 ms against 0.9980
+    in 20.5). At 4 and 3 GB PRISM is 1.9 to 5.9 times faster: its 2.4 GB index fits, proven's
+    deeper levels do not.
+- **Checks.** The kernel's tests pass (70), including a new one: advice changes no answer and names
+  only bytes `read_by_row` gives (it fails if level 0 is advised). once.py's new Q7: the deeper
+  sections are mapped `rr`, the file's head is not, and prefetch on returns what off returns.
+
+Next: the write-up of round 3's open items; `four_bit_levels` under memory pressure.
