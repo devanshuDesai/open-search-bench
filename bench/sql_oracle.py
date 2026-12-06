@@ -374,7 +374,9 @@ def run(dsn: str, seeds, rows: int, statements: int = 50, concurrent: bool = Fal
 # the extension took its aggregate/count/window path ("bitbm25 count").
 
 CV_UUIDS = [str(uuid.UUID(int=random.Random(i).getrandbits(128))) for i in range(12)]
-CV_POOLS = {  # revision A2's B9 and fill_ar's columns: NULLs, '{}', NULL elements, NaN, ±0, empty, unbounded, 38 digits
+# i128's bounds, and past them
+I128_MAX, P127, I128_MIN, M127 = "170141183460469231731687303715884105727", "170141183460469231731687303715884105728", "-170141183460469231731687303715884105728", "-170141183460469231731687303715884105729"
+CV_POOLS = {  # revision A2's B9 and fill_ar's columns: NULLs, '{}', NULL elements, NaN, ±0, empty, unbounded, wide
     "ia": [None, "{}", "{1}", "{1,2}", "{NULL}", "{2,1}", "{1,NULL}", "{2,2,3}", "{3}", "{5,1}", "{4,NULL,6}"],
     "ta": [None, "{}", "{a}", "{a,b}", "{NULL}", "{b,a}", '{"",a}', "{B}", "{a,a}", "{c,a}", "{a,NULL}"],
     "fa": [None, "{}", "{NaN}", "{-0}", "{0}", "{0,NULL}", "{1.5,NaN}", "{-Infinity,2}", "{NULL}", "{-0,1}", "{0,1}", "{Infinity}"],
@@ -382,19 +384,27 @@ CV_POOLS = {  # revision A2's B9 and fill_ar's columns: NULLs, '{}', NULL elemen
     "i8r": [None, "empty", "[-9223372036854775808,0)", "[0,9223372036854775807)", "(,)", "[5,10)", "[10,)", "(,5)"],
     "nr": [None, "empty", "[1.0,2)", "[1.00,2.0)", "[1.5,3]", "[NaN,NaN]", "(-Infinity,Infinity)", "[-Infinity,1.5)", "(,1.0]",
            "[12345678901234567890123456789012345678,)", "[0.00000000000000000000000000000000000001,1)", "[2.00,3)", "[3,4)",
-           "(1,NaN)", "[1.5,1.5]", "(2,3)", "[1,2)", "[1.000,2.00)"],
+           "(1,NaN)", "[1.5,1.5]", "(2,3)", "[1,2)", "[1.000,2.00)", f"[{I128_MAX},{P127})", f"[{M127},{I128_MIN}]", "(,1e400]",
+           "[12345678901234567890123456789012345678901234567890.5,)"],
     "dr": [None, "empty", "[2020-01-01,2020-02-01)", "(,2020-01-15)", "[2020-01-15,)", "[2020-02-01,2020-03-01)", "(,)",
            "[2019-12-31,2020-01-01]", "[2020-03-01,infinity)"],
     "tr": [None, "empty", "[2020-01-01 00:00,2020-01-02 00:00)", "(2020-01-01,2020-01-03]", "(,2020-01-02)", "[2020-01-02,)",
            "[2020-01-01,2020-01-01]", "(,)", "[2020-01-03,2020-01-04)"],
     "tzr": [None, "empty", "[2020-01-01 00:00+00,2020-01-02 00:00+00)", "(2020-01-01 12:00+00,2020-01-03 00:00+00]",
             "(,2020-01-02 00:00+00)", "[2020-01-02 00:00+00,)", "[-infinity,infinity]", "[2020-01-01 00:00+00,2020-01-01 00:00+00]"],
+    # numerics of any precision (covering Task 17): either side of i128 at the display scale, equal values
+    # at other scales, wide fractions (NULL and the specials: _cv_values, rare)
+    "un": ["0", "0.000", "1", "1.0", "1.50", I128_MAX, P127, I128_MIN, M127, f"{P127}.5",
+           "12345678901234567890123456789012345678901234567890.123", "-98765432109876543210987654321098765432109876543210"],
+    "w": ["0", "1.5", "1701411834604692317316873037158841.05727", "1701411834604692317316873037158841.05728",
+          "-1701411834604692317316873037158841.05728", "-1701411834604692317316873037158841.05729",
+          "1234567890123456789012345678901234567890123456789012345.12345", "-99999999999999999999999999999999999999999999999.5"],
 }
 CV_COLUMNS = """id bigint, title text, body text, n int4, s int2, b int8, price numeric(12,3), v float8, f4 float4, d date,
     ts timestamp, tz timestamptz, ok bool, u uuid, cat text COLLATE "C", k text, ia int4[], ta text[] COLLATE "C", fa float8[],
-    ir int4range, i8r int8range, nr numrange, dr daterange, tr tsrange, tzr tstzrange"""
+    ir int4range, i8r int8range, nr numrange, dr daterange, tr tsrange, tzr tstzrange, un numeric, w numeric(60,5)"""
 CV_INDEXED = """title, body, id, n, s, b, price, v, f4, d, ts, tz, ok, u, cat bitbm25_keyword_ops, k bitbm25_keyword_ops, ia,
-    ta bitbm25_keyword_ops, fa, ir, i8r, nr, dr, tr, tzr"""
+    ta bitbm25_keyword_ops, fa, ir, i8r, nr, dr, tr, tzr, un, w"""
 TS_SPECIAL = ["infinity", "-infinity", "0044-03-15 12:00 BC", "2000-06-01", "2001-01-01", "1900-12-31 23:59:59.999999", "0001-01-01 BC"]
 
 
@@ -416,6 +426,17 @@ def _cv_values(rng: random.Random, i: int) -> tuple:
     def rand_ir():
         lo = rng.randint(-5, 10)
         return f"{rng.choice('[(')}{lo},{lo + rng.randint(0, 5)}{rng.choice('])')}"  # [3,3) is empty
+
+    def wide(col, narrow, specials):
+        # NULL 5%; the specials rare, so most sums and moments are finite; the pool's wide values 10%;
+        # else narrow at scales 0 to 4 (equal values at several). 1e400, rarer still, is the one value
+        # past float8, so a percentile_cont's 22003 names the same value whichever row raises first.
+        x = r()
+        if x < 0.05:
+            return None
+        if x < 0.0505 and col == "un":
+            return "1e400"
+        return rng.choice(specials) if x < 0.053 else rng.choice(CV_POOLS[col]) if x < 0.15 else narrow
 
     t0 = datetime.datetime(2020, 1, 1)
     v = rng.choice([None, "NaN", "Infinity", "-Infinity", "0", "-0"]) if r() < 0.25 else (repr(rng.uniform(-1e3, 1e3)) if r() < 0.3 else str(rng.randint(-40, 40) / 4))
@@ -445,6 +466,8 @@ def _cv_values(rng: random.Random, i: int) -> tuple:
         pick("dr", lambda: f"[2020-01-{rng.randint(1, 20):02},2020-01-{rng.randint(21, 31):02})"),
         pick("tr", lambda: f"[2020-01-01 {rng.randint(0, 23):02}:00,2020-01-0{rng.randint(2, 4)} 00:00)"),
         pick("tzr", lambda: f"(2020-01-01 {rng.randint(0, 23):02}:00+00,2020-01-0{rng.randint(2, 4)} 00:00+00]"),
+        wide("un", num(rng.randint(-400, 400) / 8, rng.randint(0, 4)), ["NaN", "Infinity", "-Infinity"]),
+        wide("w", num(rng.randint(-4000, 4000) / 16, 5), ["NaN"]),
     )
 
 
@@ -488,6 +511,11 @@ CV_SCALAR = [
     lambda r: r.choice([f"cat = 'k{r.randint(0, 3)}'", "cat IN ('k1', 'k2')", "cat > 'k1'", "cat IS NULL"]),
     lambda r: r.choice([f"k = 'v{r.randint(0, 5)}'", "k IS NULL", "k <> 'v1'"]),
     lambda r: f"id <= {r.randint(1, 2000)}",
+    lambda r: "un > " + r.choice(["1", "1.50", "0", P127, I128_MAX, I128_MIN, "1e300", "'NaN'", "'-Infinity'", "-1e40", "(SELECT 2.5)"]),
+    lambda r: "un = " + r.choice(["1", "1.0", "1.5", "2.250", P127, M127, "'Infinity'", "1e400"]),
+    lambda r: r.choice(["un IS NULL", "un BETWEEN -1e39 AND 1e39", f"un IN (1.0, 1.5, {P127})", "un <> 'NaN'"]),
+    lambda r: "w < " + r.choice(["0", "1.5", "1701411834604692317316873037158841.05728", "-1701411834604692317316873037158841.05728", "1e50", "'NaN'"]),
+    lambda r: r.choice(["w = 1.5", "w = 1701411834604692317316873037158841.05728", "w IS NOT NULL", "w >= -1e47"]),
 ]
 CV_ARRAY = [
     "3 < ANY(ia)", "1 = ANY(ia)", "1 <> ANY(ia)", "2 >= ALL(ia)", "3 < ALL(ia)", "NULL::int < ANY(ia)", "NULL::int = ALL(ia)", "(SELECT NULL::int) < ANY(ia)",
@@ -519,8 +547,10 @@ CV_RANGE = [
     "nr = '[1.0,2.0)'", "nr = '[1,2.000)'", "nr -|- '[2.00,3)'", "nr << '[2,3)'", "nr >> '[1.0,1.5)'", "nr &< '[0,2.0)'", "nr &> '[1.5,2)'",
     "nr < '[1.5,2)'", "nr >= '[NaN,NaN]'", "isempty(nr)", "lower_inf(nr)", "upper_inf(nr)", "nr <@ '(-Infinity,Infinity)'",
     "lower(nr) > 12345678901234567890123456789012345677", "upper(nr) = 'NaN'", "nr && '[1.50,1.75)'", "nr @> '[1.10,1.2]'", "nr = (SELECT NULL::numrange)",
+    # wide bounds and constants (covering Task 17: pushed)
+    "nr @> 1e50", f"nr @> {P127}", f"lower(nr) >= {P127}", "upper(nr) <= 1e400", "nr && '[1e40,1e60)'", f"nr << '[{I128_MAX},)'", "nr @> (SELECT 1e300)",
 ]
-CV_RESIDUAL = ["lower(k) = 'v1'", "price = 1.0005", "nr @> 1e50", "ia < '{1,2}'", "'[5,6)' &< ir", "ia::text = '{1}'"]  # never pushed
+CV_RESIDUAL = ["lower(k) = 'v1'", "price = 1.0005", "w = 1.000001", "ia < '{1,2}'", "'[5,6)' &< ir", "ia::text = '{1}'"]  # never pushed
 
 
 def _cv_pred(rng: random.Random) -> str:
@@ -534,7 +564,7 @@ def _cv_pred(rng: random.Random) -> str:
 
 CV_KEYS = [  # (GROUP BY key, how its value compares: see _cv_norm)
     *[(c, "x") for c in ["n", "s", "b", "price", "d", "ts", "tz", "ok", "u", "cat", "k", "ia", "ta", "ir", "i8r", "dr", "tr", "tzr"]],
-    ("v", "z"), ("f4", "z"), ("fa", "z"), ("nr", "r"),
+    ("v", "z"), ("f4", "z"), ("fa", "z"), ("nr", "r"), ("un", "n"), ("w", "x"), ("coalesce(un, 1e400)", "n"), ("coalesce(w, -1.00000)", "x"),
     *[(f"date_trunc('{u}', ts)", "x") for u in ["microseconds", "milliseconds", "second", "minute", "hour", "day", "week", "month", "quarter", "year", "decade", "century", "MILLENNIUM"]],
     ("date_bin('1 hour 30 minutes', ts, '2031-01-01 00:07:00')", "x"), ("date_bin('2 days 3 hours', tz, '2031-01-01 00:00+00')", "x"),
     ("date_bin('15 minutes', ts, '2000-01-01')", "x"), ("ts::date", "x"), ("date(ts)", "x"),
@@ -546,17 +576,18 @@ CV_KEYS = [  # (GROUP BY key, how its value compares: see _cv_norm)
     ("coalesce(cat, 'none')", "x"), ("coalesce(date_trunc('month', ts), '2000-01-01')", "x"), ("coalesce(n / 7, -1)", "x"),
     ("date_trunc('day', tz)", "x"),  # not pushed: depends on the session's time zone
 ]
-CV_SCALARS = ["n", "s", "b", "price", "v", "f4", "d", "ts", "tz", "ok", "u", "cat", "k"]
-CV_ORDERABLE = ["n", "s", "b", "price", "v", "f4", "d", "ts", "tz", "cat", "k"]
-CV_NUMBERS = ["n", "s", "b", "price"]
+CV_SCALARS = ["n", "s", "b", "price", "v", "f4", "d", "ts", "tz", "ok", "u", "cat", "k", "un", "w"]
+CV_ORDERABLE = ["n", "s", "b", "price", "v", "f4", "d", "ts", "tz", "cat", "k", "un", "w"]
+CV_NUMBERS = ["n", "s", "b", "price", "un", "w"]
 CV_COLLECT_ORDERS = ["id", "id DESC", "cat DESC NULLS FIRST, id", "v, id", "price DESC, id", "ts NULLS FIRST, id", "d, id", "ok DESC, id",
-                     "n DESC NULLS LAST, id", "s, id", "k, id"]
+                     "n DESC NULLS LAST, id", "s, id", "k, id", "un, id", "w DESC, id"]
 CV_MOMENTS = ["stddev", "stddev_samp", "stddev_pop", "variance", "var_samp", "var_pop"]
-CV_HAVING = ["count(*) > {c}", "sum(n) > 0", "max(d) < date '2020-01-25'", "bool_or(ok)", "min(v) < 1", "count(DISTINCT cat) > 1"]
+CV_HAVING = ["count(*) > {c}", "sum(n) > 0", "max(d) < date '2020-01-25'", "bool_or(ok)", "min(v) < 1", "count(DISTINCT cat) > 1", "sum(un) > 0"]
 CV_ORDERS = [  # (ORDER BY of a window statement, columns shown): a total order (or the score: random_cv_stmt)
     ("id", []), ("id DESC", []), ("n DESC NULLS LAST, id", ["n"]), ("price, id", ["price"]),
     ("v, id", ["v"]), ("d DESC, id", ["d"]), ("ir, id", ["ir"]), ("ir DESC, id", ["ir"]), ("nr DESC NULLS LAST, id", ["nr"]),
     ("nr NULLS FIRST, id", ["nr"]), ("tr, id", ["tr"]), ("tzr DESC, id", ["tzr"]), ("dr, id", ["dr"]), ("i8r DESC NULLS LAST, id", ["i8r"]),
+    ("un, id", ["un"]), ("w DESC NULLS LAST, id", ["w"]),
 ]
 
 
@@ -579,21 +610,24 @@ def _cv_agg(rng: random.Random, leaf, over: str, scored: bool = False) -> tuple[
         fn, arg = c(["sum", "avg"]), c(CV_NUMBERS + ["v", "f4", "v"])
         if arg in ("v", "f4"):
             tag = "f"
+        elif arg == "un" and distinct:
+            tag = "n"  # the DISTINCT value kept among equal ones decides the sum's display scale
     elif which == 5:
         fn, arg = c(["min", "max"]), c(CV_ORDERABLE)
-        tag = "z" if arg in ("v", "f4") else "x"  # spec anti-goals: a float zero's sign in min/max
+        tag = {"v": "z", "f4": "z", "un": "n"}.get(arg, "x")  # spec anti-goals: a float zero's sign, a numeric's display scale
     elif which == 6:
         fn, arg = c(["bool_and", "bool_or", "every"]), "ok"
     elif which == 7:
         fn, arg = c(CV_MOMENTS), c(CV_NUMBERS)
     elif which == 8:
         frac = c(["0", "0.25", "0.5", "1", "0.3", "ARRAY[0, 0.25, NULL, 1]", "ARRAY[0.5]", "NULL"])
-        fn, arg, tag = f"percentile_cont({frac}) WITHIN GROUP (ORDER BY ", c(["n", "s", "b", "price", "v", "f4"]), "z"
+        fn, arg, tag = f"percentile_cont({frac}) WITHIN GROUP (ORDER BY ", c(["n", "s", "b", "price", "v", "f4", "un", "w"]), "z"
     elif which == 9:
         frac = c(["0", "0.5", "0.75", "1", "ARRAY[0.25, NULL, 1, 0]", "'{}'::float8[]"])
-        fn, arg, tag = f"percentile_disc({frac}) WITHIN GROUP (ORDER BY ", c(CV_ORDERABLE + ["u", "ir", "ok"]), "z"
+        fn, arg = f"percentile_disc({frac}) WITHIN GROUP (ORDER BY ", c(CV_ORDERABLE + ["u", "ir", "ok"])
+        tag = "n" if arg == "un" else "z"
     elif which == 10:
-        fn, arg = "array_agg", f"{c(['id', 'n', 's', 'b', 'price', 'v', 'f4', 'd', 'ts', 'tz', 'ok', 'u', 'cat', 'k', 'ir', 'nr', 'dr', 'tr', 'tzr', 'i8r'])} ORDER BY {c(CV_COLLECT_ORDERS)}"
+        fn, arg = "array_agg", f"{c(['id', 'n', 's', 'b', 'price', 'v', 'f4', 'd', 'ts', 'tz', 'ok', 'u', 'cat', 'k', 'ir', 'nr', 'dr', 'tr', 'tzr', 'i8r', 'un', 'w'])} ORDER BY {c(CV_COLLECT_ORDERS)}"
     elif which == 11:  # top hits, by a column or by the score (ties by id)
         fn, arg = "array_agg", f"{c(['id', 'n', 'price', 'v', 'cat', 'ts', 'nr'])} ORDER BY {c(CV_COLLECT_ORDERS + ['{S} DESC, id'] * scored)}"
     elif which == 12:
@@ -714,20 +748,32 @@ ZERO = re.compile(r"(?<![\w.])-0(?![\w.])")
 NUMRANGE = re.compile(r"([\[(])([^,]*),([^,]*)([\])])")
 
 
+def _trim(x: str) -> str:
+    """A numeric's text by its value: the fraction's trailing zeros dropped (exact at any
+    precision; Decimal.normalize rounds to 28 digits)."""
+    return x.rstrip("0").rstrip(".") if "." in x else x
+
+
 def _cv_norm(value: str | None, tag: str) -> str | None:
     """A value as compared. "z": a float zero's sign dropped (documented display exceptions: a
     float group key shows its group's representative row's zero, a percentile its pick among
     equal values, float min/max either zero: covering spec "Exactness" and anti-goals). "r": a
     numrange by its bounds' values (a numrange group key shows its representative's display
-    scale: 1.0 and 1.00 are one group; spec "Tests", compared with range `=`)."""
+    scale: 1.0 and 1.00 are one group; spec "Tests", compared with range `=`). "n": an
+    unconstrained numeric by its value: equal values of other display scales (1.5, 1.50) can tie,
+    and which one shows is unspecified (covering plan A5 minor 4: Postgres's min/max keep the later
+    in scan order, DISTINCT the first after its sort; the engine the lowest id's or the first
+    visited), so a group key, min, max, percentile_disc and a DISTINCT sum or average show either."""
     if value is None or tag == "x":
         return value
     if tag == "z":
         return ZERO.sub("0", value)
+    if tag == "n":
+        return _trim(value)
     m = NUMRANGE.fullmatch(value)
     if not m:
         return value  # empty
-    lo, hi = (str(decimal.Decimal(x).normalize()) if x else "" for x in (m[2], m[3]))
+    lo, hi = (_trim(x) for x in (m[2], m[3]))
     return f"{m[1]}{lo},{hi}{m[4]}"
 
 
@@ -871,19 +917,6 @@ def compare_cv(con, stmt: Stmt, spec: Spec, scores_valid: bool = True) -> tuple:
     return stmt.shape, pushed, "rows", notes
 
 
-def numrange_too_wide(con, name: str):
-    """Spec "Tests" (numrange): a bound of 39 digits is refused with numrange-too-wide, and the heap
-    row is not inserted."""
-    before = con.execute(f"SELECT count(*) FROM {name}").fetchone()[0]
-    try:
-        con.execute(f"INSERT INTO {name} (id, body, nr) VALUES (0, 'w1', '[123456789012345678901234567890123456789,)')")
-        err = None
-    except psycopg.Error as e:
-        err = (e.sqlstate, e.diag.message_hint or "")
-    assert err and err[0] == "22003" and err[1].endswith("See bitbm25 error numrange-too-wide."), err
-    assert con.execute(f"SELECT count(*) FROM {name}").fetchone()[0] == before, "the refused row is in the heap"
-
-
 def run_cv(dsn: str, seeds, rows: int, statements: int = 40, stop: bool = True, churn: bool = False) -> dict:
     """`statements` random covering statements on a fresh covering table per seed, each compared.
     With `churn`, a second connection updates and deletes rows between statements (and now and
@@ -895,12 +928,11 @@ def run_cv(dsn: str, seeds, rows: int, statements: int = 40, stop: bool = True, 
         for seed in seeds:
             rng = random.Random(seed)
             spec = make_cv_table(con, f"cv_{seed}", seed, rows)
-            numrange_too_wide(con, spec.name)
             for _ in range(statements):
                 if churn:
                     ids = [rng.randint(1, rows) for _ in range(20)]
                     writer.execute(
-                        f"""UPDATE {spec.name} SET n = n + 1, v = -v, price = price + 1, cat = 'k' || (id %% 3), ia = ia || 3,
+                        f"""UPDATE {spec.name} SET n = n + 1, v = -v, price = price + 1, cat = 'k' || (id %% 3), ia = ia || 3, un = un + 1.25, w = -w,
                             nr = CASE WHEN id %% 2 = 0 THEN '[1.50,2)'::numrange END, body = coalesce(body, '') || ' w1' WHERE id = ANY(%s)""",
                         [ids[:15]],
                     )

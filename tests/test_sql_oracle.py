@@ -138,11 +138,15 @@ def test_random_cv_stmt_shapes():
         "fa @> '{NaN}'", "fa @> '{0}'", "fa = '{-0}'", "ia @> '{1,NULL}'", "ia = '[0:1]={1,2}'", "(SELECT NULL::int[])", "NULL::int = ALL(ia)",
         # ranges of every type, numrange constants of other scales and 38 digits
         "ir -|- ", "i8r ", "dr ", "tr ", "tzr ", "nr @> 1.50", "nr = '[1.0,2.0)'", "lower(nr) > 12345678901234567890123456789012345677",
+        # numerics of any precision: an unconstrained column and a wide numeric(60,5), wide constants and bounds
+        "un = ", "un > 170141183460469231731687303715884105728", "w < ", "w = 1701411834604692317316873037158841.05728", "nr @> 1e50",
+        "coalesce(un, 1e400)", "(ORDER BY un)", "sum(un", "ORDER BY un, id",
         "NOT (", " OR ", "==> (SELECT NULL::text)",
     ]:
         assert needle in text, needle
     assert any(s.tail.count(",") >= 2 and "GROUP BY" in s.tail for s in stmts), "three keys"
     assert any(t == "r" for s in stmts for _, t in s.cols), "a numrange key"
+    assert any(t == "n" for s in stmts for _, t in s.cols), "an unconstrained numeric compared by value"
     assert any(isinstance(t, tuple) for s in stmts for _, t in s.cols), "a float sum or avg"
     assert any(len(so._where_leaves(s)) < len(s.leaves) for s in stmts), "a leaf in a FILTER"
     assert any(not so._where_leaves(s) for s in stmts), "a filter-only statement"
@@ -158,6 +162,10 @@ def test_cv_comparisons():
     assert so._cv_norm("-0.5", "z") == "-0.5" and so._cv_norm("1e-05", "z") == "1e-05" and so._cv_norm("-0", "x") == "-0"
     assert so._cv_norm("[1.0,2)", "r") == so._cv_norm("[1.00,2.0)", "r") != so._cv_norm("[1.0,2]", "r")
     assert so._cv_norm("(,1.0]", "r") == "(,1]" and so._cv_norm("empty", "r") == "empty" and so._cv_norm(None, "r") is None
+    # an unconstrained numeric by its value, exactly at any precision: 1.50 and 1.5 tie, i128's bound and past it don't
+    assert so._cv_norm("1.50", "n") == so._cv_norm("1.5", "n") == "1.5" and so._cv_norm("10", "n") == "10" and so._cv_norm("0.000", "n") == "0"
+    assert so._cv_norm(so.I128_MAX + ".0", "n") != so._cv_norm(so.P127, "n") and so._cv_norm("NaN", "n") == "NaN"
+    assert so._cv_norm(f"[{so.I128_MAX},{so.P127}.00)", "r") == f"[{so.I128_MAX},{so.P127})" != so._cv_norm(f"[{so.P127},{so.P127})", "r")
     # R3's bound: a reordered sum is within it, a different one is not; non-finite values exact
     r = random.Random(3)
     xs = [r.uniform(-1e3, 1e3) for _ in range(999)]
