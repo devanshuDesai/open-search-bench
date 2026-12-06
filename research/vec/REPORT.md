@@ -718,10 +718,15 @@ What this shows:
   - The cache the worker made was byte for byte the build's (SHA-256).
   - With `proven.preload` on, the rebuild started at server start, with no query, and the cache was
     there 172 s later, again byte for byte.
-- **The first query after a restart** read and checked the whole cache: 1.98 s with the cache
-  present, then 186 ms. A second connection's first query took 564 ms. With 0.2.0's 7.1 GB file it
-  was 6.1 s. With `proven.preload` on, pg_proven c2d7438 reads and notes each cache at server start
-  instead (and folds a standby's older cache forward between queries).
+- **The first query after a restart.** These queries are exact searches (proven's default), so
+  they read the whole cache; a warm one takes about 0.2 s.
+  - Without `proven.preload`, the first query reads and checks the whole 7.1 GB file: 1.9 to 2.1 s.
+    With 0.2.0's file it was 6.1 s.
+  - With `proven.preload` on (pg_proven c2d7438), a worker reads and checks each cache at server
+    start: the cache was noted 1.7 s after the start, and the first query took 363 ms.
+  - Each new connection maps the cache into its own process once. Its first query pays for those
+    page faults: at `proven.probes = 256`, 8 to 13 ms against 2 ms after (about 2,000 faults); for
+    an exact search, about 170 ms more. A connection pool pays this once per connection.
 
 What a competitor can still say:
 - PRISM's index is 2.4 GB at 10M, a third of proven's 7.3 GB.
