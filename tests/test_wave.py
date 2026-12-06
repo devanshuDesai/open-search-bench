@@ -279,10 +279,10 @@ def test_module_workloads():
     from bench import functions
 
     names = [n for n, _ in functions.WAVE_WORKLOADS]
-    assert names == ["snippet", "snippets", "highlight", "highlight_ansi", "tokenize"]
+    assert names == ["snippet", "snippets", "highlight", "highlight_ansi", "explain_score", "dense_ratio", "k1", "max_score", "score_inspect", "tokenize", "more_like_this"]
     assert all(sql.count("%s") == 1 for _, sql in functions.WAVE_WORKLOADS)
     assert callable(functions.WAVE_SETUP)
-    assert len(wave.judged_names([1, 8], functions.WAVE_WORKLOADS)) == 42 + 5
+    assert len(wave.judged_names([1, 8], functions.WAVE_WORKLOADS)) == 42 + 11
 
 
 def test_every_piece_has_wave_workloads():

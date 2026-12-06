@@ -52,9 +52,12 @@ OURS = {
 
 
 # The per-wave gate's (`bench/wave.py --modules bench.functions`): the spec's workloads over the
-# gate's corpus, each query as `%s`; tokenize over a 10 kB text made of the query.
-WAVE_WORKLOADS = [(wl, OURS[wl].format(t="fn_docs")) for wl in ("snippet", "snippets", "highlight", "highlight_ansi")] + [
+# gate's corpus, each query as `%s`; tokenize over a 10 kB text made of the query; more_like_this
+# of the row among ids 0-99 (`timed`'s) the query hashes to; score_inspect of the query's terms.
+_PART_B = ("explain_score", "dense_ratio", "k1", "max_score", "score_inspect")
+WAVE_WORKLOADS = [(wl, OURS[wl].format(t="fn_docs")) for wl in ("snippet", "snippets", "highlight", "highlight_ansi", *_PART_B)] + [
     ("tokenize", "SELECT count(*) FROM bitbm25.tokenize(left(repeat(%s || ' ', 1000), 10000))"),
+    ("more_like_this", "SELECT id FROM fn_docs WHERE body ==> bitbm25.more_like_this('fn_docs_idx', (SELECT body FROM fn_docs WHERE id = mod(abs(hashtext(%s)::int8), 100))) ORDER BY bitbm25.score(ctid) DESC LIMIT 10"),
 ]
 
 
