@@ -2,6 +2,10 @@
 attribution, report, verdicts and bench lock, without a server."""
 
 import contextlib
+import json
+import pathlib
+import subprocess
+import sys
 
 import pytest
 
@@ -124,11 +128,19 @@ def test_bench_lock_is_a_directory(tmp_path):
     assert lock.is_dir()  # still theirs
 
 
+def sides_argv(tmp_path, commit="ed045fb"):
+    """Two sides on one installed fake pg (its wave.commit written as `install` writes it)."""
+    pg = tmp_path / "pg"
+    pg.mkdir(exist_ok=True)
+    (pg / "wave.commit").write_text(commit + "207a0c9\n")
+    return ["3", "--dataset", "synthetic-10000", "--side", f"prev={pg}:{tmp_path / 'data-prev'}:{commit}",
+            "--side", f"head={pg}:{tmp_path / 'data-head'}:{commit}"]
+
+
 def test_judged_run_needs_quiet_lock(tmp_path):
     lock, quiet = tmp_path / "bench.lock", tmp_path / "quiet.lock"
-    argv = ["3", "--dataset", "synthetic-10000", "--side", "prev=/pg:/data-prev:a", "--side", "head=/pg:/data-head:b"]
     with pytest.raises(SystemExit, match="quiet.lock"):
-        wave.main(argv + ["--pairs", "2"], lock=lock, quiet=quiet)
+        wave.main(sides_argv(tmp_path) + ["--pairs", "2"], lock=lock, quiet=quiet)
     assert not lock.exists()
     quiet.mkdir()
     with wave.bench_lock(True, lock, quiet):
@@ -137,10 +149,130 @@ def test_judged_run_needs_quiet_lock(tmp_path):
 
 
 def test_pg_search_docker_refused(tmp_path):
-    argv = ["3", "--dataset", "synthetic-10000", "--side", "prev=/pg:/data-prev:a", "--side", "head=/pg:/data-head:b"]
     with pytest.raises(SystemExit, match="pg_search"):
-        wave.main(argv + ["--pairs", "1", "--pg-search-docker"], lock=tmp_path / "l", quiet=tmp_path / "q")
+        wave.main(sides_argv(tmp_path) + ["--pairs", "1", "--pg-search-docker"], lock=tmp_path / "l", quiet=tmp_path / "q")
     assert not (tmp_path / "l").exists()
+
+
+def test_baseline_failure_on_a_judged_row_is_inconclusive():
+    v = gate_run(["clean:top10:or:c1:prep", "sparse"], fake({("prev", "clean:top10:or:c1:prep")}))
+    assert v["clean:top10:or:c1:prep"]["prev"].verdict == "inconclusive: baseline failed: RuntimeError('clean:top10:or:c1:prep on prev')"
+    assert wave.failed(v) == ["clean:top10:or:c1:prep"]
+    # a baseline that ran a workload in one pair and failed it in the next could run it: not "reported"
+    seen = []
+
+    def flaky(side, name):
+        seen.append(side)
+        if seen.count("prev") == 2:
+            raise RuntimeError("canceling statement due to statement timeout")
+        return gate.Run(name, qps=100.0, p99_ms=10.0)
+
+    res, errors = {}, {}
+    for pair in (0, 1):
+        wave.run_pair(pair, ["prev"], ["sparse"], flaky, res, errors, lambda side: contextlib.nullcontext())
+    assert wave.judge(["prev"], res, errors, ["sparse"], 2)["sparse"]["prev"].verdict.startswith("inconclusive: baseline failed")
+
+
+def test_server_control_failure_stops_the_gate():
+    def runner(side, name):
+        raise wave.ServerStop("stop: pg_ctl start: could not start server")
+
+    with pytest.raises(wave.ServerStop):
+        wave.run_pair(0, ["prev"], ["cold:restart"], runner, {}, {}, lambda side: contextlib.nullcontext())
+
+
+def test_extend():
+    more = {"sparse": {"prev": wave.row("more")}}
+    assert wave.extend(more, {}, 5, 10, False)
+    assert not wave.extend(more, {}, 10, 10, False)  # --max-pairs
+    assert not wave.extend(more, {}, 5, 10, True)  # swap grew
+    assert not wave.extend(more, {("head", "agg-group"): "boom"}, 5, 10, False)  # head failed: no pair changes that
+    assert not wave.extend({"sparse": {"prev": wave.row("pass")}}, {}, 5, 10, False)
+
+
+def test_side_checks(tmp_path):
+    pg = tmp_path / "pg"
+    pg.mkdir()
+    sides = {"prev": wave.Side("prev", pg, tmp_path / "d1", "ed045fb"), "head": wave.Side("head", pg, tmp_path / "d2", "ed045fb")}
+    with pytest.raises(SystemExit, match="wave.commit"):  # never installed by wave.install
+        wave.check_sides(sides, "synthetic-10000")
+    (pg / "wave.commit").write_text("ed045fb207a0c9\n")
+    wave.check_sides(sides, "synthetic-10000")  # fresh data directories
+    sides["head"].commit = "741d794"
+    with pytest.raises(SystemExit, match="741d794"):
+        wave.check_sides(sides, "synthetic-10000")
+    sides["head"].commit, sides["head"].data = "ed045fb", tmp_path / "d1"
+    with pytest.raises(SystemExit, match="share"):
+        wave.check_sides(sides, "synthetic-10000")
+    d2 = sides["head"].data = tmp_path / "d2"
+    d2.mkdir()
+    with pytest.raises(SystemExit, match="wave.stamp"):  # a data directory of unknown provenance
+        wave.check_sides(sides, "synthetic-10000")
+    (d2 / "wave.stamp").write_text(wave.stamp(sides["head"], "synthetic-500000"))
+    with pytest.raises(SystemExit, match="synthetic-500000"):  # built for another dataset
+        wave.check_sides(sides, "synthetic-10000")
+    (d2 / "wave.stamp").write_text(wave.stamp(sides["head"], "synthetic-10000"))
+    wave.check_sides(sides, "synthetic-10000")
+
+
+def test_install_checks_the_worktree(tmp_path):
+    repo = tmp_path / "src"
+    git = ["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@t"]
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    (repo / "a").write_text("1")
+    subprocess.run(git + ["add", "a"], check=True)
+    subprocess.run(git + ["commit", "-qm", "one"], check=True)
+    first = subprocess.run(git + ["rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip()
+    (repo / "a").write_text("2")
+    subprocess.run(git + ["commit", "-qam", "two"], check=True)
+    side = wave.Side("head", tmp_path / "pg", tmp_path / "data", first[:7])
+    with pytest.raises(SystemExit, match="HEAD"):
+        wave.install(side, repo)
+    subprocess.run(git + ["checkout", "-q", first], check=True)
+    (repo / "a").write_text("dirty")
+    with pytest.raises(SystemExit, match="uncommitted"):
+        wave.install(side, repo)
+    assert not side.pg.exists()
+
+
+REPO = pathlib.Path(__file__).resolve().parents[1]
+
+
+def test_sigterm_releases_the_lock(tmp_path):
+    lock = tmp_path / "bench.lock"
+    code = (
+        "import os, pathlib, signal, sys, time\n"
+        "from bench import wave\n"
+        "wave._gate = lambda a, sides: (os.kill(os.getpid(), signal.SIGTERM), time.sleep(30))\n"
+        f"sys.exit(wave.main({sides_argv(tmp_path) + ['--pairs', '1']!r}, lock=pathlib.Path({str(lock)!r}), quiet=pathlib.Path({str(tmp_path / 'q')!r})))\n"
+    )
+    r = subprocess.run([sys.executable, "-c", code], cwd=REPO, capture_output=True, text=True, timeout=60)
+    assert r.returncode == 143, r.stderr
+    assert not lock.exists()
+
+
+def test_failed_start_still_cleans_up(tmp_path, monkeypatch):
+    """pg_ctl start fails after the postmaster came up: the side's server is stopped, the shared
+    server restarted (it was running), the lock removed, and the run exits 1."""
+    from bench import corpus
+
+    (tmp_path / "data" / "synthetic-10000").mkdir(parents=True)
+    (tmp_path / "data" / "synthetic-10000" / "queries.jsonl").write_text(json.dumps({"kind": "or", "terms": ["w1"]}) + "\n")
+    monkeypatch.setattr(corpus, "DATA", tmp_path / "data")
+    monkeypatch.setattr(corpus, "load", lambda name: ["w1 w2"])
+    monkeypatch.setattr(gate, "machine_ok", lambda prev, sh=None: (True, (0.0, 0, "1")))
+    stopped, cmds = [], []
+
+    def start(side):
+        raise wave.ServerStop("stop: pg_ctl start: server did not start in time")
+
+    monkeypatch.setattr(wave, "start", start)
+    monkeypatch.setattr(wave, "stop", lambda side: stopped.append(side.name))
+    monkeypatch.setattr(wave, "_running", lambda pg, data: True)
+    monkeypatch.setattr(wave, "_cmd", lambda *cmd: cmds.append(cmd[-1]))
+    lock = tmp_path / "bench.lock"
+    rc = wave.main(sides_argv(tmp_path) + ["--pairs", "1", "--report", str(tmp_path / "r.md")], lock=lock, quiet=tmp_path / "q")
+    assert rc == 1 and stopped == ["prev"] and cmds == ["stop", "start"] and not lock.exists()
 
 
 def test_module_workloads():

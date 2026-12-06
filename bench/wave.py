@@ -14,9 +14,13 @@ judged against `prev`, reported against `pre` (0b's R4); the size and build chec
 each module's `WAVE_WORKLOADS` (name, SQL with `%s` for a query: the dataset's OR queries, one
 client), `COLD_WORKLOADS` (name, SQL run after a restart; then the cold queries) and
 `BUILD_WORKLOADS` (name, a `CREATE INDEX` over its own table) judged against `prev`, reported
-against `pre`. A workload that fails on `head` fails the gate; one that fails on a baseline reads
-"reported (baseline can't run it)" with the error. `--pairs 1` is a smoke: it never extends and
-judges nothing. Report: `bench/reports/wave-<n>.md`, raw runs beside it (`.jsonl`).
+against `pre`. A workload that fails on `head` fails the gate; one a baseline can't run (it never
+ran it, and it isn't one of the workloads judged against both) reads "reported (baseline can't run
+it)" with the error, any other baseline failure "inconclusive"; a server that won't start or stop
+stops the gate. `--pairs 1` is a smoke: it never extends and judges nothing. Sides are checked
+before the lock: each install made by `install` at its commit, each data directory its own and,
+if it exists, stamped with this commit and dataset. Report: `bench/reports/wave-<n>.md`, raw runs
+beside it (`.jsonl`).
 """
 
 import argparse
@@ -30,6 +34,7 @@ import pathlib
 import platform
 import re
 import shutil
+import signal
 import statistics
 import subprocess
 import sys
@@ -69,19 +74,58 @@ class Side:
     commit: str
 
 
+class ServerStop(gate.GateStop):
+    """A server that won't start or stop: the gate stops; no workload is charged with it."""
+
+
 def _cmd(*cmd) -> str:
     r = subprocess.run([str(c) for c in cmd], capture_output=True, text=True)
     if r.returncode:
-        raise gate.GateStop(f"stop: {pathlib.Path(str(cmd[0])).name} {cmd[-1]}: {(r.stderr or r.stdout)[-500:]}")
+        raise ServerStop(f"stop: {pathlib.Path(str(cmd[0])).name} {cmd[-1]}: {(r.stderr or r.stdout)[-500:]}")
     return r.stdout
+
+
+def _git(worktree: pathlib.Path, *args) -> str:
+    return subprocess.run(["git", "-C", str(worktree), *args], capture_output=True, text=True).stdout.strip()
 
 
 def install(side: Side, worktree: pathlib.Path) -> None:
     """The side's copy of the release install (an APFS clone on macOS), made if missing, with the
-    worktree's pg_bitbm25 built into it (`PGRX_HOME` from the environment)."""
+    worktree's pg_bitbm25 built into it (`PGRX_HOME` from the environment) and its commit written
+    to `<pg>/wave.commit`. The worktree must be clean and at the side's commit."""
+    head = _git(worktree, "rev-parse", "HEAD")
+    if not head or head != _git(worktree, "rev-parse", "--verify", "--quiet", f"{side.commit}^{{commit}}"):
+        raise SystemExit(f"{worktree}: HEAD is {head[:12] or '?'}, not {side.commit}")
+    if _git(worktree, "status", "--porcelain", "--untracked-files=no"):
+        raise SystemExit(f"{worktree}: uncommitted changes")
     if not side.pg.exists():
         subprocess.run(["/bin/cp", "-cR" if sys.platform == "darwin" else "-R", str(RELEASE), str(side.pg)], check=True)
     subprocess.run(["cargo", "pgrx", "install", "--release", "--pg-config", str(side.pg / "bin" / "pg_config")], cwd=worktree / "pg", check=True)
+    (side.pg / "wave.commit").write_text(head + "\n")
+
+
+def stamp(side: Side, dataset: str) -> str:
+    """What a side's data directory holds: its install's commit and the dataset."""
+    return f"{(side.pg / 'wave.commit').read_text().strip()} {dataset}\n"
+
+
+def check_sides(sides: dict, dataset: str) -> None:
+    """Each install made by `install` at its side's commit; no two sides on one data directory; an
+    existing data directory stamped with this side's commit and dataset (else its tables would be
+    another commit's indexes, timed silently)."""
+    datas = [s.data.resolve() for s in sides.values()]
+    if len(set(datas)) != len(datas):
+        raise SystemExit("--side: two sides share a data directory")
+    for s in sides.values():
+        built = s.pg / "wave.commit"
+        if not built.exists():
+            raise SystemExit(f"{s.name}: {built} is missing: install the side with bench.wave.install")
+        if not built.read_text().startswith(s.commit):
+            raise SystemExit(f"{s.name}: {s.pg} holds pg_bitbm25 {built.read_text().strip()}, not {s.commit}")
+        mark = s.data / "wave.stamp"
+        if s.data.exists() and (not mark.exists() or mark.read_text() != stamp(s, dataset)):
+            held = f"by {mark.read_text().strip()}" if mark.exists() else "without a wave.stamp"
+            raise SystemExit(f"{s.name}: {s.data} was built {held}, not {stamp(s, dataset).strip()}: remove it or name a fresh one")
 
 
 def _running(pg: pathlib.Path, data: pathlib.Path) -> bool:
@@ -140,7 +184,9 @@ def run_pair(pair, baselines, names, runner, res, errors, session, guard=lambda 
                     guard(f"pair {pair} {side} {n}")
                     try:
                         out = runner(side, n)
-                    except Exception as e:  # attributed: head's fails the gate, a baseline's is reported
+                    except ServerStop:
+                        raise
+                    except Exception as e:  # attributed: head's fails the gate, a baseline's is judged
                         errors.setdefault((side, n), _err(e))
                         continue
                     res.setdefault(b, {}).setdefault(side, {}).setdefault(n, []).append(out)
@@ -164,14 +210,23 @@ def judge(baselines, res, errors, names, max_pairs) -> dict:
         for b in baselines:
             if ("head", n) in errors:
                 v = row(f"fail: {errors['head', n]}")
-            elif (b, n) in errors:
-                v = row(f"reported (baseline can't run it): {errors[b, n]}")
+            elif (b, n) in errors:  # a capability only if it never ran and isn't judged against both
+                ran = res.get(b, {}).get(b, {}).get(n)
+                why = "inconclusive: baseline failed" if _vs_pre(n) or ran else "reported (baseline can't run it)"
+                v = row(f"{why}: {errors[b, n]}")
             else:
                 v = _size_row(res[b][b][n], res[b]["head"][n]) if n == "size-build" else gate.paired_verdict(res[b][b][n], res[b]["head"][n], max_pairs)
                 if b == "pre" and not _vs_pre(n):
                     v.verdict = "reported"
             out[n][b] = v
     return out
+
+
+def extend(verdicts: dict, errors: dict, pair: int, max_pairs: int, grew: bool) -> bool:
+    """Another pair: below --max-pairs, the swap not grown, head not failed (no pair changes that),
+    and a judged row straddling."""
+    return (pair < max_pairs and not grew and not any(s == "head" for s, _ in errors)
+            and any(v.verdict == "more" for rows in verdicts.values() for v in rows.values()))
 
 
 def failed(verdicts: dict) -> list[str]:
@@ -328,8 +383,11 @@ def _gate(a, sides: dict) -> int:
     def session(s):
         side = sides[s]
         machine_check(s)
-        postgres.DSN = start(side)
         try:
+            postgres.DSN = start(side)
+            mark = side.data / "wave.stamp"
+            if not mark.exists():
+                mark.write_text(stamp(side, a.dataset))
             if s not in state["setup"]:
                 state["setup"].add(s)
                 setup(s)
@@ -394,8 +452,7 @@ def _gate(a, sides: dict) -> int:
             pair += 1
             if pair < a.pairs:
                 continue
-            v = judge(baselines, res, errors, names, max_pairs)
-            if pair >= max_pairs or state["grew"] or all(r.verdict != "more" for rows in v.values() for r in rows.values()):
+            if not extend(judge(baselines, res, errors, names, max_pairs), errors, pair, max_pairs, state["grew"]):
                 break
     finally:
         log.close()
@@ -439,12 +496,20 @@ def main(argv: list[str], lock: pathlib.Path = LOCK, quiet: pathlib.Path = QUIET
         sides[name] = Side(name, pathlib.Path(pg), pathlib.Path(data), commit)
     if "head" not in sides or not {"pre", "prev"} & set(sides) or not set(sides) <= {"pre", "prev", "head"}:
         raise SystemExit("--side: head and at least one of pre, prev")
-    with bench_lock(a.pairs > 1, lock, quiet):
-        try:
-            return _gate(a, sides)
-        except gate.GateStop as e:
-            print(e, file=sys.stderr)
-            return 1
+    check_sides(sides, a.dataset)
+    # a SIGTERM or SIGHUP (a stopped background task) unwinds like Ctrl-C: servers stopped, the shared
+    # server restarted, the lock removed
+    old = {sig: signal.signal(sig, lambda signum, frame: sys.exit(128 + signum)) for sig in (signal.SIGTERM, signal.SIGHUP)}
+    try:
+        with bench_lock(a.pairs > 1, lock, quiet):
+            try:
+                return _gate(a, sides)
+            except gate.GateStop as e:
+                print(e, file=sys.stderr)
+                return 1
+    finally:
+        for sig, handler in old.items():
+            signal.signal(sig, handler)
 
 
 if __name__ == "__main__":
