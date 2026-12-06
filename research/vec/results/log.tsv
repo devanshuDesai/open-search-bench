@@ -2764,3 +2764,4 @@ levels=128,128,256,256	clip=4	k=10	probe=316/316	recall=1.0000	identical=20/20	m
 2026-12-06T13:24:19	pg10m_fold_cold	cohere-10m/halfvec	engine=items_proven_sqrt_int8	build=pg_proven review fixes, proven 1ecf4d9	phase=cold	seconds=27.7	major_faults=85501	gib_read=7.09
 2026-12-06T13:24:37	pg10m_fold_cold	cohere-10m/halfvec	engine=items_proven_sqrt_int8	build=pg_proven review fixes, proven 1ecf4d9	phase=warm, rows deleted	seconds=0.0	major_faults=2	gib_read=0.00
 2026-12-06T13:24:44	pg10m_prewarm_cold	cohere-10m/halfvec	engine=items_proven_sqrt_int8	build=pg_proven review fixes, proven 1ecf4d9	seconds=0.0	major_faults=5	gib_read=0.00
+2026-12-06T13:48:35	pg10m_prewarm_cold	cohere-10m/halfvec	engine=items_proven_sqrt_int8	build=pg_proven 3a7d34b	seconds=3.8	major_faults=7	gib_read=7.09
