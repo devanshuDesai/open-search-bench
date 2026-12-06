@@ -1857,3 +1857,32 @@ proven's index be stored once (codes only in the cache) without losing exactness
 
 Next: the store-once index at 10M, 4-bit against int8 side by side; a rebuild from the table and
 a restart with and without preload at 10M.
+
+## P35. The store-once index at 10M, and 4-bit levels made opt-in (2026-12-06)
+
+The question: what does storing the index once cost and save at 10M, and should 4-bit levels be
+the default?
+
+- **Size.** Format 5 at Cohere 10M: 158 MB of pages (16.6 bytes a row) and a 7.1 GB cache, 7.3 GB
+  in all against format 4's 14.4 GB. With 4-bit levels: a 6.2 GB cache, 6.5 GB in all. Both built
+  in about 755 s with 2.3 GB peak memory. The cluster's `wal_level = minimal` logs no index build,
+  so the build's WAL is from the 300k test (4.0% of the cache).
+- **4-bit levels in Postgres.** Same lists, so the same recall at every probe count, but 5% to 12%
+  slower in median and 4% to 7% lower in throughput than int8 (two sweeps each, run one index
+  after the other, since the disk holds one 15.4 GB build spool at a time). The cause is the
+  executor's extra rows (about 6%), each a random read of a table that does not fit in memory; the
+  kernel's lab, with rows in memory, saw no cost. 13% less cache is not worth that by default, so
+  `four_bit_levels` is now off by default (pg_proven c2d7438).
+- **Losing the cache.** With the cache deleted, the first query planned a sequential scan (exact;
+  22.7 s, as it competed with the worker for the disk) and started the worker; index scans resumed
+  189 s later, from a cache byte for byte the build's. With `proven.preload` on, the rebuild began
+  at server start with no query and ended 172 s later.
+- **Restarts.** With the cache present, the first query after a restart took 1.98 s (it reads and
+  checks the whole file), the next 186 ms. pg_proven c2d7438's preload check now maps each cache
+  at server start, so that read happens before the first query, and folds a standby's older cache
+  forward between queries (once.py S2; it fails on the build before).
+- **HNSW.** Rerun alone on the machine, within 10% of the first run except ef_search 400 (35 ms,
+  not 44).
+
+Next: the first query after a restart with c2d7438's preload at 10M; the full once.py and robust
+suites on c2d7438.
