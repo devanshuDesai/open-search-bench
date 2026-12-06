@@ -40,19 +40,20 @@ def field_len(value) -> int:
     return len(tokens(value))
 
 
-def leaf_scores(values: dict, query: str | None, gaps: str = "collapse", transpositions: bool = False) -> dict:
+def leaf_scores(values: dict, query: str | None, gaps: str = "collapse", transpositions: bool = False, an: tinql.Analysis = tinql.PLAIN) -> dict:
     """{id: (truth, score)} for `field ==> query` over a field's values (None: NULL): the query read
-    as TINQL by `bench.tinql` (written from the query-language spec, not the engine), positions
-    placed by the field's `gaps`, fuzzy swaps costing 1 when `transpositions`. BM25 with the field's
+    as TINQL by `bench.tinql` (written from the query-language spec, not the engine), both sides
+    analyzed with the field's analysis `an`, positions placed by the field's `gaps`, fuzzy swaps
+    costing 1 when `transpositions`. BM25 with the field's
     own N, average length and df over its non-NULL values, Lucene idf, k1 1.2, b 0.75, over the
     leaf's scoring terms present in the row; contributions summed in f64. A term written n times
     weighs n (foundation revision 5: its idf times n). NULL field or NULL query: UNKNOWN (None);
     no match: False."""
     if query is None:
         return {i: (None, 0.0) for i in values}
-    q = tinql.compile_query(query)
+    q = tinql.compile_query(query, an, gaps)
     weight = tinql.scoring_terms(q)
-    rows = {i: tinql.row_of(v, gaps) for i, v in values.items()}
+    rows = {i: tinql.row_of(v, gaps, an) for i, v in values.items()}
     present = [r for r in rows.values() if r is not None]
     n = len(present)
     avg = sum(r.n for r in present) / n if n else 0.0

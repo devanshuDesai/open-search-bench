@@ -1,25 +1,26 @@
 """SQL-oracle cases for pg_bitbm25's analysis options and synonyms (bitbm25 analysis piece, Task 12).
 
-The whitespace tokenizer's analysis is reproduced independently here (split on whitespace, fold
-case, drop stopwords and short words), so the extension's `stopwords`, `stopword_list` and
-`min_token_bytes` are checked by row counts and BM25 scores, and `bitbm25.expand_synonyms` by
-its exact output against a Python implementation of the spec's rules ("Synonyms"). That one
-follows the engine's algorithm closely (longest left side, union, no-op fallback), so it checks
-the SQL plumbing, quoting, analysis and modes more than the algorithm, which the engine's own
-brute-force test covers; max_alternatives, positions and rule errors are pg regression tests. Other
-tokenizers are checked by fixtures in the engine: a Python copy of ICU or Jieba would prove nothing
-more.
+The whitespace tokenizer's analysis is reproduced independently (split on whitespace, fold case,
+drop stopwords and short words: `bench.tinql.Analysis`), and queries are TINQL leaves read by
+`bench.tinql` under that analysis (`sql_oracle.leaf_scores`), so the extension's `stopwords`,
+`stopword_list` and `min_token_bytes` are checked by row counts and BM25 scores of words, ORs,
+phrases and NEAR under both position-gap modes; `bitbm25.expand_synonyms` by its exact output
+against a Python implementation of the spec's rules ("Synonyms"), and `==>` over that output by
+its rows and scores. The synonym expander follows the engine's algorithm closely (longest left
+side, union, no-op fallback), so it checks the SQL plumbing, quoting, analysis and modes more than
+the algorithm, which the engine's own brute-force test covers; max_alternatives, positions and rule
+errors are pg regression tests. Other tokenizers are checked by fixtures in the engine: a Python
+copy of ICU or Jieba would prove nothing more.
 """
 
-import math
 import random
-from collections import Counter
 
 import psycopg
 
+from bench import sql_oracle as so
+from bench import tinql
 from bench.sql_oracle import REL
 
-K1, B = 1.2, 0.75
 VOCAB = [f"w{i}" for i in range(100)]
 # words of NLTK's English stopword list (the engine's `stopwords = 'en'`), and words under 3 bytes
 STOP_EN = ["the", "a", "of", "and", "to", "in", "is", "it"]
@@ -36,33 +37,16 @@ CASES = [
 
 def analyze(text: str, stop: set, min_bytes: int) -> list[str]:
     """The whitespace tokenizer under TIN's default folding, with the drop filters."""
-    return [w for w in text.lower().split() if w not in stop and len(w.encode()) >= min_bytes]
+    an = tinql.Analysis(frozenset(stop), min_bytes)
+    return [t for w in text.split() if (t := an.kept(w)) is not None]
 
 
-def scores(docs: dict, query: str, stop: set, min_bytes: int) -> dict:
-    """{id: score} of the rows matching `query` (`a b`: AND, `a OR b`: OR), BM25 over the
-    analyzed texts (k1 1.2, b 0.75, Lucene idf; a term written n times weighs n)."""
-    words = query.split()
-    mode = "or" if "OR" in words else "and"
-    terms = analyze(" ".join(w for w in words if w != "OR"), stop, min_bytes)
-    weight = Counter(terms)
-    terms = list(dict.fromkeys(terms))
-    toks = {i: analyze(t, stop, min_bytes) for i, t in docs.items()}
-    n = len(toks)
-    avg = sum(map(len, toks.values())) / n
-    df = Counter(t for ts in toks.values() for t in set(ts))
-    out = {}
-    for i, ts in toks.items():
-        tf = Counter(ts)
-        if not terms or not (all if mode == "and" else any)(tf[t] for t in terms):
-            continue
-        s = 0.0
-        for t in terms:
-            if tf[t]:
-                idf = math.log(1 + (n - df[t] + 0.5) / (df[t] + 0.5)) * weight[t]
-                s += idf * tf[t] * (K1 + 1) / (tf[t] + K1 * (1 - B + B * len(ts) / avg))
-        out[i] = s
-    return out
+def scores(docs: dict, query: str, stop: set, min_bytes: int, gaps: str = "collapse") -> dict:
+    """{id: score} of the rows matching the TINQL leaf `query`, both sides analyzed with the drop
+    filters: BM25 over the analyzed texts (k1 1.2, b 0.75, Lucene idf; a term written n times
+    weighs n), as `sql_oracle.leaf_scores` scores every leaf."""
+    an = tinql.Analysis(frozenset(stop), min_bytes)
+    return {i: sc for i, (m, sc) in so.leaf_scores(docs, query, gaps, False, an).items() if m}
 
 
 def check_top(ours: list, want: dict, k: int, ctx: str):
@@ -86,29 +70,46 @@ def _text(rng: random.Random) -> str:
 
 
 def _query(rng: random.Random) -> str:
+    """Words (stopwords and short words among them) as an AND, an OR, a phrase or a NEAR chain."""
     words = rng.sample(VOCAB[:15] + STOP_EN[:3] + SHORT, rng.randint(1, 3))
-    return " OR ".join(words) if rng.random() < 0.5 else " ".join(words)
+    r = rng.random()
+    if r < 0.3:
+        return " OR ".join(words)
+    if r < 0.6:
+        return " ".join(words)
+    if r < 0.85:
+        return '"' + " ".join(words) + '"'
+    return f" NEAR/{rng.randint(0, 3)} ".join(words)
+
+
+def compare(con, table: str, sql_query: str, args: list, want: dict, ctx: str):
+    """`table`'s count and top 10 for `body ==> <sql_query>` equal the oracle's `want`."""
+    (count,) = con.execute(f"SELECT count(*) FROM {table} WHERE body ==> {sql_query}", args).fetchone()
+    assert count == len(want), f"{ctx}: count {count} vs {len(want)}"
+    ours = con.execute(f"SELECT id, bitbm25.score(ctid) FROM {table} WHERE body ==> {sql_query} ORDER BY 2 DESC, id LIMIT 10", args).fetchall()
+    check_top(ours, want, 10, ctx)
+
+
+def _load(con, table: str, docs: dict):
+    con.execute(f"DROP TABLE IF EXISTS {table}")
+    con.execute(f"CREATE TABLE {table} (id int, body text)")
+    with con.cursor().copy(f"COPY {table} (id, body) FROM STDIN") as cp:
+        for i, t in docs.items():
+            cp.write_row((i, t))
 
 
 def run_options(con, seed: int, rows: int = 2000, queries: int = 40):
-    """Each case's table: every query's count and top 10 equal the oracle's."""
+    """Each case's table (positions on; `collapse` for odd seeds, `preserve` for even ones):
+    every query's count and top 10 equal the oracle's."""
     rng = random.Random(seed)
+    gaps = "preserve" if seed % 2 == 0 else "collapse"
     docs = {i: _text(rng) for i in range(1, rows + 1)}
     for table, with_, stop, min_bytes in CASES:
-        con.execute(f"DROP TABLE IF EXISTS {table}")
-        con.execute(f"CREATE TABLE {table} (id int, body text)")
-        with con.cursor().copy(f"COPY {table} (id, body) FROM STDIN") as cp:
-            for i, t in docs.items():
-                cp.write_row((i, t))
-        con.execute(f"CREATE INDEX ON {table} USING bitbm25 (body) WITH (tokenizer = 'whitespace', {with_})")
+        _load(con, table, docs)
+        con.execute(f"CREATE INDEX ON {table} USING bitbm25 (body) WITH (tokenizer = 'whitespace', positions = true, position_gaps = '{gaps}', {with_})")
         for _ in range(queries):
             q = _query(rng)
-            want = scores(docs, q, stop, min_bytes)
-            ctx = f"{table} ({with_}): {q!r}"
-            (count,) = con.execute(f"SELECT count(*) FROM {table} WHERE body ==> %s", [q]).fetchone()
-            assert count == len(want), f"{ctx}: count {count} vs {len(want)}"
-            ours = con.execute(f"SELECT id, bitbm25.score(ctid) FROM {table} WHERE body ==> %s ORDER BY 2 DESC, id LIMIT 10", [q]).fetchall()
-            check_top(ours, want, 10, ctx)
+            compare(con, table, "%s", [q], scores(docs, q, stop, min_bytes, gaps), f"{table} ({with_}, {gaps}): {q!r}")
         con.execute(f"DROP TABLE {table}")
 
 
@@ -220,12 +221,14 @@ def _rule(rng: random.Random) -> str:
     return ", ".join(left) + " => " + ", ".join(right)
 
 
-def run_synonyms(con, seed: int, cases: int = 200):
-    """`bitbm25.expand_synonyms` equals `expand` on random rules and words."""
+def run_synonyms(con, seed: int, cases: int = 200, rows: int = 300):
+    """`bitbm25.expand_synonyms` equals `expand` on random rules and words, and `==>` over the
+    function finds the rows and scores the oracle reads from that TINQL."""
     rng = random.Random(seed)
-    con.execute("DROP TABLE IF EXISTS an_syn")
+    docs = {i: " ".join(rng.choices(VOCAB[:8] + ["the"], k=rng.randint(1, 8))) for i in range(1, rows + 1)}
+    _load(con, "an_syn", docs)
     con.execute(
-        "CREATE TABLE an_syn (body text); CREATE INDEX an_syn_idx ON an_syn USING bitbm25 "
+        "CREATE INDEX an_syn_idx ON an_syn USING bitbm25 "
         "(body bitbm25_text_ops (positions = true)) WITH (tokenizer = 'whitespace', stopwords = 'en')"
     )
     for _ in range(cases):
@@ -238,7 +241,10 @@ def run_synonyms(con, seed: int, cases: int = 200):
         mode = rng.choice(["all", "any"])
         (got,) = con.execute("SELECT bitbm25.expand_synonyms('an_syn_idx', 'body', %s, %s, %s)", [words, rules, mode]).fetchone()
         want = expand(words, rules, mode, set(STOP_EN))
-        assert got == want, f"words {words!r} rules {rules!r} mode {mode}: {got!r} vs {want!r}"
+        ctx = f"words {words!r} rules {rules!r} mode {mode}"
+        assert got == want, f"{ctx}: {got!r} vs {want!r}"
+        call = "bitbm25.expand_synonyms('an_syn_idx', 'body', %s, %s, %s)"
+        compare(con, "an_syn", call, [words, rules, mode], scores(docs, want, set(STOP_EN), 0), f"{ctx}: ==> {want!r}")
     con.execute("DROP TABLE an_syn")
 
 

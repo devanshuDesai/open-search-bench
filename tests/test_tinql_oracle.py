@@ -15,8 +15,32 @@ from bench import tinql
 from bench.engines.postgres import DSN
 
 
-def hit(query: str, value, gaps: str = "collapse", swaps: bool = False) -> bool:
-    return tinql.matches(tinql.compile_query(query), tinql.row_of(value, gaps), swaps)
+def hit(query: str, value, gaps: str = "collapse", swaps: bool = False, an: tinql.Analysis = tinql.PLAIN) -> bool:
+    return tinql.matches(tinql.compile_query(query, an, gaps), tinql.row_of(value, gaps, an), swaps)
+
+
+def test_analysis_lowering():
+    # the query-language spec's "Parsing and matching per field" under the analysis piece's filters
+    stop, short = tinql.Analysis(frozenset({"the", "a"})), tinql.Analysis(min_bytes=3)
+    both = tinql.Analysis(frozenset({"the", "of"}), 3)
+    # stopwords alone: the word drops out; any other filter: it matches nothing
+    assert hit("the cat", "cat x", an=stop) and hit("the", "cat", an=stop) is False
+    assert not hit("x cat", "x cat", an=short) and hit("x OR cat", "cat", an=short)
+    assert not hit("of cat", "cat", an=both) and hit("the cat", "cat", an=both)  # "of" is short too
+    assert not hit("the AND NOT cat", "dog", an=stop) and hit("cat AND NOT the", "cat", an=stop)
+    assert hit("the NEAR/2 cat", "cat", an=stop) and hit("[the cat]", "cat", an=stop)
+    assert not hit("the NOT ENCLOSES cat", "dog", an=stop) and hit("the ENCLOSES cat", "cat", an=stop)
+    # in a phrase a dropped word only moves positions: preserve keeps its place, collapse closes up
+    assert hit('"running the cat"', "running a cat", "preserve", an=stop)
+    assert not hit('"running the cat"', "running cat", "preserve", an=stop)
+    assert hit('"running the cat"', "running cat", "collapse", an=stop)
+    assert hit('"running x cat"', "running yz cat", "preserve", an=short)
+    # a phrase of dropped words alone matches nothing; a slot of them drops out, its _ stays
+    assert not hit('"the"', "cat", an=stop)
+    assert hit('"cat [the] _ dog"', "cat x dog", an=stop) and not hit('"cat [the] _ dog"', "cat dog", an=stop)
+    # the index side: dropped words aren't terms and don't count in the length
+    assert tinql.row_of("the cat sat", "preserve", stop).pos == {"cat": [1], "sat": [2]}
+    assert tinql.row_of("the cat sat", "collapse", stop).n == 2
 
 
 def test_span_table():

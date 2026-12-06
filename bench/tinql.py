@@ -3,7 +3,10 @@
 the span table and the positional-filter formulas), sharing no code with the engine.
 
 The analysis is the oracle tables' (`tokenizer = 'whitespace'`, case and accent folding on
-lowercase ASCII words): a word is its lowercased self. Escapes are not read (NotImplementedError).
+lowercase ASCII words): a word is its lowercased self, unless the field's `Analysis` (stopwords,
+`min_token_bytes`) drops it, as the analysis spec's pipeline does on both sides (a query word
+removed by stopwords alone drops out; by anything else it matches nothing; inside a phrase a
+dropped word only moves positions). Escapes are not read (NotImplementedError).
 Spans are evaluated by brute force: every witness per the table, then the minimal ones.
 """
 
@@ -314,61 +317,128 @@ def term_test(kind, arg, swaps: bool):
 # ("gaps", lo, hi, s), ("maxwidth", w, s), ("window", f, s), ("rel", op, a, b), ("whole",)
 
 
-def _slot_of_word(node):
+@dataclass(frozen=True)
+class Analysis:
+    """The analysis options of a whitespace field the oracle models: words lowercased, then
+    `stopwords`/`stopword_list` (folded words) and `min_token_bytes` drop tokens."""
+
+    stop: frozenset = frozenset()
+    min_bytes: int = 0
+
+    def kept(self, word: str) -> str | None:
+        """The word's term, or None when a filter drops it."""
+        t = word.lower()
+        return None if t in self.stop or len(t.encode()) < self.min_bytes else t
+
+
+PLAIN = Analysis()
+
+
+def place(elements: list, gaps: str, an: Analysis) -> list:
+    """[(term, position)] as the index places them (the engine's `field_tokens`): a dropped token
+    adds one to the next kept token's increment within its element; `collapse` moves each kept
+    term one past the last, `preserve` by its increment, and 99 more before a later element."""
+    out, last = [], -1
+    for k, e in enumerate(elements):
+        inc, first = 0, True
+        for w in e.split():
+            inc += 1
+            t = an.kept(w)
+            if t is None:
+                continue
+            last += 1 if gaps == "collapse" else inc + 99 if first and k > 0 else inc
+            out.append((t, last))
+            inc, first = 0, False
+    return out
+
+
+def _join(kids, kind):
+    """None for no kids (all dropped out), the kid itself for one, `kind` of them for more."""
+    kids = [k for k in kids if k is not None]
+    return None if not kids else kids[0] if len(kids) == 1 else (kind, kids)
+
+
+def _slot_of_word(node, an):
+    """A word outside phrases: its slot; None when stopwords alone remove it (it drops out); match
+    nothing ("or", []) when any other filter does. Patterns and fuzzy terms are literals: no filter
+    applies to them."""
     _, text, fuzzy = node
     t = text.lower()
     if fuzzy is not None:
         return ("slot", "fuzzy", (t, fuzzy[0], fuzzy[1]))
     if "*" in t or "?" in t:
         return ("slot", "wild", t)
+    if an.kept(t) is None:
+        return None if t in an.stop and len(t.encode()) >= an.min_bytes else ("or", [])
     return ("slot", "term", t)
 
 
-def _phrase(text, slop, swaps):
-    """Elements and pinned gaps from the phrase text, then the spec's lowering."""
-    elems, gaps, pending, i = [], [], 0, 0
+def _phrase(text, slop, an, gaps):
+    """Elements and pinned gaps from the phrase text, then the spec's lowering. Each run of words
+    is analyzed as one text and placed as the index places it; a pinned gap is the `_`s before the
+    run's first element, then the distance between placed terms; a slot that drops out keeps the
+    `_`s before it."""
+    elems, pins, pending, i, run = [], [], 0, 0, []
+
+    def flush():
+        nonlocal pending
+        last = None
+        for t, p in place([" ".join(run)], gaps, an):
+            pins.append(pending if last is None else p - last - 1)
+            elems.append(("slot", "term", t))
+            last = p
+        if last is not None:
+            pending = 0
+        run.clear()
+
     while i < len(text):
         if text[i].isspace():
             i += 1
         elif text[i] == "[":
+            flush()
             j, opened = i + 1, 1
             while opened:
                 opened += {"[": 1, "]": -1}.get(text[j], 0)
                 j += 1
             items = Parser(lex("[" + text[i + 1 : j - 1] + "]")).base()[2]
-            elems.append(("or", [lower_span(x) for x in items]))
-            gaps.append(pending)
-            pending, i = 0, j
+            slot = _join([lower_span(x, an, gaps) for x in items], "or")
+            if slot is not None:
+                elems.append(slot)
+                pins.append(pending)
+                pending = 0
+            i = j
         else:
             j = i
             while j < len(text) and not text[j].isspace() and text[j] != "[":
                 j += 1
             w = text[i:j]
             if set(w) == {"_"}:
+                flush()
                 pending += len(w)
             else:
-                elems.append(("slot", "term", w.lower()))
-                gaps.append(pending)
-                pending = 0
+                run.append(w)
             i = j
+    flush()
     if not elems:
         return None
     if len(elems) == 1:
         return elems[0]
-    gaps = gaps[1:]
+    pins = pins[1:]
     if slop >= 0:
-        floor = sum(gaps)
+        floor = sum(pins)
         return ("gaps", floor, min(floor + slop, U32), ("ordered", elems))
     x = elems[0]
-    for g, e in zip(gaps, elems[1:]):
+    for g, e in zip(pins, elems[1:]):
         x = ("gaps", g, g, ("ordered", [x, e]))
     return x
 
 
-def lower_span(node, rel_left=False):
+def lower_span(node, an, gaps, rel_left=False):
+    """A span; None where it dropped out (stopwords alone), as the engine's `Lower::span`."""
     k = node[0]
+    sp = lambda x: lower_span(x, an, gaps)
     if k == "word":
-        return _slot_of_word(node)
+        return _slot_of_word(node, an)
     if k == "matches":
         return ("slot", "regex", node[1])
     if k == "range":
@@ -378,53 +448,68 @@ def lower_span(node, rel_left=False):
             return ("whole",)
         raise TinqlError("tinql-match-all-in-span")
     if k == "phrase":
-        s = _phrase(node[1], node[2], False)
-        if s is None:
-            raise NotImplementedError("an empty phrase in a span")
-        return s
+        s = _phrase(node[1], node[2], an, gaps)
+        return ("or", []) if s is None else s
     if k in ("or", "list") and not (k == "list" and node[1]):
-        return ("or", [lower_span(x) for x in node[-1]])
+        return _join([sp(x) for x in node[-1]], "or")
     if k in ("and", "list"):
-        return ("unordered", [lower_span(x) for x in node[-1]])
+        return _join([sp(x) for x in node[-1]], "unordered")
     if k == "andnot":
-        s = lower_span(node[1])
+        s = sp(node[1])
+        s = ("or", []) if s is None else s  # nothing positive left to exclude from
         for n in node[2]:
-            s = ("rel", "not ENCLOSES", s, lower_span(n))
+            if (n := sp(n)) is not None:
+                s = ("rel", "not ENCLOSES", s, n)
         return s
     if k == "prox":
         _, then, n, a, b = node
-        return ("gaps", 0, n, ("ordered" if then else "unordered", [lower_span(a), lower_span(b)]))
-    if k == "within":
-        return ("maxwidth", node[1], lower_span(node[2]))
-    if k == "in":
-        return ("window", node[1], lower_span(node[2]))
+        a, b = sp(a), sp(b)
+        if a is None or b is None:
+            return b if a is None else a
+        return ("gaps", 0, n, ("ordered" if then else "unordered", [a, b]))
+    if k in ("within", "in"):
+        s = sp(node[2])
+        return None if s is None else ("maxwidth" if k == "within" else "window", node[1], s)
     if k == "rel":
-        return ("rel", node[1], lower_span(node[2], rel_left=True), lower_span(node[3]))
+        a, b = lower_span(node[2], an, gaps, rel_left=True), sp(node[3])
+        # a side that dropped out: a positive relation keeps the other side, as an AND; a negated
+        # one with no left side has nothing to exclude from
+        if a is None:
+            return (None if b is None else ("or", [])) if node[1].startswith("not ") else b
+        return a if b is None else ("rel", node[1], a, b)
     raise ValueError(node)
 
 
-def lower(node):
+def lower(node, an, gaps):
+    """A boolean; None where it dropped out (stopwords alone), as the engine's `Lower::boolean`."""
     k = node[0]
     if k == "word":
-        return _slot_of_word(node)
+        return _slot_of_word(node, an)
     if k in ("matches", "range"):
-        return lower_span(node)
+        return lower_span(node, an, gaps)
     if k == "star":
         return ("any",)
     if k in ("or", "list") and not (k == "list" and node[1]):
-        return ("or", [lower(x) for x in node[-1]])
+        return _join([lower(x, an, gaps) for x in node[-1]], "or")
     if k in ("and", "list"):
-        return ("and", [lower(x) for x in node[-1]])
+        return _join([lower(x, an, gaps) for x in node[-1]], "and")
     if k == "andnot":
-        return ("andnot", lower(node[1]), [lower(x) for x in node[2]])
+        pos, negs = lower(node[1], an, gaps), [n for x in node[2] if (n := lower(x, an, gaps)) is not None]
+        if pos is None:
+            return ("or", []) if negs else None
+        return ("andnot", pos, negs) if negs else pos
     if k == "phrase":
-        s = _phrase(node[1], node[2], False)
+        s = _phrase(node[1], node[2], an, gaps)
         return ("or", []) if s is None else ("span", s)
-    return ("span", lower_span(node))
+    s = lower_span(node, an, gaps)
+    return None if s is None else ("span", s)
 
 
-def compile_query(text: str):
-    return lower(parse(text))
+def compile_query(text: str, an: Analysis = PLAIN, gaps: str = "collapse"):
+    """The leaf for `text` on a field with analysis `an` and position gaps `gaps`; a query that
+    drops out entirely (stopwords alone) matches nothing."""
+    q = lower(parse(text), an, gaps)
+    return ("or", []) if q is None else q
 
 
 # ---- spans by brute force ----
@@ -470,20 +555,19 @@ class Row:
     extent: int
 
 
-def row_of(value, gaps: str) -> Row | None:
+def row_of(value, gaps: str, an: Analysis = PLAIN) -> Row | None:
     """A field value's terms and positions, placed as the index places them: whitespace tokens,
-    folded; array elements follow on under collapse and stand 100 positions apart under preserve."""
+    analyzed by `an`; array elements follow on under collapse and stand 100 positions apart under
+    preserve."""
     if value is None:
         return None
     # NULL elements are dropped before placing, as the extension drops them
     elements = [e for e in value if e is not None] if isinstance(value, list) else [value]
-    pos, last, n = {}, -1, 0
-    for k, e in enumerate(elements):
-        for j, t in enumerate(e.lower().split()):
-            last += 100 if gaps == "preserve" and j == 0 and k > 0 else 1
-            pos.setdefault(t, []).append(last)
-            n += 1
-    return Row(pos, n, max(n, last + 1))
+    pos, placed = {}, place(elements, gaps, an)
+    for t, p in placed:
+        pos.setdefault(t, []).append(p)
+    last = placed[-1][1] if placed else -1
+    return Row(pos, len(placed), max(len(placed), last + 1))
 
 
 def antichain(s, row: Row, swaps: bool, gap_read=False):
