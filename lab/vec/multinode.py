@@ -1,6 +1,9 @@
 """Does pg_proven stay correct, and how fast is it, when its nodes are on different machines: a synchronous standby
 read right after each commit, a failover under writes and the old primary brought back with pg_rewind, a standby (and
-its cascading standby) cut off while the primary folds and REINDEXes, and shards behind a coordinator?
+its cascading standby) cut off while the primary folds and REINDEXes, and shards behind a coordinator? Also: a failover
+while the standby makes its cache from the table (rebuildfo), what a standby does with a dropped or REINDEXed index's
+cache files (dropfiles, dropleak), proven.preload while a CREATE INDEX CONCURRENTLY waits (preloadcic), and recovery
+conflicts without hot_standby_feedback (conflicts).
 
 The "machines" are clusters on loopback; every link between them (replication, pg_basebackup, pg_rewind, postgres_fdw,
 and the clients' connections) goes through a TCP proxy written here (asyncio, in a process of its own) that adds a
@@ -8,7 +11,7 @@ one-way delay to each direction, can cap bandwidth, and can cut a link (close it
 heal it. Postgres listens on 127.0.0.1 only; no namespaces, veth pairs or tc rules.
 
 The checks are ops.py's and robust.py's: pg_proven's default search is exact, so in one REPEATABLE READ snapshot an
-index scan's ten distances must equal a sequential scan's, position by position, each side with its own settings
+index scan's ten distances must equal a sequential scan's, position by position (to 1e-6), each side with its own settings
 (enable_indexscan, enable_bitmapscan, enable_seqscan) and its own SQL text, and the snapshot counts only if EXPLAIN in
 it shows a proven index scan on one side and a Seq Scan on the other. Here each check is one simple-protocol round
 trip (BEGIN ... ROLLBACK with the vector inline: nothing is ever prepared). A node is also checked row by row: its
@@ -22,7 +25,7 @@ standbys), and are stopped and removed at the end. Data: Cohere 100k (768 d, cos
 `multinode` rows; a run's details (file listings, log lines) to stdout.
 
 Usage: python -I lab/vec/multinode.py [test ...]    (default: all, in order, then clean)
-Tests: sync failover rebuildfo partition dropfiles dropleak preloadcic shards clean
+Tests: sync failover rebuildfo partition dropfiles dropleak preloadcic conflicts shards clean
        (failover, rebuildfo and partition continue on the nodes the test before leaves, or make their own; shards stands alone)
 """
 import asyncio, concurrent.futures as cf, json, os, re, shutil, signal, subprocess, sys, time
@@ -159,6 +162,8 @@ async def _listen(link):
 
 async def _command(links, cmd, kw):
     if cmd == "add":
+        if kw["name"] in links:  # (the caller then sets the existing one: replacing it would orphan its listener)
+            raise RuntimeError(f"link {kw['name']} exists")
         link = links[kw["name"]] = Link(kw["name"], kw["listen"], kw["target"], kw.get("delay_ms", 0) / 1e3, kw.get("bw"))
         await _listen(link)
     elif cmd == "set":
@@ -1470,6 +1475,88 @@ def t_preloadcic(ds):
         drop(n)
 
 
+def t_conflicts(ds, seconds=120):
+    """Recovery conflicts on a standby without hot_standby_feedback (max_standby_streaming_delay 1 s): A deletes and
+    inserts rows, VACUUMs and folds (one writer thread); on B one thread alternates REPEATABLE READ transactions of
+    about 3 s (a query, then pg_sleep, five times) that use the proven index and ones that use a sequential scan.
+    Are index transactions cancelled more often, or for other reasons (pg_stat_database_conflicts), than seq ones?"""
+    import threading
+    _two_nodes(ds)
+    auto_conf(B, "hot_standby_feedback = off\nmax_standby_streaming_delay = 1s\n")
+    reload(B)
+    time.sleep(1)
+    stop_evt = threading.Event()
+    wst = dict(rounds=0, folds=0, vacuums=0, errors=[])
+
+    def writer():
+        rng = np.random.default_rng(7)
+        nxt = 54_000_000
+        with connect(ci(A[1])) as c:
+            while not stop_evt.is_set():
+                try:
+                    ids = [int(x) for x in rng.integers(0, ds.n, 20)]
+                    c.execute(f"DELETE FROM {T} WHERE id = ANY(%s)", (ids,))
+                    copy_rows(c, np.arange(nxt, nxt + 20, dtype=np.int32), np.asarray(ds.base[rng.integers(0, ds.n, 20)]) * np.float32(1.001))
+                    nxt += 20
+                    wst["rounds"] += 1
+                    if wst["rounds"] % 4 == 0:
+                        c.execute(f"VACUUM {T}")
+                        wst["vacuums"] += 1
+                        c.execute(f"SELECT proven_fold('{IDX}'::regclass)")
+                        wst["folds"] += 1
+                except Exception as e:  # noqa: BLE001
+                    wst["errors"].append(repr(e)[:120])
+                time.sleep(0.5)
+    th = threading.Thread(target=writer)
+    th.start()
+    stats = {k: dict(txns=0, cancelled=0, ok_checks=0, bad=0, other=0, msgs={}) for k in ("index", "seq")}
+    with connect(link_ci("b_cli")) as c:
+        before = c.execute("SELECT confl_tablespace, confl_lock, confl_snapshot, confl_bufferpin, confl_deadlock FROM pg_stat_database_conflicts WHERE datname = 'postgres'").fetchone()
+    t0, i = time.time(), 0
+    c = connect(link_ci("b_cli"))
+    while time.time() - t0 < seconds:
+        kind = ("index", "seq")[i % 2]
+        st = stats[kind]
+        st["txns"] += 1
+        q = ds.queries[i % ds.nq]
+        try:
+            c.execute(f"BEGIN ISOLATION LEVEL REPEATABLE READ; {INDEX_SIDE if kind == 'index' else SEQ_SIDE}")
+            for _ in range(5):
+                c.execute(f"SELECT id FROM {T} ORDER BY embedding <=> {lit(q)} LIMIT 10").fetchall()
+                c.execute("SELECT pg_sleep(0.6)")
+            c.execute("COMMIT")
+        except psycopg.Error as e:
+            msg = (e.sqlstate or "") + " " + str(e).splitlines()[0][:90] + " | " + (str(e.diag.message_detail or "")[:90])
+            if "conflict with recovery" in str(e) or e.sqlstate in ("40001", "57P04"):
+                st["cancelled"] += 1
+            else:
+                st["other"] += 1
+            st["msgs"][msg] = st["msgs"].get(msg, 0) + 1
+            try:
+                c.close()
+            except Exception:  # noqa: BLE001
+                pass
+            c = connect(link_ci("b_cli"))
+        i += 1
+    stop_evt.set()
+    th.join(30)
+    c.close()
+    with connect(link_ci("b_cli")) as c:
+        after = c.execute("SELECT confl_tablespace, confl_lock, confl_snapshot, confl_bufferpin, confl_deadlock FROM pg_stat_database_conflicts WHERE datname = 'postgres'").fetchone()
+    wait_replay(link_ci("b_cli"), current_lsn(ci(A[1])))
+    ex = exact_on(link_ci("b_cli"), ds.queries[:50])
+    delta = dict(zip(("tablespace", "lock", "snapshot", "bufferpin", "deadlock"), (a - b for a, b in zip(after, before))))
+    say(f"conflicts: writer {dict((k, v) for k, v in wst.items() if k != 'errors')} errors {wst['errors'][:2]}\n    {stats}\n    pg_stat_database_conflicts delta {delta}; exact after {ex[:2] if ex else None}")
+    ok = ex is not None and ex[1] == 0 and stats["index"]["other"] == 0 and stats["index"]["cancelled"] <= stats["seq"]["cancelled"] + 2
+    record("standby_recovery_conflicts", ok, hot_standby_feedback="off", max_standby_streaming_delay_s=1, seconds=seconds,
+           index_txns=stats["index"]["txns"], index_cancelled=stats["index"]["cancelled"], index_other_errors=stats["index"]["other"],
+           seq_txns=stats["seq"]["txns"], seq_cancelled=stats["seq"]["cancelled"], seq_other_errors=stats["seq"]["other"],
+           **{f"confl_{k}": v for k, v in delta.items()}, writer_rounds=wst["rounds"], folds=wst["folds"],
+           exact_after=ex[1] if ex else "no index")
+    for n in (B, A):
+        drop(n)
+
+
 # ---------------------------------------------------------------- 4. shards behind latency
 
 NEAREST = """CREATE OR REPLACE FUNCTION nearest(q vector, k int) RETURNS TABLE (id int, distance float8)
@@ -1615,7 +1702,7 @@ def t_clean(ds=None):
     shutil.rmtree(DIR, ignore_errors=True)
 
 
-TESTS = {"sync": t_sync, "failover": t_failover, "rebuildfo": t_rebuildfo, "partition": t_partition, "dropfiles": t_dropfiles, "dropleak": t_dropleak, "preloadcic": t_preloadcic, "shards": t_shards, "clean": t_clean}
+TESTS = {"sync": t_sync, "failover": t_failover, "rebuildfo": t_rebuildfo, "partition": t_partition, "dropfiles": t_dropfiles, "dropleak": t_dropleak, "preloadcic": t_preloadcic, "conflicts": t_conflicts, "shards": t_shards, "clean": t_clean}
 
 
 def main():
