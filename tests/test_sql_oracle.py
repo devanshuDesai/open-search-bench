@@ -101,3 +101,15 @@ def test_oracle_statement_has_no_bitbm25():
 def test_sql_oracle_against_extension():
     so.run(DSN, seeds=range(20), rows=5000, statements=50, concurrent=False)
     so.run(DSN, seeds=range(100, 102), rows=5000, statements=50, concurrent=True)
+
+
+def test_repeated_term_weighs_twice():
+    """Foundation revision 5: a term written twice counts twice; matching is unchanged."""
+    from bench.sql_oracle import leaf_scores
+
+    vals = {1: "a b", 2: "b c", 3: "a a c", 4: None}
+    once, twice = leaf_scores(vals, "a"), leaf_scores(vals, "a a")
+    assert {i: t for i, (t, _) in once.items()} == {i: t for i, (t, _) in twice.items()}
+    assert all(twice[i][1] == 2 * once[i][1] for i in vals)
+    mixed = leaf_scores(vals, "a OR a OR b")
+    assert mixed[1][1] == leaf_scores(vals, "a OR b")[1][1] + once[1][1]

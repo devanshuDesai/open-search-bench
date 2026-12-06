@@ -49,11 +49,13 @@ def parse(query: str) -> tuple[list[str], str]:
 def leaf_scores(values: dict, query: str | None) -> dict:
     """{id: (truth, score)} for `field ==> query` over a field's values (None: NULL): BM25 with the
     field's own N, average length and df over its non-NULL values, Lucene idf, k1 1.2, b 0.75;
-    contributions summed in f64. NULL field or NULL query: UNKNOWN (None); no match: False."""
+    contributions summed in f64. A term written n times weighs n (foundation revision 5: its idf
+    times n). NULL field or NULL query: UNKNOWN (None); no match: False."""
     present = {i: tokens(v) for i, v in values.items() if v is not None}
     if query is None:
         return {i: (None, 0.0) for i in values}
     terms, mode = parse(query)
+    weight = Counter(terms)
     terms = list(dict.fromkeys(terms))
     n = len(present)
     avg = sum(len(t) for t in present.values()) / n if n else 0.0
@@ -72,7 +74,7 @@ def leaf_scores(values: dict, query: str | None) -> dict:
         s = 0.0
         for t in terms:
             if tf[t]:
-                idf = math.log(1 + (n - df[t] + 0.5) / (df[t] + 0.5))
+                idf = math.log(1 + (n - df[t] + 0.5) / (df[t] + 0.5)) * weight[t]
                 s += idf * tf[t] * (K1 + 1) / (tf[t] + K1 * (1 - B + B * len(toks) / avg))
         out[i] = (True, s)
     return out
