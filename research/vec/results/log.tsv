@@ -3308,3 +3308,6 @@ levels=128,128,256,256	clip=4	k=10	probe=316/316	recall=1.0000	identical=20/20	m
 2026-12-06T23:42:28	pg10m_run	cohere-10m/halfvec	engine=prism	setting=nprobe=320	recall=0.9950	ms_median=9.919	ms_p95=13.686	pass_medians=9.70/9.92/10.27	nq=300	clients=4	qps_clients=379
 2026-12-06T23:43:00	pg10m_run	cohere-10m/halfvec	engine=prism	setting=nprobe=640	recall=0.9980	ms_median=19.244	ms_p95=26.041	pass_medians=19.04/19.24/19.88	nq=300	clients=4	qps_clients=159
 2026-12-06T23:43:58	pg10m_run	cohere-10m/halfvec	engine=prism	setting=nprobe=1280	recall=0.9987	ms_median=35.884	ms_p95=45.995	pass_medians=35.05/35.88/36.91	nq=300	clients=4	qps_clients=92
+2026-12-06T23:47:54	robust	cohere-100k	test=setup	result=pass	build=pg-rec	rows=100000	build_s=7.0
+2026-12-06T23:48:16	robust	cohere-100k	test=exact	result=pass	build=pg-rec	queries=200	mismatched=0
+2026-12-06T23:48:26	robust	cohere-100k	test=mvcc	result=pass	build=pg-rec	failures=none	mismatched=0
