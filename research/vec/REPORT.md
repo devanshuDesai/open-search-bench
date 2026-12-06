@@ -50,6 +50,11 @@ The builds:
   **proven** [acd5560](https://github.com/devanshuDesai/proven/pull/2) (draft). The 10M tables in
   "Storing the index once" were measured on cf0b5e8, whose search code is 44ae8bd's when the node
   has a cache (cf0b5e8 had 4-bit levels on by default; the int8 index was built with them off).
+  The same drafts, now at pg_proven 3a7d34b and proven 1ecf4d9, add a table pass as fast as a
+  sequential scan (d17c0b2) and the memory work in "When the cache is not all in memory". On
+  3a7d34b once.py passes 63 of 63 and check.sql has 0 of 138 counts differing, with and without
+  the preload library; the kernel's 70 tests pass in the default, overflow-checked and baseline
+  x86-64 builds.
 - pg_proven is built without a `target-cpu` flag. pgvectorscale is built with
   `-C target-cpu=native`. The competitors are pgvector 0.8.7 HNSW (m 16, ef_construction 200),
   VectorChord (2,000 lists, epsilon 1.9), pg_vectorsearch's PRISM and pgvectorscale's DiskANN, as
@@ -767,7 +772,7 @@ What a competitor can still say:
   slowly until the rebuild ends: 22 to 24 s a query at 10M, against 9 s for a new plan's parallel
   sequential scan.
 
-### When the cache is not all in memory: Cohere 10M (pg_proven d17c0b2 plus the changes below, proven 02ac720)
+### When the cache is not all in memory: Cohere 10M (pg_proven 3a7d34b, proven 1ecf4d9)
 
 Every 10M table above has the 7.1 GB cache in memory. A competitor can say that proven needs that
 much memory, where PRISM's index is 2.4 GB. To measure it, `memtight.py` starts a process that
@@ -819,7 +824,8 @@ wasted the disk and pushed the hot level 0 and sketches (1.7 GB) out of memory. 
 - **`proven_prewarm` read nothing.** Measuring the review's first fault at 10M showed that
   `proven_prewarm` returned at once with 0 bytes read: its loop summed each byte times zero, and
   the compiler dropped the reads. It has done so since pg_proven moved to its own repository. It
-  now reads each page (`read_volatile`); once.py's Q8 evicts a noted cache and checks that a
+  now reads each page (`read_volatile`), the map read ahead in order: at 10M, 7.09 GiB from disk
+  in 3.8 s, the whole file in memory after. once.py's Q8 evicts a noted cache and checks that a
   prewarm brings it back (3% in memory on the old loop, 100% now).
 - After the fixes, at 4 GB with the default `auto`: 59.2 ms a query at 512 lists (348 faults);
   a cold fold 27.7 s.

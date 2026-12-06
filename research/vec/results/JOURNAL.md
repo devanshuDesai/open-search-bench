@@ -2005,8 +2005,11 @@ proven need in memory at 10M, against PRISM?
   cache; and since Linux 6.3 a map marked random loses its pages' recency at reclaim (documented).
 - **`proven_prewarm` read nothing**, found while measuring the review's first fault: 0 bytes read
   at 10M, because its loop summed each byte times zero and the compiler dropped the reads. It now
-  reads each page with `read_volatile`; once.py Q8 fails on the old loop (3% in memory after) and
-  passes on the fix (100%).
+  reads each page with `read_volatile`, under the sequential guard: 3.8 s for the whole 7.09 GiB
+  file at 10M. once.py Q8 fails on the old loop (3% in memory after) and passes on the fix (100%).
+- **Builds.** pg_proven 3a7d34b on proven 1ecf4d9: once.py 63 of 63; check.sql 0 of 138 counts
+  differ, with and without the preload library; the kernel's 70 tests pass in the default,
+  overflow-checked and baseline x86-64 builds.
 - **Checks.** The kernel's tests pass (70), including a new one: advice changes no answer and names
   only bytes `read_by_row` gives, also with rows added since (it fails if level 0 or those rows
   are advised); all 70 pass in the default build, with overflow checks, and for baseline x86-64.
