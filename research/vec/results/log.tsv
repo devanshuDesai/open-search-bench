@@ -2628,3 +2628,10 @@ levels=128,128,256,256	clip=4	k=10	probe=316/316	recall=1.0000	identical=20/20	m
 2026-12-06T06:29:47	pg10m_run	cohere-10m/halfvec	engine=hnsw_ef64	setting=ef_search=400	recall=0.9630	ms_median=34.779	ms_p95=46.111	pass_medians=34.02/34.78/51.80	nq=300	clients=4	qps_clients=86	build=idle-rerun
 2026-12-06T06:33:08	pg10m_run	cohere-10m/halfvec	engine=hnsw_ef64	setting=ef_search=800	recall=0.9720	ms_median=131.425	ms_p95=182.661	pass_medians=122.80/131.42/131.55	nq=300	clients=4	qps_clients=26	build=idle-rerun
 2026-12-06T06:34:40	pg10m_drop	cohere-10m/halfvec	engine=hnsw_ef64	note=dropped after its build and runs, to make room for the store-once builds
+2026-12-06T06:47:11	pg10m_build	cohere-10m/halfvec	engine=proven_sqrt	seconds=751.5	index_mb=158	machine_mb_above_idle_peak=2347
+2026-12-06T06:47:11	pg10m_store	cohere-10m/halfvec	engine=proven_sqrt	format=5	segment=PROVEN05	pages_mb=158	cache_mb=6339	build_wal_mb=0	model_mb=4	cache_bytes_per_row=664.7	page_bytes_per_row=16.6
+2026-12-06T06:48:20	pg10m_run	cohere-10m/halfvec	engine=proven_sqrt	setting=exact	recall=1.0000	ms_median=196.127	ms_p95=332.406	pass_medians=196.13	nq=50	clients=1	qps_clients=	build=once-cf0b5e8
+2026-12-06T06:48:25	pg10m_run	cohere-10m/halfvec	engine=proven_sqrt	setting=probes=128	recall=0.9130	ms_median=1.869	ms_p95=3.203	pass_medians=1.70/1.87/1.96	nq=300	clients=4	qps_clients=1353	build=once-cf0b5e8
+2026-12-06T06:48:30	pg10m_run	cohere-10m/halfvec	engine=proven_sqrt	setting=probes=256	recall=0.9643	ms_median=2.525	ms_p95=5.053	pass_medians=2.34/2.52/2.54	nq=300	clients=4	qps_clients=1067	build=once-cf0b5e8
+2026-12-06T06:48:38	pg10m_run	cohere-10m/halfvec	engine=proven_sqrt	setting=probes=512	recall=0.9883	ms_median=3.469	ms_p95=8.035	pass_medians=3.27/3.47/3.48	nq=300	clients=4	qps_clients=796	build=once-cf0b5e8
+2026-12-06T06:48:49	pg10m_run	cohere-10m/halfvec	engine=proven_sqrt	setting=probes=1024	recall=0.9963	ms_median=4.790	ms_p95=12.738	pass_medians=4.61/4.79/5.03	nq=300	clients=4	qps_clients=572	build=once-cf0b5e8
