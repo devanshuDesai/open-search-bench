@@ -78,7 +78,7 @@ The builds:
 | "Filters are slow." | One proven index serves every filter value. With 1 row in 100 passing, proven gives the exact answer in 1.69 ms. HNSW's iterative scan over one index reaches 0.952 recall at best, in 46 ms. VectorChord's prefilter needs 18.8 ms for 0.965. A b-tree, then a sort, takes 62 ms. A partial HNSW index built for the one value is slower than proven at equal recall: 0.996 in 1.40 ms, against 0.995 in 0.82 ms. With 1 row in 10: 0.985 in 0.88 ms, against 2.55 ms for the partial index. | A filter on a column that is not in the index goes to the executor. Filter columns must be integers, booleans, dates or timestamps. |
 | "It does not scale past 1M rows." | In Postgres on Cohere 10M (halfvec), proven returns the exact answer in 175 to 241 ms, against 6.1 s for a sequential scan; no other engine has an exact mode. Measured side by side with PRISM, proven is 1.4 to 1.7 times faster near 0.985 recall, about 2 times near 0.993 and about 3 times at 0.997 and 0.999, and with 4 clients it serves up to 3.2 times PRISM's queries per second there. It is 2.7 to 17 times faster than VectorChord at every recall. pgvector's HNSW on full vectors took about 11 hours to build here (19.5 GB, more than the machine's memory) and reaches 0.963 recall in 35 ms and 0.972 at best (131 ms), where proven gives 0.966 in 2.3 to 2.7 ms and 0.991 in 4.1 to 4.4; its binary-quantized form builds in 32 minutes but stops at 0.95 recall (73 ms), where proven takes 3 ms. The build takes 1,060 s with 4.6 GB peak memory. Shards of 250k rows keep each index in its fastest range. | With the default share (0.5), PRISM's p95 is lower near 0.91 and 0.96 recall. With `proven.tail = 0.35`, set by hand, proven's p95 equals PRISM's there and its median is 20% to 30% lower (see "The memory gap and the low-recall tail, again"). From 0.98 up, proven's p95 is lower. proven stored 14.4 GB at 0.2.0; stored once (pg_proven c2d7438), it is 7.3 GB (6.5 GB with `four_bit_levels`, 5% to 12% slower) against PRISM's 2.4 GB. |
 | "Its index is too big." | Stored once (pg_proven c2d7438), proven's index at Cohere 10M is 7.3 GB: 158 MB of pages and a 7.1 GB cache, against 14.4 GB before, 19.5 GB for pgvector HNSW and 15.6 GB for the table itself. A node that loses its cache makes it again from the table in about 3 minutes, byte for byte, while queries take the exact sequential scan. | PRISM's index is 2.4 GB. `four_bit_levels` makes proven's 6.5 GB, at a cost of 5% to 12% of the median with all memory; with less memory it is as fast as the int8 index, not faster (see "The memory gap and the low-recall tail, again"). |
-| "It needs its whole index in memory." | At Cohere 10M with 6 GB of memory left for a 7.2 GB cache and a 15.6 GB table, proven is 3 to 4 times faster than PRISM: 0.996 recall in 7.7 ms against PRISM's 0.998 in 28.1 ms, and 0.9997 in 11.9 ms (PRISM's best, 0.9987, takes 48.8 ms). With 4 GB the two are level near 0.995, and proven is faster above: 0.9997 in 34 to 36 ms against PRISM's 0.9987 in 48 to 69. A search asks the disk at once for the rows it will read, and reads a row's page, not a 128 KiB window: 2.4 to 3.5 times faster with 4 and 3 GB than the build before (see "The memory gap and the low-recall tail, again"). | With 4 GB, PRISM (2.4 GB index) is about 3 times faster near 0.98 recall; with 3 GB, it is faster up to 0.998. Under memory pressure proven's p95 is 2 to 10 times PRISM's. proven needs about its cache's size in memory for full speed. |
+| "It needs its whole index in memory." | No. At Cohere 10M (a 7.2 GB cache, a 15.6 GB table), with 4 GiB or 3 GiB for Postgres, its shared buffers and the page cache together, and with queries that the warm-up did not run, proven's median is lower than PRISM's at every recall. At 4 GiB: 8.0 ms at 0.982 against 11.6 at 0.984; 16.7 ms at 0.997 against 32.8 at 0.998; 21.5 ms at 0.999 against 54.6 at 0.9993. At 3 GiB: 19.4 ms at 0.997 against 37.3 at 0.998 (see "Fresh queries at true memory budgets"). | Under memory pressure, proven's p95 is 1.5 to 2.4 times PRISM's: its slowest queries read up to 30 MiB from disk. The earlier memory tables in this report give budgets about 1.65 GiB too high and time repeated queries (see the correction in "When the cache is not all in memory"). proven needs about its cache's size in memory for its full speed. |
 | "It runs only on the newest Postgres." | Postgres 17.12 and 18.7. On 17.12 (pg_proven 9997edf), `check.sql` passes with and without preloading the library, all 14 correctness tests pass with 0 differences, and `ALTER EXTENSION pg_proven UPDATE` from 0.1.0 leaves a catalog identical to a fresh install. | Nothing older than 17. On 17, EXPLAIN shows no "Index Searches" count (a Postgres 18 feature). Installing needs a superuser, so it cannot run on managed services that do not ship it. |
 
 ### Scorecard on 1M rows, x86
@@ -1060,6 +1060,72 @@ all 144 counts of queries that differ from a sequential scan are 0, and the only
 the script announces. (once.py and check.sql ran on a build whose source differs from 3b33f4e
 only in one setting's description.) The kernel's 70 tests pass in the default, overflow-checked
 and baseline x86-64 builds.
+
+### Fresh queries at true memory budgets (pg_proven 41e5f23, proven 7e385ec)
+
+The two sections above have two faults in their method. First, their budgets were about 1.65 GiB
+too high (see the correction at the start of "When the cache is not all in memory"). Second,
+`memtight.py` timed the same 300 queries that it used to warm the cache. A small set of queries
+reads a small set of pages, and these stay in memory. So those tables favor the engine whose
+queries touch more bytes, which is proven.
+
+`memfresh.py` fixes both. The memory holder takes the cgroup's free memory less the budget. The
+budget is then what Postgres, its 2 GB of shared buffers and the page cache can use together. For
+each engine and setting, the harness restarts Postgres (which empties its shared buffers), drops
+the page cache, runs queries 0 to 299 untimed, and then times queries 300 to 599 once. No timed
+query ran before in that state. Each engine runs alone (the other index is marked invalid). The
+table is Cohere 10M (768 dimensions, halfvec); proven's index has 256-bit sketches, ordered rows,
+row records (`PROVEN06`) and the first list's front (kernel 7e385ec).
+
+Median ms, then p95 ms (recall in brackets). A share of 0.35 is `proven.tail = 0.35`.
+
+| budget | near 0.983 | near 0.99 | near 0.997 | near 0.999 |
+|---|---|---|---|---|
+| 4 GiB, proven | 512 lists at 0.35 (0.982): 8.03, p95 32.6 | 1,536 at 0.35 (0.991): 13.0, p95 49.6 | 1,024 (0.997): 16.7, p95 96.3 | 2,048 (0.999): 21.5, p95 150 |
+| 4 GiB, PRISM | nprobe 160 (0.984): 11.6, p95 19.0 | 320 (0.994): 20.3, p95 32.2 | 640 (0.998): 32.8, p95 45.7 | 1,280 (0.9993): 54.6, p95 75.3 |
+| 3 GiB, proven | 8.09, p95 39.7 | 13.7, p95 70.6 | 19.4, p95 125 | 22.2, p95 212 |
+| 3 GiB, PRISM | 12.5, p95 21.1 | 21.6, p95 34.6 | 37.3, p95 51.8 | 66.2, p95 89.5 |
+
+The mean ms at 4 GiB, in the same order: proven 11.6, 18.3, 27.7 and 40.0; PRISM 12.4, 21.1, 33.7
+and 56.5. At 4 GiB, 49% of proven's files stayed in memory, and 66% to 77% of PRISM's (plus its
+shared buffers). The same harness with the old, too-high labels gave the same picture at about
+2.3 GiB: proven's median 1.6 to 2.6 times lower, its p95 1.5 to 2.5 times higher. At about 1.3 GiB,
+proven ran (p95 64 to 325 ms), and PRISM did not: its 2 GB of shared buffers did not fit, and the
+kernel's out-of-memory killer stopped the run. A smaller `shared_buffers` would let PRISM run there.
+
+What this shows:
+
+- **With fresh queries, proven's median is lower than PRISM's at every recall**: 1.4 to 1.5 times
+  near 0.983, 1.6 near 0.99, 1.9 to 2.0 near 0.997 and 2.5 to 3.0 near 0.999. In each column,
+  PRISM's recall is a little higher (by 0.0003 to 0.003).
+- **Its p95 is 1.5 to 2.4 times PRISM's.** The objection "with 4 GB or less, proven's p95 is 2 to 10
+  times PRISM's" came from the faulty method. With fresh queries and true budgets, the factor is
+  1.5 to 2.4.
+- **PRISM is not faster up to 0.998 recall at 3 GiB.** proven gives 0.997 in 19.4 ms against PRISM's
+  0.998 in 37.3 ms.
+
+**Why proven's slowest queries are slow** (`where3.py`: the same steps, 1,024 lists at 4 GiB, with
+each query's CPU time, major faults and bytes read, and a CPU profile):
+
+| queries | wall ms | on CPU ms | major faults | MiB read |
+|---|---|---|---|---|
+| fastest half | 10.2 | 8.2 | 0.2 | 1.1 |
+| 50% to 95% | 36.5 | 29.7 | 11.2 | 8.2 |
+| slowest 5% | 127.5 | 112.4 | 153 | 30.7 |
+
+The slow queries read more from disk, and they spend that time on the CPU, not asleep. In the
+profile, 53% of the backend's CPU time is in `madvise`, and 25% is in one function, `iowrite16`.
+This function writes the virtio disk's doorbell, and each write is an exit to the hypervisor.
+proven asks for each row with its own `madvise` call, and each call submits its own read. A test
+program read 20,000 cold pages of the cache file: with one `madvise` a page, 157 ms of system CPU;
+with io_uring, 64 reads a submit, 82 to 91 ms. The wall time was the same, 317 to 332 ms, because
+this disk gives about 60,000 reads a second. So batched submits would save CPU, but the slowest
+queries are bound by how many pages they read. A slow query that reads 30.7 MiB (7,900 pages)
+cannot take less than about 130 ms on this disk.
+
+What a competitor can still say: with less memory than its cache, proven's p95 is 1.5 to 2.4 times
+PRISM's. Each row that passes its sketch costs a page read when its record is not in memory, and
+PRISM's index (2.4 GB) mostly stays in memory.
 
 ### Several machines: `lab/vec/multinode.py` (pg_proven 3b33f4e, fixes in 41e5f23)
 

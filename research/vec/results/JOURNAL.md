@@ -2295,3 +2295,28 @@ beyond shards and restores?
   on the old build too. It now accepts a chain from fold 0 to the current fold. On 41e5f23:
   once.py 62 of 63 before the fix, S2 passing three times after; check.sql gives the same counts
   as the build before, with and without the preload library.
+- **The memory budgets were wrong** (found while a 3 GB run failed). The memory holder took
+  `MemAvailable` (about 15 GiB) less the budget. But the shell that starts Postgres runs in a
+  memory cgroup of 13.35 GiB, and the cgroup counts Postgres, its shared buffers and its page
+  cache. So every budget since P38 gave Postgres about 1.65 GiB less than its label: "6 GB" about
+  4.4 GiB, "4 GB" about 2.4 GiB, "3 GB" about 1.4 GiB. The residency agrees (proven's files 58%,
+  32% and 18% of 7.1 GB in P38). Both engines had the same limit in each session, so the
+  comparisons stand; the labels do not. At "3 GB" with fresh queries, PRISM's 2 GB of shared
+  buffers did not fit in about 1.3 GiB, and the cgroup's OOM killer stopped the holder (dmesg:
+  `CONSTRAINT_MEMCG`). The harness now takes the cgroup's limit less its use (less its file pages).
+- **memtight.py timed the queries it warmed with.** `memfresh.py` restarts Postgres and drops the
+  page cache for each engine and setting, warms with queries 0 to 299 and times 300 to 599 once.
+  With the old labels ("4 GB", true about 2.3 GiB): proven's median 1.6 to 2.6 times lower than
+  PRISM's, its p95 1.5 to 2.5 times higher. At true 4 GiB and 3 GiB (REPORT, "Fresh queries at true
+  memory budgets"): proven's median 1.4 to 3.0 times lower at every recall; its p95 1.5 to 2.4
+  times PRISM's. At 3 GiB, proven gives 0.997 in 19.4 ms, PRISM 0.998 in 37.3 ms.
+- **Why the slow queries are slow** (`where3.py`, 1,024 lists, 4 GiB). Slowest 5%: 127.5 ms, 112
+  ms on the CPU, 30.7 MiB read. Profile: 53% of the CPU in `madvise`, 25% in `iowrite16` (the
+  virtio doorbell: one hypervisor exit a read, since each `madvise` call submits its own). A test
+  of 20,000 cold pages: `madvise` a page, 157 ms system CPU; io_uring 64 a submit, 82 to 91 ms;
+  the same wall time (317 to 332 ms: about 60,000 reads a second). So the slowest queries are bound
+  by the pages they read; io_uring would only save CPU.
+- **Longer sketches** (lab, Cohere 1M, 1,000 lists, records, 200 queries, 160 lists probed): rows
+  past the sketch 559, 292 and 274 a query at 256, 384 and 512 bits; scattered pages 290, 168 and
+  154 (p95 1,018, 546 and 481); list-scan pages 2,025, 2,659 and 3,348; median in memory 0.84,
+  1.29 and 1.63 ms. 384 bits halve the rows read at random, at about 1.5 times the CPU in memory.
