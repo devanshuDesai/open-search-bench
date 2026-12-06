@@ -106,7 +106,11 @@ def check_sides(c, k=10, where=""):
     for index in (True, False, True, False):
         sides(c, index)
         plan = "\n".join(r[0] for r in c.execute(f"EXPLAIN SELECT id, embedding <=> %s FROM {T} {where} ORDER BY embedding <=> %s LIMIT {k}", (q, q)).fetchall())
-        got.append("index" if re.search(r"Index Scan using \S*proven", plan) and "Disabled: true" not in plan else ("seq" if "Seq Scan" in plan and "Index" not in plan else plan))
+        # (by access method, not name: a partitioned index's partitions get names of their own)
+        used = re.findall(r"Index Scan using (\S+)", plan)
+        ams = {r[0] for r in c.execute("SELECT am.amname FROM pg_class i JOIN pg_am am ON am.oid = i.relam WHERE i.relname = ANY(%s)", (used,)).fetchall()}
+        proven_only = bool(used) and ams == {"proven"} and "Seq Scan" not in plan and "Disabled: true" not in plan
+        got.append("index" if proven_only else ("seq" if "Seq Scan" in plan and "Index" not in plan else plan))
     if got != ["index", "seq", "index", "seq"]:
         sys.exit(f"the check's two sides do not plan as they should: {got}")
 
