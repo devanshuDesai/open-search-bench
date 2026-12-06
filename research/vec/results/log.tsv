@@ -2664,3 +2664,6 @@ levels=128,128,256,256	clip=4	k=10	probe=316/316	recall=1.0000	identical=20/20	m
 2026-12-06T07:37:04	pg10m_once_restart	cohere-10m/halfvec	engine=proven_sqrt_int8	build=pg_proven c2d7438	preload=off	noted_s=	first_ms=1934.8	second_ms=170.3	next_connection_first_ms=507.1
 2026-12-06T07:37:06	pg10m_once_restart	cohere-10m/halfvec	engine=proven_sqrt_int8	build=pg_proven c2d7438	preload=on	noted_s=1.7	first_ms=362.9	second_ms=204.7	next_connection_first_ms=476.1
 2026-12-06T07:37:09	pg10m_once_restart	cohere-10m/halfvec	engine=proven_sqrt_int8	build=pg_proven c2d7438	preload=on	noted_s=1.7	first_ms=364.4	second_ms=208.3	next_connection_first_ms=467.9
+2026-12-06T08:08:40	pg10m_once_planned_no_cache	cohere-10m/halfvec	engine=items_proven_sqrt_int8	build=pg_proven table fallback	query=0	ms=23068	recall=1.0	plan_index=True	rebuild=running	seq_scan_ms=9992
+2026-12-06T08:08:40	pg10m_once_planned_no_cache	cohere-10m/halfvec	engine=items_proven_sqrt_int8	build=pg_proven table fallback	query=1	ms=24969	recall=1.0	plan_index=True	rebuild=running	seq_scan_ms=9992
+2026-12-06T08:08:40	pg10m_once_planned_no_cache	cohere-10m/halfvec	engine=items_proven_sqrt_int8	build=pg_proven table fallback	query=2	ms=22581	recall=1.0	plan_index=True	rebuild=running	seq_scan_ms=9992

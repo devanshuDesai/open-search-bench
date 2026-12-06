@@ -1886,3 +1886,32 @@ the default?
 
 Next: the first query after a restart with c2d7438's preload at 10M; the full once.py and robust
 suites on c2d7438.
+
+## P36. Plans made before a cache was lost answer from the table (2026-12-06)
+
+The question: a node with no cache prices the index out, so new plans take a sequential scan. A
+plan made before (a prepared statement's generic plan) still starts an index scan, which failed
+with an ERROR until the rebuild ended (about 3 minutes at 10M). Can it answer instead?
+
+- **The change** (pg_proven 0ef1782). Once `proven.rebuild_wait` ends, the scan reads the table
+  under its own MVCC snapshot, through the heap AM's `index_build_range_scan`: each visible row
+  under its HOT chain root's ctid (its index entry's), past the index's predicate, with the index's
+  expressions computed as the table's owner. Each row the filter quals keep is measured exactly, and
+  the scan keeps what `search` keeps (the rows within the k-th upper bound, then the nearest row left
+  out, at that bound). Scans with no ORDER BY get every row the quals keep, checked on the heap.
+- **The old test hid a fault in itself.** once.py's Q2 added rows with a helper that runs ANALYZE,
+  which invalidates cached plans; its ERROR came from a plan made again while the planner's note
+  was stale, not from the plan made before. The new Q2 adds rows with a plain INSERT and checks with
+  EXPLAIN EXECUTE that the cached index plans ran. It covers a filter column's qual, a LIMIT the
+  planner did not know (a second pass), and HOT-updated rows among the nearest. Q3 does the same
+  for an index of vector sets (==> as index and bitmap scans, and nearest by member).
+- **Checks.** once.py 53 of 53; check.sql with and without the preload library (143 counts, all 0).
+- **Cohere 10M.** With the rebuild held, three cached plans returned the exact top 10 in 22.6 to
+  25.0 s each; the planner's parallel sequential scan took 10.0 s. Once let go, the rebuild ended
+  238 s later and index scans resumed.
+- **Restarts** (c2d7438, int8 index): without preload the first query read and checked the 7.1 GB
+  file, 1.9 to 2.1 s; with `proven.preload`, the cache was noted 1.7 s after the start and the first
+  query took 363 ms. A new connection's first query maps the cache into its process: 8 to 13 ms
+  against 2 ms at 256 lists, about 170 ms more for an exact search.
+
+Next: the kernel's four-mode suite on acd5560; robust.py on 0ef1782.

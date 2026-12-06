@@ -44,11 +44,12 @@ The builds:
   connections"), and, for rows of 128 dimensions or fewer, a guess that follows how far a list's
   centre leans toward the query (see "Approximate recall that cannot stall"). On rows of more
   dimensions, such as every Cohere table here, 67029a5 returns f7d1000's results bit for bit.
-- **pg_proven** [c2d7438](https://github.com/devanshuDesai/pg_proven/pull/2) (draft) stores the
-  index once (format 5), maps caches under `proven.preload`, and adds `four_bit_levels`, on
+- **pg_proven** [0ef1782](https://github.com/devanshuDesai/pg_proven/pull/2) (draft) stores the
+  index once (format 5), maps caches under `proven.preload`, answers a scan planned before a cache
+  was lost from the table, and adds `four_bit_levels`, on
   **proven** [acd5560](https://github.com/devanshuDesai/proven/pull/2) (draft). The 10M tables in
-  "Storing the index once" were measured on cf0b5e8, whose search code is c2d7438's (cf0b5e8 had
-  4-bit levels on by default; the int8 index was built with them off).
+  "Storing the index once" were measured on cf0b5e8, whose search code is 0ef1782's when the node
+  has a cache (cf0b5e8 had 4-bit levels on by default; the int8 index was built with them off).
 - pg_proven is built without a `target-cpu` flag. pgvectorscale is built with
   `-C target-cpu=native`. The competitors are pgvector 0.8.7 HNSW (m 16, ef_construction 200),
   VectorChord (2,000 lists, epsilon 1.9), pg_vectorsearch's PRISM and pgvectorscale's DiskANN, as
@@ -632,7 +633,7 @@ run instead of once per connection.
 Tests on the merged build: all 15 robust tests pass; `check.sql` passes with and without preload on
 Postgres 18.7 and 17.12 (117 comparisons with 0 differences, and the eight damage cases).
 
-### Storing the index once (pg_proven c2d7438, proven acd5560)
+### Storing the index once (pg_proven 0ef1782, proven acd5560)
 
 The objection: "proven stores its index twice: 14.4 GB at 10M, six times PRISM's 2.4 GB." That was
 true until this change. The pages held every code, and the cache file held them again in the one
@@ -718,6 +719,12 @@ What this shows:
   - The cache the worker made was byte for byte the build's (SHA-256).
   - With `proven.preload` on, the rebuild started at server start, with no query, and the cache was
     there 172 s later, again byte for byte.
+  - A plan made before the cache was lost (a prepared statement's generic plan) still starts an
+    index scan. It used to fail with an ERROR until the rebuild ended. Since pg_proven 0ef1782 it
+    reads the table itself, under its own snapshot, as CREATE INDEX reads rows: at 10M it returned
+    the exact top 10 in 22.6 to 25.0 s a query, with the rebuild held so that it ran alone. The
+    planner's parallel sequential scan of the same query took 10.0 s; the fallback reads the table
+    in one process.
 - **The first query after a restart.** These queries are exact searches (proven's default), so
   they read the whole cache; a warm one takes about 0.2 s.
   - Without `proven.preload`, the first query reads and checks the whole 7.1 GB file: 1.9 to 2.1 s.
@@ -733,8 +740,9 @@ What a competitor can still say:
 - A node with no cache (a standby after a REINDEX on the primary, a backup restored without caches,
   a pg_upgrade) serves sequential scans for about 3 minutes at 10M. These are exact but slow.
   `codes_in_pages = true` avoids this at twice the disk.
-- A plan made before the cache was lost (a prepared statement's generic plan) fails until the
-  rebuild ends, unless `proven.rebuild_wait` is set.
+- A plan made before the cache was lost (a prepared statement's generic plan) answers exactly but
+  slowly until the rebuild ends: 23 to 25 s a query at 10M, against 10 s for a new plan's parallel
+  sequential scan.
 
 ### New SQL features
 
