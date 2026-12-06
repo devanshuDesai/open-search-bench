@@ -37,7 +37,7 @@ The builds:
   on 2b958f4; the 10M side-by-side table on f92b95c; the tail-latency tables on 5d022b8 and e4ddfba.
   The correctness suite passes on e4ddfba; `check.sql` passes on 04b7266, which only moves proven
   to 67029a5.
-- **proven** [67029a5](https://github.com/devanshuDesai/proven/pull/1) has x86 kernels that it
+- **proven** [67029a5](https://github.com/devanshuDesai/proven/commit/67029a5acbb14f4a2504e40568b24511861595e5) (on main) has x86 kernels that it
   chooses at run time, so the default build uses AVX-512 VNNI or AVX2 where the CPU has them,
   two-term int8 query weights for data with one dominant direction (see "Cohere 10M"), the recall
   fix, and a bounded share of rows past the sketches (see "Tail latency, storage and cold
