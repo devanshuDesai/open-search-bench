@@ -611,7 +611,9 @@ def _cv_agg(rng: random.Random, leaf, over: str, scored: bool = False) -> tuple[
         if arg in ("v", "f4"):
             tag = "f"
         elif arg == "un" and distinct:
-            tag = "n"  # the DISTINCT value kept among equal ones decides the sum's display scale
+            # the DISTINCT value kept among equal ones decides the sum's display scale, and an
+            # average's scale beyond trailing zeros (pg_bitbm25 README, "Documented differences"): not compared
+            tag = "n" if fn == "sum" else "skip"
     elif which == 5:
         fn, arg = c(["min", "max"]), c(CV_ORDERABLE)
         tag = {"v": "z", "f4": "z", "un": "n"}.get(arg, "x")  # spec anti-goals: a float zero's sign, a numeric's display scale
@@ -746,12 +748,13 @@ def cv_oracle_sql(stmt: Stmt, table: str = "t", limit: bool = True) -> str:
 
 ZERO = re.compile(r"(?<![\w.])-0(?![\w.])")
 NUMRANGE = re.compile(r"([\[(])([^,]*),([^,]*)([\])])")
+FRACTION = re.compile(r"\d+\.\d+")
 
 
 def _trim(x: str) -> str:
-    """A numeric's text by its value: the fraction's trailing zeros dropped (exact at any
-    precision; Decimal.normalize rounds to 28 digits)."""
-    return x.rstrip("0").rstrip(".") if "." in x else x
+    """Numeric text by value: each number's fraction's trailing zeros dropped, alone or in an
+    array's cells (exact at any precision; Decimal.normalize rounds to 28 digits)."""
+    return FRACTION.sub(lambda m: m[0].rstrip("0").rstrip("."), x)
 
 
 def _cv_norm(value: str | None, tag: str) -> str | None:

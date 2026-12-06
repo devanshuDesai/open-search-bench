@@ -166,6 +166,13 @@ def test_cv_comparisons():
     assert so._cv_norm("1.50", "n") == so._cv_norm("1.5", "n") == "1.5" and so._cv_norm("10", "n") == "10" and so._cv_norm("0.000", "n") == "0"
     assert so._cv_norm(so.I128_MAX + ".0", "n") != so._cv_norm(so.P127, "n") and so._cv_norm("NaN", "n") == "NaN"
     assert so._cv_norm(f"[{so.I128_MAX},{so.P127}.00)", "r") == f"[{so.I128_MAX},{so.P127})" != so._cv_norm(f"[{so.P127},{so.P127})", "r")
+    # an array's cells too (percentile_disc's array form), each by its value
+    assert so._cv_norm("{1.0,NULL,2.50}", "n") == so._cv_norm("{1,NULL,2.5}", "n") == "{1,NULL,2.5}" != so._cv_norm("{1.0,NULL,2.05}", "n")
+    # avg(DISTINCT un) can differ beyond trailing zeros (pg_bitbm25 README): not compared; sum(DISTINCT un) by value
+    r = random.Random(0)
+    items = [so._cv_agg(r, None, "") for _ in range(5000)]
+    assert {tag for sql, tag in items if sql.startswith("avg(DISTINCT un)")} == {"skip"}
+    assert {tag for sql, tag in items if sql.startswith("sum(DISTINCT un)")} == {"n"}
     # R3's bound: a reordered sum is within it, a different one is not; non-finite values exact
     r = random.Random(3)
     xs = [r.uniform(-1e3, 1e3) for _ in range(999)]
