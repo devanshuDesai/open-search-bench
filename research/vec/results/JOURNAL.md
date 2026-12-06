@@ -2017,3 +2017,187 @@ proven need in memory at 10M, against PRISM?
   regions, also after a fold and a prewarm, and prefetch on returns what off returns.
 
 Next: the write-up of round 3's open items; `four_bit_levels` under memory pressure.
+
+## P39. The memory gap, the low-recall tail, a backup race, and a check that checked nothing (2026-12-06)
+
+The questions (from the review of P38): can proven close the gap to PRISM at 4 and 3 GB? Why is
+its 95th percentile higher near 0.92 and 0.96 recall? Is a base backup taken while folds run
+safe? And does robust.py check what it says it does?
+
+- **What a search reads, row by row** (Cohere 1M, kernel lab built with `pages`; 200 queries,
+  1,000 lists, 160 read). `--rows FILE` writes, per query and level, the rows whose codes a search
+  read; `layouts.py` counts the 4 KiB pages those rows take under other layouts of the same bytes.
+  - Rows read a query: 2,507 at level 0, 1,769 at level 1, 173 at level 2 (192-bit sketch). 70%
+    of the rows read at level 0 are read at level 1 too.
+  - **Rows ordered within their lists** (kernel 39d94af, `BuildOptions::order`, on by default):
+    each list's rows are stored in an order that keeps rows near each other in space near each
+    other (a median split along the leading direction, found by three steps of power iteration,
+    down to 16 rows). The same rows and answers; 12% to 20% fewer pages (1,692 to 1,484 a query).
+  - Other layouts of the same bytes (one record a row for some or all levels) would cut pages by
+    up to 34%, but each needs a new format. Not done.
+  - `four_bit_levels` (8, 8, 4 bits): 410 bytes a row against 602, but 3,317 / 2,647 / 558 rows
+    read at the three levels against 2,507 / 1,769 / 173, and 27.6 rows checked in the table
+    against 14.6: 2,019 pages a query against 1,484. Smaller, but more reads.
+  - **Sketch bits.** 256 against 192 at 160 lists: 441 rows past their sketches against 1,253, 787
+    pages against 1,484, the same recall; median 0.79 to 0.82 ms against 0.64 to 0.69, p95 1.06
+    to 1.09 against 1.25 to 1.31. At 40 lists 256 was faster in both (0.34 against 0.39 ms); at
+    320 lists, 10% to 25% slower in median, faster in p95. 384: 217 rows past, 502 pages, slower.
+- **`sketch_dims`** (pg_proven): a reloption for the sketch's length; 0 (the default) keeps the
+  kernel's choice (192 on Cohere).
+- **Cohere 10M, rebuilt with 256 bits and ordered rows** (31 min; cache 7,687,968,952 bytes, 7.2 GB as pg_size_pretty counts). Proven and
+  PRISM alternated twice, all memory, 300 queries, 4 clients:
+
+| recall | proven (lists) | median ms | p95 ms | PRISM (nprobe) | median ms | p95 ms |
+|---|---|---|---|---|---|---|
+| 0.913 / 0.917 | 128 | 1.31 to 1.42 | 2.76 to 2.91 | 40 | 1.67 to 1.68 | 2.23 to 2.26 |
+| 0.964 / 0.955 | 256 | 1.87 to 1.98 | 4.48 to 4.68 | 80 | 2.72 to 2.77 | 3.78 to 3.95 |
+| 0.982 / 0.982 | 384 | 2.43 to 2.44 | 5.82 to 6.23 | 160 | 4.91 to 5.15 | 6.74 to 6.77 |
+| 0.994 / 0.995 | 768 | 3.79 to 4.01 | 9.72 to 10.08 | 320 | 9.72 to 9.73 | 12.41 to 12.96 |
+| 0.9997 / 0.9987 | 2,048 | 8.12 to 8.27 | 16.5 to 17.7 | 1,280 | 37.2 | 46.6 |
+
+  Against the build before (192 bits, rows in input order): 1.31 to 1.42 ms against 1.75 to 1.82
+  at 0.913, 1.87 to 1.98 against 2.22 to 2.29 at 0.964; p95 at 2,048 lists 16.5 to 17.7 ms
+  against 21.6 to 22.0. Below 0.97 recall PRISM's p95 is still 20% to 30% lower; proven's median
+  is 15% to 30% lower.
+- **The low-recall tail.** `tail.py` times 300 queries, then runs each again under EXPLAIN
+  (ANALYZE, BUFFERS) with track_io_timing. Proven's slow queries are the same queries each time
+  (timed against EXPLAIN ANALYZE, correlation 0.97 at 128 lists, 0.99 at 256; 0.96 between the
+  two settings), and read nothing from disk. They are not PRISM's slow queries (correlation 0.56).
+  - In the kernel lab (Cohere 1M, 4,000 lists, 256-bit sketch, share 0.5, `--perq`: each query's
+    counts), the slowest 5% sweep as many rows as the rest but let 4 to 7 times more past their
+    sketches (856 against 190 at 20 lists; 1,871 against 262 at 160), 2 to 4 times more outlast
+    the first level, and 3 to 4 times more reach the last. A linear fit on those counts explains
+    83% to 96% of the time. These are queries whose neighbours lie in a crowd at nearly the same
+    distance: a bound rules out fewer rows. PRISM's work a query is nearly fixed.
+  - A smaller share (`proven.tail`) weighs the unread part of a row less and drops more rows a
+    list, most of them on those queries; the same recall then takes more lists. Lab, 1M, matched
+    recall: at 0.95 to 0.96, 0.35 cut p95 by 10% to 15% at the same median; at 0.98 the gain was
+    small.
+  - Cohere 10M, all memory, alternated twice with PRISM (4 clients, 300 queries; this session ran
+    about 15% slower than the last for both engines):
+
+| recall | proven, share 0.5 | proven, share 0.35 | PRISM |
+|---|---|---|---|
+| ~0.91 | 128 lists: 1.70, p95 3.30 to 3.44 | 128 (0.909): 1.42 to 1.56, p95 2.63 to 2.93 | 40 (0.917): 1.83 to 2.07, p95 2.53 to 2.88 |
+| ~0.96 | 256 (0.964): 2.20 to 2.38, p95 5.07 to 5.19 | 256 (0.960): 2.09 to 2.19, p95 4.11 to 4.20 | 80 (0.955): 2.99 to 3.09, p95 4.03 to 4.59 |
+| ~0.98 | 384 (0.982): 2.93 to 2.95, p95 6.67 to 7.03 | 512 (0.984): 3.13 to 3.20, p95 4.73 to 5.55 | 160 (0.982): 5.72 to 5.82, p95 7.82 |
+| ~0.994 | 768 (0.994): 4.61 to 4.80, p95 11.0 | 1,536 (0.994): 7.62, p95 10.3 to 11.3 | 320 (0.995): 11.2 to 11.3, p95 14.7 to 14.9 |
+
+  (ms; median, then p95.) At a share of 0.35 proven's p95 matches PRISM's at 0.91 and 0.96 recall
+  and its median is 20% to 30% lower; at 0.98 both are lower than PRISM's. The share cannot reach
+  the top: 0.994 at 1,536 and 2,048 lists. Above about 0.98 the default, 0.5, is faster.
+  `proven.recall` still chooses lists at 0.5 (its table was measured there), so the shorter tail
+  needs `proven.probes` and `proven.tail` set by hand. README and the setting's text say so.
+- **Memory** (memtight, each engine alone, 300 queries, the slower of two timed passes):
+  - 256 bits and ordered rows: at 6 GB proven 19.2 ms (5.95 in the second pass), 5.25 and 8.63 ms
+    at 512, 1,024 and 2,048 lists, against PRISM's 14.6, 19.6 and 37.9 at nprobe 320, 640 and
+    1,280: proven faster at every setting. At 4 GB, 35.1, 42.9 and 50.1 against 16.9, 24.7 and
+    49.9; at 3 GB, 66.6, 79.7 and 89.6 against 18.0, 35.6 and 60.6.
+  - Faults by section at 4 GB (perf, `where2.py`): of 102 sampled a query, 39.5 in level 3's
+    codes and 15.3 in its numbers, 23.2 in level 0, 10.9 in the ids, 7.1 in level 2. Level 1 had
+    none: the search asks for it ahead. Level 3 was read a row at a time, each read waiting for
+    the disk.
+  - **Asking for level 3 ahead** (kernel 195e2d5): when advice is on, the search works out which
+    of a list's survivors pass level 2 at the bar as it stands, and asks for those rows at level
+    3 and for their ids before it reads any. The bar only rises, so this covers every row the
+    loop then reads; the loop and the answer are unchanged. Faults a query fell from about 234 to
+    56; at 4 GB, 31.7, 37.2 and 43.5 ms; at 3 GB, 58.3, 67.0 and 73.7 ms. At 4 GB proven at 2,048
+    lists (0.9997) is faster than PRISM at 1,280 (0.9987): 43.5 against 49.9 ms. At lower recall
+    PRISM is 1.5 to 1.9 times faster at 4 GB and 1.2 to 3.2 times at 3 GB, and its p95 is far
+    lower (25 to 79 ms against 142 to 534).
+  - What is left: a query at 4 GB reads 10 to 11 MiB, about the disk's throughput at that rate.
+    The levels proven reads for most rows (sketch, level 0, level 1 and their numbers, 3.2 GB at
+    10M) do not stay in 4 GB beside the table's pages; PRISM's whole index is 2.4 GB.
+  - Tried and dropped: level 1 without random advice (26.5 and 27.1 ms against 25.7 with it, and
+    31.7 against 31.7 before level 3 was asked for ahead: no change); asking for the table pages
+    of the rows the executor may fetch (`PrefetchBuffer`, as a bitmap heap scan does): on fresh
+    queries 30.8 and 31.5 ms with it against 27.3 and 28.0 without, 1.5 MiB more read a query. It
+    asked for more pages than the executor reads.
+- **The first level, read by row past the sketches** (kernel a2ef016; measured as build G1 before it was committed).
+  `bytes.py` snapshots the page cache (mincore) of each section of the cache file and of the table
+  before and after each of 100 fresh queries at 4 GB, 512 lists. On e7b9285 most of a query's
+  10 to 12 MiB were read-ahead windows: with 256-bit sketches about two rows in a hundred of a
+  probed list pass their sketches, and the fault on each such row's first level read 128 KiB
+  around it, most of the list's first level, to use 128 bytes.
+  - Change: past the sketches, a search that asks for rows ahead now asks for each row's first and
+    second levels as the sketches let it through (nine in ten outlast the first), and for the
+    lists it reads whole before it has a bar, as ranges. The kernel names the first level's
+    sections (`Segment::first_level_past_sketches`, where rows have sketches), and pg_proven maps
+    them for random reads only while its searches ask ahead (`Mapped::first_level_by_row`), so an
+    exact search, or one in memory, keeps the system's read-ahead on lists it reads whole. Advice
+    for a page asked for in one of the last eight calls is skipped (a list's rows in doubt share
+    pages of numbers).
+  - faults.py at 4 GB, 512 lists, alternated twice (warmed queries, then fresh): G1 21.5, 22.8,
+    27.6 and 22.7 ms in median against e7b9285's 29.8, 29.1, 27.4 and 27.2; major faults 19 to 26
+    a query in median against 53 to 73; p95 88 to 124 ms against 126 to 157. The bytes read
+    stayed at 9 to 12 MiB a query.
+  - Where those bytes go now (bytes.py, G1): about one page a row, 726 pages a query of level 0
+    codes, 724 of level 1, 748 of level 2, 148 of level 3, 390 of the levels' numbers, 52 of the
+    table and 32 of ids; 7 of sketches. Level 2's misses match level 1's though fewer rows reach
+    it: its pages rarely stay in memory.
+  - Tried and dropped (G2): while asking ahead, all levels mapped as normal (the system then
+    keeps the pages searches use most, since it ignores use through a map marked random), with
+    the advice still asking for exact pages: 25.1 and 22.6 ms against G1's 20.2 and 22.7, the
+    same bytes. The rows a query needs are spread over too many pages for recency to help.
+  - `proven.prefetch = on` against `auto` (4 GB, 1,024 lists, alternated twice): median 24.3 and
+    24.4 against 23.5 and 22.5 ms; p95 160 and 174 against 179 and 192. Auto's lapses cost about
+    10% of p95; the tail is the hard queries (below).
+  - memtight with G1, both engines in the same session, run twice at 4 and 3 GB (300 queries;
+    proven at 512, 1,024 and 2,048 lists, recall 0.988, 0.996 and 0.9997, and in the second run
+    at 768 and 1,536 lists with a share of 0.35, recall 0.989 and 0.994; PRISM at nprobe 320,
+    640 and 1,280, recall 0.995, 0.998 and 0.9987, and 160 in the second run, 0.982). Medians:
+
+| memory | proven 512 / 1,024 / 2,048 | proven 768 / 1,536 at 0.35 | PRISM 160 / 320 / 640 / 1,280 |
+|---|---|---|---|
+| 6 GB | 7.1 / 7.7 / 11.9 | | - / 21.2 / 28.1 / 48.8 |
+| 4 GB | 20.5, 23.0 / 26.0, 29.9 / 35.6, 34.2 | 15.1 / 17.0 | 5.2 / 17.9, 20.2 / 25.5, 39.8 / 47.7, 68.7 |
+| 3 GB | 34.1, 34.7 / 40.6, 41.5 / 47.9, 45.7 | 16.9 / 21.2 | 8.3 / 19.0, 17.0 / 31.9, 32.9 / 61.5, 59.3 |
+
+    p95 at 4 GB: proven 81 to 282 ms at share 0.5, 72 and 88 at 0.35; PRISM 7 to 91. At 3 GB:
+    155 to 388, 89 and 109; PRISM 13 to 83. Against e7b9285 at 4 GB (31.7, 37.2, 43.5 ms) and
+    3 GB (58.3, 67.0, 73.7). PRISM was slower in this session than in the last at 6 GB (14.6,
+    19.6, 37.9 then) and moved by up to 1.6 times between the two runs at 4 GB: the disk, not
+    the build.
+  - Where that leaves the memory gap. At 6 GB proven is 3 to 4 times faster than PRISM. At 4 GB
+    its median is lower than PRISM's from 0.994 recall up (17.0 ms at 0.994 against 17.9 to 20.2
+    at 0.995; 34.2 to 35.6 at 0.9997 against 47.7 to 68.7 at 0.9987); near 0.98 PRISM is about 3
+    times faster (5.2 ms at 0.982 against 15.1 at 0.989). At 3 GB PRISM is faster up to 0.998
+    (31.9 to 32.9 ms) and only proven goes past its best (0.9997 in 45.7 to 47.9 ms). Proven's p95
+    under memory pressure stays 2 to 10 times PRISM's. Its cache is 7.2 GB against PRISM's 2.4,
+    and each row it reads past the sketches costs a page; a layout that kept a row's levels
+    together (the 1M study: 31% fewer pages) is the next step, and needs a new format.
+  - `proven.tail = 0.35` under memory pressure (faults.py at 4 GB, alternated twice): 768 lists
+    (0.989) 14.3 and 14.4 ms, 5.1 to 5.3 MiB read a query, p95 84 to 88; against 512 lists at 0.5
+    (0.988) 21.9 and 25.1 ms, 8.6 to 9.1 MiB, p95 112 to 114.
+- **robust.py checked the index against itself.** Found by the agent that wrote `ops.py`: its
+  sequential side left `enable_seqscan` off from the index side of the same transaction (SET
+  LOCAL lasts to its end), and with every scan type disabled Postgres 18 takes the cheaper
+  disabled path, the index scan. And psycopg prepares a statement it has run five times; the
+  prepared plan then runs whatever the settings say. So the exact, concurrent-reader and cache
+  checks compared the index with itself. The id-based checks (MVCC, replica, promote) were sound.
+  Fixed: each side sets all three scan types, each has its own SQL text, connections never
+  prepare automatically, and `check_sides` exits unless, in the check's own transaction, the
+  index side plans a proven index scan and the other side a Seq Scan, in the order the check
+  runs them.
+- **A base backup could hold no cache** (found by the `ops.py` agent). pg_basebackup lists a
+  directory, then copies its files. A fold between the two renamed its temporary file to the new
+  cache and removed the old one, so the backup held the half-written temporary file (355 MB) and
+  no cache; the restored node rebuilt it from the table. Fixed in pg_proven:
+  - a file being written is named `pgsql_tmp<name>.<what>tmp.<pid>`; base backups skip files so
+    named;
+  - a fold keeps the file it replaced for `proven.replaced_cache_keep` (an hour by default; one
+    such file an index, the one before goes at the next fold). Past that time the next fold, or
+    the first backend to map the new cache, removes it. Only files named before the one in hand
+    are removed (a backend that read the metapage just before a fold may meet the newer one).
+  - check.sql's new `check_keep.sql`: a fold keeps the file it replaced, the next fold removes
+    the one before, and a new backend past the time removes it; a cache being written is named
+    `pgsql_tmp...`.
+- **The ops agent's other results** (`lab/vec/ops.py`, Cohere 100k): point-in-time recovery to a
+  restore point, an LSN and the end of the archive, row by row against the writers' log; logical
+  replication to two subscribers; pgbouncer in transaction mode, with prepared statements and
+  `SET LOCAL`; pg_upgrade from 17. All pass. A subscriber whose index was built before the initial
+  copy has a model made from 10,000 rows and searches 1.7 times slower until a REINDEX.
+- **Checks on the committed build** (pg_proven 3b33f4e, proven a2ef016): once.py 63 of 63; the
+  kernel's 70 tests pass.
+- **Not done.** A Citus cluster: the agent asked to set one up was stopped by the session's
+  permission check before it started.

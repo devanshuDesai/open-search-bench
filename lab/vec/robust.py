@@ -48,7 +48,9 @@ def dsn(node, db="postgres"):
 
 
 def connect(node, db="postgres", autocommit=True):
-    c = psycopg.connect(dsn(node, db), autocommit=autocommit)
+    """(psycopg prepares a statement it has run 5 times, and Postgres then runs the prepared statement's cached plan
+    whatever enable_seqscan and enable_indexscan say: so no automatic prepares here.)"""
+    c = psycopg.connect(dsn(node, db), autocommit=autocommit, prepare_threshold=None)
     try:
         register_vector(c)
     except psycopg.ProgrammingError:  # a new database: no vector type yet
@@ -76,15 +78,37 @@ def record(test, ok, **fields):
 
 def topk(c, q, k=10, index=True, where=""):
     """(ids, distances) of the k nearest, by the index or by a sequential scan, inside the caller's transaction."""
+    sides(c, index)
+    side = "index" if index else "seq"  # (a text of each side's own, so that no prepared statement serves both)
+    rows = c.execute(f"/* {side} */ SELECT id, embedding <=> %s FROM {T} {where} ORDER BY embedding <=> %s LIMIT {k}", (q, q)).fetchall()
+    return [r[0] for r in rows], np.array([r[1] for r in rows])
+
+
+def sides(c, index):
+    """The settings for one side of the check. Each side sets all three scan types: SET LOCAL lasts to the end of the
+    transaction, and with every scan type disabled Postgres 18 takes the cheaper disabled path, the index scan."""
     if index:
         c.execute("SET LOCAL enable_seqscan = off")
         c.execute("SET LOCAL enable_indexscan = on")
     else:
+        c.execute("SET LOCAL enable_seqscan = on")
         c.execute("SET LOCAL enable_indexscan = off")
         c.execute("SET LOCAL enable_bitmapscan = off")
         c.execute("SET LOCAL max_parallel_workers_per_gather = 0")
-    rows = c.execute(f"SELECT id, embedding <=> %s FROM {T} {where} ORDER BY embedding <=> %s LIMIT {k}", (q, q)).fetchall()
-    return [r[0] for r in rows], np.array([r[1] for r in rows])
+
+
+def check_sides(c, k=10, where=""):
+    """Exits unless, in this transaction, the index side plans a proven index scan and the other side a Seq Scan, in
+    the order the check runs them."""
+    q = np.zeros(768, dtype=np.float32)
+    q[0] = 1
+    got = []
+    for index in (True, False, True, False):
+        sides(c, index)
+        plan = "\n".join(r[0] for r in c.execute(f"EXPLAIN SELECT id, embedding <=> %s FROM {T} {where} ORDER BY embedding <=> %s LIMIT {k}", (q, q)).fetchall())
+        got.append("index" if re.search(r"Index Scan using \S*proven", plan) and "Disabled: true" not in plan else ("seq" if "Seq Scan" in plan and "Index" not in plan else plan))
+    if got != ["index", "seq", "index", "seq"]:
+        sys.exit(f"the check's two sides do not plan as they should: {got}")
 
 
 def uses_index(c, where=""):
@@ -104,6 +128,7 @@ def exact(node, queries, db="postgres", k=10, where=""):
         used, plan = uses_index(c, where)
         if not used:
             sys.exit(f"the index scan is not used:\n{plan}")
+        check_sides(c, k, where)
         for i, q in enumerate(queries):
             ia, da = topk(c, q, k, True, where)
             ib, db_ = topk(c, q, k, False, where)
