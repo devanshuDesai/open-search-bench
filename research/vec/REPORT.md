@@ -679,7 +679,7 @@ before, and `bulkload.py`'s rows in `results/log.tsv`.)
   0.352 ms a row against 0.331 to 0.339 before, in turn (1% to 4% slower in both turns, within the host's drift);
   VectorChord, 0.236 to 0.246 in the same turns.
 
-### Created empty, then loaded: `lab/vec/grow.py` (pg_proven 414e00f, 8db0c8b and bfabb4a)
+### Created empty, then loaded: `lab/vec/grow.py` (pg_proven 414e00f, 8db0c8b, bfabb4a and c42c831)
 
 The question: a schema migration or an ORM often creates the index while the table is empty, and
 the rows come later. Does each index stay fast? For each engine: `CREATE TABLE` and its index on
@@ -724,8 +724,8 @@ same rows, indexed after the load. x86, 4 cores.
 
   The rebuild did not cut queries a second. It raised p99 by 0.9 to 1.1 ms, no more than the
   same REINDEX by hand (1.0 to 1.5 ms), and not at all with a one-thread build, which took 10%
-  longer. (Measured on 8db0c8b; bfabb4a changes how the worker starts and locks, not the
-  REINDEX.) Each rebuild, automatic or
+  longer. (Measured on 8db0c8b; bfabb4a and c42c831 change how the worker starts, locks and
+  connects, not the REINDEX.) Each rebuild, automatic or
   by hand, had one query of 0.5 to 0.7 s, at the swap or just after it. We did not find its
   cause.
 - **What it gives way to.** The rebuild holds the table's `ShareUpdateExclusiveLock`, as every
@@ -734,7 +734,10 @@ same rows, indexed after the load. x86, 4 cores.
   marked as autovacuum's workers are. So a session that waits `deadlock_timeout` for that lock (an
   `ALTER TABLE`, a manual `VACUUM` or `ANALYZE`, a `CREATE INDEX`) cancels the rebuild. The
   worker then drops the invalid index that the REINDEX left, and tries again 1, 2 and 4 minutes
-  later. After the fourth failure, the index waits an hour for a fold to try it again. `once.py`
+  later. After the fourth failure, the index waits an hour for a fold to try it again. A session
+  that does not wait `deadlock_timeout` (a `NOWAIT` lock, or a `lock_timeout` below it) fails
+  instead, as it does against autovacuum or a REINDEX by hand. The worker connects as the table's
+  owner, so the owner, a superuser or a member of `pg_signal_backend` can cancel it. `once.py`
   tests this:
   - **A1.** Created empty and loaded to 100k rows by three writers, while a reader compared the
     index's exact answers with a sequential scan: rebuilt by the worker, 0 differences during and
@@ -747,21 +750,27 @@ same rows, indexed after the load. x86, 4 cores.
     transaction loads rows past the line, folds, waits 1.5 s, then runs `ANALYZE` and `ALTER
     TABLE`. (2) Session B inserts a row and stays open; a rebuild starts and waits for B; B then
     runs `ANALYZE` and `ALTER TABLE` and commits. On 8db0c8b, transaction (1) failed with
-    "deadlock detected". On bfabb4a, both committed; in (2), B's statements took 0.21 s, and the
-    worker took the deadlock error, dropped its leftover and rebuilt the index a minute later.
+    "deadlock detected". On bfabb4a and c42c831, both committed. In (2), B's statements took
+    0.21 s on bfabb4a and 0.59 s on c42c831, which looks for deadlocks each half
+    `deadlock_timeout` and not each 100 ms. The worker took the deadlock error, dropped its
+    leftover and rebuilt the index a minute later.
   - **A5.** `ALTER DATABASE ... SET` of `transaction_timeout` 300 ms, `lock_timeout` 50 ms,
     `statement_timeout` 100 ms and `default_transaction_read_only`, with a transaction that holds
     the rebuild up for 2 s. On 8db0c8b the rebuild stopped on the lock timeout, the worker's
     connection was ended by the transaction timeout, and an invalid `_ccnew` index was left. On
     bfabb4a the index was rebuilt, and an event trigger on `ddl_command_end` saw its `REINDEX`.
+  - **A6.** The table belongs to a `NOLOGIN` role. A login role in `pg_signal_backend`, not the
+    owner and not a superuser, cancels the waiting rebuild with `pg_cancel_backend`. On c42c831
+    the cancel worked; the event trigger saw the worker's `DROP INDEX` and `REINDEX` as the
+    owner; the worker rebuilt the index a minute later, with 0 differences.
 - **Faults a review found, and fixed in bfabb4a.** A sub-agent read the worker against the
   Postgres 18 source. Its findings, each now fixed:
   - The worker started at the fold, inside the transaction that grew the index, and REINDEX
     CONCURRENTLY waits for every transaction that writes to the table. If that transaction then
     ran `ANALYZE` or DDL on the table, it closed a cycle, and Postgres failed the user's
     transaction (A4). The worker now starts when that transaction commits, and checks for
-    deadlocks 1 ms into each of its lock waits and every 100 ms after, so it finds any cycle
-    first and gives way.
+    deadlocks 1 ms into each of its lock waits and every 100 ms after (each half
+    `deadlock_timeout` since c42c831), so it finds any cycle first and gives way.
   - The database's and role's settings reached the worker (A5). It now overrides the settings
     autovacuum overrides, with a 1 h `lock_timeout`.
   - Started from a vacuum, the worker could wait in the table's lock queue behind that vacuum and
@@ -772,6 +781,30 @@ same rows, indexed after the load. x86, 4 cores.
     Names are now the catalog's bytes, and each step checks that a name still names its index.
   - The worker's statements did not fire event triggers or utility hooks (pgaudit). They now run
     through a portal and `ProcessUtility`, as a client's statements do.
+- **Faults a second review found, and fixed in c42c831.** A second sub-agent read bfabb4a:
+  - When the `DROP INDEX CONCURRENTLY` of one leftover failed, its rollback let go of the
+    worker's session locks. The worker went on to the next leftover and waited in the table's
+    lock queue, where later sessions waited behind it. It now stops at the first failed drop,
+    checks that it still holds the table, and takes each leftover's lock only when it is free.
+  - The worker connected as the bootstrap superuser: only a superuser could cancel it, and event
+    triggers saw a superuser's statements. It now connects as the table's owner (A6), and leaves
+    an index alone whose owner changed after the fold.
+  - A `synchronous_commit` set on the database could make each of the REINDEX's commits wait for
+    a synchronous standby, where a cancel is only a warning. A user's `ALTER TABLE` would then
+    wait as long as the standby was away. The worker now always commits without that wait.
+  - With `deadlock_timeout` below 100 ms, a user's own deadlock check could come before the
+    worker's (each 100 ms), and fail the user. And each check takes all 16 lock-table partition
+    locks: 36,000 checks in an hour's wait. The worker now checks each half `deadlock_timeout`
+    (5 ms to 1 s; 7,200 an hour at the default).
+  - A session that does not wait `deadlock_timeout` (`NOWAIT`, or a lower `lock_timeout` or
+    `statement_timeout`) fails against the rebuild. Not changed, as it fails the same way against
+    autovacuum; the docs no longer say "never".
+  - Not changed, and now in the README: the first use of each of pg_proven's shared tables in a
+    server's run makes a dynamic shared memory segment. If parallel queries hold every slot at that
+    moment, that statement fails with "too many dynamic shared memory segments" and rolls back.
+
+  On c42c831, once.py A1 to A6 pass, and so do W2's six checks; `check.sql`, with the library
+  preloaded, has 0 of 160 counts differing.
 - **A fault found on the way.** The first build of the worker crashed the server with a
   segfault (once.py A2) when it dropped a REINDEX's leftover with `DROP INDEX CONCURRENTLY`. That
   statement commits inside `RemoveRelations`, and its list of objects to drop was in the

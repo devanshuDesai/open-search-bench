@@ -3196,3 +3196,48 @@ eight findings. Two new tests reproduce the worst on 8db0c8b:
 dropped its leftover and rebuilt the index a minute later; no deadlock error outside the worker.
 A5: the index was rebuilt, no stop and no leftover, and the event trigger recorded `REINDEX`. A2
 (an `ALTER TABLE` while the rebuild waits) still ends in 0.21 s.
+
+**A second review (of bfabb4a).** A second sub-agent, told the same, found eight faults. We
+checked each against the Postgres 18 source before we changed anything.
+1. An abort releases session locks too (`ProcReleaseLocks(false)` releases all). So when the
+   `DROP INDEX CONCURRENTLY` of one leftover failed, the worker had lost its hold on the table,
+   and the drop of the next leftover waited in the table's lock queue, with later sessions behind
+   it. Fixed: the worker stops at the first failed drop, checks with `LockHeldByMe` that it still
+   holds the table before each drop, and takes each leftover's lock only when it is free.
+2. A session that does not wait `deadlock_timeout` (`LOCK ... NOWAIT`, a `lock_timeout` or
+   `statement_timeout` below it, as migration tools with lock retries set) fails against the
+   rebuild, since Postgres sends the autovacuum-style cancel only at `deadlock_timeout`. Not
+   changed: such a session fails the same way against autovacuum and a REINDEX by hand. The README
+   and the GUC's text now say so, and no longer say "never".
+3. `synchronous_commit` was overridden only when the server's value was past `local`. A database
+   set to `on` made each of the REINDEX's commits wait for a synchronous standby while the worker
+   held the table, and in that wait a cancel is only a warning (`SyncRepWaitForLSN`). Fixed:
+   always `local`, or `off` when the server runs with `off`.
+4. Each deadlock check takes all 16 lock-table partition locks. At one check each 100 ms, a wait
+   of an hour behind a `pg_dump` made 36,000 of them. Fixed in part: one check each half
+   `deadlock_timeout` (5 ms to 1 s), so 7,200 an hour at the default.
+5. With `deadlock_timeout` below 100 ms, the user's check could run before the worker's, and the
+   user's transaction failed. Fixed by the same change: the worker checks twice within any
+   `deadlock_timeout`.
+6. The worker ran as the bootstrap superuser, so only a superuser could cancel it
+   (`pg_signal_backend` cannot signal a superuser's backend).
+7. And event-trigger functions ran as that superuser when a table owner's load caused a rebuild.
+   An owner of such a function could then run code as a superuser. Fixed (6 and 7): the worker
+   connects as the table's owner, with `BGWORKER_BYPASS_ROLELOGINCHECK` so that a `NOLOGIN` owner
+   works, and does not rebuild an index whose owner changed after the fold. Postgres 18 does not
+   count background workers against a role's connection limit.
+8. The first use of a named DSM segment in a server's run creates it, and that fails with "too
+   many dynamic shared memory segments" when parallel queries hold every slot. The statement that
+   needed it (a user's insert, for the first fold that outgrows its lists) then fails. The same
+   holds for pg_proven's other three shared tables. Not changed; written in the README's "Not
+   yet" (d8e3672). A fix needs a subtransaction, which a parallel worker may not start, or static
+   shared memory, which needs `shared_preload_libraries`.
+
+**After (c42c831).** A new test, A6: the table's owner is a `NOLOGIN` role; a login role in
+`pg_signal_backend` cancels the waiting rebuild; the event trigger records the worker's
+`DROP INDEX` and `REINDEX` as the owner; the worker rebuilds a minute later, 0 of 40 queries
+differ. A1 to A6 pass. In A4, B's statements now take 0.59 s, not 0.21: the worker looks for the
+cycle each 500 ms (half the default `deadlock_timeout`), not each 100 ms. That is still well
+before B's own check at 1 s. The full suite on bfabb4a passed 75 of 76: W2 failed once on its
+timing ("fold 0 -> 1 -> 1"), and passed its six checks when run again on c42c831. `check.sql`
+with the library preloaded: 0 of 160 counts differ.
