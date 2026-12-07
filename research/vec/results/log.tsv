@@ -3717,3 +3717,10 @@ levels=128,128,256,256	clip=4	k=10	probe=316/316	recall=1.0000	identical=20/20	m
 2026-12-07T09:13:42	pg_sweep	openai3072-200k	index=proven coded_dims=0	probes=128	k=10	recall=0.9703	ms_median=3.064	ms_p95=4.371	pass_medians=3.21/3.00/3.06	nq=300
 2026-12-07T09:13:46	pg_sweep	openai3072-200k	index=proven coded_dims=0	probes=256	k=10	recall=0.9873	ms_median=3.297	ms_p95=4.805	pass_medians=3.30/3.29/3.48	nq=300
 2026-12-07T09:13:51	pg_sweep	openai3072-200k	index=proven coded_dims=0	probes=512	k=10	recall=0.9980	ms_median=3.968	ms_p95=6.139	pass_medians=3.97/3.94/4.57	nq=300
+2026-12-07T09:24:07	pg_sweep	openai3072-200k	index=proven coded_dims=1024	probes=8	k=10	recall=0.7160	ms_median=7.717	ms_p95=10.767	pass_medians=7.70/8.05/7.72	nq=300
+2026-12-07T09:24:23	pg_sweep	openai3072-200k	index=proven coded_dims=1024	probes=16	k=10	recall=0.8033	ms_median=13.238	ms_p95=17.895	pass_medians=12.94/13.65/13.24	nq=300
+2026-12-07T09:24:50	pg_sweep	openai3072-200k	index=proven coded_dims=1024	probes=32	k=10	recall=0.8797	ms_median=22.172	ms_p95=32.522	pass_medians=23.52/22.17/22.09	nq=300
+2026-12-07T09:25:36	pg_sweep	openai3072-200k	index=proven coded_dims=1024	probes=64	k=10	recall=0.9377	ms_median=38.399	ms_p95=59.985	pass_medians=36.99/38.40/43.27	nq=300
+2026-12-07T09:26:53	pg_sweep	openai3072-200k	index=proven coded_dims=1024	probes=128	k=10	recall=0.9703	ms_median=65.187	ms_p95=104.749	pass_medians=65.19/64.60/68.68	nq=300
+2026-12-07T09:28:53	pg_sweep	openai3072-200k	index=proven coded_dims=1024	probes=256	k=10	recall=0.9873	ms_median=99.159	ms_p95=175.004	pass_medians=99.16/102.34/92.99	nq=300
+2026-12-07T09:31:57	pg_sweep	openai3072-200k	index=proven coded_dims=1024	probes=512	k=10	recall=0.9980	ms_median=143.863	ms_p95=297.654	pass_medians=163.50/143.86/141.23	nq=300
