@@ -3321,3 +3321,4 @@ levels=128,128,256,256	clip=4	k=10	probe=316/316	recall=1.0000	identical=20/20	m
 2026-12-07T00:16:45	robust	cohere-100k	test=dump_restore	result=pass	build=pg-rec	mismatched=0	restore_s=106.6
 2026-12-07T00:17:36	robust	cohere-100k	test=partition	result=pass	build=pg-rec	partitions=4	mismatched=0	merge_append=True
 2026-12-07T00:17:42	robust	cohere-100k	test=files	result=pass	build=pg-rec	tablespace_cache_files=1->1	mismatched=0	dropped_index_files=0	dropped_database_dir=removed
+2026-12-07T00:19:27	robust	cohere-100k	test=check_sql	result=pass	build=pg-rec	exit=0	tail=drop cascades to table proven_damage.cases | drop cascades to function proven_damage.damage(integer) | drop cascades to function proven_damage.after(integer)
