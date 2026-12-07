@@ -3342,3 +3342,9 @@ levels=128,128,256,256	clip=4	k=10	probe=316/316	recall=1.0000	identical=20/20	m
 2026-12-07T04:31:28	robust	cohere-100k	test=mvcc	result=pass	build=pg-fold-73fc85b	failures=none	mismatched=0
 2026-12-07T04:36:50	robust	cohere-100k	test=concurrent	result=pass	build=pg-fold-73fc85b	insert=509065	update=170048	delete=169170	error=0	reader_checked=305	reader_mismatched=0	reader_errors=0	after_mismatched=0	after_vacuum_mismatched=0
 2026-12-07T04:49:02	robust	cohere-100k	test=approx	result=pass	build=pg-fold-73fc85b	probes=256	insert=286469	update=95757	delete=95188	error=0	checked=499	invalid=0	why=none	recall_quiet=0.9960	recall_during=0.9990	recall_after=0.9980	reader_errors=0	fold=45
+2026-12-07T04:53:20	robust	cohere-100k	test=crash	result=pass	build=pg-fold-73fc85b	inserts_before_kill=0	rows_after=814093	mismatched=0	insert_after_recovery=found
+2026-12-07T04:59:50	robust	cohere-100k	test=cache_deleted	result=pass	build=pg-fold-73fc85b	files_before=2	files_remade=1	first_plan=seq scan	rebuilt_s=3.6	mismatched=0
+2026-12-07T04:59:50	robust	cohere-100k	test=cache_damaged	result=pass	build=pg-fold-73fc85b	damage=zeroed 64 KiB of 16898-0-16898-163f6e62931a78b2-45.20af6eb2c70a33eb.seg (469 MiB)	mismatched=0	error=none	still_damaged=False
+2026-12-07T04:59:50	robust	cohere-100k	test=cache_killed	result=pass	build=pg-fold-73fc85b	killed=True	temporary_files=none	mismatched_after=0
+2026-12-07T05:07:48	robust	cohere-100k	test=replica	result=pass	build=pg-fold-73fc85b	before_mismatched=0	after_mismatched=0	after_second_fold_mismatched=0	failures=none	standby_cache_files=2
+2026-12-07T05:10:04	robust	cohere-100k	test=promote	result=pass	build=pg-fold-73fc85b	failures=none	mismatched=0	fold_result=1
