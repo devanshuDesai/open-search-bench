@@ -3636,3 +3636,15 @@ levels=128,128,256,256	clip=4	k=10	probe=316/316	recall=1.0000	identical=20/20	m
 2026-12-07T08:51:24	pg_clients	openai3072-200k	engine=prism	setting=nprobe=320	keep_one_in=1	k=10	clients=4	qps=224
 2026-12-07T08:51:35	pg_clients	openai3072-200k	engine=prism	setting=nprobe=640	keep_one_in=1	k=10	clients=4	qps=128
 2026-12-07T08:52:01	pg_run	openai3072-200k	engine=seqscan	setting=exact	keep_one_in=1	k=10	recall=1.0000	ms_median=1276.569	ms_mean=1320.161	ms_p95=1486.781	qps=1	pass_medians=1276.57	nq=20
+2026-12-07T08:52:18	pg_load	openai3072-200k	rows=200000	seconds=16.7	table_mb=1590	type=halfvec
+2026-12-07T08:53:40	pg_build	openai3072-200k/halfvec	engine=proven	seconds=81.8	index_mb=38	lists=
+2026-12-07T08:54:23	pg_run	openai3072-200k/halfvec	engine=proven	setting=probes=0	keep_one_in=1	k=10	recall=0.9997	ms_median=37.119	ms_mean=35.758	ms_p95=48.681	qps=28	pass_medians=36.37/37.12/37.32	nq=300
+2026-12-07T08:54:27	pg_run	openai3072-200k/halfvec	engine=proven	setting=probes=32	keep_one_in=1	k=10	recall=0.8850	ms_median=2.637	ms_mean=2.706	ms_p95=3.536	qps=370	pass_medians=2.62/2.64/2.73	nq=300
+2026-12-07T08:54:30	pg_run	openai3072-200k/halfvec	engine=proven	setting=probes=64	keep_one_in=1	k=10	recall=0.9347	ms_median=2.778	ms_mean=2.810	ms_p95=3.332	qps=356	pass_medians=2.75/2.78/2.79	nq=300
+2026-12-07T08:54:34	pg_run	openai3072-200k/halfvec	engine=proven	setting=probes=128	keep_one_in=1	k=10	recall=0.9660	ms_median=3.079	ms_mean=3.115	ms_p95=3.893	qps=321	pass_medians=3.01/3.08/3.17	nq=300
+2026-12-07T08:54:38	pg_run	openai3072-200k/halfvec	engine=proven	setting=probes=256	keep_one_in=1	k=10	recall=0.9853	ms_median=3.696	ms_mean=3.736	ms_p95=5.020	qps=268	pass_medians=3.34/3.70/3.71	nq=300
+2026-12-07T08:54:43	pg_run	openai3072-200k/halfvec	engine=proven	setting=probes=512	keep_one_in=1	k=10	recall=0.9963	ms_median=3.821	ms_mean=4.011	ms_p95=5.198	qps=249	pass_medians=3.70/3.82/4.34	nq=300
+2026-12-07T08:54:49	pg_run	openai3072-200k/halfvec	engine=proven	setting=probes=1024	keep_one_in=1	k=10	recall=0.9990	ms_median=4.790	ms_mean=5.020	ms_p95=6.755	qps=199	pass_medians=4.62/4.79/4.95	nq=300
+2026-12-07T08:54:53	pg_run	openai3072-200k/halfvec	engine=proven	setting=recall=0.9	keep_one_in=1	k=10	recall=0.9347	ms_median=2.968	ms_mean=3.052	ms_p95=4.073	qps=328	pass_medians=2.91/2.97/2.99	nq=300
+2026-12-07T08:54:56	pg_run	openai3072-200k/halfvec	engine=proven	setting=recall=0.95	keep_one_in=1	k=10	recall=0.9660	ms_median=3.113	ms_mean=3.151	ms_p95=3.882	qps=317	pass_medians=3.08/3.11/3.19	nq=300
+2026-12-07T08:55:01	pg_run	openai3072-200k/halfvec	engine=proven	setting=recall=0.99	keep_one_in=1	k=10	recall=0.9853	ms_median=3.526	ms_mean=3.583	ms_p95=4.588	qps=279	pass_medians=3.43/3.53/3.65	nq=300
