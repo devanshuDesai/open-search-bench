@@ -2844,3 +2844,121 @@ by at most 1%. `check.sql` on the new build: 0 of 152 checks differ.
 3,072 dimensions. With 200 connections that is 3.4 GB. `proven.half_basis = off` gives it back.
 A copy in the cache file, shared by every backend, would not cost it, but changes the format; not
 done.
+
+## P46. Many tenants in one index: filters that keep one row in 1,000 and in 10,000 (2026-12-07)
+
+The question: a SaaS product keeps every customer's rows in one table and asks for the nearest rows
+of one customer. With 1,000 or 10,000 customers of equal size, a filter keeps one row in 1,000
+(1,000 rows) or one in 10,000 (100 rows) of Cohere 1M. Earlier rounds (P03, P17, REPORT "Filtered
+search") stopped at one in 100. Does each engine still answer, and how fast? (A partial HNSW index
+for each tenant, the fastest answer at one in 100, would mean 1,000 or 10,000 indexes here; not
+run.)
+
+**Setup.** Cohere 1M (768 dimensions, `vector`), the filter `id % N = 7`, 200 queries, LIMIT 10,
+recall against the exact top 10 of the kept rows. `pgbench.py --keep N` (`tenants.sh`), one engine
+at a time, each index built, run at both filters and dropped. proven carries `(id % 10000)`,
+`(id % 1000)`, `(id % 100)` and `(id % 10)` as filter columns (one index for every tenant
+count). HNSW uses pgvector's iterative scan (`relaxed_order`), VectorChord its prefilter, PRISM
+has no filter (the executor drops rows), and a b-tree on the tenant expression with a sort is the
+exact baseline. pg_proven 48d3351.
+
+| one row in | proven, exact | b-tree, then sort | sequential scan | HNSW, iterative | VectorChord, prefilter | PRISM |
+|---|---|---|---|---|---|---|
+| 1,000 | 1.0 in 1.83 ms | 1.0 in 4.82 ms | 1.0 in 56 ms | 0.98 in 227 ms (0.67 in 55 at 20,000 tuples) | 0.88 in 40 ms (320 of 2,000 lists) | 0.38 in 136 ms |
+| 10,000 | 1.0 in 1.43 ms | 1.0 in 0.97 ms | 1.0 in 50 ms | 0.975 in 997 ms (0.20 in 62 at 20,000) | 0.52 in 128 ms | 0.04 in 78 to 210 ms |
+
+(The b-tree and the sequential scan ran 20 queries, the others 200; HNSW's unlimited scan ran 20.)
+
+**What held.** The index answered a tenant's query exactly, from its filter column, in under 2 ms
+at both sizes: 2.6 times faster than the b-tree at 1,000 rows a tenant, 120 times faster than
+HNSW at 0.98, and 22 times faster than VectorChord, which reached only 0.88. A graph or a list
+index that does not hold the filter must walk past the other tenants' rows: HNSW's iterative scan
+read up to a million tuples to reach 0.975 at one in 10,000, and PRISM, which hands rows to the
+executor to drop, found almost none of the tenant's nearest rows.
+
+**What did not hold, 1: `proven.recall` under a narrow filter.** The list count that
+`proven.recall` picks came from a table the build measured with no filter. Under a filter the
+10 nearest kept rows are farther out, among more lists. Recall of the kept 10 against the lists
+read (`proven.probes`, `filtgrid.sh`, pg_proven 48d3351):
+
+| lists | no filter | 1 in 10 | 1 in 100 | 1 in 1,000 | 1 in 10,000 |
+|---|---|---|---|---|---|
+| 16 | 0.797 | 0.593 | 0.263 | 0.070 | 0.011 |
+| 64 | 0.904 | 0.781 | 0.492 | 0.181 | 0.039 |
+| 256 | 0.972 | 0.918 | 0.752 | 0.430 | 0.129 |
+| 1,024 | 0.998 | 0.985 | 0.940 | 0.766 | 0.336 |
+| 4,096 | 1.0 | 0.999 | 0.995 | 0.969 | 0.728 |
+| 8,192 | 1.0 | 1.0 | 1.0 | 0.998 | 0.927 |
+| all 15,625 (exact), ms | 32.7 | 9.6 | 3.8 | 1.78 | 1.48 |
+
+A target of 0.95 picked 256 lists: 0.97 with no filter, 0.43 at one row in 1,000, 0.13 at one in
+10,000. The lists that reach a given recall grow as about (1/s)^a for a share s kept, with one a
+for each target from one row in 10 to one in 10,000: a is about 0.65 for 0.8, 0.5 for 0.9 and
+0.4 for 0.97. A fixed a would fit Cohere and maybe not data of another shape, so the index
+measures it. The fix (pg_proven 6eee391): the build measures the table a second time under a
+filter of its own that keeps one row in 100, picked by a hash (`proven_filtered_recall`); a scan
+under quals that keep a share s reads p (1/s)^a lists, with a = log(P/p) / log(100) from the
+counts p and P that reached the target in the two tables. The build's second table matched the
+grid's column at one in 100 (512 lists: 0.861 against 0.862; 1,024: 0.933 against 0.940). It
+costs the build about 9 s at 1M (REINDEX 88 s, against 79 s without it).
+
+**What did not hold, 2: a search that runs dry.** A search of some lists under a narrow filter
+can find fewer kept rows than its LIMIT (two lists of 64 rows hold about two rows that one in 100
+keeps). The scan then searched the same lists again for more rows, and the query could return
+fewer rows than its LIMIT. Now such a search reads four times as many lists, and so on, until it
+has its rows (6eee391; `check.sql` checks both a search of two lists and one at a recall target).
+
+**What did not hold, 3: tiny tenants.** At 100 rows a tenant, a b-tree on the tenant column and
+a sort (0.97 ms) beat proven's exact search (1.43 ms). A profile of the backend: half the time in
+`Segment::scan` itself (the walk of the filter bits list by list, a prefetch loop), about 10% in a
+sort, 5% ranking all 15,625 list centres; scoring the 100 rows was a small part. A sub-agent
+changed the kernel (proven 12d027e): under a filter that keeps fewer than one row in 8, a search
+of every list finds the kept rows in one pass over the bitmap and ranks only the lists that hold
+them (kernel benchmark, 1M synthetic rows: 1.11 ms to 89 us at one in 10,000, 1.49 to 0.42 ms at
+one in 1,000). Searches of some lists read the same lists as before, bit for bit; searches of
+every list return the same rows and bounds, but in 20% of them a different first row ruled out
+(the row that closes the answer, lower bound = the 10th's, no upper bound). A search of some lists
+still ranks every centre, so at one in 1,000 the exact search (0.60 ms) cost less than one at
+target 0.95 (1.06 ms, 0.9885). pg_proven a85d625 then reads every list once the kept rows in the
+lists a search would skip are no more than one for every 8 lists. Timed in turn with the b-tree
+(`turns.py --where`, 200 queries, 5 rounds, `tenants3.sh`):
+
+| one row in | proven, exact | proven, target 0.95 | b-tree, then sort |
+|---|---|---|---|
+| 1,000 | 1.0 in 0.72 ms | 1.0 in 0.65 ms | 4.38 ms |
+| 10,000 | 1.0 in 0.48 ms | 1.0 in 0.48 ms | 0.70 ms |
+
+(On the kernel alone, before a85d625: exact 0.60 and 0.43 ms, b-tree 4.39 and 0.82 ms.)
+
+**The recall targets on the final build** (a85d625, `tenants2.sh`; one engine, not in turn):
+
+| target | no filter | 1 in 10 | 1 in 100 | 1 in 1,000 | 1 in 10,000 |
+|---|---|---|---|---|---|
+| 0.8 | 0.859 in 0.67 ms | 0.855 in 0.77 | 0.862 in 0.79 | 1.0 in 0.89 | 1.0 in 0.46 |
+| 0.9 | 0.945 in 0.64 | 0.938 in 0.92 | 0.940 in 0.94 | 1.0 in 0.74 | 1.0 in 0.56 |
+| 0.95 | 0.972 in 0.83 | 0.970 in 1.42 | 0.978 in 1.36 | 1.0 in 0.81 | 1.0 in 0.55 |
+| 0.99 | 0.998 in 0.97 | 0.996 in 2.02 | 0.995 in 1.61 | 1.0 in 0.79 | 1.0 in 0.54 |
+
+Every target held at every filter. (An earlier run of the same table on 6eee391, while a kernel
+build shared the four cores, gave the same recall in the first three columns and 0.65 to 1.60 ms:
+the host's speed drifts by 20 to 30%, so compare times only within a table.)
+
+**Tenants keyed by uuid or text.** A product's tenant column is often a `uuid` or `text`, and a
+proven filter column took only integers, booleans, dates and timestamps. A second sub-agent added
+`uuid`, `text` and `varchar` filter columns (pg_proven 03c6153): the index keeps a 64-bit hash of
+each value, by the type's own extended hash function under the column's collation (so a
+nondeterministic ICU collation works too), and answers `=`, `IN` and `= ANY` from it. A value that
+only collides with the one asked for adds a row, and the executor's recheck of every filter qual
+on the heap drops it; under `<>` a collision would drop a row unseen, so `<>` and ranges on these
+columns go to the executor. `check.sql` tests real 64-bit collisions (found with Pollard's rho
+for the fixed seed), the delta, a fold, a rebuild from the table, generic plans and a
+case-insensitive ICU collation: 162 comparisons, 0 differ. On its own cluster (100k rows,
+64 dimensions, 1,000 uuid tenants, another session's benchmark running): 0.24 ms with the uuid as
+a filter column, 36.7 ms with the filter left to the executor (the scan walked 7,600 rows), 0.34 ms
+for a b-tree on the uuid, then a sort.
+
+**Not done.** HNSW, VectorChord and PRISM were not rerun on the final build: their numbers above
+are from the same day, the same machine, run one at a time. No tenant sizes between one in 100 and
+one in 1,000, or skewed tenants (one large customer among many small ones). The rule that reads
+every list was tuned at 768 dimensions; at 3,072 a kept row costs more to score, so near its edge
+it may read every list where some lists would cost less (the answer is exact either way).
