@@ -3112,7 +3112,8 @@ PANIC's exit and its reconnect raced the restart; W2 failed once for lack of dis
 a rerun). `check.sql`: 160 comparisons, 0 differ.
 
 ### What holds
-- A load into an index created empty ends within 11 to 16% of a fresh build at equal recall, with
+- A load into an index created empty ends 11 to 12% slower than a fresh build at equal recall
+  (interpolated between probes: 0.972 in 0.75 ms against 0.68, 0.997 in 0.99 against 0.89), with
   no command from the user. HNSW's load is 28 times longer. VectorChord stays 63 to 170 times
   slower until a REINDEX.
 - Rebuilds give way to DDL as autovacuum does. Answers stay exact during and after a rebuild, on
