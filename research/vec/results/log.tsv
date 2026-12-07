@@ -3751,3 +3751,16 @@ levels=128,128,256,256	clip=4	k=10	probe=316/316	recall=1.0000	identical=20/20	m
 2026-12-07T09:40:47	pg_build	openai3072-200k/halfvec	engine=proven	seconds=128.2	index_mb=38	lists=
 2026-12-07T09:45:46	pg_build	openai3072-200k/halfvec	engine=hnsw	seconds=299.7	index_mb=1562	lists=
 2026-12-07T09:46:14	pg_build	openai3072-200k/halfvec	engine=vchordrq	seconds=27.2	index_mb=1667	lists=447
+2026-12-07T09:47:55	pg_turns	openai3072-200k	index=proven 32 half	set=SETproven.probes=32	k=10	recall=0.8850	ms_median=3.235	rounds=3.99/3.01/3.59/3.24/3.21	nq=300
+2026-12-07T09:47:55	pg_turns	openai3072-200k	index=hnsw 20 half	set=SEThnsw.ef_search=20	k=10	recall=0.9127	ms_median=2.189	rounds=2.58/2.02/2.30/2.19/2.07	nq=300
+2026-12-07T09:47:55	pg_turns	openai3072-200k	index=vchordrq 10 half	set=SETvchordrq.probes='10';SETvchordrq.epsilon=1.9	k=10	recall=0.8940	ms_median=1.763	rounds=1.71/1.77/1.76/1.71/1.95	nq=300
+2026-12-07T09:47:55	pg_turns	openai3072-200k	index=proven 64 half	set=SETproven.probes=64	k=10	recall=0.9347	ms_median=3.340	rounds=3.52/3.03/3.10/3.46/3.34	nq=300
+2026-12-07T09:47:55	pg_turns	openai3072-200k	index=hnsw 40 half	set=SEThnsw.ef_search=40	k=10	recall=0.9583	ms_median=3.015	rounds=3.02/3.07/2.84/3.21/2.91	nq=300
+2026-12-07T09:47:55	pg_turns	openai3072-200k	index=vchordrq 20 half	set=SETvchordrq.probes='20';SETvchordrq.epsilon=1.9	k=10	recall=0.9450	ms_median=2.830	rounds=2.62/2.83/2.52/3.01/2.89	nq=300
+2026-12-07T09:47:55	pg_turns	openai3072-200k	index=proven 128 half	set=SETproven.probes=128	k=10	recall=0.9660	ms_median=3.937	rounds=4.02/3.94/3.78/4.14/3.66	nq=300
+2026-12-07T09:47:55	pg_turns	openai3072-200k	index=vchordrq 40 half	set=SETvchordrq.probes='40';SETvchordrq.epsilon=1.9	k=10	recall=0.9723	ms_median=4.566	rounds=4.29/4.31/5.17/4.93/4.57	nq=300
+2026-12-07T09:47:55	pg_turns	openai3072-200k	index=proven 256 half	set=SETproven.probes=256	k=10	recall=0.9853	ms_median=4.196	rounds=3.86/3.89/4.20/4.49/4.85	nq=300
+2026-12-07T09:47:55	pg_turns	openai3072-200k	index=hnsw 80 half	set=SEThnsw.ef_search=80	k=10	recall=0.9837	ms_median=4.651	rounds=4.43/4.62/4.65/4.94/4.86	nq=300
+2026-12-07T09:47:55	pg_turns	openai3072-200k	index=vchordrq 80 half	set=SETvchordrq.probes='80';SETvchordrq.epsilon=1.9	k=10	recall=0.9833	ms_median=8.171	rounds=8.08/7.86/9.14/8.74/8.17	nq=300
+2026-12-07T09:47:55	pg_turns	openai3072-200k	index=proven 512 half	set=SETproven.probes=512	k=10	recall=0.9963	ms_median=5.155	rounds=4.41/4.90/5.23/5.66/5.15	nq=300
+2026-12-07T09:47:55	pg_turns	openai3072-200k	index=hnsw 160 half	set=SEThnsw.ef_search=160	k=10	recall=0.9933	ms_median=8.027	rounds=7.60/7.72/8.03/8.65/8.37	nq=300
