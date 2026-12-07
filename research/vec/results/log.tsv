@@ -3692,3 +3692,6 @@ levels=128,128,256,256	clip=4	k=10	probe=316/316	recall=1.0000	identical=20/20	m
 2026-12-07T09:04:23	pg_sweep	openai3072-200k	index=proven coded_dims=0	probes=16	k=10	recall=0.8033	ms_median=1.915	ms_p95=2.226	pass_medians=1.92/1.90/1.92	nq=300
 2026-12-07T09:04:25	pg_sweep	openai3072-200k	index=proven coded_dims=0	probes=32	k=10	recall=0.8797	ms_median=2.112	ms_p95=2.565	pass_medians=2.12/2.09/2.11	nq=300
 2026-12-07T09:04:28	pg_sweep	openai3072-200k	index=proven coded_dims=0	probes=64	k=10	recall=0.9377	ms_median=2.179	ms_p95=2.735	pass_medians=2.28/2.18/2.12	nq=300
+2026-12-07T09:04:31	pg_sweep	openai3072-200k	index=proven coded_dims=0	probes=128	k=10	recall=0.9703	ms_median=2.405	ms_p95=3.223	pass_medians=2.48/2.41/2.34	nq=300
+2026-12-07T09:04:34	pg_sweep	openai3072-200k	index=proven coded_dims=0	probes=256	k=10	recall=0.9873	ms_median=2.594	ms_p95=3.560	pass_medians=2.57/2.73/2.59	nq=300
+2026-12-07T09:04:38	pg_sweep	openai3072-200k	index=proven coded_dims=0	probes=512	k=10	recall=0.9980	ms_median=2.944	ms_p95=4.036	pass_medians=2.87/2.94/2.95	nq=300
