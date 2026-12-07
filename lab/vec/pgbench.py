@@ -167,12 +167,28 @@ def filtered_truth(ds, Q, keep, k):
     return ids[np.argsort(-sims, axis=1, kind="stable")[:, :k]]
 
 
-def client(sql, settings, Q, ready, go, out):
+def planned(c, sql, q, own):
+    """Stops the run unless the plan of `sql` for the query vector `q` reads the index `own`.
+
+    Sequential scans are turned off for every engine with an index: an engine whose cost estimate
+    grows with its setting (PRISM at 640 lists on OpenAI 500k, a TOASTed table the planner thinks is
+    small) can otherwise be planned as a parallel sequential scan, which would be timed in its place.
+    """
+    text = lambda v: v.decode() if isinstance(v, bytes) else v  # the benchmark database is SQL_ASCII
+    plan = "\n".join(text(r[0]) for r in c.execute("EXPLAIN " + sql, (q,)).fetchall())
+    if own not in plan:
+        raise SystemExit(f"the plan does not read {own}:\n{plan}")
+
+
+def client(sql, settings, Q, ready, go, out, own=None):
     """One connection of a throughput run, in its own process: the query set once, timed from `go`."""
     with psycopg.connect(DSN, autocommit=True) as c:
         register_vector(c)
         for s in settings:
             c.execute(s)
+        if own:
+            c.execute("SET enable_seqscan = off")
+            planned(c, sql, Q[0], own)
         cur = c.cursor(binary=True)
         for q in Q[:10]:
             cur.execute(sql, (q,), prepare=True).fetchall()
@@ -197,7 +213,7 @@ def throughput(c, ds, own, sql, settings, Q, clients):
     try:
         ctx = multiprocessing.get_context("spawn")
         ready, go, out = ctx.Semaphore(0), ctx.Event(), ctx.Queue()
-        procs = [ctx.Process(target=client, args=(sql, settings, Q, ready, go, out)) for _ in range(clients)]
+        procs = [ctx.Process(target=client, args=(sql, settings, Q, ready, go, out, own)) for _ in range(clients)]
         for p in procs:
             p.start()
         for _ in procs:
@@ -232,9 +248,14 @@ def run(ds, engines, nq, keep=0, k=10, clients=1):
                 if ENGINES[e][0] and (keep or e != "btree"):  # every engine starts with its index in memory
                     c.execute("CREATE EXTENSION IF NOT EXISTS pg_prewarm")
                     c.execute(f"SELECT {'proven_prewarm' if e == 'proven' else 'pg_prewarm'}('{index_name(ds, e, keep)}'::regclass)")
+                indexed = bool(ENGINES[e][0]) and (keep or e not in ("btree", "hnsw_partial"))
+                if indexed:
+                    c.execute("SET LOCAL enable_seqscan = off")
                 for label, settings in (FILTERED if keep else {n: v[1] for n, v in ENGINES.items()})[e]:
                     for s in settings:
                         c.execute(s.replace("SET ", "SET LOCAL ", 1))
+                    if indexed:
+                        planned(c, sql, Q[0], index_name(ds, e, keep))
                     cur = c.cursor(binary=True)
                     slow = e in ("seqscan", "btree")
                     n = min(nq, 20) if slow else nq
