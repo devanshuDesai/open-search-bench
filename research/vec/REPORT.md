@@ -72,6 +72,7 @@ The builds:
 | "It gives up concurrency." | Cohere 1M, recall about 0.99, 8 clients on 4 cores: proven 3,248 queries/s, HNSW 839, PRISM 1,233, VectorChord 534. Three clients inserting into a 1M index, one row a transaction, while a fourth queries (two runs): proven 2,679 to 3,006 rows/s with its queries at 0.90 to 1.11 ms median and 1.7 to 2.2 ms p99 throughout; VectorChord 3,710 to 4,210 rows/s, queries 2.57 to 4.07 and 4.2 to 6.9 ms; HNSW 876 rows/s, 3.21 and 5.1 ms. Folds run in a background worker: no insert waited over 1 s. PRISM, with three writers, failed a writer in 2 of 2 runs and, in a separate test, silently lost 2.8% of the rows inserted (see "Writes under load"). Loading 50,000 rows into the 800k index in one statement, in turn with VectorChord: by `COPY`, 0.069 to 0.076 ms a row against 0.082 to 0.090; by `INSERT ... SELECT`, 0.064 to 0.073 against 0.074 to 0.087; and 0 of 20 exact queries differed from a sequential scan after each load (see "Bulk loads"). | With one row a transaction, VectorChord still inserts more rows a second: 20% more in one run after proven 96c9304 (3,336 against 2,771), down from 38% to 40%. A row inserted alone costs proven 0.34 to 0.40 ms of CPU, against VectorChord's 0.24 to 0.31, timed in turn. At 100 rows a statement the two are even (0.120 to 0.137 ms a row against 0.124 to 0.142). VectorChord has fewer slow inserts (3 to 6 over 100 ms in 200,000, against 23 to 40, in three runs). The slow inserts of every engine wait for the WAL's fsync; proven's come near its folds and when the kernel flushes, every 30 s. |
 | "It is fast only on Apple silicon." | At equal recall on Cohere 1M, proven is 2.5 to 9.0 times faster than HNSW on x86 (3.3 to 8 on ARM). Exact search takes 13.0 ms on the final build (2b958f4, 200 queries, the index with filter columns) and 15.4 ms in the scorecard below (9d432c3, 500 queries), before HNSW reaches 0.998 (19.2 ms). | Exact search is still 3.5 to 4.2 times slower than on ARM (3.7 ms): it reads about 7 GB/s, this machine's memory bandwidth for one thread. |
 | "It is fast only at 768 dimensions." | OpenAI 500k, 1,536 d, x86, all five engines in one session with their plans checked: from 0.95 recall up proven is the fastest, 0.9914 in 1.53 ms against HNSW's 6.46, VectorChord's 12.0, PRISM's 3.67 to 4.13 and DiskANN's 16.6; 8 clients near 0.99: 2,475 queries/s against 689, 453, 1,118 and 295. At LIMIT 100 it is faster than PRISM at every recall and than HNSW wherever HNSW reaches the recall. Exact in 24.6 ms, against 2.66 s for a sequential scan (see "OpenAI 500k, 1,536 d, x86"). At 3,072 d (OpenAI 500k lifted; HNSW refuses `vector(3072)`), with the engines timed in turn and the 16-bit basis (`proven.half_basis`): near 0.975 recall proven ties PRISM and is 1.5 times VectorChord; from 0.99 up it is the fastest, 1.34 to 2.0 times PRISM and 2.4 times VectorChord; on `halfvec` (before the 16-bit basis) 1.11 to 1.56 times HNSW from 0.984, 5.9 times at 0.999 (see "3,072 d, x86"). | Near 0.85 recall PRISM is 1.2 to 1.4 times faster and VectorChord 1.1 times; at LIMIT 100 below 0.90 VectorChord is 8% to 14% faster. proven rotates each query by a dense PCA basis (7.9 MB at 1,536 d), where the others use a Hadamard transform. `proven.recall` targets the top 10, so at LIMIT 100 it finds less than its target. At 3,072 d, below 0.95 recall PRISM and VectorChord are about 1.2 times faster even with the 16-bit basis (1.6 to 1.9 times without it), and HNSW on `halfvec` was 1.1 to 1.5 times faster before it. The basis there is 34 MB; its 16-bit copy costs each backend that searches the index 17 MB of its own memory (`proven.half_basis = off` gives it back). |
+| "It is fast only on LLM embeddings." | On SIFT 500k (128 d, L2) and GloVe 1M (200 d, cosine), each HNSW and VectorChord setting is slower than a proven setting of equal or higher recall: on SIFT by 1.6 to 5.7 times (0.9922 in 0.55 ms; HNSW 0.9946 in 3.34, VectorChord 0.9918 in 2.11), on GloVe by 1.6 to 10 times (0.955 in 2.13 ms; VectorChord 0.928 in 9.39, HNSW 0.929 in 21.9). With 4 clients, 1,881 queries a second at 0.955 on GloVe against HNSW's 193 at 0.929 and VectorChord's 393 at 0.928. proven reached 0.9986 on SIFT (2.92 ms, with `proven.tail = 1`) and 0.989 on GloVe (3.47 ms); our sweeps of HNSW stopped at 0.997 and 0.929, of VectorChord at 0.993 and 0.964. Exact search takes 10.1 and 81.5 ms, against 122 and 962 ms for a sequential scan. The indexes are smaller: 134 and 353 MB with the cache file, against 385 and 710 MB for HNSW and 349 and 547 MB for VectorChord (see "Few dimensions"). | On GloVe, whose neighbours stand out least from the other rows, exact search takes 81.5 ms, 5 to 6 times its time on Cohere 1M. On SIFT the default `proven.tail` stops near 0.994, so `proven.recall = 0.995` found 0.993; above 0.993, set `proven.probes` and `proven.tail = 1` by hand. With 4 clients below 0.85 recall on SIFT, the three engines are within 10% of each other. |
 | "It works only with limited data types." | `vector`, `halfvec`, `sparsevec` (up to 16,000 dimensions) and `bit` (Hamming, up to 16,000 bits), and arrays of `vector` and `halfvec`. L2, cosine and inner product (`<#>`), all exact. Filter columns of `int2`, `int4`, `int8`, `bool`, `date`, `timestamp` and `timestamptz`, with `=`, `<`, `<=`, `>`, `>=`, `<>`, `IN` and `= ANY`; and of `uuid`, `text` and `varchar` (kept as a 64-bit hash under the column's collation, ICU's case-insensitive ones too), with `=`, `IN` and `= ANY` (pg_proven 03c6153). | No Jaccard distance for `bit`. A `sparsevec` row is stored densely, so very wide sparse vectors (SPLADE-style, 30,000 dimensions) are refused. `<>` and ranges on `uuid` and `text` columns, `NOT IN`, and filter columns of `numeric` or `char(n)` go to the executor. |
 | "It is not crash safe." | After a kill without a checkpoint: 0 differences. After a fault injected between a fold's dead-row bits and its metapage: 0 differences. The old build returned wrong rows there in 107 of 200 queries. A cache file with 64 KiB zeroed fails its checksum, and proven rebuilds it from the pages. | |
 | "It does not scale out." | Across simulated machines (2 ms links through a proxy that can cut them): a synchronous standby served 2,867 reads of the row just written with 0 failures; two failovers under writes lost 0 acknowledged writes, and the old primary, brought back with pg_rewind, answered exactly; a standby cut off for 80 s while the primary ran REINDEX CONCURRENTLY gave 0 wrong answers during and after (see "Several machines"). Over four shards of 250k rows, scatter-gather gives 3.3 times HNSW's throughput at recall 0.99. Through a postgres_fdw coordinator the merged answer is exact (0 of 100 queries differ). A function that queries each shard alone, `nearest(q, k)`, sends the LIMIT to each shard: 29.6 ms a query instead of 107. | Through postgres_fdw the shards are still queried one after another, and each sends its 10 rows' vectors as text. For low latency, query the shards from the application (1.64 ms median above). Citus also sends the LIMIT to each shard, but we did not run it. |
@@ -81,7 +82,7 @@ The builds:
 | "Its index is too big." | Stored once (pg_proven c2d7438), proven's index at Cohere 10M is 7.3 GB: 158 MB of pages and a 7.1 GB cache, against 14.4 GB before, 19.5 GB for pgvector HNSW and 15.6 GB for the table itself. After each fold, the disk holds the cache twice for `proven.replaced_cache_keep` (an hour by default), so with steady writes at 10M, disk use is about 14.4 GB for that hour. Setting it to 0 removes the old file at once; a node restored from a base backup taken during a fold then makes its cache again from the table. Format 4 holds 14.4 GB at all times. A node that loses its cache makes it again from the table in about 3 minutes, byte for byte, while queries take the exact sequential scan. | PRISM's index is 2.4 GB. `four_bit_levels` makes proven's 6.5 GB, at a cost of 5% to 12% of the median with all memory; with less memory it is as fast as the int8 index, not faster (see "The memory gap and the low-recall tail, again"). |
 | "It needs its whole index in memory." | No. At Cohere 10M (a 7.2 GB cache, a 15.6 GB table), with 4 GiB or 3 GiB for Postgres, its shared buffers and the page cache together, and with queries that the warm-up did not run, proven's median is 1.3 to 2.3 times lower than PRISM's at every recall. With `sketch_dims = 384`, at 4 GiB: 0.986 in 8.3 ms (p95 18.9) against PRISM's 0.984 in 13.0 (p95 22.1); 0.998 in 17.4 ms (p95 45.3) against 31.0 (p95 43.6); 0.9993 in 26.3 ms against 54.4. proven then reads 1.1 to 4.5 MiB a query from disk, PRISM 2.3 to 16.6 (see "Fresh queries at true memory budgets"). | Under memory pressure, proven's p95 is up to 18% higher than PRISM's at equal recall (at 0.9993: 80.5 ms against 72.0 at 4 GiB). With the default 192 or 256-bit sketches it is 1.5 to 2.4 times PRISM's: use `sketch_dims = 384` when the cache does not stay in memory. The earlier memory tables in this report give budgets about 1.65 GiB too high and time repeated queries (see the correction in "When the cache is not all in memory"). |
 | "It slows down when the index is created before the data, or the table outgrows its build." | Created on an empty table and loaded to 800k Cohere rows, proven's index is rebuilt by a background worker with `REINDEX CONCURRENTLY` as it grows (pg_proven 8db0c8b). It ends at 0.979 in 0.79 ms and 0.9993 in 1.02, against 0.972 in 0.68 and 0.997 in 0.89 for a build after the load. Without the rebuild it was 1.75 to 2.3 times as slow. Indexes built on 200k or 400k rows and loaded to 800k were as fast at equal recall as a fresh build. HNSW's load took 3,030 s against proven's 108; VectorChord created empty is 63 to 170 times slower than after a REINDEX. During a rebuild, inserts and queries go on, and exact answers stay exact on the primary and a standby (once.py A1; see "Created empty, then loaded"). | The rebuilds made the load take 108 s rather than 51, since they share the CPU, and no cost limit slows them down. During a rebuild the disk holds two caches. A DDL statement, or a manual `VACUUM` or `ANALYZE`, that waits for the rebuild's lock cancels it; the worker tries again 1, 2 and 4 minutes later. Rows added after a build take about 630 bytes a row of index pages (768 d) until the next build. |
-| "Its recall target is a guess." | `proven.recall` searches the first of 1, 2, 4, ... lists that reached the target in a table the build measured with its own rows as queries. On Cohere's own query set, targets 0.95, 0.97 and 0.99 found 0.955, 0.982 and 0.997 at 10M, and 0.972, 0.985 and 0.997 at 800k. Under filters from 1 row in 10 to 1 in 10,000, every target from 0.8 to 0.99 held (Cohere 1M). The exact answer to check a target against is the default, `proven.recall = 1`. HNSW, VectorChord, PRISM and DiskANN have no recall setting: each is tuned by hand (see "What `proven.recall` finds"). | With no filter, targets below 0.95 can miss: the table is optimistic for queries unlike the rows (at 10M, 128 lists found 0.900 where it says 0.9405, so 0.93 found 0.900; at 800k, 0.8 and 0.85 found 0.773 and 0.844). The margin that holds 0.95 and up costs time: at 10M, 0.95 searched 256 lists in 2.98 ms, where 162 reach 0.95 in the table; but those 162 found 0.911. |
+| "Its recall target is a guess." | `proven.recall` searches the first of 1, 2, 4, ... lists that reached the target in a table the build measured with its own rows as queries. On Cohere's own query set, targets 0.95, 0.97 and 0.99 found 0.955, 0.982 and 0.997 at 10M, and 0.972, 0.985 and 0.997 at 800k. Under filters from 1 row in 10 to 1 in 10,000, every target from 0.8 to 0.99 held (Cohere 1M). The exact answer to check a target against is the default, `proven.recall = 1`. HNSW, VectorChord, PRISM and DiskANN have no recall setting: each is tuned by hand (see "What `proven.recall` finds"). | With no filter, targets below 0.95 can miss: the table is optimistic for queries unlike the rows (at 10M, 128 lists found 0.900 where it says 0.9405, so 0.93 found 0.900; at 800k, 0.8 and 0.85 found 0.773 and 0.844). From 0.95 up the misses we saw are small: on SIFT 500k 0.995 found 0.9930, on GloVe 1M 0.99 found 0.9886 (see "Few dimensions"). The margin costs time: at 10M, 0.95 searched 256 lists in 2.98 ms, where 162 reach 0.95 in the table; but those 162 found 0.911. |
 | "It runs only on the newest Postgres." | Postgres 17.12 and 18.7. On 17.12 (pg_proven 9997edf), `check.sql` passes with and without preloading the library, all 14 correctness tests pass with 0 differences, and `ALTER EXTENSION pg_proven UPDATE` from 0.1.0 leaves a catalog identical to a fresh install. | Nothing older than 17. On 17, EXPLAIN shows no "Index Searches" count (a Postgres 18 feature). Installing needs a superuser, so it cannot run on managed services that do not ship it. |
 
 ### Scorecard on 1M rows, x86
@@ -267,6 +268,85 @@ Below 0.95 PRISM and VectorChord are now about 1.2 times faster (from 1.6 to 1.9
 proven ties PRISM; from 0.99 up it is the fastest, 2.0 times PRISM at 0.997. The cost is memory:
 each backend that searches the index holds its own copy, 17 MB at 3,072 d (3.8 MB at 1,536, 0.8
 at 768). `halfvec` and 4 clients were not run again.
+
+### Few dimensions: SIFT 500k (128 d, L2) and GloVe 1M (200 d, cosine) (pg_proven c42c831)
+
+The objection: proven is fast only on LLM embeddings, whose many dimensions and clear structure
+suit its bounds. Two older sets test it, from VectorDBBench's copies (ann-benchmarks.com is not
+reachable from this machine): SIFT 500k, 128-d image descriptors with whole-number values, under
+Euclidean distance (`<->`), and GloVe 1M, 200-d word vectors under cosine distance, stored as
+`halfvec` to save disk. `prepare.py` computes the true 100 nearest of 1,000 queries exactly.
+`pgbench.py` now reads the metric from the dataset and uses the `_l2_ops` classes for L2
+(VectorChord without spherical centres). The method is the scorecard's: 500 queries at LIMIT 10,
+one untimed pass, then the median of three timed passes; queries a second from 4 clients. HNSW is
+m 16, ef_construction 200; VectorChord 2,000 lists, epsilon 1.9.
+
+GloVe is a hard set for every index. The mean Euclidean distance from a query to a row, over its
+distance to its 10th nearest neighbour (median of 200 queries), is 1.27 for GloVe, against 1.49
+for Cohere 1M and 2.31 for SIFT: GloVe's neighbours stand out least from the other rows.
+
+**SIFT 500k** (single client: recall in ms; 4 clients: queries a second):
+
+| recall | proven | HNSW | VectorChord |
+|---|---|---|---|
+| ~0.80 to 0.85 | 0.8478 in 0.31 (32 lists); 8,806/s | 0.7858 in 0.58 (ef 10); 8,260/s | 0.7638 in 0.48 (probes 10); 8,005/s |
+| ~0.88 to 0.93 | 0.9298 in 0.39 (64); 7,519/s | 0.8868 in 0.80 (ef 20); 5,710/s | 0.8800 in 0.70 (20); 6,688/s |
+| ~0.95 to 0.97 | 0.9738 in 0.41 (128); 7,477/s | 0.9550 in 1.18 (40); 3,618/s | 0.9516 in 0.94 (40); 4,682/s |
+| ~0.985 | 0.9872 in 0.49 (256); 6,662/s | 0.9862 in 1.94 (80); 2,474/s | 0.9838 in 1.35 (80); 3,087/s |
+| ~0.992 | 0.9922 in 0.55 (512); 6,096/s | 0.9946 in 3.34 (160); 1,406/s | 0.9918 in 2.11 (160); 2,117/s |
+| ~0.993 | 0.9930 in 0.65 (1,024); 5,470/s | | 0.9930 in 3.72 (320); 1,136/s |
+| ~0.997 | 0.9978 in 1.94 (512, `proven.tail = 1`); 2,250/s | 0.9970 in 5.49 (320); 800/s | |
+| top | 0.9986 in 2.92 (1,024, tail 1); 1,569/s | 0.9970 (ef 640 and 1,000 add nothing) | |
+| exact | 0.9986 in 10.1 ms | | |
+
+A sequential scan takes 122 ms. Exact search finds 0.9986, not 1, because SIFT has tied distances
+at the 10th place, and the truth file names one of the tied rows. Each HNSW and VectorChord row is
+slower than a proven row of equal or higher recall: HNSW by 1.9 to 4.0 times up to 0.986, and by
+1.7 and 2.8 times at 0.9946 and 0.997 (against 0.9978 in 1.94 ms); VectorChord by 1.6 to 5.7 times. With 4 clients below 0.85
+recall the three are within 10% of each other. `proven.recall` 0.9, 0.95 and 0.99 found 0.930,
+0.974 and 0.992. Builds: proven 18.5 to 19.4 s, 17 MB of pages and a 117 MB cache file; HNSW
+139.6 s, 385 MB; VectorChord 30.7 s, 349 MB.
+
+**Where proven loses on SIFT.** With the default `proven.tail` (0.5), approximate search stops
+near 0.994 at any list count (2,048 lists: 0.9936). The build's table, measured on the index's own
+rows at that tail, goes on to 0.995 at 1,024 lists and 0.9985 at 4,096, so `proven.recall = 0.995`
+searched 1,024 lists and found 0.9930: a miss of 0.002. `proven.recall = 0.999` found no count in
+the table and searched every list, which is exact (0.9986 in 8.9 ms). Above 0.993, set
+`proven.probes` and `proven.tail = 1` by hand. `proven.hedge = 1` adds little here (512 lists:
+0.9930 against 0.9922).
+
+**GloVe 1M** (`halfvec`):
+
+| recall | proven | HNSW | VectorChord |
+|---|---|---|---|
+| ~0.82 | 0.8218 in 0.89 (512 lists); 4,376/s | 0.8138 in 4.41 (ef 160); 894/s | 0.8294 in 3.70 (probes 40); 1,060/s |
+| ~0.87 to 0.885 | 0.8690 in 1.03 (1,024); 3,614/s | 0.8692 in 7.87 (320); 524/s | 0.8852 in 5.78 (80); 668/s |
+| ~0.91 to 0.93 | 0.9140 in 1.47 (`proven.recall = 0.9`); 2,910/s | 0.9108 in 14.4 (640); 273/s; 0.9288 in 21.9 (1,000); 193/s | 0.9278 in 9.39 (160); 393/s |
+| ~0.955 to 0.964 | 0.9550 in 2.13 (0.95); 1,881/s | | 0.9640 in 15.1 (320); 227/s |
+| ~0.99 | 0.9886 in 3.47 (0.99); 1,081/s | | |
+| exact | 0.9996 in 81.5 ms; 51/s | | |
+
+A sequential scan takes 962 ms. Each HNSW and VectorChord row is slower than a proven row of
+higher recall: HNSW by 1.6 to 10 times (ef 1,000: 0.929 in 21.9 ms, against 0.955 in 2.13),
+VectorChord by 2.7 to 4.4 times (probes 320: 0.964 in 15.1 ms, against 0.989 in 3.47). With 4
+clients the ratios are about the same: 1,881 against 193 queries a second at 0.95 and 0.929;
+1,081 against 227 at 0.989 and 0.964. In our sweeps HNSW stopped at 0.929 and VectorChord at
+0.964; higher `ef_search` or `probes` would go further, at more than 22 and 15 ms. Builds: proven
+61.1 s, 34 MB of pages and a 319 MB cache file; HNSW 408.2 s, 710 MB; VectorChord 38.4 s, 547 MB.
+
+**Where proven loses on GloVe.** Its exact search takes 81.5 ms, 5 to 6 times its time on Cohere
+1M with 768 dimensions: in a set whose neighbours stand out so little, the bounds drop fewer rows.
+It is still 12 times faster than the sequential scan, and neither other index has an exact mode.
+Fixed list counts give less recall than on Cohere (1,024 lists: 0.869), so a hand-set
+`proven.probes` must be higher here; `proven.recall` chose 2,048 to 8,192 lists and found 0.914,
+0.955 and 0.9886 for 0.9, 0.95 and 0.99, the last a miss of 0.0014.
+
+**A fault in the harness, found here.** `pgbench.py` ran each setting's `SET LOCAL` statements in
+one transaction for every setting of an engine, so a setting that one label set and the next
+label did not set carried into it. Every earlier sweep sets the same settings in each label, so
+none was affected; the first SIFT run of `proven.tail` and `proven.hedge` was (it showed hedge 1
+reaching 0.9978, which was tail 1 carried over). Each label now runs in its own savepoint
+(`pages.py` too), and the rows above are from the rerun.
 
 ### What the x86 kernels changed
 

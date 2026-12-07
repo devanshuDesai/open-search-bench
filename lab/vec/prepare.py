@@ -25,8 +25,8 @@ def read_raw(name, n):
         import h5py
         f = h5py.File(raw / "sift-128-euclidean.hdf5", "r")
         return np.asarray(f["train"][:n], dtype=np.float32), np.asarray(f["test"][:1000], dtype=np.float32), "l2"
-    import pyarrow.parquet as pq  # VectorDBBench layout: shuffle_train.parquet / test.parquet, columns id, emb
-    pf = pq.ParquetFile(raw / "shuffle_train.parquet")
+    import pyarrow.parquet as pq  # VectorDBBench layout: (shuffle_)train.parquet / test.parquet, columns id, emb
+    pf = pq.ParquetFile(raw / "shuffle_train.parquet" if (raw / "shuffle_train.parquet").exists() else raw / "train.parquet")
     n = min(n, pf.metadata.num_rows)
     base, at = None, 0
     for batch in pf.iter_batches(batch_size=20_000, columns=["emb"]):
@@ -41,7 +41,7 @@ def read_raw(name, n):
             break
     q = pq.read_table(raw / "test.parquet", columns=["emb"]).column(0).combine_chunks()
     queries = q.flatten().to_numpy(zero_copy_only=False).reshape(len(q), -1).astype(np.float32)
-    return base, queries, "cos"
+    return base, queries, "l2" if name.startswith(("sift", "gist")) else "cos"  # (VectorDBBench's metrics)
 
 
 def exact_gt(base, queries, k=GT_K):
@@ -77,8 +77,8 @@ def main():
     a = ap.parse_args()
     base, queries, metric = read_raw(a.raw, a.n)
     if metric == "cos":
-        base /= np.linalg.norm(base, axis=1, keepdims=True)
-        queries /= np.linalg.norm(queries, axis=1, keepdims=True)
+        base /= np.maximum(np.linalg.norm(base, axis=1, keepdims=True), np.finfo(np.float32).tiny)
+        queries /= np.maximum(np.linalg.norm(queries, axis=1, keepdims=True), np.finfo(np.float32).tiny)
     out = ROOT / (a.out or a.raw)
     out.mkdir(parents=True, exist_ok=True)
     base.tofile(out / "base.f32")

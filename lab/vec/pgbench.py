@@ -35,6 +35,7 @@ DSN = "host=localhost port=28900 user=bench dbname=postgres"
 LISTS = 0  # --lists: vchordrq's list count, when not its default here
 COLUMNS = False  # --columns: filter on real columns of a copy of the table (`<dataset>_f`: cat = id % 100, bucket = id % 10)
 TYPE = "vector"  # --type: the column's type, vector or halfvec
+METRIC = "cos"  # the dataset's metric (meta.json): "cos" (unit vectors, <=>) or "l2" (<->)
 PROVEN_COLS = (100, 10)  # --proven-cols: the proven index's filter columns, as `id % N`
 
 
@@ -96,8 +97,18 @@ def logged(ds):
 
 
 def half(using):
-    """An engine's USING clause for the column's type."""
-    return using.replace("vector_cosine_ops", "halfvec_cosine_ops") if TYPE == "halfvec" and using else using
+    """An engine's USING clause for the column's type and the dataset's metric."""
+    if not using:
+        return using
+    if TYPE == "halfvec":
+        using = using.replace("vector_cosine_ops", "halfvec_cosine_ops")
+    if METRIC == "l2":  # (VectorChord's centres on the sphere are for cosine)
+        using = using.replace("_cosine_ops", "_l2_ops").replace("spherical_centroids = true\n", "")
+    return using
+
+
+def op():
+    return "<->" if METRIC == "l2" else "<=>"
 
 
 def copy_with_columns(c, ds):
@@ -243,7 +254,7 @@ def run(ds, engines, nq, keep=0, k=10, clients=1):
         for e in engines:
             ensure_index(c, ds, e, keep)
         where = f"WHERE {col(keep).replace('%', '%%')} = {residue(keep)} " if keep else ""
-        sql = f"SELECT id FROM {table(ds)} {where}ORDER BY embedding <=> %s{'::halfvec' if TYPE == 'halfvec' else ''} LIMIT {k}"
+        sql = f"SELECT id FROM {table(ds)} {where}ORDER BY embedding {op()} %s{'::halfvec' if TYPE == 'halfvec' else ''} LIMIT {k}"
         for e in engines:
             many = []
             with c.transaction(force_rollback=True):
@@ -258,29 +269,31 @@ def run(ds, engines, nq, keep=0, k=10, clients=1):
                 if indexed:
                     c.execute("SET LOCAL enable_seqscan = off")
                 for label, settings in (FILTERED if keep else {n: v[1] for n, v in ENGINES.items()})[e]:
-                    for s in settings:
-                        c.execute(s.replace("SET ", "SET LOCAL ", 1))
-                    if indexed:
-                        planned(c, sql, Q[0], index_name(ds, e, keep))
-                    cur = c.cursor(binary=True)
-                    slow = e in ("seqscan", "btree")
-                    n = min(nq, 20) if slow else nq
-                    passes = []
-                    for timed in ([True] if slow else [False, True, True, True]):
-                        ids, ms = [], np.empty(n)
-                        for i in range(n):
-                            t = time.perf_counter()
-                            rows = cur.execute(sql, (Q[i],), prepare=True).fetchall()
-                            ms[i] = (time.perf_counter() - t) * 1e3
-                            ids.append([r[0] for r in rows])
-                        if timed:
-                            passes.append(ms)
-                    passes.sort(key=np.median)
-                    ms = passes[len(passes) // 2]
-                    log("pg_run", logged(ds), engine=e, setting=label, keep_one_in=keep or 1, k=k, recall=f"{recall(ids, gt[:n], k):.4f}", ms_median=f"{np.median(ms):.3f}",
-                        ms_mean=f"{ms.mean():.3f}", ms_p95=f"{np.quantile(ms, .95):.3f}", qps=f"{1e3 / ms.mean():.0f}",
-                        pass_medians="/".join(f"{np.median(p):.2f}" for p in passes), nq=n)
-                    many.append((label, settings))
+                    # a savepoint: this label's SET LOCALs end with it, so none carries into the next label
+                    with c.transaction(force_rollback=True):
+                        for s in settings:
+                            c.execute(s.replace("SET ", "SET LOCAL ", 1))
+                        if indexed:
+                            planned(c, sql, Q[0], index_name(ds, e, keep))
+                        cur = c.cursor(binary=True)
+                        slow = e in ("seqscan", "btree")
+                        n = min(nq, 20) if slow else nq
+                        passes = []
+                        for timed in ([True] if slow else [False, True, True, True]):
+                            ids, ms = [], np.empty(n)
+                            for i in range(n):
+                                t = time.perf_counter()
+                                rows = cur.execute(sql, (Q[i],), prepare=True).fetchall()
+                                ms[i] = (time.perf_counter() - t) * 1e3
+                                ids.append([r[0] for r in rows])
+                            if timed:
+                                passes.append(ms)
+                        passes.sort(key=np.median)
+                        ms = passes[len(passes) // 2]
+                        log("pg_run", logged(ds), engine=e, setting=label, keep_one_in=keep or 1, k=k, recall=f"{recall(ids, gt[:n], k):.4f}", ms_median=f"{np.median(ms):.3f}",
+                            ms_mean=f"{ms.mean():.3f}", ms_p95=f"{np.quantile(ms, .95):.3f}", qps=f"{1e3 / ms.mean():.0f}",
+                            pass_medians="/".join(f"{np.median(p):.2f}" for p in passes), nq=n)
+                        many.append((label, settings))
             for label, settings in many if clients > 1 and e != "seqscan" else []:
                 log("pg_clients", logged(ds), engine=e, setting=label, keep_one_in=keep or 1, k=k, clients=clients, qps=f"{throughput(c, ds, index_name(ds, e, keep), sql, settings, Q, clients):.0f}")
 
@@ -302,8 +315,10 @@ def main():
     ap.add_argument("--settings", action="append", default=[], help="LABEL:SQL[;SQL], in place of the engines' own settings (repeat)")
     a = ap.parse_args()
     ds = Dataset(a.dataset)
-    global LISTS, COLUMNS, TYPE, PROVEN_COLS
-    LISTS, COLUMNS, TYPE = a.lists, a.columns, a.type
+    global LISTS, COLUMNS, TYPE, PROVEN_COLS, METRIC
+    LISTS, COLUMNS, TYPE, METRIC = a.lists, a.columns, a.type, ds.meta.get("metric", "cos")
+    if METRIC == "l2" and a.keep:
+        sys.exit("--keep scores filtered truth by cosine (filtered_truth): not for an l2 dataset")
     PROVEN_COLS = tuple(int(x) for x in a.proven_cols.split(","))
     if a.settings:
         given = [(label, [x.strip() for x in sql.split(";") if x.strip()]) for label, sql in (x.split(":", 1) for x in a.settings)]

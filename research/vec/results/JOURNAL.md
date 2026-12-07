@@ -3296,3 +3296,68 @@ target from 0.8 to 0.99 held at 1 in 10 to 1 in 10,000.
   0.93 found 0.900; 800k: 0.8 found 0.773).
 - The margin that holds 0.95 and up costs time: at 10M, 256 lists (2.98 ms) where the table says
   162 reach 0.95.
+
+## P51. Few dimensions: SIFT 500k and GloVe 1M, and a fault in the harness (2026-12-07)
+
+**The question.** Is proven fast only on LLM embeddings? Every set so far had 768 to 3,072
+dimensions. SIFT (128-d image descriptors, Euclidean distance, whole-number values) and GloVe
+(200-d word vectors, cosine) are the older ANN sets, and GloVe is known as hard for every index.
+VectorDBBench has copies (`sift_small_500k`, `glove_medium_1m`); ann-benchmarks.com is blocked here.
+
+**Harness.** `prepare.py` reads `train.parquet` where there is no `shuffle_train.parquet`, names
+the metric (l2 for SIFT and GIST, else cos), and guards the normalization against a zero vector.
+`pgbench.py` reads the metric: for l2 it orders by `<->` and builds with the `_l2_ops` classes
+(VectorChord without `spherical_centroids`). `--keep` (the filtered sweeps) stops for l2. GloVe was
+loaded as `halfvec` to save disk (2.7 GB free).
+
+**How hard each set is.** The mean Euclidean distance from a query to a row, over the distance to
+its 10th nearest neighbour (median of 200 queries; 50,000 rows sampled for the mean): SIFT 2.31,
+Cohere 1M 1.49, GloVe 1.27 (10th percentile 1.94, 1.34 and 1.21).
+
+**SIFT 500k** (500 queries; recall in median ms): proven 32 lists 0.848 in 0.31; 64, 0.930, 0.39;
+128, 0.974, 0.41; 256, 0.987, 0.49; 512, 0.992, 0.55; 1,024, 0.993, 0.65; 2,048, 0.9936, 0.84;
+exact 0.9986 in 10.1. HNSW ef 10 to 1,000: 0.786 in 0.58 up to 0.997 in 5.49 (ef 320; 640 and 1,000
+add nothing). VectorChord probes 10 to 320: 0.764 in 0.48 up to 0.993 in 3.72. A sequential scan,
+122 ms. Each HNSW and VectorChord setting is slower than a proven setting of equal or higher
+recall, by 1.6 to 5.7 times; with 4 clients below 0.85 the three are within 10%.
+
+**The default tail stops near 0.994 on SIFT.** At any list count proven's approximate search
+found at most 0.9936 at `proven.tail = 0.5`. `proven.hedge = 1` adds little (512 lists: 0.9930
+against 0.9922); `proven.tail = 1` is what lifts it: 512 lists 0.9978 in 1.94 ms, 1,024 lists
+0.9986 in 2.92 ms, the exact search's own share (SIFT has tied distances at the 10th place, and
+the truth names one of the tied rows; exact search found 0.9986 and the 20-query sequential scan
+0.995). The build's table, on the index's own rows at tail 0.5, reads 1,024:0.995, 2,048:0.997 and
+4,096:0.9985, so `proven.recall = 0.995` searched 1,024 lists and found 0.9930, a miss of 0.002;
+`proven.recall = 0.999` found no count in the table and searched every list (exact: 0.9986 in 8.9
+ms). Targets 0.9, 0.95 and 0.99 found 0.930, 0.974 and 0.992.
+
+**GloVe 1M** (`halfvec`): proven 32 lists 0.585 in 0.46; 128, 0.719, 0.62; 512, 0.822, 0.89; 1,024,
+0.869, 1.03; `proven.recall` 0.9, 0.95 and 0.99 searched 2,048, 4,096 and 8,192 lists and found
+0.914 in 1.47, 0.955 in 2.13 and 0.9886 in 3.47 (the last a miss of 0.0014; the table read 0.9925);
+exact 0.9996 in 81.5. HNSW ef 10 to 1,000: 0.421 in 0.75 up to 0.929 in 21.9. VectorChord probes 10
+to 320: 0.694 in 1.65 up to 0.964 in 15.1. A sequential scan, 962 ms. Each HNSW setting is slower
+than a proven setting of higher recall by 1.6 to 10 times, each VectorChord setting by 2.7 to 4.4;
+with 4 clients, 1,881 queries a second at 0.955 against HNSW's 193 at 0.929, and 1,081 at 0.989
+against VectorChord's 227 at 0.964. Exact search is 5 to 6 times slower than on Cohere 1M: in a set
+whose neighbours stand out so little, the bounds drop fewer rows.
+
+**Sizes and builds.** SIFT: proven 18.5 to 19.4 s, 17 MB of pages and a 117 MB cache file; HNSW
+139.6 s, 385 MB; VectorChord 30.7 s, 349 MB. GloVe: proven 61.1 s, 34 MB and 319 MB; HNSW 408.2 s,
+710 MB; VectorChord 38.4 s, 547 MB.
+
+**A fault in `pgbench.py`.** The single-client loop ran each label's settings with `SET LOCAL` in
+one transaction for all of an engine's labels, so a setting that one label set and a later label
+did not set carried into the later one. The first SIFT run of `proven.tail` and `proven.hedge`
+ran its labels in the order 256 hedge 0.6, 256 hedge 1, 256 tail 1 hedge 1, 512 hedge 0.6, ...,
+so every label after the third ran at tail 1, and it seemed to show hedge 1 reaching 0.9978. The
+4-client runs open fresh connections, so their numbers disagreed (7,253 queries a second for
+"512 hedge 1", which a 1.81 ms median cannot give), and that is how we found it. Every other sweep
+in `log.tsv` sets the same settings in each label (the `pg_run` labels were checked), so none was
+affected. Each label now runs in a savepoint of its own (`pages.py` too), and the rows above are
+from the rerun.
+
+### Where proven loses
+- GloVe's exact search, 81.5 ms (12 times faster than a sequential scan; the others have none).
+- On SIFT the default tail stops near 0.994, and `proven.recall = 0.995` found 0.993. Above 0.993,
+  `proven.tail = 1` must be set by hand.
+- With 4 clients below 0.85 recall on SIFT, HNSW and VectorChord are within 10% of proven.
