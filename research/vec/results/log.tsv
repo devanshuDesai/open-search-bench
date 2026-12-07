@@ -3430,3 +3430,34 @@ levels=128,128,256,256	clip=4	k=10	probe=316/316	recall=1.0000	identical=20/20	m
 2026-12-07T07:05:00	pg_sweep	openai-500k	index=coded_dims=768	probes=256	k=10	recall=0.9790	ms_median=1.483	ms_p95=2.479	pass_medians=1.48/1.43/1.53	nq=500
 2026-12-07T07:05:03	pg_sweep	openai-500k	index=coded_dims=768	probes=512	k=10	recall=0.9916	ms_median=1.717	ms_p95=2.842	pass_medians=1.68/1.78/1.72	nq=500
 2026-12-07T07:05:07	pg_sweep	openai-500k	index=coded_dims=768	probes=1024	k=10	recall=0.9966	ms_median=1.910	ms_p95=3.135	pass_medians=1.78/1.91/1.94	nq=500
+2026-12-07T07:06:44	pg_build	openai-500k	engine=proven	seconds=71.0	index_mb=24	lists=
+2026-12-07T07:07:35	pg_run	openai-500k	engine=proven	setting=probes=0	keep_one_in=1	k=10	recall=1.0000	ms_median=24.564	ms_mean=25.563	ms_p95=33.499	qps=39	pass_medians=23.94/24.56/24.87	nq=500
+2026-12-07T07:07:37	pg_run	openai-500k	engine=proven	setting=probes=32	keep_one_in=1	k=10	recall=0.8592	ms_median=1.095	ms_mean=1.128	ms_p95=1.414	qps=886	pass_medians=0.95/1.09/1.14	nq=500
+2026-12-07T07:07:39	pg_run	openai-500k	engine=proven	setting=probes=64	keep_one_in=1	k=10	recall=0.9158	ms_median=1.117	ms_mean=1.197	ms_p95=1.543	qps=835	pass_medians=1.09/1.12/1.12	nq=500
+2026-12-07T07:07:41	pg_run	openai-500k	engine=proven	setting=probes=128	keep_one_in=1	k=10	recall=0.9528	ms_median=1.104	ms_mean=1.153	ms_p95=1.594	qps=867	pass_medians=1.10/1.10/1.14	nq=500
+2026-12-07T07:07:44	pg_run	openai-500k	engine=proven	setting=probes=256	keep_one_in=1	k=10	recall=0.9790	ms_median=1.256	ms_mean=1.312	ms_p95=1.839	qps=762	pass_medians=1.20/1.26/1.28	nq=500
+2026-12-07T07:07:47	pg_run	openai-500k	engine=proven	setting=probes=512	keep_one_in=1	k=10	recall=0.9914	ms_median=1.525	ms_mean=1.569	ms_p95=2.049	qps=637	pass_medians=1.50/1.53/1.55	nq=500
+2026-12-07T07:07:51	pg_run	openai-500k	engine=proven	setting=probes=1024	keep_one_in=1	k=10	recall=0.9964	ms_median=1.901	ms_mean=1.958	ms_p95=2.428	qps=511	pass_medians=1.67/1.90/1.90	nq=500
+2026-12-07T07:07:53	pg_run	openai-500k	engine=proven	setting=recall=0.9	keep_one_in=1	k=10	recall=0.9158	ms_median=1.146	ms_mean=1.267	ms_p95=1.477	qps=789	pass_medians=0.97/1.15/1.16	nq=500
+2026-12-07T07:07:56	pg_run	openai-500k	engine=proven	setting=recall=0.95	keep_one_in=1	k=10	recall=0.9528	ms_median=1.157	ms_mean=1.215	ms_p95=1.668	qps=823	pass_medians=1.14/1.16/1.24	nq=500
+2026-12-07T07:07:59	pg_run	openai-500k	engine=proven	setting=recall=0.99	keep_one_in=1	k=10	recall=0.9914	ms_median=1.594	ms_mean=1.732	ms_p95=2.097	qps=578	pass_medians=1.49/1.59/1.63	nq=500
+2026-12-07T07:08:20	pg_clients	openai-500k	engine=proven	setting=probes=0	keep_one_in=1	k=10	clients=8	qps=224
+2026-12-07T07:08:23	pg_clients	openai-500k	engine=proven	setting=probes=32	keep_one_in=1	k=10	clients=8	qps=3384
+2026-12-07T07:08:26	pg_clients	openai-500k	engine=proven	setting=probes=64	keep_one_in=1	k=10	clients=8	qps=3350
+2026-12-07T07:08:30	pg_clients	openai-500k	engine=proven	setting=probes=128	keep_one_in=1	k=10	clients=8	qps=3190
+2026-12-07T07:08:34	pg_clients	openai-500k	engine=proven	setting=probes=256	keep_one_in=1	k=10	clients=8	qps=2872
+2026-12-07T07:08:37	pg_clients	openai-500k	engine=proven	setting=probes=512	keep_one_in=1	k=10	clients=8	qps=2475
+2026-12-07T07:08:41	pg_clients	openai-500k	engine=proven	setting=probes=1024	keep_one_in=1	k=10	clients=8	qps=2165
+2026-12-07T07:08:45	pg_clients	openai-500k	engine=proven	setting=recall=0.9	keep_one_in=1	k=10	clients=8	qps=3085
+2026-12-07T07:08:48	pg_clients	openai-500k	engine=proven	setting=recall=0.95	keep_one_in=1	k=10	clients=8	qps=2994
+2026-12-07T07:08:52	pg_clients	openai-500k	engine=proven	setting=recall=0.99	keep_one_in=1	k=10	clients=8	qps=2799
+2026-12-07T07:09:35	pg_run	openai-500k	engine=proven	setting=probes=0	keep_one_in=1	k=100	recall=1.0000	ms_median=31.577	ms_mean=34.273	ms_p95=54.573	qps=29	pass_medians=31.08/31.58/33.63	nq=300
+2026-12-07T07:09:38	pg_run	openai-500k	engine=proven	setting=probes=32	keep_one_in=1	k=100	recall=0.7530	ms_median=2.783	ms_mean=2.928	ms_p95=3.786	qps=342	pass_medians=2.75/2.78/2.93	nq=300
+2026-12-07T07:09:42	pg_run	openai-500k	engine=proven	setting=probes=64	keep_one_in=1	k=100	recall=0.8398	ms_median=3.185	ms_mean=3.316	ms_p95=4.311	qps=302	pass_medians=3.13/3.19/3.49	nq=300
+2026-12-07T07:09:47	pg_run	openai-500k	engine=proven	setting=probes=128	keep_one_in=1	k=100	recall=0.9045	ms_median=3.468	ms_mean=3.552	ms_p95=4.691	qps=282	pass_medians=3.05/3.47/3.81	nq=300
+2026-12-07T07:09:52	pg_run	openai-500k	engine=proven	setting=probes=256	keep_one_in=1	k=100	recall=0.9496	ms_median=4.121	ms_mean=4.200	ms_p95=5.232	qps=238	pass_medians=3.95/4.12/4.23	nq=300
+2026-12-07T07:09:57	pg_run	openai-500k	engine=proven	setting=probes=512	keep_one_in=1	k=100	recall=0.9778	ms_median=4.356	ms_mean=4.483	ms_p95=5.999	qps=223	pass_medians=4.15/4.36/4.48	nq=300
+2026-12-07T07:10:03	pg_run	openai-500k	engine=proven	setting=probes=1024	keep_one_in=1	k=100	recall=0.9921	ms_median=4.628	ms_mean=4.872	ms_p95=6.980	qps=205	pass_medians=4.44/4.63/5.06	nq=300
+2026-12-07T07:10:07	pg_run	openai-500k	engine=proven	setting=recall=0.9	keep_one_in=1	k=100	recall=0.8398	ms_median=3.604	ms_mean=3.603	ms_p95=4.200	qps=278	pass_medians=3.47/3.60/3.76	nq=300
+2026-12-07T07:10:12	pg_run	openai-500k	engine=proven	setting=recall=0.95	keep_one_in=1	k=100	recall=0.9045	ms_median=3.717	ms_mean=3.720	ms_p95=4.665	qps=269	pass_medians=3.13/3.72/3.89	nq=300
+2026-12-07T07:10:17	pg_run	openai-500k	engine=proven	setting=recall=0.99	keep_one_in=1	k=100	recall=0.9778	ms_median=4.087	ms_mean=4.237	ms_p95=5.879	qps=236	pass_medians=3.87/4.09/4.30	nq=300
