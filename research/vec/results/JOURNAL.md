@@ -2353,8 +2353,8 @@ insert, one row a transaction, while one client queries all the while (`lab/vec/
   start, or when the index's last worker failed in the last minute; at four times the line it
   waits for the fold lock. A table in the DSM registry holds one slot per fold under way (64);
   a slot left by a failed worker, or one that never started, goes to another index after its
-  wait (71c8064). A fold also writes its cache file out as it fills (`sync_file_range` every
-  50 ms), not in one burst at the end. Tests: check.sql (a worker folds; the same answers during and
+  wait (71c8064). A fold also writes its cache file out as it fills, not in one burst at the end
+  (in 73fc85b, 8 MB at a time, each piece on disk before the next; see below). Tests: check.sql (a worker folds; the same answers during and
   after; with the setting off, the insert folds), once.py W1 (three writers cross the line three
   times; three folds, all by workers; 61 checks during, 0 differ, primary and standby; a
   temporary table folds in the insert, with no worker). once.py 65/65.
@@ -2396,3 +2396,36 @@ insert, one row a transaction, while one client queries all the while (`lab/vec/
   VectorChord (all 2,000 lists) found all 60,000 inserted rows and the 1,000 built rows sampled.
   HNSW at ef_search 1,000 missed 11 and 7 inserted rows and 7 and 8 built ones, with one writer
   as with eight: misses of its graph, not of concurrency.
+- **What the slow inserts wait on.** `writes.py` with `WRITES_SAMPLE=1` reads `pg_stat_activity`
+  every 10 ms (wait event, query start). In a proven run with 39 inserts over 100 ms in 8 bursts,
+  every sample of a slow insert taken after it had run 50 ms found it on the WAL: the `WALWrite`
+  lock (5,663 samples of all inserts) or `WalSync` (4,634), not on any index lock or page. The
+  bursts come at two kinds of times:
+  - near folds: a fold writes a 770 MB cache file at 1M rows. 71c8064 asked the kernel every 50 ms
+    to start writing all of the file that was dirty, so hundreds of MB sat in the disk's queue
+    ahead of each commit's WAL fsync. 73fc85b (`store::write_out`) sweeps the file in 8 MB pieces
+    with `sync_file_range(WAIT_BEFORE | WRITE | WAIT_AFTER)` while it fills, every 20 ms, and once
+    more at the end. Inserts over 100 ms within a second of a fold: 21 (max 245 ms) in run A, 12
+    (max 213 ms) in run B; 5 (max 171 ms) in one sampled run.
+  - about every 30 s, for every engine: the kernel writes out what was dirtied 30 s before
+    (`vm.dirty_expire_centisecs` 3000). HNSW's slow inserts came at 34.5, 65.2, 95.9, 126.6, 157.3
+    and 188.3 s; VectorChord's at 35.5 s (run A) and 6.0 and 32.6 s (run B); proven's at 30-31,
+    35-36 and 66-67 s, with the run's slowest insert (622 ms in A, 478 ms in B). We left the kernel
+    settings at their defaults.
+- **Run B** (pg_proven 73fc85b; proven, proven with the insert folding, VectorChord in one session):
+
+  | engine | rows/s | insert p50 / p99 / max ms | over 100 ms / 1 s | query p50 / p99 / max ms during | recall after |
+  |---|---|---|---|---|---|
+  | proven (worker folds) | 2,679 | 0.98 / 2.5 / 478 | 23 / 0 | 1.11 / 2.2 / 269 | 0.9727 |
+  | proven (insert folds) | 2,754 | 0.94 / 2.3 / 1,514 | 21 / 3 | 1.10 / 2.2 / 65 | 0.9727 |
+  | VectorChord | 3,710 | 0.72 / 2.5 / 224 | 6 / 0 | 4.07 / 6.9 / 15 | 0.9670 |
+
+  VectorChord's query median was 2.57 ms in run A and 4.07 in run B, and its insert rate 4,210
+  and 3,710: this host varies by that much between sessions.
+- **The insert-rate gap is CPU.** `lab/vec/insert_profile.py`: one client, one row a transaction,
+  into the 800k index. `synchronous_commit` off: proven 0.41 to 0.46 ms a row, VectorChord 0.18.
+  On: 0.69 to 0.70 and 0.51. perf on proven's backend (off): 20.6% in `rank_vnni` (ranking the
+  15,623 centres to choose the new row's list) and 17% in `rotate_avx512` (the 768 by 768
+  rotation). Not changed: a faster choice of list (say, ranking a coarse level of centres first)
+  is a change to the proven crate and to which list a row goes to, and would need its own recall
+  check.
