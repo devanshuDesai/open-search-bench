@@ -376,6 +376,10 @@ each, in one session:
   | 8 | 1,040 of 59,999 | 14 | 1 (`buffer io ... is not owned by resource owner Portal`) |
 
   With three writers, 2.8% of the inserted rows became unreachable and no client saw an error.
+  The same test (`RACE_ENGINE`), each engine searched as fully as it can be: proven (exact) and
+  VectorChord (all 2,000 lists) found every row with one writer and with eight. HNSW at ef_search
+  1,000 missed 11 and 7 inserted rows (and 7 and 8 of 1,000 built rows) with one and eight
+  writers: the graph's own misses, not the writers'.
 
 ### Cohere 10M in Postgres
 

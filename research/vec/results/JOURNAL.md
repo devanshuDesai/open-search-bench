@@ -2392,3 +2392,7 @@ insert, one row a transaction, while one client queries all the while (`lab/vec/
   posting pages with `prism_tids_clusters`): one writer, 0 missed; three writers, 1,692 missed by
   the search and 13 gone from the pages, with no error; eight, 1,040 missed, 14 gone, and one
   insert failed (`buffer io ... is not owned by resource owner Portal`).
+- **The same race test on the others** (`RACE_ENGINE`, one and eight writers): proven (exact) and
+  VectorChord (all 2,000 lists) found all 60,000 inserted rows and the 1,000 built rows sampled.
+  HNSW at ef_search 1,000 missed 11 and 7 inserted rows and 7 and 8 built ones, with one writer
+  as with eight: misses of its graph, not of concurrency.
