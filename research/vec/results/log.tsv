@@ -3580,3 +3580,4 @@ levels=128,128,256,256	clip=4	k=10	probe=316/316	recall=1.0000	identical=20/20	m
 2026-12-07T08:38:14	pg_clients	openai-500k	engine=diskann	setting=list=200,rescore=400	keep_one_in=1	k=10	clients=8	qps=199
 2026-12-07T08:38:38	pg_clients	openai-500k	engine=diskann	setting=list=400,rescore=400	keep_one_in=1	k=10	clients=8	qps=181
 2026-12-07T08:39:26	pg_clients	openai-500k	engine=diskann	setting=list=800,rescore=800	keep_one_in=1	k=10	clients=8	qps=90
+2026-12-07T08:41:57	lift	openai3072-200k	source=openai-500k	n=200000	d=3072	noise=0.3	top10_kept=0.892
