@@ -10,6 +10,8 @@
   --clients C  after the one-client sweep, queries a second from C connections at once
   --only TEXT  only the settings whose label contains TEXT
   --lists L    VectorChord's list count (default: 2,000 from 400k rows, else sqrt(rows))
+  --type halfvec  a halfvec(d) column (table `<dataset>_h`) and the engines' halfvec operator classes
+               (pgvector's HNSW indexes a vector of at most 2,000 dimensions, a halfvec of 4,000)
 
 Every engine indexes the same table (`<dataset>` with id int, embedding vector(d)). An index is
 built once and kept; a run hides the other engines' indexes by dropping them inside a transaction
@@ -29,6 +31,7 @@ from common import Dataset, log, recall
 DSN = "host=localhost port=28900 user=bench dbname=postgres"
 LISTS = 0  # --lists: vchordrq's list count, when not its default here
 COLUMNS = False  # --columns: filter on real columns of a copy of the table (`<dataset>_f`: cat = id % 100, bucket = id % 10)
+TYPE = "vector"  # --type: the column's type, vector or halfvec
 
 
 def col(keep):
@@ -78,7 +81,17 @@ FILTERED = {
 
 
 def table(ds):
-    return ds.name.replace("-", "_") + ("_f" if COLUMNS else "")
+    return ds.name.replace("-", "_") + ("_h" if TYPE == "halfvec" else "") + ("_f" if COLUMNS else "")
+
+
+def logged(ds):
+    """The dataset as logged: with /halfvec and /columns where they apply."""
+    return ds.name + ("/halfvec" if TYPE == "halfvec" else "") + ("/columns" if COLUMNS else "")
+
+
+def half(using):
+    """An engine's USING clause for the column's type."""
+    return using.replace("vector_cosine_ops", "halfvec_cosine_ops") if TYPE == "halfvec" and using else using
 
 
 def copy_with_columns(c, ds):
@@ -94,22 +107,23 @@ def load(ds):
     with psycopg.connect(DSN, autocommit=True) as c:
         c.execute("CREATE EXTENSION IF NOT EXISTS vector")
         c.execute(f"DROP TABLE IF EXISTS {t}")
-        c.execute(f"CREATE TABLE {t} (id int, embedding vector({ds.d}))")
+        c.execute(f"CREATE TABLE {t} (id int, embedding {TYPE}({ds.d}))")
         start = time.perf_counter()
         # Binary COPY: per row a field count, then (length, value) for the int and for the vector,
-        # whose value is (int16 dim, int16 0, float4[dim]), all big-endian.
+        # whose value is (int16 dim, int16 0, float4[dim]) (float2 for a halfvec), all big-endian.
+        width = 2 if TYPE == "halfvec" else 4
         with c.cursor().copy(f"COPY {t} (id, embedding) FROM STDIN WITH (FORMAT BINARY)") as copy:
             copy.write(b"PGCOPY\n\xff\r\n\x00" + bytes(8))
-            row = np.dtype([("n", ">i2"), ("l1", ">i4"), ("id", ">i4"), ("l2", ">i4"), ("dim", ">i2"), ("z", ">i2"), ("v", ">f4", ds.d)])
+            row = np.dtype([("n", ">i2"), ("l1", ">i4"), ("id", ">i4"), ("l2", ">i4"), ("dim", ">i2"), ("z", ">i2"), ("v", f">f{width}", ds.d)])
             for s in range(0, ds.n, 20_000):
                 x = ds.base[s : s + 20_000]
                 buf = np.empty(len(x), dtype=row)
-                buf["n"], buf["l1"], buf["id"], buf["l2"], buf["dim"], buf["z"], buf["v"] = 2, 4, np.arange(s, s + len(x)), 4 + 4 * ds.d, ds.d, 0, x
+                buf["n"], buf["l1"], buf["id"], buf["l2"], buf["dim"], buf["z"], buf["v"] = 2, 4, np.arange(s, s + len(x)), 4 + width * ds.d, ds.d, 0, x
                 copy.write(buf.tobytes())
             copy.write(b"\xff\xff")
         c.execute(f"VACUUM (ANALYZE) {t}")
         size = c.execute(f"SELECT pg_total_relation_size('{t}')").fetchone()[0]
-        log("pg_load", ds.name, rows=ds.n, seconds=f"{time.perf_counter() - start:.1f}", table_mb=size >> 20)
+        log("pg_load", ds.name, rows=ds.n, seconds=f"{time.perf_counter() - start:.1f}", table_mb=size >> 20, **({"type": TYPE} if TYPE != "vector" else {}))
 
 
 def index_name(ds, engine, keep=0):
@@ -124,7 +138,7 @@ def index_names(c, ds):
 
 
 def ensure_index(c, ds, engine, keep=0):
-    using = ENGINES[engine][0]
+    using = half(ENGINES[engine][0])
     name = index_name(ds, engine, keep)
     if engine in ("btree", "hnsw_partial") and not keep:
         return
@@ -143,7 +157,7 @@ def ensure_index(c, ds, engine, keep=0):
     c.execute(f"CREATE INDEX {name} ON {table(ds)} USING {using.format(lists=lists, residue=residue(keep), col=col(keep) if keep else '', col100=col(100), col10=col(10), filter=f', {col(keep)}' if keep else '')}")
     seconds = time.perf_counter() - start
     size = c.execute("SELECT pg_relation_size(%s::regclass)", (name,)).fetchone()[0]
-    log("pg_build", ds.name + ("/columns" if COLUMNS else ""), engine=engine + (f"_{keep}" if name.endswith(f"_{keep}") else ""), seconds=f"{seconds:.1f}", index_mb=size >> 20, lists=lists if "{lists}" in using else "")
+    log("pg_build", logged(ds), engine=engine + (f"_{keep}" if name.endswith(f"_{keep}") else ""), seconds=f"{seconds:.1f}", index_mb=size >> 20, lists=lists if "{lists}" in using else "")
 
 
 def filtered_truth(ds, Q, keep, k):
@@ -207,7 +221,7 @@ def run(ds, engines, nq, keep=0, k=10, clients=1):
         for e in engines:
             ensure_index(c, ds, e, keep)
         where = f"WHERE {col(keep).replace('%', '%%')} = {residue(keep)} " if keep else ""
-        sql = f"SELECT id FROM {table(ds)} {where}ORDER BY embedding <=> %s LIMIT {k}"
+        sql = f"SELECT id FROM {table(ds)} {where}ORDER BY embedding <=> %s{'::halfvec' if TYPE == 'halfvec' else ''} LIMIT {k}"
         for e in engines:
             many = []
             with c.transaction(force_rollback=True):
@@ -236,12 +250,12 @@ def run(ds, engines, nq, keep=0, k=10, clients=1):
                             passes.append(ms)
                     passes.sort(key=np.median)
                     ms = passes[len(passes) // 2]
-                    log("pg_run", ds.name + ("/columns" if COLUMNS else ""), engine=e, setting=label, keep_one_in=keep or 1, k=k, recall=f"{recall(ids, gt[:n], k):.4f}", ms_median=f"{np.median(ms):.3f}",
+                    log("pg_run", logged(ds), engine=e, setting=label, keep_one_in=keep or 1, k=k, recall=f"{recall(ids, gt[:n], k):.4f}", ms_median=f"{np.median(ms):.3f}",
                         ms_mean=f"{ms.mean():.3f}", ms_p95=f"{np.quantile(ms, .95):.3f}", qps=f"{1e3 / ms.mean():.0f}",
                         pass_medians="/".join(f"{np.median(p):.2f}" for p in passes), nq=n)
                     many.append((label, settings))
             for label, settings in many if clients > 1 and e != "seqscan" else []:
-                log("pg_clients", ds.name, engine=e, setting=label, keep_one_in=keep or 1, k=k, clients=clients, qps=f"{throughput(c, ds, index_name(ds, e, keep), sql, settings, Q, clients):.0f}")
+                log("pg_clients", logged(ds), engine=e, setting=label, keep_one_in=keep or 1, k=k, clients=clients, qps=f"{throughput(c, ds, index_name(ds, e, keep), sql, settings, Q, clients):.0f}")
 
 
 def main():
@@ -256,10 +270,11 @@ def main():
     ap.add_argument("--only", help="run only the settings whose label contains this")
     ap.add_argument("--lists", type=int, default=0)
     ap.add_argument("--columns", action="store_true")
+    ap.add_argument("--type", choices=["vector", "halfvec"], default="vector")
     a = ap.parse_args()
     ds = Dataset(a.dataset)
-    global LISTS, COLUMNS
-    LISTS, COLUMNS = a.lists, a.columns
+    global LISTS, COLUMNS, TYPE
+    LISTS, COLUMNS, TYPE = a.lists, a.columns, a.type
     if a.only:
         for table_ in (ENGINES, FILTERED):
             for name in list(table_):
