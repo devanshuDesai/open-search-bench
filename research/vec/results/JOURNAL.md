@@ -2962,3 +2962,98 @@ are from the same day, the same machine, run one at a time. No tenant sizes betw
 one in 1,000, or skewed tenants (one large customer among many small ones). The rule that reads
 every list was tuned at 768 dimensions; at 3,072 a kept row costs more to score, so near its edge
 it may read every list where some lists would cost less (the answer is exact either way).
+
+## P47. Insert CPU: a row's list from 64 coordinates, and rows encoded 32 at a time (2026-12-07)
+
+The question: with one row a transaction, VectorChord inserted 38% to 40% more rows a second than
+proven (P41), and the gap was CPU in the insert. Where does an insert's CPU go, and how much of it
+can go without giving anything up?
+
+**Where it went.** One client, one row a transaction, `synchronous_commit` off, into the 800k-row
+Cohere index (`insert_profile.py`, perf on the backend): 21% of proven's samples in ranking all
+15,627 centres whole to choose the new row's list (2.25 MB of int8 codes read for each row), 17% in
+the 768 by 768 rotation (2.36 MB of basis). The rest is Postgres's own work (parse, heap, WAL),
+which VectorChord's insert pays too.
+
+**A row's list from 64 coordinates (proven 96c9304, pg_proven 9c9dca9).** A centre's rank is
+scale <w, code> - half. By Cauchy-Schwarz, the part past the first 64 coordinates is at most
+scale |w_rest / s| |code_rest s| for any positive weights s (the code's steps here), so each centre
+has an upper bound from its first 64 coordinates alone. The kernel keeps those coordinates laid
+out for VNNI (1.25 MB at 15,627 lists), ranks whole the centre with the highest bound, and then
+only the centres whose bound reaches that rank, less a margin a hundred times what f32 rounding
+can move a rank or a bound. The list is the one that ranking every centre gives: on 20,000 of
+Cohere's rows, the same lists (the same hash). A median of 6 centres passed the bar (99th
+percentile 366). Encoding a row: 86 to 107 us against 124 to 153 before (`encodebench`, in turn).
+In Postgres, in turn, three turns: 0.360 to 0.403 ms a row against 0.428 to 0.446, VectorChord
+0.269 to 0.312. Three writers with a query running (`writes.py`, one run): 2,771 rows a second
+against VectorChord's 3,336, a 20% gap. 48 coordinates were as fast; 32 slower (more centres pass).
+
+**Many rows at once (proven 3113c4e, pg_proven 414e00f).** In a `COPY` into the same index the
+rotation took 40% of the backend's samples and the 64-coordinate bounds 22%: each row read the
+basis and the leading coordinates again. `Segment::encode_many` gives each row the same `Encoded`
+as `encode`, bit for bit, and reads them once for all the rows: the rotation takes the basis four
+rows (12 KB) at a time for every row, and the bounds take 32 blocks of centres (36 KB) at a time.
+`encodebench`, 20,000 rows, in turn: 91 to 102 us a row alone, 53 to 61 in batches of 8, 45 to 58
+in batches of 32. A kernel test compares `encode_many` with `encode`, bit for bit, in batches of 1
+to 100, with and without `Lead`, under L2 and cosine, with rows that cannot be encoded among them.
+
+pg_proven's `aminsert` now keeps the rows of an index with a segment waiting in the backend and
+files them 32 at a time. The hard part is to give nothing up. A waiting row is filed:
+- when the statement is done with the index (`aminsertcleanup`, Postgres 17 and later);
+- before a query starts in that backend that names the row's table. An `AFTER ROW` trigger runs
+  its queries before the statement closes its indexes, and a function called by an
+  `INSERT ... SELECT` sees the rows the statement has added so far;
+- before any query that may start parallel workers: a worker cannot see the leader's memory, and a
+  query that names no table can still call a function that reads the index;
+- before a scan of the index (`amrescan`), and before the SQL functions that read an index;
+- before the transaction commits or is prepared.
+
+A transaction or savepoint that aborts drops the rows it inserted. Three designs failed on the way:
+- **Filing before every query.** A SQL function that is not inlined runs a query of its own. With
+  `pg_temp.vec(i)` in an `INSERT ... SELECT`, every row was filed alone. The test's count of filed
+  rows showed it: 178 in place of 161. Now only queries that name the table, or may start workers,
+  file the rows.
+- **Filing as a savepoint starts**, so that every waiting row belongs to the current
+  subtransaction. An ERROR raised in `StartSubTransaction` is FATAL: a row that could not be
+  encoded ended the session (found by the test below).
+- **Filing with no way back.** Without that rule, a query inside a function's exception block can
+  file the rows of the statement outside it. If one of them cannot be encoded, the handler catches
+  the error, and the rows taken to be filed are lost. The statement then commits heap rows that the
+  index never holds. Now an error puts the rows not yet filed back to wait (`Filing`'s `Drop`), and
+  the statement fails when it files them itself, at the latest as it ends.
+
+`check.sql` adds the following, with 77 rows a statement (two lots of 32 filed as they come, 13 waiting):
+- an `AFTER ROW` trigger whose queries must find every row of the statement, and the row nearest
+  each new row's vector must be that row itself;
+- the same in a parallel worker (`debug_parallel_query`), through a `PARALLEL SAFE` function called
+  by a query that names no table;
+- a function called by `INSERT ... SELECT` that counts, through the index, the rows added before
+  it: 0, 1, 2, and so on;
+- statements that fail in savepoints, mid-statement and while encoding, and a function whose
+  exception block rolls back for every seventh row. The delta must grow by 161 rows exactly;
+- a row that cannot be encoded, waiting while a handler runs a query (the INSERT must fail);
+- `COPY` with the trigger, an `UPDATE`, and a prepared transaction.
+
+Five mutants were built: no put-back, no drop at a savepoint's abort, no filing before parallel
+queries, none before queries and scans, and none at the statement's end. Each fails at least one
+of these checks. The full suite: 164 of 164 comparisons with 0 differences, 45 `t`, and each of
+the 9 errors after its "expected" line.
+
+**Bulk loads** (`bulkload.py` and a scratch run that also timed 9c9dca9). The setup: 50,000 rows
+into the 800k index, in turn with VectorChord, two turns each.
+- `COPY`: 0.069 to 0.076 ms a row, against 0.122 to 0.124 before and VectorChord's 0.082 to 0.090.
+- `INSERT ... SELECT`: 0.064 to 0.073, against 0.114 to 0.122 and VectorChord's 0.074 to 0.087.
+- `INSERT` of 100 `VALUES`: 0.120 to 0.137, against 0.187 to 0.192 and 0.124 to 0.142 (even).
+- After every load, 0 of 20 exact queries differed from a sequential scan.
+
+One row a transaction: 0.336 to 0.352 ms against 0.331 to 0.339 before, 1% to 4% slower in both
+turns. That is within the host's drift, but both turns moved the same way. VectorChord took 0.236
+to 0.246 in the same turns.
+
+**What is left.** A row inserted alone still costs proven about 40% more CPU than VectorChord. Most
+of it is the rotation, which streams the 2.36 MB basis from cache for each row. At batch 32 the
+profile is the arithmetic itself: the f64 rotation, and the VNNI bounds over 15,627 centres. A
+cheaper rotation (a structured one, or one in 16 bits with its error counted in the bounds, as
+`proven.half_basis` does for queries) would change what the codes prove, and was not tried. The
+three-writer run was not repeated on the final build: rows inserted one per transaction gain
+nothing from batching.
