@@ -3348,3 +3348,4 @@ levels=128,128,256,256	clip=4	k=10	probe=316/316	recall=1.0000	identical=20/20	m
 2026-12-07T04:59:50	robust	cohere-100k	test=cache_killed	result=pass	build=pg-fold-73fc85b	killed=True	temporary_files=none	mismatched_after=0
 2026-12-07T05:07:48	robust	cohere-100k	test=replica	result=pass	build=pg-fold-73fc85b	before_mismatched=0	after_mismatched=0	after_second_fold_mismatched=0	failures=none	standby_cache_files=2
 2026-12-07T05:10:04	robust	cohere-100k	test=promote	result=pass	build=pg-fold-73fc85b	failures=none	mismatched=0	fold_result=1
+2026-12-07T06:02:29	pg_load	cohere-100k	rows=100000	seconds=1.7	table_mb=400
