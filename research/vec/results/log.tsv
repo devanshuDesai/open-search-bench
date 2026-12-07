@@ -3538,3 +3538,13 @@ levels=128,128,256,256	clip=4	k=10	probe=316/316	recall=1.0000	identical=20/20	m
 2026-12-07T07:48:57	pg_sweep	openai-500k	index=default	set=proven.hedge=0.1	probes=32	k=10	recall=0.8592	ms_median=1.058	ms_p95=1.267	pass_medians=1.03/1.06/1.08	nq=500
 2026-12-07T07:48:59	pg_sweep	openai-500k	index=default	set=proven.hedge=0.1	probes=64	k=10	recall=0.9158	ms_median=1.129	ms_p95=1.465	pass_medians=1.13/1.13/1.01	nq=500
 2026-12-07T07:49:02	pg_sweep	openai-500k	index=default	set=proven.hedge=0.1	probes=128	k=10	recall=0.9528	ms_median=1.138	ms_p95=1.505	pass_medians=1.14/1.05/1.16	nq=500
+2026-12-07T07:58:13	pg_build	openai-500k	engine=hnsw	seconds=532.3	index_mb=3906	lists=
+2026-12-07T07:58:19	pg_run	openai-500k	engine=hnsw	setting=ef_search=10	keep_one_in=1	k=10	recall=0.8152	ms_median=1.053	ms_mean=1.087	ms_p95=1.516	qps=920	pass_medians=0.97/1.05/1.21	nq=500
+2026-12-07T07:58:22	pg_run	openai-500k	engine=hnsw	setting=ef_search=20	keep_one_in=1	k=10	recall=0.8974	ms_median=1.368	ms_mean=1.400	ms_p95=1.938	qps=714	pass_medians=1.32/1.37/1.39	nq=500
+2026-12-07T07:58:27	pg_run	openai-500k	engine=hnsw	setting=ef_search=40	keep_one_in=1	k=10	recall=0.9486	ms_median=2.259	ms_mean=2.289	ms_p95=3.004	qps=437	pass_medians=2.17/2.26/2.37	nq=500
+2026-12-07T07:58:34	pg_run	openai-500k	engine=hnsw	setting=ef_search=80	keep_one_in=1	k=10	recall=0.9792	ms_median=3.558	ms_mean=3.540	ms_p95=4.845	qps=282	pass_medians=3.47/3.56/3.68	nq=500
+2026-12-07T07:58:47	pg_run	openai-500k	engine=hnsw	setting=ef_search=160	keep_one_in=1	k=10	recall=0.9918	ms_median=6.462	ms_mean=6.359	ms_p95=8.513	qps=157	pass_medians=6.03/6.46/6.71	nq=500
+2026-12-07T07:59:08	pg_run	openai-500k	engine=hnsw	setting=ef_search=320	keep_one_in=1	k=10	recall=0.9956	ms_median=10.619	ms_mean=10.507	ms_p95=14.616	qps=95	pass_medians=10.38/10.62/11.36	nq=500
+2026-12-07T07:59:48	pg_run	openai-500k	engine=hnsw	setting=ef_search=640	keep_one_in=1	k=10	recall=0.9978	ms_median=20.814	ms_mean=20.172	ms_p95=27.123	qps=50	pass_medians=19.54/20.81/20.87	nq=500
+2026-12-07T08:00:47	pg_run	openai-500k	engine=hnsw	setting=ef_search=1000	keep_one_in=1	k=10	recall=0.9988	ms_median=29.089	ms_mean=28.823	ms_p95=39.941	qps=35	pass_medians=28.64/29.09/30.23	nq=500
+2026-12-07T08:00:52	pg_clients	openai-500k	engine=hnsw	setting=ef_search=10	keep_one_in=1	k=10	clients=8	qps=2313
