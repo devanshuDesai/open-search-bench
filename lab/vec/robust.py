@@ -349,6 +349,103 @@ def t_concurrent(ds):
            after_mismatched=len(bad1), after_vacuum_mismatched=len(bad2))
 
 
+def approx_probes():
+    """The fewest lists that reached 0.98 recall when the index was built (proven_recall: measured on its own rows)."""
+    with connect(PRIMARY) as c:
+        table = c.execute(f"SELECT lists, recall FROM proven_recall('{T}_proven'::regclass) ORDER BY lists").fetchall()
+    return next((l for l, r in table if r >= 0.98), table[-1][0])
+
+
+def approx_check(c, q, probes, k=10):
+    """One approximate search, checked in the caller's snapshot against a sequential scan: (valid, recall, why).
+    Valid: k distinct rows in order of distance, each visible in the snapshot with its true distance there."""
+    sides(c, True)
+    c.execute(f"SET LOCAL proven.probes = {probes}")
+    rows = c.execute(f"/* approx */ SELECT id, embedding <=> %s FROM {T} ORDER BY embedding <=> %s LIMIT {k}", (q, q)).fetchall()
+    ids, da = [r[0] for r in rows], np.array([r[1] for r in rows])
+    _, db = topk(c, q, k, False)
+    sides(c, False)
+    true = dict(c.execute(f"/* rows */ SELECT id, embedding <=> %s FROM {T} WHERE id = ANY(%s)", (q, ids)).fetchall())
+    why = []
+    if len(ids) != k:
+        why.append(f"{len(ids)} rows")
+    if len(set(ids)) != len(ids):
+        why.append("a row twice")
+    if len(da) > 1 and np.any(np.diff(da) < -1e-6):
+        why.append("out of order")
+    gone = [i for i in ids if i not in true]
+    if gone:
+        why.append(f"rows not in the snapshot {gone[:3]}")
+    off = [i for i, d in zip(ids, da) if i in true and abs(true[i] - d) > 1e-6]
+    if off:
+        why.append(f"distances not the rows' own {off[:3]}")
+    kth = db[-1] if len(db) else np.inf
+    return not why, float(np.sum(da <= kth + 1e-6)) / k, "; ".join(why)
+
+
+def approx_reader(seed, seconds, probes, out):
+    """Approximate searches checked against a sequential scan, one snapshot at a time, while the writers run."""
+    rng = np.random.default_rng(seed)
+    ds = Dataset(DS)
+    checked, invalid, recalls, errors, first = 0, 0, [], 0, ""
+    t0 = time.time()
+    try:
+        c = connect(PRIMARY, autocommit=False)
+        while time.time() - t0 < seconds:
+            q = ds.queries[rng.integers(ds.nq)]
+            try:
+                c.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+                valid, r, why = approx_check(c, q, probes)
+                c.rollback()
+                checked += 1
+                invalid += not valid
+                first = first or why
+                recalls.append(r)
+            except psycopg.OperationalError:
+                errors += 1
+                break
+            except psycopg.Error:
+                errors += 1
+                c.rollback()
+    except psycopg.OperationalError:
+        errors += 1
+    out.put({"checked": checked, "invalid": invalid, "recall": recalls, "errors": errors, "why": first})
+
+
+def t_approx(ds):
+    """proven at the lists that reached 0.98 recall, while three writers insert, update and delete for 120 s (across
+    fold lines): every answer valid in its snapshot, and recall as on the quiet table."""
+    probes = approx_probes()
+    with connect(PRIMARY, autocommit=False) as c:
+        c.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+        check_sides(c)
+        quiet = [approx_check(c, q, probes) for q in ds.queries[:200]]
+        c.rollback()
+    out = multiprocessing.Queue()
+    ps = [multiprocessing.Process(target=writer, args=(i, 120, 100_000, 5_000_000 + i * 1_000_000, out)) for i in range(3)]
+    ps += [multiprocessing.Process(target=approx_reader, args=(200 + i, 120, probes, out)) for i in range(2)]
+    for p in ps:
+        p.start()
+    got = [out.get() for _ in ps]
+    for p in ps:
+        p.join()
+    w = {k: sum(g.get(k, 0) for g in got if "insert" in g) for k in ("insert", "update", "delete", "error")}
+    rd = [g for g in got if "checked" in g]
+    during = [x for g in rd for x in g["recall"]]
+    with connect(PRIMARY, autocommit=False) as c:
+        c.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+        after = [approx_check(c, q, probes) for q in ds.queries[200:400]]
+        c.rollback()
+    with connect(PRIMARY) as c:
+        fold = c.execute(f"SELECT fold FROM proven_index_info('{T}_proven'::regclass)").fetchone()[0]
+    rq, rd_, ra = np.mean([x[1] for x in quiet]), np.mean(during) if during else float("nan"), np.mean([x[1] for x in after])
+    invalid = sum(g["invalid"] for g in rd) + sum(not x[0] for x in quiet + after)
+    why = next((g["why"] for g in rd if g["why"]), "") or next((x[2] for x in quiet + after if x[2]), "")
+    ok = invalid == 0 and len(during) > 0 and rd_ >= rq - 0.02 and ra >= rq - 0.02 and sum(g["errors"] for g in rd) == 0
+    record("approx", ok, probes=probes, **w, checked=len(during) + len(quiet) + len(after), invalid=invalid, why=why or "none",
+           recall_quiet=f"{rq:.4f}", recall_during=f"{rd_:.4f}", recall_after=f"{ra:.4f}", reader_errors=sum(g["errors"] for g in rd), fold=fold)
+
+
 def t_crash(ds):
     """Writers running, then the server killed without a checkpoint; restarted, it must recover and stay exact."""
     w, _ = load(40, readers=0, start_id=5_000_000, crash_after=20)
@@ -646,7 +743,7 @@ def t_checksql(ds):
     record("check_sql", r.returncode == 0, exit=r.returncode, tail=" | ".join(tail)[:300])
 
 
-TESTS = {"setup": t_setup, "exact": t_exact, "mvcc": t_mvcc, "concurrent": t_concurrent, "crash": t_crash, "cache": t_cache,
+TESTS = {"setup": t_setup, "exact": t_exact, "mvcc": t_mvcc, "concurrent": t_concurrent, "approx": t_approx, "crash": t_crash, "cache": t_cache,
          "replica": t_replica, "promote": t_promote, "dump": t_dump, "partition": t_partition, "files": t_files, "checksql": t_checksql}
 
 
