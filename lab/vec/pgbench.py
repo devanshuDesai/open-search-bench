@@ -29,7 +29,7 @@ import psycopg
 from pgvector.psycopg import register_vector
 
 sys.path.insert(0, __file__.rsplit("/", 1)[0])
-from common import Dataset, log, recall
+from common import ROOT, Dataset, log, recall
 
 DSN = "host=localhost port=28900 user=bench dbname=postgres"
 LISTS = 0  # --lists: vchordrq's list count, when not its default here
@@ -247,6 +247,13 @@ def throughput(c, ds, own, sql, settings, Q, clients):
 def run(ds, engines, nq, keep=0, k=10, clients=1):
     Q = ds.queries[:nq]
     gt = filtered_truth(ds, Q, keep, k) if keep else ds.gt
+    if not keep and k > gt.shape[1]:  # the exact k nearest from lab/vec/widetruth.py
+        wide = ROOT / ds.name / f"gt{k}.i32"
+        if not wide.exists():
+            sys.exit(f"{wide} is missing: run lab/vec/widetruth.py {ds.name} {k}")
+        gt = np.fromfile(wide, dtype=np.int32).reshape(-1, k)
+        if len(gt) < len(Q):
+            sys.exit(f"{wide} has {len(gt)} queries, fewer than --nq")
     with psycopg.connect(DSN, autocommit=True) as c:
         register_vector(c)
         if COLUMNS:

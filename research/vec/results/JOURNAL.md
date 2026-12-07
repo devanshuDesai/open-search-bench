@@ -3361,3 +3361,56 @@ from the rerun.
 - On SIFT the default tail stops near 0.994, and `proven.recall = 0.995` found 0.993. Above 0.993,
   `proven.tail = 1` must be set by hand.
 - With 4 clients below 0.85 recall on SIFT, HNSW and VectorChord are within 10% of proven.
+
+## P52. LIMIT 100 and LIMIT 1000 on GloVe 1M; a fourth red-team pass (2026-12-07)
+
+**Large LIMIT.** `lab/vec/widetruth.py` computes the exact top k of a prepared set's queries for k
+above the 100 that `prepare.py` keeps (the same method; GloVe's top 1,000 of 500 queries took 10 s,
+and its top 10 equals `gt.i32` for all 500). `pgbench.py` reads `gt<k>.i32` when `--k` is above the
+set's `gt_k`. GloVe 1M (`halfvec`), 200 queries, 4 clients. pgvector's HNSW returns at most
+`ef_search` rows, and `ef_search` stops at 1,000, so its sweeps start at the LIMIT.
+
+LIMIT 100 (recall of the true 100, median ms): proven 256 lists 0.672 in 1.56; 1,024, 0.790,
+2.30; 2,048, 0.849, 3.04; 4,096, 0.913, 4.04; 8,192, 0.977, 7.34; exact 0.9995 in 90.1. HNSW ef 100
+to 1,000: 0.649 in 3.53 up to 0.870 in 23.3. VectorChord probes 40 to 2,000: 0.748 in 8.98 up to
+0.992 in 146 (every list). `proven.recall` 0.95 and 0.99 found 0.913 and 0.977 (targets are of the
+top 10).
+
+LIMIT 1000: proven 256 lists 0.504 in 8.94; 1,024, 0.658, 9.90; 2,048, 0.745, 14.0; 4,096, 0.843,
+15.2; 8,192, 0.948, 23.7; exact 0.9997 in 96.1. HNSW ef 1,000: 0.745 in 26.9; with
+`hnsw.iterative_scan = relaxed_order`, 100,000 tuples and `scan_mem_multiplier` 4, the same 0.745
+in 29.3 (the first pass already returns 1,000 rows, so the scan never iterates). VectorChord
+probes 40 to 2,000: 0.603 in 20.1 up to 0.992 in 319. With 4 clients at 0.948 proven serves 189
+queries a second, VectorChord 28 at 0.950.
+
+Exact search at LIMIT 1000 (96 ms) costs little more than at LIMIT 10 (81.5): most of its time is
+spent proving rows out, and that work barely depends on the LIMIT.
+
+**A fourth red-team pass** (an agent, reading only; it may not run anything while a benchmark
+runs). It ranked the objections our evidence does not answer: (1) the code is weeks old and
+reviews keep finding severe faults; (2) managed Postgres (RDS, Aurora) cannot install it; (3) a
+REINDEX, pg_upgrade or restore leaves a standby without a cache, so its queries take sequential
+scans until the cache is made again; (4) filters on JSONB, arrays, OR, and one huge tenant; (5) 100M
+rows; (6) weak competitor settings (HNSW only at m 16, `ef_construction` 64 at 10M); (7) disk wear
+from folds that rewrite the cache; (8) drift in queries and data. It also found five overclaims in
+the objection table, which we checked and corrected:
+- A. Rows "consistency" and "crash safe" said the cache is made from the index pages. In format 5
+  it is made from the table's rows that the pages name (from the pages only with
+  `codes_in_pages`).
+- B. Row "newest Postgres" rests on a Postgres 17 run of pg_proven 9997edf, before format 5 and
+  before the robust.py harness fix (3b33f4e). To be rerun on the current build (P53).
+- C. Row "768 dimensions" said proven "ties PRISM" near 0.975 at 3,072 d and is "1.34 to 2.0 times
+  PRISM" from 0.99. PRISM is a little ahead near 0.975 (0.9767 in 2.63 ms against 0.9703 in 2.58),
+  and 1.34 paired proven's 0.9873 with PRISM's 0.9920. Now: proven's 0.9980 in 3.03 ms beats
+  PRISM's 0.9920 in 3.91 (1.3 times) and 0.9973 in 6.17 (2.0 times).
+- D. Row "10M" did not say that HNSW there was built with `ef_construction` 64 and did not fit in
+  memory, nor that proven's `lists = 12649` was set by hand (the default was slower above 0.9 and
+  was not rerun on the final build). Both are now in the row.
+- E. Row "Apple silicon" said 2.5 to 9.0 times HNSW "at equal recall". In each pair HNSW's recall
+  is 0.001 to 0.002 higher, and 9.0 paired proven's 0.9944 with HNSW's 0.9966. Now: 2.5 to 6.2 times
+  at nearby recall, and 7.1 to 8.4 times at 0.9966 against proven's 0.998 in 1.09 to 1.29 ms (two
+  later sessions; the scorecard's sweep had no proven point at or above 0.9966 short of exact).
+
+### Where proven loses
+- `proven.recall` targets the top 10: at LIMIT 100 and 1000 it finds less than its target.
+- Large LIMITs on GloVe need many lists (8,192 of 15,625 for 0.95 of the top 1,000).
