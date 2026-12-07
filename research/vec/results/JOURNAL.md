@@ -3239,5 +3239,6 @@ checked each against the Postgres 18 source before we changed anything.
 differ. A1 to A6 pass. In A4, B's statements now take 0.59 s, not 0.21: the worker looks for the
 cycle each 500 ms (half the default `deadlock_timeout`), not each 100 ms. That is still well
 before B's own check at 1 s. The full suite on bfabb4a passed 75 of 76: W2 failed once on its
-timing ("fold 0 -> 1 -> 1"), and passed its six checks when run again on c42c831. `check.sql`
+timing ("fold 0 -> 1 -> 1"), and passed its six checks when run again. On c42c831 the full suite
+passed 77 of 77 in one run. `check.sql`
 with the library preloaded: 0 of 160 counts differ.

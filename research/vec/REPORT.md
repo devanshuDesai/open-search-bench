@@ -803,8 +803,8 @@ same rows, indexed after the load. x86, 4 cores.
     server's run makes a dynamic shared memory segment. If parallel queries hold every slot at that
     moment, that statement fails with "too many dynamic shared memory segments" and rolls back.
 
-  On c42c831, once.py A1 to A6 pass, and so do W2's six checks; `check.sql`, with the library
-  preloaded, has 0 of 160 counts differing.
+  On c42c831, once.py passes 77 of 77 in one run, A1 to A6 among them; `check.sql`, with the
+  library preloaded, has 0 of 160 counts differing.
 - **A fault found on the way.** The first build of the worker crashed the server with a
   segfault (once.py A2) when it dropped a REINDEX's leftover with `DROP INDEX CONCURRENTLY`. That
   statement commits inside `RemoveRelations`, and its list of objects to drop was in the
