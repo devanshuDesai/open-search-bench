@@ -3479,3 +3479,8 @@ levels=128,128,256,256	clip=4	k=10	probe=316/316	recall=1.0000	identical=20/20	m
 2026-12-07T07:13:56	pg_clients	openai-500k	engine=prism	setting=nprobe=80	keep_one_in=1	k=10	clients=8	qps=1112
 2026-12-07T07:14:04	pg_clients	openai-500k	engine=prism	setting=nprobe=160	keep_one_in=1	k=10	clients=8	qps=706
 2026-12-07T07:14:16	pg_clients	openai-500k	engine=prism	setting=nprobe=320	keep_one_in=1	k=10	clients=8	qps=428
+2026-12-07T07:37:24	pg_run	openai-500k	engine=prism	setting=nprobe=0	keep_one_in=1	k=10	recall=0.9646	ms_median=1.576	ms_mean=1.619	ms_p95=2.099	qps=618	pass_medians=1.55/1.58/1.83	nq=500
+2026-12-07T07:37:25	pg_run	openai-500k	engine=prism	setting=nprobe=5	keep_one_in=1	k=10	recall=0.8556	ms_median=0.773	ms_mean=0.844	ms_p95=1.111	qps=1185	pass_medians=0.70/0.77/0.82	nq=500
+2026-12-07T07:37:28	pg_run	openai-500k	engine=prism	setting=nprobe=10	keep_one_in=1	k=10	recall=0.9180	ms_median=1.046	ms_mean=1.097	ms_p95=1.431	qps=912	pass_medians=1.04/1.05/1.07	nq=500
+2026-12-07T07:37:31	pg_run	openai-500k	engine=prism	setting=nprobe=20	keep_one_in=1	k=10	recall=0.9596	ms_median=1.688	ms_mean=1.661	ms_p95=1.945	qps=602	pass_medians=1.49/1.69/1.69	nq=500
+2026-12-07T07:37:35	pg_run	openai-500k	engine=prism	setting=nprobe=40	keep_one_in=1	k=10	recall=0.9812	ms_median=1.986	ms_mean=2.054	ms_p95=2.651	qps=487	pass_medians=1.91/1.99/2.37	nq=500
