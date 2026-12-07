@@ -3748,3 +3748,6 @@ levels=128,128,256,256	clip=4	k=10	probe=316/316	recall=1.0000	identical=20/20	m
 2026-12-07T09:38:36	pg_turns	openai3072-200k	index=vchordrq 80	set=SETvchordrq.probes='80';SETvchordrq.epsilon=1.9	k=10	recall=0.9897	ms_median=7.698	rounds=8.22/7.28/7.46/7.86/7.70	nq=300
 2026-12-07T09:38:36	pg_turns	openai3072-200k	index=proven 512	set=SETproven.probes=512	k=10	recall=0.9980	ms_median=4.025	rounds=4.15/3.62/4.03/4.01/4.27	nq=300
 2026-12-07T09:38:36	pg_turns	openai3072-200k	index=prism 80	set=SETprism.nprobe=80	k=10	recall=0.9963	ms_median=6.216	rounds=6.50/5.78/6.08/6.24/6.22	nq=300
+2026-12-07T09:40:47	pg_build	openai3072-200k/halfvec	engine=proven	seconds=128.2	index_mb=38	lists=
+2026-12-07T09:45:46	pg_build	openai3072-200k/halfvec	engine=hnsw	seconds=299.7	index_mb=1562	lists=
+2026-12-07T09:46:14	pg_build	openai3072-200k/halfvec	engine=vchordrq	seconds=27.2	index_mb=1667	lists=447
