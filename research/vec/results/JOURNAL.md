@@ -2429,3 +2429,86 @@ insert, one row a transaction, while one client queries all the while (`lab/vec/
   rotation). Not changed: a faster choice of list (say, ranking a coarse level of centres first)
   is a change to the proven crate and to which list a row goes to, and would need its own recall
   check.
+
+## P42. A review of the background folds, and a fold that answers a cancel (2026-12-07)
+
+An agent reviewed the fold worker of P41 (pg_proven 73fc85b) for faults a competitor's engineer
+could find. It found seven kinds. pg_proven 7a7eedf fixes five, each with a part of once.py's W2,
+and documents one; of the minor ones, two are fixed and three are left (below). A run of the full
+suite on 7a7eedf then found an eighth fault, fixed in 027445c (with proven bfafce5).
+
+- **SIGTERM.** The fold and rebuild workers kept the default SIGTERM handler for background
+  workers (`bgworker_die`), which raises FATAL inside the signal handler. In a critical section (a
+  WAL insert or flush) that is a PANIC and a restart of the whole server; in the allocator or under
+  a spin lock, a worker that never exits. They now use Postgres's `die`, which sets a flag, and
+  end at their next check for interrupts. They register their exit callback before they claim a
+  slot in the registry.
+- **Autovacuum cancelled.** In PostgreSQL 18 a page lock goes through the deadlock check (only the
+  relation extension lock is exempt). A worker, or an insert at four times the line, that waited in
+  the fold lock's queue behind autovacuum (whose cleanup folds) made autovacuum cancel itself after
+  `deadlock_timeout`. The worker now only tries the lock (whoever holds it is folding); the insert
+  tries it every 10 ms.
+- **A write error lost.** `sync_file_range` with `WAIT_AFTER` takes a write error from the file,
+  so the final `fsync` returned 0 and a fold could publish a cache file the disk never held. Each
+  call's result is now checked, and the first error fails the file (fault point
+  `cache_write_eio`).
+- **No cap.** Each index could start a worker; they share `max_worker_processes` with parallel
+  query and replication. `proven.max_fold_workers` (default 2) caps them on a server; an index that
+  finds them busy waits for a later insert.
+- **A thread that cannot start.** The writeback thread is optional (if it cannot start, the file
+  is written after the fill), and every thread the extension starts begins with all signals
+  blocked, so Postgres's handlers run on the backend's thread only.
+- **Minor:** the slot timers use the monotonic clock; the slot spin backs off. Left: a slot is
+  freed without checking the pid that holds it (only its own worker frees it); the writeback calls
+  on tmpfs, where they do nothing; and `proven.inject_fault`, a session setting, does not reach a
+  worker (W2 injects its faults in a fold by hand).
+- **Documented, not changed:** a fold worker holds off `DROP DATABASE` (and `ALTER DATABASE
+  RENAME`, `CREATE DATABASE ... TEMPLATE`) for up to 5 s, as a session does; `WITH (FORCE)` ends
+  it.
+- **The eighth: a fold did not look for interrupts while it wrote its cache file.** It writes the
+  whole cache (770 MB at 1M rows, 7 GB at 10M), so a cancel, `statement_timeout`, a shutdown or
+  `pg_terminate_backend` waited for the fold's end (about 30 s at 10M with the cache out of
+  memory). W2's termination part showed it: of 8 workers, all 8 finished their folds and exited
+  with code 0, and the 3 terminations arrived after each fold's work. proven bfafce5 adds
+  `Fold::write_with`, which calls back every 8,192 rows and sketch lanes; pg_proven checks for
+  interrupts there and in the filter columns' loop. A fold stopped while it writes changes nothing
+  and removes its file (an ERROR unwinds through the writing; a FATAL removes it as the backend
+  exits).
+
+once.py W2 (one node; `log_min_messages = debug1`, `autovacuum_naptime = 1`, `deadlock_timeout =
+100ms`, `proven.max_fold_workers = 1`):
+
+| part | 73fc85b (before) | 7a7eedf | 027445c |
+|---|---|---|---|
+| (c) cache write fails (EIO) | fails: no fault point; the fold publishes | passes: the fold fails with "Input/output error", the old cache stays, exact, the next fold works | passes |
+| (d) cap of 1, four tables at once | fails: 2 workers at once | passes: 1 at a time, all exact | passes |
+| (a) workers terminated in their folds | passes (5 and 6 kills, no crash) | fails its own count: 3 kills, all after the fold's work (tables of 25k rows) | passes: 6 of 6 terminated workers stopped in their folds, gone in 0.02 to 0.03 s (tables of 100k rows) |
+| (e) a fold by hand under `statement_timeout` | not run | not run | passes: an equal fold took 0.38 s; timed out at 0.19 s, the error came at 0.24 s; nothing moved on, no file left |
+| (b) autovacuum every second, writers crossing the line | passes (0 cancelled) | passes (6 autovacuums, 0 cancelled) | passes (6 autovacuums, 0 cancelled) |
+
+The old build passes (a) and (b) because both hazards depend on timing: a FATAL inside the
+handler is harmless unless it lands in a critical section, and the autovacuum cancel needs the
+worker to queue for the lock while autovacuum folds. Neither reproduced here; the fixes follow
+from PostgreSQL's source (`bgworker.c`, `lock.c`).
+
+The first W2 run on 027445c failed two parts, both in the test: (e) stopped 0.29 s into a 0.38 s
+fold, 0.10 s after its timeout, against a bound of three quarters of the fold's time (an ERROR
+also waits, as it unwinds, for the writeback thread's piece of 8 MB; `strace` of a 200k-row fold:
+11 ms to plan, 210 ms to fill the file, 40 ms to write out the rest, 21 ms to checksum it, 189 ms
+in `msync`); the bound is now half the fold's time plus 0.2 s. (b) counted 1 cancelled
+autovacuum in a log read after the test's own `ALTER TABLE ... autovacuum_enabled = false`, which
+waits for a running autovacuum and cancels it as any DDL does. The test now reads the log before
+that and prints what a cancelled autovacuum blocked. The second run passed every part, (b) with 0
+cancelled. (e) was not run on 7a7eedf; with no check in the writing, its fold would finish and
+move on before the timeout's ERROR.
+
+Tests:
+
+- 7a7eedf: check.sql, 233 comparisons, 0 differ (the same output as 73fc85b's); once.py 69 of
+  70 (the failure is (a) above).
+- 027445c: check.sql, the same 233 comparisons and ERROR lines as 7a7eedf's; once.py 71 of 71.
+- robust.py on 73fc85b: 12 of 15 pass; `approx` made 499 checks during 477,414 writes and 45
+  folds, 0 invalid; `dump` ran out of disk (the test cluster and its dump filled it), and
+  `partition`, `files` and `check_sql` did not run.
+- proven bfafce5: the crate's tests, with a new one that `write_with` writes what `write` does and
+  calls back once every 8,192 rows and sketch lanes.

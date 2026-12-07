@@ -405,6 +405,25 @@ query median was 2.57 ms in run A and 4.07 ms in run B):
   VectorChord (all 2,000 lists) found every row with one writer and with eight. HNSW at ef_search
   1,000 missed 11 and 7 inserted rows (and 7 and 8 of 1,000 built rows) with one and eight
   writers: the graph's own misses, not the writers'.
+- **A review of the fold worker** (journal P42). An agent looked for the faults a competitor's
+  engineer could find in it, and the test suite then found one more. The ones below are fixed, in
+  pg_proven 7a7eedf and in 027445c with proven bfafce5, each with a part of `once.py` W2; three
+  minor ones are left, with the reasons in P42.
+  - The worker kept the default SIGTERM handler for background workers, which exits inside the
+    handler: a PANIC if it lands in a WAL insert. It now ends at its next check for interrupts.
+  - A worker queued for the fold lock behind autovacuum (whose cleanup folds) made autovacuum
+    cancel itself after `deadlock_timeout`. Workers and inserts no longer wait in that queue.
+  - `sync_file_range` with `WAIT_AFTER` takes a write error from the file, so the final `fsync`
+    returned 0 and a fold could publish a cache file the disk never held. Each call's result is
+    now checked.
+  - The workers had no cap of their own; `proven.max_fold_workers` (default 2) caps them.
+  - A thread the extension could not start, and Postgres's signals delivered to the extension's
+    threads, are now handled; a fold worker holds off `DROP DATABASE` for up to 5 s, as a session
+    does (documented).
+  - A fold did not look for interrupts while it wrote its cache file (7 GB at 10M rows), so a
+    cancel or a shutdown waited for the fold's end. It now looks every 8,192 rows. Terminated in
+    their folds, 6 of 6 workers were gone in 0.02 to 0.03 s; a fold under `statement_timeout`
+    stopped 0.05 s after it, changed nothing and left no file.
 
 ### Cohere 10M in Postgres
 
