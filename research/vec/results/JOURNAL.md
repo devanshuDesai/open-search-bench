@@ -2633,3 +2633,137 @@ before the restart and 3.3 times after (0.331 ms on ARM, 0.870 and 1.095 here); 
 probes 2.2 times after it (0.442 -> 0.986).
 Exact search, which reads the whole cache, is 4.2 times slower than on ARM before the restart
 and 7.5 times after it. That points to memory speed, which was not measured on ARM.
+
+## P44. 3,072 dimensions on x86: a synthetic lift, halfvec, a drifting host, and the rotation's share (2026-12-07)
+
+The question: does proven hold at 3,072 dimensions, the size of OpenAI's text-embedding-3-large?
+This lab's machine cannot reach a real 3,072-d set, so `lab/vec/lift.py` placed OpenAI 500k's
+first 200,000 rows (and its queries) in 3,072 dimensions. Each vector is rotated into 1,536 of
+the 3,072 directions; noise of 0.3 times its length is added in the other 1,536; then it is
+normalized. The noise is 8% of each row's variance, spread evenly over 1,536 directions. The
+ground truth was computed again, exactly, in 3,072 dimensions; the lift kept 0.892 of each
+query's original top 10. This is a hard case for proven. Its default keeps codes for as many
+coordinates as leave 0.6% of the variance past them; on this flat noise floor that is about
+2,768, so the basis a query is rotated by is 2,768 by 3,072 floats, 34 MB (`proven_index_info`'s
+`model_bytes`: 34,021,840). Real embeddings have a spectrum that falls off, and keep fewer.
+pg_proven 027445c throughout.
+
+**pgvector HNSW refuses `vector(3072)`:** "column cannot have more than 2000 dimensions for hnsw
+index". It ran on `halfvec(3072)`, which it takes up to 4,000 dimensions.
+
+### A host that drifts
+
+The container restarted twice today (about 06:52 and 09:06). Within one session the host's speed
+also drifted: a `sweep.py` pass at 09:04 found proven at 32 lists in 2.11 ms, against 2.37 ms in
+`pgbench.py` at 08:42 and 2.73 ms in `sweep.py` after the restart, on the same index settings.
+The harnesses agree with each other at one time: `sweep.py` on the index `pgbench.py` built gave
+2.53 ms at 32 lists and 4.14 at 512, against `pgbench.py`'s 2.51 and 4.01 minutes before; a
+plain index (no filter columns) gave 2.73 and 3.97. So engines timed one after another can differ
+by 20% to 30% from the host alone, enough to turn a close result.
+
+`lab/vec/turns.py` (f9f4c79) times several indexes in turn: each spec runs once a round (50
+untimed queries, then 300 timed), the order turns by one each round, and the result is the
+median of five rounds' medians. The tables below are from it, in one session after the second
+restart. Each index was built by `pgbench.py` (`dims3072.sh`, `turns3072.sh`), sequential scans
+off and each plan checked.
+
+### Results, engines in turn
+
+`vector(3072)`, LIMIT 10, 300 queries:
+
+| recall | proven | PRISM | VectorChord |
+|---|---|---|---|
+| ~0.88 | 0.8797 in 2.51 ms | 0.8590 in 1.30 ms | 0.8947 in 1.48 ms |
+| ~0.94 | 0.9377 in 2.72 ms | 0.9340 in 1.65 ms | 0.9457 in 2.26 ms |
+| ~0.975 | 0.9703 in 2.86 ms | 0.9763 in 2.54 ms | 0.9780 in 4.04 ms |
+| ~0.988 | 0.9873 in 3.21 ms | 0.9890 in 3.64 ms | 0.9897 in 7.70 ms |
+| ~0.997 | 0.9980 in 4.03 ms | 0.9963 in 6.22 ms | |
+
+`halfvec(3072)` (recall against the float32 truth, so no engine reaches 1.0):
+
+| recall | proven | HNSW | VectorChord |
+|---|---|---|---|
+| ~0.89 | 0.8850 in 3.24 ms | 0.9127 in 2.19 ms | 0.8940 in 1.76 ms |
+| ~0.95 | 0.9347 in 3.34 ms | 0.9583 in 3.02 ms | 0.9450 in 2.83 ms |
+| ~0.97 | 0.9660 in 3.94 ms | | 0.9723 in 4.57 ms |
+| ~0.984 | 0.9853 in 4.20 ms | 0.9837 in 4.65 ms | 0.9833 in 8.17 ms |
+| ~0.995 | 0.9963 in 5.16 ms | 0.9933 in 8.03 ms | |
+
+The host had slowed by the halfvec rounds (proven's and HNSW's halfvec builds took 30% to 55%
+longer than in the session before): proven took 28% longer on `halfvec` than on `vector` here,
+against 11% one after another. Compare within a table, not across them.
+
+### Results, engines one after another (the session before the second restart)
+
+These add 4 clients, the highest recalls, exact search, builds and sizes. Each engine was built,
+swept and dropped in turn (`dims3072.sh`), so the host's drift applies.
+
+| | proven | PRISM | VectorChord |
+|---|---|---|---|
+| ~0.9995 | 0.9993 in 5.22 ms | 0.9997 in 12.1 ms | (0.9947 in 31.3 ms at most) |
+| all lists | exact (proven) in 40.7 ms | 1.0000 in 24.9 ms at 320 lists, 41.2 at 640 (not proven) | |
+| 4 clients ~0.88 | 1,594 queries/s | 2,694 | 2,439 |
+| 4 clients ~0.97 | 1,402 | 1,256 | 1,178 |
+| 4 clients ~0.988 | 1,127 | 889 | 557 |
+| 4 clients ~0.998 | 1,062 | 606 | |
+| build | 98 s | 48 s | 29 s |
+| index | 669 MB (38 MB of pages, a 631 MB cache file) | 167 MB | 3,233 MB |
+
+| `halfvec(3072)` | proven | HNSW | VectorChord |
+|---|---|---|---|
+| ~0.999 | 0.9990 in 4.79 ms | 0.9993 in 28.3 ms | |
+| all lists | 0.9997 in 37.1 ms (exact on halfvec) | | |
+| 4 clients ~0.89 | 1,564 | 2,126 (0.909) | 3,077 |
+| 4 clients ~0.984 | 1,303 | 986 | 991 |
+| 4 clients ~0.995 | 1,072 | 627 (0.9937) | 535 (0.9887) |
+| 4 clients ~0.999 | 939 | 145 | |
+| build | 82 s | 232 s | 22 s |
+| index | 38 MB of pages and a cache file of the same codes (631 MB on `vector`) | 1,562 MB | 1,667 MB |
+
+A sequential scan takes 1,277 ms.
+
+### What holds
+
+From about 0.98 recall up proven is the fastest Postgres index at 3,072 d, as at 1,536 and 768.
+In turn: 1.13 times PRISM at 0.988 and 1.54 at 0.997; 2.4 times VectorChord at 0.988, whose
+recall stops near 0.995; on halfvec 1.11 times HNSW at 0.984 and 1.56 at 0.995, 1.95 times
+VectorChord at 0.984. One after another: 2.3 times PRISM at 0.9995 and 5.9 times HNSW at 0.999.
+With 4 clients it serves 1.3 to 6.5 times the others' queries from 0.98 up. Its stored index
+(669 MB) is a fifth of VectorChord's, which keeps every vector, and under half of HNSW's on
+`halfvec`; PRISM's is smaller (167 MB). It is the only one with
+an exact mode; on this flat noise floor the proof reads deep into most rows (40.7 ms, a
+sequential scan 1,277 ms), and PRISM reaches 1.0 on these 300 queries, without proof, in 24.9 ms.
+
+### Where proven loses
+
+Below about 0.95 recall all three others are faster, and by more than at 1,536 d: PRISM 1.9
+times at 0.86 to 0.88 and 1.6 times at 0.93 to 0.94; VectorChord 1.7 and 1.2 times on `vector`,
+1.8 and 1.2 times on `halfvec`; HNSW on `halfvec` 1.5 times at 0.89 to 0.91 (at higher recall)
+and 1.1 times at 0.94 to 0.96. From 0.95 to 0.98 PRISM still is, by 1.13 times at 0.97 to 0.976.
+With 4 clients PRISM serves 1.7 times proven's queries at 0.86 to 0.88, VectorChord on `halfvec`
+2.0 times.
+
+**Why.** `perf` of the backend at 32 lists (`qloop.py`, 15 s): `rotate_avx512`, the product of
+the query and the 34 MB basis, is 48% of all samples. Reading pages from disk was another 10%
+(the loop reached queries whose TOAST pages were cold after the restart); the scan's own work
+is a few percent each (`dot_avx512` 2.7%, `Segment::scan` 2.4%, the sketch sweep 1.3%). Eight lists
+cost about as much as 32 (2.23 against 2.73 ms in `sweep.py`): the cost is the fixed one. At 32
+lists a query reads about 178 buffers, the heap and TOAST pages of about 30 rows the executor
+checks.
+
+**Fewer coded coordinates do not help.** `coded_dims` shrinks the basis but leaves more of each
+row past its codes, so the bounds are looser and more rows go to the executor, each a 12 KB TOAST
+read (`sweep.py`, 300 queries, one session; the recall at each list count is the same for all
+three, as the lists choose the rows):
+
+| lists | default (2,768; 34 MB) | `coded_dims = 2048` (26 MB) | `coded_dims = 1024` (13 MB) |
+|---|---|---|---|
+| 8 | 2.23 ms | 2.82 | 7.72 |
+| 32 | 2.73 | 3.26 | 22.2 |
+| 128 | 3.06 | 4.57 | 65.2 |
+| 512 | 3.97 | 5.78 | 144 |
+| build | 99 s | 91 s | 606 s |
+
+(The 1,024 build is slow for the same reason: its recall measurement runs exact searches.) The
+default's choice is the right one here; the fixed cost has to come from the rotation itself.
+A sub-agent is testing an f16 copy of the basis for searches that need not prove (P45).
