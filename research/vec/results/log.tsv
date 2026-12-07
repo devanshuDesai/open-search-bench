@@ -3658,3 +3658,15 @@ levels=128,128,256,256	clip=4	k=10	probe=316/316	recall=1.0000	identical=20/20	m
 2026-12-07T08:55:25	pg_clients	openai3072-200k/halfvec	engine=proven	setting=recall=0.9	keep_one_in=1	k=10	clients=4	qps=1343
 2026-12-07T08:55:27	pg_clients	openai3072-200k/halfvec	engine=proven	setting=recall=0.95	keep_one_in=1	k=10	clients=4	qps=1418
 2026-12-07T08:55:29	pg_clients	openai3072-200k/halfvec	engine=proven	setting=recall=0.99	keep_one_in=1	k=10	clients=4	qps=1268
+2026-12-07T08:59:22	pg_build	openai3072-200k/halfvec	engine=hnsw	seconds=231.8	index_mb=1562	lists=
+2026-12-07T08:59:24	pg_run	openai3072-200k/halfvec	engine=hnsw	setting=ef_search=10	keep_one_in=1	k=10	recall=0.8123	ms_median=1.181	ms_mean=1.195	ms_p95=1.487	qps=837	pass_medians=1.17/1.18/1.34	nq=300
+2026-12-07T08:59:26	pg_run	openai3072-200k/halfvec	engine=hnsw	setting=ef_search=20	keep_one_in=1	k=10	recall=0.9090	ms_median=1.777	ms_mean=1.851	ms_p95=2.538	qps=540	pass_medians=1.63/1.78/1.98	nq=300
+2026-12-07T08:59:29	pg_run	openai3072-200k/halfvec	engine=hnsw	setting=ef_search=40	keep_one_in=1	k=10	recall=0.9553	ms_median=2.427	ms_mean=2.466	ms_p95=3.147	qps=406	pass_medians=2.42/2.43/2.53	nq=300
+2026-12-07T08:59:34	pg_run	openai3072-200k/halfvec	engine=hnsw	setting=ef_search=80	keep_one_in=1	k=10	recall=0.9840	ms_median=3.853	ms_mean=3.767	ms_p95=4.648	qps=265	pass_medians=3.74/3.85/3.85	nq=300
+2026-12-07T08:59:41	pg_run	openai3072-200k/halfvec	engine=hnsw	setting=ef_search=160	keep_one_in=1	k=10	recall=0.9937	ms_median=6.384	ms_mean=6.254	ms_p95=7.845	qps=160	pass_medians=6.17/6.38/6.55	nq=300
+2026-12-07T08:59:55	pg_run	openai3072-200k/halfvec	engine=hnsw	setting=ef_search=320	keep_one_in=1	k=10	recall=0.9977	ms_median=11.266	ms_mean=11.346	ms_p95=14.870	qps=88	pass_medians=11.26/11.27/11.46	nq=300
+2026-12-07T09:00:18	pg_run	openai3072-200k/halfvec	engine=hnsw	setting=ef_search=640	keep_one_in=1	k=10	recall=0.9983	ms_median=19.680	ms_mean=19.337	ms_p95=24.556	qps=52	pass_medians=19.56/19.68/20.10	nq=300
+2026-12-07T09:00:52	pg_run	openai3072-200k/halfvec	engine=hnsw	setting=ef_search=1000	keep_one_in=1	k=10	recall=0.9993	ms_median=28.327	ms_mean=27.878	ms_p95=34.971	qps=36	pass_medians=28.22/28.33/29.11	nq=300
+2026-12-07T09:00:54	pg_clients	openai3072-200k/halfvec	engine=hnsw	setting=ef_search=10	keep_one_in=1	k=10	clients=4	qps=2660
+2026-12-07T09:00:55	pg_clients	openai3072-200k/halfvec	engine=hnsw	setting=ef_search=20	keep_one_in=1	k=10	clients=4	qps=2126
+2026-12-07T09:00:57	pg_clients	openai3072-200k/halfvec	engine=hnsw	setting=ef_search=40	keep_one_in=1	k=10	clients=4	qps=1577
