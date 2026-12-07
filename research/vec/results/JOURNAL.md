@@ -2294,7 +2294,9 @@ beyond shards and restores?
   check between the test's folds folds forward in two steps (0 to 2, then 2 to 3). It failed so
   on the old build too. It now accepts a chain from fold 0 to the current fold. On 41e5f23:
   once.py 62 of 63 before the fix, S2 passing three times after; check.sql gives the same counts
-  as the build before, with and without the preload library.
+  as the build before, with and without the preload library. Then all of once.py: 63 of 63; and
+  robust.py: 14 of 14, with the current check.sql (336 reader checks during 831,153 writes, 0
+  differ).
 - **The memory budgets were wrong** (found while a 3 GB run failed). The memory holder took
   `MemAvailable` (about 15 GiB) less the budget. But the shell that starts Postgres runs in a
   memory cgroup of 13.35 GiB, and the cgroup counts Postgres, its shared buffers and its page

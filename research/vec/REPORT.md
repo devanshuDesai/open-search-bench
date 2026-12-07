@@ -214,27 +214,29 @@ A filter value that a backend has not seen yet still costs about 0.35 ms for its
 Cohere 100k on a primary with fsync on and data checksums, and a streaming standby. Each check
 compares the index's top 10 with a sequential scan of the same snapshot (distances to within
 1e-6). On pg_proven 3b33f4e, with the harness fixed (see the correction below the table), all 14
-tests pass.
+tests pass. They pass again on 41e5f23 (row records, the first list's front and the standby fixes),
+with the current check.sql; where that run's numbers differ, they follow the first run's in brackets.
 
 | test | what it does | result |
 |---|---|---|
 | exact | 200 queries after the build | 0 differ |
 | mvcc | snapshots, a transaction's own writes, rollback, update and delete, each found by a query at distance 0 | pass |
-| concurrent | 120 s: 3 writers insert, update and delete, past the fold line several times; 1 reader checks queries all the time; then vacuum | 411,642 / 137,567 / 136,724 writes, 402 checks, 0 differ |
+| concurrent | 120 s: 3 writers insert, update and delete, past the fold line several times; 1 reader checks queries all the time; then vacuum | 411,642 / 137,567 / 136,724 writes, 402 checks, 0 differ [498,708 / 166,599 / 165,846 writes, 336 checks, 0 differ] |
 | crash | the server killed while writers run, without a checkpoint; restart | 0 differ; an insert after recovery is found |
 | cache_deleted | delete the cache file | the planner takes a sequential scan, and a worker makes the cache again from the table (2.0 s); 0 differ |
 | cache_damaged | zero 64 KiB in the middle of the cache file | the checksum fails, the file is made again, 0 differ |
 | cache_killed | kill a cache rebuild part way | no temporary file left; 0 differ after the next rebuild |
 | replica | a pg_basebackup standby, before and after inserts, deletes of the true nearest rows, an update, vacuum and a second fold | 0 differ; the standby keeps its cache and the one file a fold replaced (`proven.replaced_cache_keep`) |
 | promote | promote the standby, then write and query | 0 differ |
-| dump_restore | pg_dump and pg_restore | 0 differ (restore 93 s) |
+| dump_restore | pg_dump and pg_restore | 0 differ (restore 93 s) [106.6 s] |
 | partition | a table in 4 partitions, each with its own proven index | 0 differ, through Merge Append |
 | files | an index in another tablespace; DROP INDEX; DROP DATABASE | caches kept and removed as they should be |
-| check_sql | the extension's check.sql as of pg_proven b26d97f: 64 comparisons with a sequential scan | all 0 |
+| check_sql | the extension's check.sql as of pg_proven b26d97f: 64 comparisons with a sequential scan [the current check.sql: 144] | all 0 |
 
-The current check.sql announces 7 deliberate ERRORs, so robust.py, which stops at an ERROR, runs the
-older copy. The current one passes on its own, with and without the preload library: all 144
-counts are 0.
+The current check.sql announces 7 deliberate ERRORs and turns `ON_ERROR_STOP` off around each, so
+robust.py (which runs psql with `ON_ERROR_STOP=1`) can run it. The script raises an exception when
+any comparison differs, so its exit code 0 means all 144 counts are 0. It passes on its own too,
+with and without the preload library. (Before 41e5f23 robust.py ran the older copy.)
 
 **A correction (2026-12-06).** Until pg_proven 3b33f4e, three of these checks compared the index
 with itself: exact, the concurrent test's reader, and the cache tests. The sequential side kept
