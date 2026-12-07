@@ -3603,3 +3603,16 @@ levels=128,128,256,256	clip=4	k=10	probe=316/316	recall=1.0000	identical=20/20	m
 2026-12-07T08:45:54	pg_clients	openai3072-200k	engine=proven	setting=recall=0.9	keep_one_in=1	k=10	clients=4	qps=1568
 2026-12-07T08:45:56	pg_clients	openai3072-200k	engine=proven	setting=recall=0.95	keep_one_in=1	k=10	clients=4	qps=1364
 2026-12-07T08:45:59	pg_clients	openai3072-200k	engine=proven	setting=recall=0.99	keep_one_in=1	k=10	clients=4	qps=1307
+2026-12-07T08:46:29	pg_build	openai3072-200k	engine=vchordrq	seconds=28.8	index_mb=3233	lists=447
+2026-12-07T08:46:32	pg_run	openai3072-200k	engine=vchordrq	setting=probes=10,epsilon=1.9	keep_one_in=1	k=10	recall=0.8903	ms_median=1.556	ms_mean=1.569	ms_p95=1.885	qps=637	pass_medians=1.41/1.56/1.71	nq=300
+2026-12-07T08:46:35	pg_run	openai3072-200k	engine=vchordrq	setting=probes=20,epsilon=1.9	keep_one_in=1	k=10	recall=0.9413	ms_median=2.486	ms_mean=2.569	ms_p95=3.257	qps=389	pass_medians=2.47/2.49/2.76	nq=300
+2026-12-07T08:46:40	pg_run	openai3072-200k	engine=vchordrq	setting=probes=40,epsilon=1.9	keep_one_in=1	k=10	recall=0.9733	ms_median=4.491	ms_mean=4.332	ms_p95=5.233	qps=231	pass_medians=3.75/4.49/4.61	nq=300
+2026-12-07T08:46:49	pg_run	openai3072-200k	engine=vchordrq	setting=probes=80,epsilon=1.9	keep_one_in=1	k=10	recall=0.9887	ms_median=8.005	ms_mean=7.872	ms_p95=8.819	qps=127	pass_medians=7.89/8.01/8.23	nq=300
+2026-12-07T08:47:08	pg_run	openai3072-200k	engine=vchordrq	setting=probes=160,epsilon=1.9	keep_one_in=1	k=10	recall=0.9940	ms_median=16.231	ms_mean=15.839	ms_p95=17.715	qps=63	pass_medians=14.87/16.23/16.71	nq=300
+2026-12-07T08:47:44	pg_run	openai3072-200k	engine=vchordrq	setting=probes=320,epsilon=1.9	keep_one_in=1	k=10	recall=0.9947	ms_median=31.277	ms_mean=30.443	ms_p95=33.479	qps=33	pass_medians=28.45/31.28/31.95	nq=300
+2026-12-07T08:47:46	pg_clients	openai3072-200k	engine=vchordrq	setting=probes=10,epsilon=1.9	keep_one_in=1	k=10	clients=4	qps=2439
+2026-12-07T08:47:48	pg_clients	openai3072-200k	engine=vchordrq	setting=probes=20,epsilon=1.9	keep_one_in=1	k=10	clients=4	qps=1639
+2026-12-07T08:47:51	pg_clients	openai3072-200k	engine=vchordrq	setting=probes=40,epsilon=1.9	keep_one_in=1	k=10	clients=4	qps=1178
+2026-12-07T08:47:54	pg_clients	openai3072-200k	engine=vchordrq	setting=probes=80,epsilon=1.9	keep_one_in=1	k=10	clients=4	qps=557
+2026-12-07T08:47:59	pg_clients	openai3072-200k	engine=vchordrq	setting=probes=160,epsilon=1.9	keep_one_in=1	k=10	clients=4	qps=318
+2026-12-07T08:48:08	pg_clients	openai3072-200k	engine=vchordrq	setting=probes=320,epsilon=1.9	keep_one_in=1	k=10	clients=4	qps=170
