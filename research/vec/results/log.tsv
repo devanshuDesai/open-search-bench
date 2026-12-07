@@ -3311,3 +3311,13 @@ levels=128,128,256,256	clip=4	k=10	probe=316/316	recall=1.0000	identical=20/20	m
 2026-12-06T23:47:54	robust	cohere-100k	test=setup	result=pass	build=pg-rec	rows=100000	build_s=7.0
 2026-12-06T23:48:16	robust	cohere-100k	test=exact	result=pass	build=pg-rec	queries=200	mismatched=0
 2026-12-06T23:48:26	robust	cohere-100k	test=mvcc	result=pass	build=pg-rec	failures=none	mismatched=0
+2026-12-06T23:53:15	robust	cohere-100k	test=concurrent	result=pass	build=pg-rec	insert=498708	update=166599	delete=165846	error=0	reader_checked=336	reader_mismatched=0	reader_errors=0	after_mismatched=0	after_vacuum_mismatched=0
+2026-12-06T23:57:23	robust	cohere-100k	test=crash	result=pass	build=pg-rec	inserts_before_kill=84742	rows_after=602517	mismatched=0	insert_after_recovery=found
+2026-12-07T00:01:35	robust	cohere-100k	test=cache_deleted	result=pass	build=pg-rec	files_before=2	files_remade=1	first_plan=seq scan	rebuilt_s=2.0	mismatched=0
+2026-12-07T00:01:35	robust	cohere-100k	test=cache_damaged	result=pass	build=pg-rec	damage=zeroed 64 KiB of 16898-0-16898-a9424816e77c5cce-38.339f22c6818c5f8f.seg (336 MiB)	mismatched=0	error=none	still_damaged=False
+2026-12-07T00:01:35	robust	cohere-100k	test=cache_killed	result=pass	build=pg-rec	killed=True	temporary_files=none	mismatched_after=0
+2026-12-07T00:07:21	robust	cohere-100k	test=replica	result=pass	build=pg-rec	before_mismatched=0	after_mismatched=0	after_second_fold_mismatched=0	failures=none	standby_cache_files=2
+2026-12-07T00:08:46	robust	cohere-100k	test=promote	result=pass	build=pg-rec	failures=none	mismatched=0	fold_result=1
+2026-12-07T00:16:45	robust	cohere-100k	test=dump_restore	result=pass	build=pg-rec	mismatched=0	restore_s=106.6
+2026-12-07T00:17:36	robust	cohere-100k	test=partition	result=pass	build=pg-rec	partitions=4	mismatched=0	merge_append=True
+2026-12-07T00:17:42	robust	cohere-100k	test=files	result=pass	build=pg-rec	tablespace_cache_files=1->1	mismatched=0	dropped_index_files=0	dropped_database_dir=removed
