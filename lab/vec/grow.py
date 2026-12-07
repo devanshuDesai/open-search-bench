@@ -57,7 +57,10 @@ def truth():
 def wait_for_folds(c):
     """Waits for proven's background folds, and a rebuild (proven.reindex_growth) if one runs."""
     t = time.perf_counter()
-    while c.execute("SELECT count(*) FROM pg_stat_activity WHERE backend_type IN ('proven fold', 'proven reindex')").fetchone()[0]:
+    quiet = 0  # (a rebuild's worker starts a moment after the fold that asks for it: 2 s with none running)
+    while quiet < 4:
+        busy = c.execute("SELECT count(*) FROM pg_stat_activity WHERE backend_type IN ('proven fold', 'proven reindex')").fetchone()[0]
+        quiet = 0 if busy else quiet + 1
         time.sleep(0.5)
     return time.perf_counter() - t
 
