@@ -2512,3 +2512,124 @@ Tests:
   `partition`, `files` and `check_sql` did not run.
 - proven bfafce5: the crate's tests, with a new one that `write_with` writes what `write` does and
   calls back once every 8,192 rows and sketch lanes.
+
+## P43. OpenAI 500k on x86: 1,536 dimensions, LIMIT 100, and a plan the harness did not check (2026-12-07)
+
+The question: do the OpenAI results from ARM (P13 to P19) hold on x86, at LIMIT 10 and at LIMIT
+100? pg_proven 027445c (proven bfafce5), PostgreSQL 18.7. The VectorDBBench layout: 500k rows of
+1,536 dimensions, cosine, the vector column TOASTed (the default), 500 queries (300 at LIMIT 100).
+`openai_score.sh` (scratch) builds each engine's index, sweeps it with one client, with 8 clients
+and at LIMIT 100, then drops it.
+
+**The machine changed during the run.** The container restarted at 06:52, during PRISM's runs.
+After the restart this machine reads memory about half as fast: proven's exact search took 13.7
+ms before and 24.0 to 24.6 ms after, PRISM at 640 lists 12.5 ms before and 22.2 to 26.0 ms
+after. I do not compare rows from before the restart with rows from after it. Every row in the
+tables below is from after it, in one session (07:05 to 08:39).
+
+LIMIT 10, one client, median ms (PRISM's second number is the run before the plan check, on the
+same index: its medians move by up to 25% between runs):
+
+| recall about | proven | PRISM | VectorChord | HNSW |
+|---|---|---|---|---|
+| 0.85 | 0.8592 in 1.095 | 0.8556 in 0.773 (0.936) | 0.8504 in 0.986 | 0.8152 in 1.053 |
+| 0.91 | 0.9158 in 1.117 | 0.9180 in 1.046 (1.242) | 0.9108 in 1.266 | 0.8974 in 1.368 |
+| 0.95 | 0.9528 in 1.104 | 0.9596 in 1.688 (1.540) | 0.9484 in 1.841 | 0.9486 in 2.259 |
+| 0.98 | 0.9790 in 1.256 | 0.9812 in 1.986 (2.681) | 0.9714 in 3.494, 0.9834 in 6.015 | 0.9792 in 3.558 |
+| 0.99 | 0.9914 in 1.525 | 0.9920 in 3.665 (4.130) | 0.9924 in 11.996 | 0.9918 in 6.462 |
+| 0.996 | 0.9964 in 1.901 | 0.9964 in 6.884 (7.188) | | 0.9956 in 10.619 |
+| 1 | exact in 24.6 | 1.0000 in 22.2 (26.0), 640 lists | | |
+
+A sequential scan takes 2,659 ms. DiskANN (pgvectorscale, built in 1,623 s; not run at LIMIT
+100): 0.8822 in 4.52 ms, 0.9406 in 6.86, 0.9732 in 9.32, 0.9878 in 12.18, 0.9904 in 16.55, 0.9964
+in 23.89 and 0.9986 in 53.76; with 8 clients 1,181, 679, 505, 379, 295, 199 and 90 queries a
+second. proven is 6.2 times faster near 0.94 and 10.9 times near 0.99, and serves 8.4 times its
+queries a second there.
+
+8 clients, queries a second:
+
+| recall about | proven | PRISM | VectorChord | HNSW |
+|---|---|---|---|---|
+| 0.85 | 3,384 | 4,440 | 4,043 | 2,313 (0.815) |
+| 0.91 | 3,350 | 3,287 | 2,937 | 1,824 (0.897) |
+| 0.95 | 3,190 | 2,512 (0.960) | 2,134 | 1,608 |
+| 0.98 | 2,872 | 1,885 | 1,435 (0.971), 851 (0.983) | 1,344 |
+| 0.99 | 2,475 | 1,118 | 453 | 689 |
+| 0.996 | 2,165 | 726 | | 379 |
+| exact | 224 | 208 (640 lists, 1.0000) | | |
+
+HNSW at 1,000 `ef_search`: 0.9988 in 29.1 ms, 142 queries a second with 8 clients. Builds: proven
+71 s, PRISM 76 s, VectorChord 112 s, HNSW 532 s (503 s on ARM), DiskANN 1,623 s.
+
+LIMIT 100, one client, recall of the true 100 nearest, median ms:
+
+| proven | PRISM | VectorChord | HNSW |
+|---|---|---|---|
+| 0.7530 in 2.783 | 0.7451 in 4.152 | 0.7517 in 2.441 | 0.7944 in 4.815 (ef_search 80) |
+| 0.8398 in 3.185 | 0.8518 in 5.220 | 0.8357 in 2.799 | 0.9632 in 6.946 (160) |
+| 0.9045 in 3.468 | 0.9203 in 6.442 | 0.9005 in 3.224 | 0.9860 in 11.770 (320) |
+| 0.9496 in 4.121 | 0.9633 in 7.600 | 0.9441 in 4.892 | 0.9952 in 21.731 (640) |
+| 0.9778 in 4.356 | 0.9859 in 9.630 | 0.9715 in 7.835 | 0.9975 in 30.495 (1,000) |
+| 0.9921 in 4.628 | 0.9953 in 12.921 | 0.9870 in 13.508 |  |
+| exact in 31.6 | 0.9999 in 28.4 | | |
+
+What holds from ARM:
+
+- **Against HNSW**, proven is ahead at every recall, by about what it was on ARM: 2.0 times at
+  0.95, 2.8 at 0.98, 4.2 at 0.992 and 5.6 at 0.996 (ARM: 2.1, 2.7, 4.1, and 10 at 0.998). With 8
+  clients it gives 1.5 to 5.7 times HNSW's queries a second. At LIMIT 100, HNSW returns at most
+  `ef_search` rows, so below 160 it cannot find 80% of the 100; from 160 up proven is 1.65 times
+  faster at 0.963 and 2.6 times at 0.986.
+- **Against VectorChord**, from 0.91 up, by about what it was on ARM: 1.1 times at 0.91, 1.7 at
+  0.95, 2.8 to 4.5 at 0.97 to 0.98, 7.9 at 0.992 (ARM: 1.2, 1.8, 4.2, 6.7). With 8 clients: 1.5
+  times its queries a second at 0.95, 5.5 at 0.99.
+- **Against PRISM**, from 0.95 up: 1.3 to 1.5 times at 0.96, 1.6 to 2.1 at 0.98, 2.4 to 2.7 at
+  0.992, 3.6 to 3.8 at 0.996 (the ranges are PRISM's two runs). With 8 clients: level at 0.91,
+  1.3 times at 0.95, 2.2 at 0.99, 3.0 at 0.996.
+
+Where proven loses:
+
+- **Near 0.85 at LIMIT 10.** PRISM is 1.2 to 1.4 times faster (0.773 to 0.936 ms against 1.095),
+  VectorChord 1.1 times. With 8 clients PRISM gives 1.31 times proven's queries, VectorChord 1.19.
+  On ARM proven was level with VectorChord here (0.331 against 0.356 to 0.442 ms); PRISM was not
+  run on OpenAI on ARM.
+- **LIMIT 100 below 0.90.** VectorChord is 8% to 14% faster (2.441 against 2.783 ms at 0.75,
+  3.224 against 3.468 at 0.90). From 0.94 up proven is ahead (1.2 times at 0.94, 1.8 at 0.97, 2.9
+  at 0.987 to 0.992). proven is ahead of PRISM at every LIMIT 100 point (1.5 to 2.8 times).
+- **`proven.recall` at LIMIT 100.** Its table is of the true 10 nearest. At LIMIT 100 the targets
+  0.9, 0.95 and 0.99 found 0.84, 0.90 and 0.978 of the true 100. The pg_proven README now says so
+  (920fcac).
+
+Why proven is slower at low recall here. `perf` of the backend at 32 lists (before the restart,
+0.86 ms a query): pg_proven 60% of samples, of which the query's rotation (`rotate_avx512`) is 30%;
+Postgres 27% (the TOAST index lookups, buffer mapping and heap reads of the executor's check of
+each candidate); kernel and libc 10%. One list costs 0.78 ms, 32 lists 0.86: the cost is nearly
+all fixed. The rotation multiplies the query by the PCA basis, 1,280 coded coordinates by 1,536
+f32 values, 7.9 MB a query, which this core reads from L3 at 27 GB/s: 0.28 ms. A C test of the
+same product gave 27 GB/s from a file map, from anonymous memory, with huge pages and with
+software prefetch 256 to 1,024 bytes ahead. PRISM rotates with a randomized Hadamard transform
+(`fast_rotate.h`), which reads no matrix. Three things that did not help:
+
+- A 16-bit basis. The bounds add `2 kappa |a| |b|` to every row's interval, where kappa is how far
+  the stored basis is from orthonormal; at 16 bits kappa is at least 1e-3, as much as the gap
+  between neighbours.
+- `coded_dims = 768` (a 4.7 MB basis): no faster (1.048 ms at 32 lists against 0.915 to 1.027),
+  as looser bounds send more TOASTed rows to the executor.
+- `proven.hedge` 0.1, 0.25 and 0.4 at 16 to 128 lists: the same recall, the same time within noise.
+
+A basis that is PCA for the leading coordinates and a fast transform for the rest would remove
+most of the cost; that is a change to the kernel's design, not made here.
+
+**A fault in the harness.** PRISM's 8-client run at 640 lists ran for 21 minutes: the planner
+had chosen a parallel sequential scan with a sort, as PRISM's cost estimate grows with its list
+count and the TOASTed table looks small (its heap is 3,248 pages, 25 MB). pgbench.py measured whatever
+plan it got. Now every engine with an index runs with `enable_seqscan` off, in the one-client
+sweep and in each throughput client, and the run stops unless EXPLAIN shows the engine's own
+index (39f6ae2). No row published before is affected: no 8-client PRISM row at 640 lists exists,
+and the one-client row at 640 lists (26 ms) is twice the 320-list time, as an index scan is.
+
+ARM against x86 for the same engine and setting: proven at 32 lists is 2.6 times slower here
+before the restart and 3.3 times after (0.331 ms on ARM, 0.870 and 1.095 here); VectorChord at 10
+probes 2.2 times after it (0.442 -> 0.986).
+Exact search, which reads the whole cache, is 4.2 times slower than on ARM before the restart
+and 7.5 times after it. That points to memory speed, which was not measured on ARM.

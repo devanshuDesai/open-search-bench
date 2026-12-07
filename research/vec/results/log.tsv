@@ -3570,3 +3570,13 @@ levels=128,128,256,256	clip=4	k=10	probe=316/316	recall=1.0000	identical=20/20	m
 2026-12-07T08:32:47	pg_run	openai-500k	engine=diskann	setting=list=100,rescore=200	keep_one_in=1	k=10	recall=0.9878	ms_median=12.182	ms_mean=12.299	ms_p95=17.119	qps=81	pass_medians=11.83/12.18/13.78	nq=500
 2026-12-07T08:33:19	pg_run	openai-500k	engine=diskann	setting=list=200,rescore=200	keep_one_in=1	k=10	recall=0.9904	ms_median=16.552	ms_mean=16.355	ms_p95=22.903	qps=61	pass_medians=15.24/16.55/16.75	nq=500
 2026-12-07T08:34:08	pg_run	openai-500k	engine=diskann	setting=list=200,rescore=400	keep_one_in=1	k=10	recall=0.9964	ms_median=23.891	ms_mean=24.082	ms_p95=34.209	qps=42	pass_medians=23.71/23.89/24.27	nq=500
+2026-12-07T08:35:08	pg_run	openai-500k	engine=diskann	setting=list=400,rescore=400	keep_one_in=1	k=10	recall=0.9972	ms_median=29.567	ms_mean=29.793	ms_p95=41.265	qps=34	pass_medians=28.52/29.57/31.04	nq=500
+2026-12-07T08:36:58	pg_run	openai-500k	engine=diskann	setting=list=800,rescore=800	keep_one_in=1	k=10	recall=0.9986	ms_median=53.755	ms_mean=53.849	ms_p95=75.016	qps=19	pass_medians=53.29/53.75/55.09	nq=500
+2026-12-07T08:37:03	pg_clients	openai-500k	engine=diskann	setting=list=50,rescore=25	keep_one_in=1	k=10	clients=8	qps=1181
+2026-12-07T08:37:12	pg_clients	openai-500k	engine=diskann	setting=list=100,rescore=50	keep_one_in=1	k=10	clients=8	qps=679
+2026-12-07T08:37:22	pg_clients	openai-500k	engine=diskann	setting=list=100,rescore=100	keep_one_in=1	k=10	clients=8	qps=505
+2026-12-07T08:37:35	pg_clients	openai-500k	engine=diskann	setting=list=100,rescore=200	keep_one_in=1	k=10	clients=8	qps=379
+2026-12-07T08:37:51	pg_clients	openai-500k	engine=diskann	setting=list=200,rescore=200	keep_one_in=1	k=10	clients=8	qps=295
+2026-12-07T08:38:14	pg_clients	openai-500k	engine=diskann	setting=list=200,rescore=400	keep_one_in=1	k=10	clients=8	qps=199
+2026-12-07T08:38:38	pg_clients	openai-500k	engine=diskann	setting=list=400,rescore=400	keep_one_in=1	k=10	clients=8	qps=181
+2026-12-07T08:39:26	pg_clients	openai-500k	engine=diskann	setting=list=800,rescore=800	keep_one_in=1	k=10	clients=8	qps=90
