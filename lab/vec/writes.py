@@ -41,6 +41,7 @@ BASE = int(os.environ.get("WRITES_BASE", "800000"))
 WRITERS = int(os.environ.get("WRITES_WRITERS", "3"))
 LIMIT_S = float(os.environ.get("WRITES_LIMIT_S", "1200"))  # the insert phase stops after this long
 OUT = Path(os.environ.get("WRITES_OUT", "/tmp/writes"))
+MAX_WAL = os.environ.get("WRITES_MAX_WAL", "4GB")  # a smaller cap where the disk is short (more checkpoints)
 SAMPLE = os.environ.get("WRITES_SAMPLE") == "1"  # sample the inserts' wait events every 10 ms (saved with the latencies)
 SQL = "SELECT id FROM w ORDER BY embedding <=> %s LIMIT 10"
 AS = ["runuser", "-u", "vecbench", "--"] if os.geteuid() == 0 else []
@@ -83,7 +84,7 @@ def setup(ds):
     with open(DIR / "postgresql.conf", "a") as f:
         f.write(f"listen_addresses = 'localhost'\nport = {PORT}\nunix_socket_directories = ''\nshared_buffers = 2GB\n"
                 "maintenance_work_mem = 4GB\nmax_parallel_maintenance_workers = 3\nmax_parallel_workers_per_gather = 0\n"
-                "wal_level = replica\nmax_wal_size = 4GB\nfsync = on\nsynchronous_commit = on\nfull_page_writes = on\njit = off\n"
+                "wal_level = replica\nmax_wal_size = " + MAX_WAL + "\nfsync = on\nsynchronous_commit = on\nfull_page_writes = on\njit = off\n"
                 "max_connections = 40\nmax_worker_processes = 16\nshared_preload_libraries = 'vchord'\nlog_autovacuum_min_duration = 0\n"
                 # (a fold's replaced file goes at once: the disk here cannot hold two of every cache)
                 "proven.replaced_cache_keep = 0\n")
