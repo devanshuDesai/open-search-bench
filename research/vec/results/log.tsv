@@ -3686,3 +3686,5 @@ levels=128,128,256,256	clip=4	k=10	probe=316/316	recall=1.0000	identical=20/20	m
 2026-12-07T09:02:35	pg_clients	openai3072-200k/halfvec	engine=vchordrq	setting=probes=20,epsilon=1.9	keep_one_in=1	k=10	clients=4	qps=2153
 2026-12-07T09:02:37	pg_clients	openai3072-200k/halfvec	engine=vchordrq	setting=probes=40,epsilon=1.9	keep_one_in=1	k=10	clients=4	qps=1521
 2026-12-07T09:02:39	pg_clients	openai3072-200k/halfvec	engine=vchordrq	setting=probes=80,epsilon=1.9	keep_one_in=1	k=10	clients=4	qps=991
+2026-12-07T09:02:42	pg_clients	openai3072-200k/halfvec	engine=vchordrq	setting=probes=160,epsilon=1.9	keep_one_in=1	k=10	clients=4	qps=535
+2026-12-07T09:02:47	pg_clients	openai3072-200k/halfvec	engine=vchordrq	setting=probes=320,epsilon=1.9	keep_one_in=1	k=10	clients=4	qps=301
