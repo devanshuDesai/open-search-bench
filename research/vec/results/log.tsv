@@ -3670,3 +3670,8 @@ levels=128,128,256,256	clip=4	k=10	probe=316/316	recall=1.0000	identical=20/20	m
 2026-12-07T09:00:54	pg_clients	openai3072-200k/halfvec	engine=hnsw	setting=ef_search=10	keep_one_in=1	k=10	clients=4	qps=2660
 2026-12-07T09:00:55	pg_clients	openai3072-200k/halfvec	engine=hnsw	setting=ef_search=20	keep_one_in=1	k=10	clients=4	qps=2126
 2026-12-07T09:00:57	pg_clients	openai3072-200k/halfvec	engine=hnsw	setting=ef_search=40	keep_one_in=1	k=10	clients=4	qps=1577
+2026-12-07T09:00:59	pg_clients	openai3072-200k/halfvec	engine=hnsw	setting=ef_search=80	keep_one_in=1	k=10	clients=4	qps=986
+2026-12-07T09:01:02	pg_clients	openai3072-200k/halfvec	engine=hnsw	setting=ef_search=160	keep_one_in=1	k=10	clients=4	qps=627
+2026-12-07T09:01:06	pg_clients	openai3072-200k/halfvec	engine=hnsw	setting=ef_search=320	keep_one_in=1	k=10	clients=4	qps=381
+2026-12-07T09:01:13	pg_clients	openai3072-200k/halfvec	engine=hnsw	setting=ef_search=640	keep_one_in=1	k=10	clients=4	qps=214
+2026-12-07T09:01:22	pg_clients	openai3072-200k/halfvec	engine=hnsw	setting=ef_search=1000	keep_one_in=1	k=10	clients=4	qps=145
