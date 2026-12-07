@@ -3125,3 +3125,74 @@ a rerun). `check.sql`: 160 comparisons, 0 differ.
 - Rows added after a build take about 630 bytes a row of index pages (768 d) until the next build.
 - `proven.recall`'s calibration comes from the build, so on a grown index it can choose more
   probes than it needs.
+
+## P49. The rebuild worker against a hostile review, and queries during a rebuild (2026-12-07)
+
+**Question.** P48 added a worker that rebuilds an outgrown index with `REINDEX INDEX
+CONCURRENTLY`. Can it harm a production database: fail a user's transaction, stall it, or be
+stopped by settings the DBA made for users? And what does a rebuild cost the queries that run
+during it?
+
+**Queries during a rebuild** (`lab/vec/rebuild_impact.py`, pg_proven 8db0c8b). Cohere 800k in a
+table whose index was built on 200k rows, so it holds 4 times its build. Python clients query
+without pause, with `proven.recall = 0.95`: 30 s before, then during the automatic rebuild,
+then 30 s after; then the same rows reloaded and the same with `REINDEX INDEX CONCURRENTLY` by
+hand.
+
+| clients, build threads | q/s and p99 before | automatic rebuild | before, again | REINDEX by hand |
+|---|---|---|---|---|
+| 2, default | 2,472; 1.51 ms | 2,445; 2.37 ms (88 s) | 2,232; 1.63 ms | 2,195; 3.12 ms (98 s) |
+| 4, default | 3,641; 3.55 ms | 3,807; 4.64 ms (140 s) | 3,809; 3.37 ms | 4,119; 4.42 ms (129 s) |
+| 4, one | 3,912; 3.24 ms | 3,674; 3.26 ms (154 s) | 3,685; 3.51 ms | 3,849; 3.08 ms (150 s) |
+
+Queries a second did not drop (4 Python clients on 4 cores are limited by the client). p99 rose
+0.9 to 1.1 ms during the automatic rebuild and 1.0 to 1.5 ms during the same REINDEX by hand. With
+`max_parallel_maintenance_workers = 0` the build used one core, took 10% longer, and p99 did not
+move. Each rebuild, automatic or by hand, had one query of 0.5 to 0.7 s at the swap or just
+after it. We did not find its cause.
+
+**The review.** A sub-agent read `src/reindex.rs` against the Postgres 18 source and reported
+eight findings. Two new tests reproduce the worst on 8db0c8b:
+- **A4, a user's transaction as deadlock victim.** One transaction loads rows past the line,
+  folds, waits 1.5 s, then runs `ANALYZE`. The worker, started at the fold, was waiting for that
+  transaction (REINDEX CONCURRENTLY waits for every writer) while it held the table's
+  `ShareUpdateExclusiveLock`; `ANALYZE` waited for that lock, and the user's own deadlock check
+  failed the user's transaction: "deadlock detected". The autovacuum-style cancel does not help
+  here, since Postgres sends it only when there is no cycle.
+- **A5, the database's settings.** With `ALTER DATABASE ... SET lock_timeout = '50ms'`,
+  `transaction_timeout = '300ms'` and `default_transaction_read_only = on`, the rebuild stopped
+  on the lock timeout, the transaction timeout then ended the worker's connection, and an invalid
+  `_ccnew` index was left on the table.
+
+**The changes (pg_proven bfabb4a).**
+- The worker starts when the transaction that folded commits (a transaction callback), so it
+  never waits for that transaction.
+- It takes `ShareUpdateExclusiveLock` on the table and the index for its session only when both
+  are free, asking each second for up to 10 minutes; it never stands in a lock's queue. (Started
+  from a vacuum, the old worker could queue behind that vacuum and cancel it.)
+- A cycle with another session (B inserts a row and stays open, the REINDEX waits for B, B runs
+  `ANALYZE`) is still possible. The worker's `deadlock_timeout` is 1 ms, and a repeating timeout
+  calls Postgres's deadlock alert every 100 ms during its statements, so the worker's check finds
+  the cycle before the user's (1 s) does, and the worker is the one that fails.
+- It overrides the settings autovacuum overrides (`statement_timeout`, `transaction_timeout`,
+  `idle_in_transaction_session_timeout`, `default_transaction_isolation`, `synchronous_commit`
+  past `local`), sets `default_transaction_read_only` off and `lock_timeout` to 1 h, and turns
+  off its own lock-wait log lines.
+- Cancels act only inside a statement. A second cancel that came while the old worker logged the
+  first ended it and left the leftover.
+- Names are the catalog's bytes, not UTF-8; each step checks that the name still names its
+  index, and that a leftover is still invalid before it is dropped. The leftovers are listed after
+  the lock, with a fresh snapshot.
+- `REINDEX` and `DROP INDEX` run through a portal and `ProcessUtility`, as a client's simple
+  query does, so event triggers and utility hooks (pgaudit) see them. The first try of this
+  failed with "cannot execute SQL without an outer snapshot or portal": an event trigger's
+  PL/pgSQL needs a portal to take its snapshot from after REINDEX CONCURRENTLY's last commit.
+- A try whose REINDEX stopped after the swap leaves the old index, now invalid, under the old
+  OID. The next try now drops that leftover rather than finding nothing to do.
+- One worker at a time: a worker that started late, beside a running one, gives way.
+
+**After.** A4: both transactions committed; in the second case B's `ANALYZE`, `ALTER TABLE` and
+`COMMIT` took 0.21 s, the worker logged "an automatic REINDEX stopped (deadlock detected)",
+dropped its leftover and rebuilt the index a minute later; no deadlock error outside the worker.
+A5: the index was rebuilt, no stop and no leftover, and the event trigger recorded `REINDEX`. A2
+(an `ALTER TABLE` while the rebuild waits) still ends in 0.21 s.
