@@ -3371,3 +3371,13 @@ levels=128,128,256,256	clip=4	k=10	probe=316/316	recall=1.0000	identical=20/20	m
 2026-12-07T06:38:16	pg_clients	openai-500k	engine=proven	setting=recall=0.9	keep_one_in=1	k=10	clients=8	qps=4087
 2026-12-07T06:38:18	pg_clients	openai-500k	engine=proven	setting=recall=0.95	keep_one_in=1	k=10	clients=8	qps=3779
 2026-12-07T06:38:21	pg_clients	openai-500k	engine=proven	setting=recall=0.99	keep_one_in=1	k=10	clients=8	qps=3166
+2026-12-07T06:38:46	pg_run	openai-500k	engine=proven	setting=probes=0	keep_one_in=1	k=100	recall=1.0000	ms_median=19.639	ms_mean=20.630	ms_p95=30.687	qps=48	pass_medians=19.14/19.64/20.20	nq=300
+2026-12-07T06:38:49	pg_run	openai-500k	engine=proven	setting=probes=32	keep_one_in=1	k=100	recall=0.7530	ms_median=2.227	ms_mean=2.249	ms_p95=2.611	qps=445	pass_medians=2.06/2.23/2.25	nq=300
+2026-12-07T06:38:52	pg_run	openai-500k	engine=proven	setting=probes=64	keep_one_in=1	k=100	recall=0.8398	ms_median=2.173	ms_mean=2.194	ms_p95=2.618	qps=456	pass_medians=2.09/2.17/2.50	nq=300
+2026-12-07T06:38:55	pg_run	openai-500k	engine=proven	setting=probes=128	keep_one_in=1	k=100	recall=0.9045	ms_median=2.564	ms_mean=2.588	ms_p95=3.090	qps=386	pass_medians=2.54/2.56/2.67	nq=300
+2026-12-07T06:38:58	pg_run	openai-500k	engine=proven	setting=probes=256	keep_one_in=1	k=100	recall=0.9496	ms_median=2.654	ms_mean=2.655	ms_p95=3.330	qps=377	pass_medians=2.58/2.65/2.72	nq=300
+2026-12-07T06:39:02	pg_run	openai-500k	engine=proven	setting=probes=512	keep_one_in=1	k=100	recall=0.9778	ms_median=2.844	ms_mean=2.914	ms_p95=3.783	qps=343	pass_medians=2.52/2.84/2.90	nq=300
+2026-12-07T06:39:06	pg_run	openai-500k	engine=proven	setting=probes=1024	keep_one_in=1	k=100	recall=0.9921	ms_median=3.215	ms_mean=3.340	ms_p95=4.542	qps=299	pass_medians=3.08/3.21/3.27	nq=300
+2026-12-07T06:39:08	pg_run	openai-500k	engine=proven	setting=recall=0.9	keep_one_in=1	k=100	recall=0.8398	ms_median=2.339	ms_mean=2.351	ms_p95=2.719	qps=425	pass_medians=2.30/2.34/2.40	nq=300
+2026-12-07T06:39:12	pg_run	openai-500k	engine=proven	setting=recall=0.95	keep_one_in=1	k=100	recall=0.9045	ms_median=2.624	ms_mean=2.668	ms_p95=3.211	qps=375	pass_medians=2.56/2.62/2.73	nq=300
+2026-12-07T06:39:15	pg_run	openai-500k	engine=proven	setting=recall=0.99	keep_one_in=1	k=100	recall=0.9778	ms_median=2.816	ms_mean=2.867	ms_p95=3.694	qps=349	pass_medians=2.57/2.82/2.83	nq=300
