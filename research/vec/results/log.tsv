@@ -3695,3 +3695,14 @@ levels=128,128,256,256	clip=4	k=10	probe=316/316	recall=1.0000	identical=20/20	m
 2026-12-07T09:04:31	pg_sweep	openai3072-200k	index=proven coded_dims=0	probes=128	k=10	recall=0.9703	ms_median=2.405	ms_p95=3.223	pass_medians=2.48/2.41/2.34	nq=300
 2026-12-07T09:04:34	pg_sweep	openai3072-200k	index=proven coded_dims=0	probes=256	k=10	recall=0.9873	ms_median=2.594	ms_p95=3.560	pass_medians=2.57/2.73/2.59	nq=300
 2026-12-07T09:04:38	pg_sweep	openai3072-200k	index=proven coded_dims=0	probes=512	k=10	recall=0.9980	ms_median=2.944	ms_p95=4.036	pass_medians=2.87/2.94/2.95	nq=300
+2026-12-07T09:10:01	pg_build	openai3072-200k	engine=proven	seconds=170.0	index_mb=38	lists=
+2026-12-07T09:10:51	pg_run	openai3072-200k	engine=proven	setting=probes=0	keep_one_in=1	k=10	recall=1.0000	ms_median=40.508	ms_mean=39.453	ms_p95=55.561	qps=25	pass_medians=39.66/40.51/42.95	nq=300
+2026-12-07T09:10:54	pg_run	openai3072-200k	engine=proven	setting=probes=32	keep_one_in=1	k=10	recall=0.8797	ms_median=2.507	ms_mean=2.577	ms_p95=3.150	qps=388	pass_medians=2.45/2.51/2.56	nq=300
+2026-12-07T09:10:58	pg_run	openai3072-200k	engine=proven	setting=probes=64	keep_one_in=1	k=10	recall=0.9377	ms_median=2.660	ms_mean=2.847	ms_p95=3.926	qps=351	pass_medians=2.57/2.66/2.76	nq=300
+2026-12-07T09:11:01	pg_run	openai3072-200k	engine=proven	setting=probes=128	keep_one_in=1	k=10	recall=0.9703	ms_median=2.997	ms_mean=3.089	ms_p95=4.137	qps=324	pass_medians=2.90/3.00/3.16	nq=300
+2026-12-07T09:11:05	pg_run	openai3072-200k	engine=proven	setting=probes=256	keep_one_in=1	k=10	recall=0.9873	ms_median=3.198	ms_mean=3.289	ms_p95=4.376	qps=304	pass_medians=3.05/3.20/3.33	nq=300
+2026-12-07T09:11:10	pg_run	openai3072-200k	engine=proven	setting=probes=512	keep_one_in=1	k=10	recall=0.9980	ms_median=4.010	ms_mean=4.186	ms_p95=5.668	qps=239	pass_medians=3.88/4.01/4.05	nq=300
+2026-12-07T09:11:17	pg_run	openai3072-200k	engine=proven	setting=probes=1024	keep_one_in=1	k=10	recall=0.9993	ms_median=5.410	ms_mean=5.661	ms_p95=8.106	qps=177	pass_medians=5.34/5.41/6.31	nq=300
+2026-12-07T09:11:21	pg_sweep	openai3072-200k	index=proven pgbench form	probes=8	k=10	recall=0.7160	ms_median=2.170	ms_p95=2.639	pass_medians=2.30/2.13/2.17	nq=300
+2026-12-07T09:11:23	pg_sweep	openai3072-200k	index=proven pgbench form	probes=16	k=10	recall=0.8033	ms_median=2.374	ms_p95=2.940	pass_medians=2.37/2.27/2.45	nq=300
+2026-12-07T09:11:27	pg_sweep	openai3072-200k	index=proven pgbench form	probes=32	k=10	recall=0.8797	ms_median=2.531	ms_p95=3.366	pass_medians=2.49/2.53/2.72	nq=300
