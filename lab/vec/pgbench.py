@@ -10,6 +10,8 @@
   --clients C  after the one-client sweep, queries a second from C connections at once
   --only TEXT  only the settings whose label contains TEXT
   --lists L    VectorChord's list count (default: 2,000 from 400k rows, else sqrt(rows))
+  --proven-cols 10000,1000,100,10  the filter columns (`id % N`) of the proven index (default 100,10;
+               an index already built keeps the columns it was built with)
   --type halfvec  a halfvec(d) column (table `<dataset>_h`) and the engines' halfvec operator classes
                (pgvector's HNSW indexes a vector of at most 2,000 dimensions, a halfvec of 4,000)
 
@@ -32,6 +34,7 @@ DSN = "host=localhost port=28900 user=bench dbname=postgres"
 LISTS = 0  # --lists: vchordrq's list count, when not its default here
 COLUMNS = False  # --columns: filter on real columns of a copy of the table (`<dataset>_f`: cat = id % 100, bucket = id % 10)
 TYPE = "vector"  # --type: the column's type, vector or halfvec
+PROVEN_COLS = (100, 10)  # --proven-cols: the proven index's filter columns, as `id % N`
 
 
 def col(keep):
@@ -41,7 +44,7 @@ def col(keep):
 # name -> (CREATE INDEX ... USING, session settings to sweep as (label, [SET statements]))
 ENGINES = {
     # The proven index carries two filter columns; the others have no way to.
-    "proven": ("proven (embedding vector_cosine_ops, {col100}, {col10})", [(f"probes={p}", [f"SET proven.probes = {p}"]) for p in (0, 32, 64, 128, 256, 512, 1024)] + [(f"recall={r}", ["SET proven.probes = 0", f"SET proven.recall = {r}"]) for r in (0.9, 0.95, 0.99)]),
+    "proven": ("proven (embedding vector_cosine_ops, {cols})", [(f"probes={p}", [f"SET proven.probes = {p}"]) for p in (0, 32, 64, 128, 256, 512, 1024)] + [(f"recall={r}", ["SET proven.probes = 0", f"SET proven.recall = {r}"]) for r in (0.9, 0.95, 0.99)]),
     "hnsw": ("hnsw (embedding vector_cosine_ops) WITH (m = 16, ef_construction = 200)", [(f"ef_search={e}", [f"SET hnsw.ef_search = {e}"]) for e in (10, 20, 40, 80, 160, 320, 640, 1000)]),
     "vchordrq": (
         "vchordrq (embedding vector_cosine_ops) WITH (options = $$\nresidual_quantization = true\n[build.internal]\nlists = [{lists}]\nspherical_centroids = true\nbuild_threads = 8\n$$)",
@@ -76,6 +79,8 @@ FILTERED = {
     "pinecone": [("default", [])] + [(f"scan_fraction={f}", [f"SET pinecone.scan_fraction = {f}"]) for f in (0.75, 1.0)],
     "btree": ENGINES["btree"][1],
     "hnsw_partial": [(f"ef_search={e}", [f"SET hnsw.ef_search = {e}"]) for e in (40, 100, 400)],
+    # PRISM has no filter of its own: the executor drops the rows its scan returns that fail the filter.
+    "prism": [(f"nprobe={p}", [f"SET prism.nprobe = {p}"]) for p in (0, 40, 160, 640)],
     "seqscan": ENGINES["seqscan"][1],
 }
 
@@ -154,7 +159,7 @@ def ensure_index(c, ds, engine, keep=0):
         c.execute("SET diskann.min_vectors_for_parallel_build = 2000000000")
     start = time.perf_counter()
     lists = LISTS or (2000 if ds.n >= 400_000 else max(1, int(ds.n ** 0.5)))
-    c.execute(f"CREATE INDEX {name} ON {table(ds)} USING {using.format(lists=lists, residue=residue(keep), col=col(keep) if keep else '', col100=col(100), col10=col(10), filter=f', {col(keep)}' if keep else '')}")
+    c.execute(f"CREATE INDEX {name} ON {table(ds)} USING {using.format(lists=lists, residue=residue(keep), col=col(keep) if keep else '', col100=col(100), col10=col(10), cols=', '.join(col(n) for n in PROVEN_COLS), filter=f', {col(keep)}' if keep else '')}")
     seconds = time.perf_counter() - start
     size = c.execute("SELECT pg_relation_size(%s::regclass)", (name,)).fetchone()[0]
     log("pg_build", logged(ds), engine=engine + (f"_{keep}" if name.endswith(f"_{keep}") else ""), seconds=f"{seconds:.1f}", index_mb=size >> 20, lists=lists if "{lists}" in using else "")
@@ -292,10 +297,12 @@ def main():
     ap.add_argument("--lists", type=int, default=0)
     ap.add_argument("--columns", action="store_true")
     ap.add_argument("--type", choices=["vector", "halfvec"], default="vector")
+    ap.add_argument("--proven-cols", default="100,10")
     a = ap.parse_args()
     ds = Dataset(a.dataset)
-    global LISTS, COLUMNS, TYPE
+    global LISTS, COLUMNS, TYPE, PROVEN_COLS
     LISTS, COLUMNS, TYPE = a.lists, a.columns, a.type
+    PROVEN_COLS = tuple(int(x) for x in a.proven_cols.split(","))
     if a.only:
         for table_ in (ENGINES, FILTERED):
             for name in list(table_):
