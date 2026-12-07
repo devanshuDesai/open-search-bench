@@ -3563,3 +3563,10 @@ levels=128,128,256,256	clip=4	k=10	probe=316/316	recall=1.0000	identical=20/20	m
 2026-12-07T08:03:11	pg_run	openai-500k	engine=hnsw	setting=ef_search=320	keep_one_in=1	k=100	recall=0.9860	ms_median=11.770	ms_mean=11.831	ms_p95=15.921	qps=85	pass_medians=11.67/11.77/13.20	nq=300
 2026-12-07T08:03:36	pg_run	openai-500k	engine=hnsw	setting=ef_search=640	keep_one_in=1	k=100	recall=0.9952	ms_median=21.731	ms_mean=21.229	ms_p95=28.502	qps=47	pass_medians=21.49/21.73/22.25	nq=300
 2026-12-07T08:04:13	pg_run	openai-500k	engine=hnsw	setting=ef_search=1000	keep_one_in=1	k=100	recall=0.9975	ms_median=30.495	ms_mean=29.971	ms_p95=39.482	qps=33	pass_medians=29.58/30.49/30.73	nq=300
+2026-12-07T08:31:41	pg_build	openai-500k	engine=diskann	seconds=1623.0	index_mb=325	lists=
+2026-12-07T08:31:50	pg_run	openai-500k	engine=diskann	setting=list=50,rescore=25	keep_one_in=1	k=10	recall=0.8822	ms_median=4.524	ms_mean=4.579	ms_p95=6.156	qps=218	pass_medians=4.43/4.52/4.55	nq=500
+2026-12-07T08:32:04	pg_run	openai-500k	engine=diskann	setting=list=100,rescore=50	keep_one_in=1	k=10	recall=0.9406	ms_median=6.857	ms_mean=6.948	ms_p95=9.889	qps=144	pass_medians=6.43/6.86/6.93	nq=500
+2026-12-07T08:32:22	pg_run	openai-500k	engine=diskann	setting=list=100,rescore=100	keep_one_in=1	k=10	recall=0.9732	ms_median=9.318	ms_mean=9.335	ms_p95=13.212	qps=107	pass_medians=8.72/9.32/9.67	nq=500
+2026-12-07T08:32:47	pg_run	openai-500k	engine=diskann	setting=list=100,rescore=200	keep_one_in=1	k=10	recall=0.9878	ms_median=12.182	ms_mean=12.299	ms_p95=17.119	qps=81	pass_medians=11.83/12.18/13.78	nq=500
+2026-12-07T08:33:19	pg_run	openai-500k	engine=diskann	setting=list=200,rescore=200	keep_one_in=1	k=10	recall=0.9904	ms_median=16.552	ms_mean=16.355	ms_p95=22.903	qps=61	pass_medians=15.24/16.55/16.75	nq=500
+2026-12-07T08:34:08	pg_run	openai-500k	engine=diskann	setting=list=200,rescore=400	keep_one_in=1	k=10	recall=0.9964	ms_median=23.891	ms_mean=24.082	ms_p95=34.209	qps=42	pass_medians=23.71/23.89/24.27	nq=500
