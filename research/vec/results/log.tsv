@@ -3593,3 +3593,13 @@ levels=128,128,256,256	clip=4	k=10	probe=316/316	recall=1.0000	identical=20/20	m
 2026-12-07T08:45:16	pg_run	openai3072-200k	engine=proven	setting=recall=0.9	keep_one_in=1	k=10	recall=0.9377	ms_median=2.867	ms_mean=2.891	ms_p95=3.534	qps=346	pass_medians=2.86/2.87/2.95	nq=300
 2026-12-07T08:45:20	pg_run	openai3072-200k	engine=proven	setting=recall=0.95	keep_one_in=1	k=10	recall=0.9703	ms_median=3.274	ms_mean=3.345	ms_p95=4.221	qps=299	pass_medians=3.14/3.27/3.34	nq=300
 2026-12-07T08:45:25	pg_run	openai3072-200k	engine=proven	setting=recall=0.99	keep_one_in=1	k=10	recall=0.9873	ms_median=3.602	ms_mean=3.789	ms_p95=4.929	qps=264	pass_medians=3.35/3.60/3.64	nq=300
+2026-12-07T08:45:39	pg_clients	openai3072-200k	engine=proven	setting=probes=0	keep_one_in=1	k=10	clients=4	qps=91
+2026-12-07T08:45:41	pg_clients	openai3072-200k	engine=proven	setting=probes=32	keep_one_in=1	k=10	clients=4	qps=1594
+2026-12-07T08:45:43	pg_clients	openai3072-200k	engine=proven	setting=probes=64	keep_one_in=1	k=10	clients=4	qps=1263
+2026-12-07T08:45:45	pg_clients	openai3072-200k	engine=proven	setting=probes=128	keep_one_in=1	k=10	clients=4	qps=1402
+2026-12-07T08:45:48	pg_clients	openai3072-200k	engine=proven	setting=probes=256	keep_one_in=1	k=10	clients=4	qps=1127
+2026-12-07T08:45:50	pg_clients	openai3072-200k	engine=proven	setting=probes=512	keep_one_in=1	k=10	clients=4	qps=1062
+2026-12-07T08:45:52	pg_clients	openai3072-200k	engine=proven	setting=probes=1024	keep_one_in=1	k=10	clients=4	qps=860
+2026-12-07T08:45:54	pg_clients	openai3072-200k	engine=proven	setting=recall=0.9	keep_one_in=1	k=10	clients=4	qps=1568
+2026-12-07T08:45:56	pg_clients	openai3072-200k	engine=proven	setting=recall=0.95	keep_one_in=1	k=10	clients=4	qps=1364
+2026-12-07T08:45:59	pg_clients	openai3072-200k	engine=proven	setting=recall=0.99	keep_one_in=1	k=10	clients=4	qps=1307
