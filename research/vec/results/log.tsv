@@ -3764,3 +3764,17 @@ levels=128,128,256,256	clip=4	k=10	probe=316/316	recall=1.0000	identical=20/20	m
 2026-12-07T09:47:55	pg_turns	openai3072-200k	index=vchordrq 80 half	set=SETvchordrq.probes='80';SETvchordrq.epsilon=1.9	k=10	recall=0.9833	ms_median=8.171	rounds=8.08/7.86/9.14/8.74/8.17	nq=300
 2026-12-07T09:47:55	pg_turns	openai3072-200k	index=proven 512 half	set=SETproven.probes=512	k=10	recall=0.9963	ms_median=5.155	rounds=4.41/4.90/5.23/5.66/5.15	nq=300
 2026-12-07T09:47:55	pg_turns	openai3072-200k	index=hnsw 160 half	set=SEThnsw.ef_search=160	k=10	recall=0.9933	ms_median=8.027	rounds=7.60/7.72/8.03/8.65/8.37	nq=300
+2026-12-07T11:29:36	pg_build	openai3072-200k	engine=prism	seconds=50.2	index_mb=166	lists=
+2026-12-07T11:30:48	pg_turns	openai3072-200k	index=proven 32 f16	set=SETproven.probes=32	k=10	recall=0.8797	ms_median=1.944	rounds=2.32/2.30/1.82/1.94/1.86	nq=300
+2026-12-07T11:30:48	pg_turns	openai3072-200k	index=proven 32 f32	set=SETproven.probes=32;SETproven.half_basis=off	k=10	recall=0.8797	ms_median=2.661	rounds=2.77/2.67/2.65/2.59/2.66	nq=300
+2026-12-07T11:30:48	pg_turns	openai3072-200k	index=proven 64 f16	set=SETproven.probes=64	k=10	recall=0.9377	ms_median=2.269	rounds=2.44/2.35/2.05/2.08/2.27	nq=300
+2026-12-07T11:30:48	pg_turns	openai3072-200k	index=proven 64 f32	set=SETproven.probes=64;SETproven.half_basis=off	k=10	recall=0.9377	ms_median=2.904	rounds=2.91/3.14/2.84/2.76/2.90	nq=300
+2026-12-07T11:30:48	pg_turns	openai3072-200k	index=proven 128 f16	set=SETproven.probes=128	k=10	recall=0.9703	ms_median=2.447	rounds=2.45/2.29/2.65/2.47/2.38	nq=300
+2026-12-07T11:30:48	pg_turns	openai3072-200k	index=proven 128 f32	set=SETproven.probes=128;SETproven.half_basis=off	k=10	recall=0.9703	ms_median=3.268	rounds=2.90/3.49/3.48/3.02/3.27	nq=300
+2026-12-07T11:30:48	pg_turns	openai3072-200k	index=proven 256 f16	set=SETproven.probes=256	k=10	recall=0.9873	ms_median=2.793	rounds=2.76/2.82/2.69/2.95/2.79	nq=300
+2026-12-07T11:30:48	pg_turns	openai3072-200k	index=proven 256 f32	set=SETproven.probes=256;SETproven.half_basis=off	k=10	recall=0.9873	ms_median=3.394	rounds=3.57/3.50/3.36/3.39/3.39	nq=300
+2026-12-07T11:30:48	pg_turns	openai3072-200k	index=proven 512 f16	set=SETproven.probes=512	k=10	recall=0.9980	ms_median=3.296	rounds=3.70/3.65/2.87/3.19/3.30	nq=300
+2026-12-07T11:30:48	pg_turns	openai3072-200k	index=proven 512 f32	set=SETproven.probes=512;SETproven.half_basis=off	k=10	recall=0.9980	ms_median=4.020	rounds=4.18/4.29/3.57/3.84/4.02	nq=300
+2026-12-07T11:30:48	pg_turns	openai3072-200k	index=prism 5	set=SETprism.nprobe=5	k=10	recall=0.8710	ms_median=1.569	rounds=1.38/1.30/1.60/1.57/1.60	nq=300
+2026-12-07T11:30:48	pg_turns	openai3072-200k	index=prism 20	set=SETprism.nprobe=20	k=10	recall=0.9767	ms_median=2.565	rounds=2.27/2.57/2.38/2.93/2.98	nq=300
+2026-12-07T11:30:48	pg_turns	openai3072-200k	index=prism 80	set=SETprism.nprobe=80	k=10	recall=0.9973	ms_median=6.178	rounds=6.17/6.83/6.18/6.12/6.23	nq=300
