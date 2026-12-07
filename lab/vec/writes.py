@@ -41,6 +41,7 @@ BASE = int(os.environ.get("WRITES_BASE", "800000"))
 WRITERS = int(os.environ.get("WRITES_WRITERS", "3"))
 LIMIT_S = float(os.environ.get("WRITES_LIMIT_S", "1200"))  # the insert phase stops after this long
 OUT = Path(os.environ.get("WRITES_OUT", "/tmp/writes"))
+SAMPLE = os.environ.get("WRITES_SAMPLE") == "1"  # sample the inserts' wait events every 10 ms (saved with the latencies)
 SQL = "SELECT id FROM w ORDER BY embedding <=> %s LIMIT 10"
 AS = ["runuser", "-u", "vecbench", "--"] if os.geteuid() == 0 else []
 
@@ -83,7 +84,7 @@ def setup(ds):
         f.write(f"listen_addresses = 'localhost'\nport = {PORT}\nunix_socket_directories = ''\nshared_buffers = 2GB\n"
                 "maintenance_work_mem = 4GB\nmax_parallel_maintenance_workers = 3\nmax_parallel_workers_per_gather = 0\n"
                 "wal_level = replica\nmax_wal_size = 4GB\nfsync = on\nsynchronous_commit = on\nfull_page_writes = on\njit = off\n"
-                "max_connections = 40\nmax_worker_processes = 16\nshared_preload_libraries = 'vchord'\n"
+                "max_connections = 40\nmax_worker_processes = 16\nshared_preload_libraries = 'vchord'\nlog_autovacuum_min_duration = 0\n"
                 # (a fold's replaced file goes at once: the disk here cannot hold two of every cache)
                 "proven.replaced_cache_keep = 0\n")
     pg("pg_ctl", "-D", DIR, "-l", DIR / "log", "-w", "start")
@@ -173,6 +174,17 @@ def run(engine, ds):
     if engine.startswith("proven"):
         th = threading.Thread(target=watch, daemon=True)
         th.start()
+    waits = []  # with WRITES_SAMPLE: (time, wait event type, wait event, query start) of each insert in progress, every 10 ms
+
+    def sample():
+        with connect() as c:
+            while not done.wait(0.01):
+                t = time.time()
+                for et, ev, qs in c.execute("SELECT coalesce(wait_event_type, 'CPU'), coalesce(wait_event, ''), extract(epoch FROM query_start) "
+                                            "FROM pg_stat_activity WHERE state = 'active' AND query LIKE 'INSERT INTO w %'").fetchall():
+                    waits.append((t, et, ev, float(qs)))
+    if SAMPLE:
+        threading.Thread(target=sample, daemon=True).start()
     q = mp.Queue()
     stop = mp.Event()
     t_start = time.time()
@@ -214,7 +226,8 @@ def run(engine, ds):
             ms_after.append((time.perf_counter() - t) * 1e3)
         size = c.execute("SELECT pg_relation_size('w_ix')").fetchone()[0]
     OUT.mkdir(parents=True, exist_ok=True)
-    np.savez(OUT / f"writes-{engine}.npz", ins=np.array(ins), reads=np.array(reads), folds=np.array(folds), t_start=t_start)
+    np.savez(OUT / f"writes-{engine}.npz", ins=np.array(ins), reads=np.array(reads), folds=np.array(folds), t_start=t_start,
+             waits=np.array(waits, dtype=object))
     slow_ins = int((ins_ms > 1000).sum())
     log("writes", DS, engine=engine, build=LABEL, base_rows=BASE, writers=WRITERS, inserted=n_ins, rows_after=rows,
         writer_errors=len(errors), index_build_s=f"{build_s:.1f}", insert_rows_per_s=f"{n_ins / wall:.0f}",
