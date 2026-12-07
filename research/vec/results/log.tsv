@@ -3635,3 +3635,4 @@ levels=128,128,256,256	clip=4	k=10	probe=316/316	recall=1.0000	identical=20/20	m
 2026-12-07T08:51:17	pg_clients	openai3072-200k	engine=prism	setting=nprobe=160	keep_one_in=1	k=10	clients=4	qps=389
 2026-12-07T08:51:24	pg_clients	openai3072-200k	engine=prism	setting=nprobe=320	keep_one_in=1	k=10	clients=4	qps=224
 2026-12-07T08:51:35	pg_clients	openai3072-200k	engine=prism	setting=nprobe=640	keep_one_in=1	k=10	clients=4	qps=128
+2026-12-07T08:52:01	pg_run	openai3072-200k	engine=seqscan	setting=exact	keep_one_in=1	k=10	recall=1.0000	ms_median=1276.569	ms_mean=1320.161	ms_p95=1486.781	qps=1	pass_medians=1276.57	nq=20
