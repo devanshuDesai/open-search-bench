@@ -9,6 +9,7 @@
   --k K        LIMIT K instead of 10
   --clients C  after the one-client sweep, queries a second from C connections at once
   --only TEXT  only the settings whose label contains TEXT
+  --settings 'LABEL:SET a = 1;SET b = 2'  run these settings in place of each engine's own (repeat it)
   --lists L    VectorChord's list count (default: 2,000 from 400k rows, else sqrt(rows))
   --proven-cols 10000,1000,100,10  the filter columns (`id % N`) of the proven index (default 100,10;
                an index already built keeps the columns it was built with)
@@ -298,11 +299,17 @@ def main():
     ap.add_argument("--columns", action="store_true")
     ap.add_argument("--type", choices=["vector", "halfvec"], default="vector")
     ap.add_argument("--proven-cols", default="100,10")
+    ap.add_argument("--settings", action="append", default=[], help="LABEL:SQL[;SQL], in place of the engines' own settings (repeat)")
     a = ap.parse_args()
     ds = Dataset(a.dataset)
     global LISTS, COLUMNS, TYPE, PROVEN_COLS
     LISTS, COLUMNS, TYPE = a.lists, a.columns, a.type
     PROVEN_COLS = tuple(int(x) for x in a.proven_cols.split(","))
+    if a.settings:
+        given = [(label, [x.strip() for x in sql.split(";") if x.strip()]) for label, sql in (x.split(":", 1) for x in a.settings)]
+        for name in a.engines:
+            ENGINES[name] = (ENGINES[name][0], given)
+            FILTERED[name] = given
     if a.only:
         for table_ in (ENGINES, FILTERED):
             for name in list(table_):
