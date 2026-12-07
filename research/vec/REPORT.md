@@ -80,6 +80,7 @@ The builds:
 | "It does not scale past 1M rows." | In Postgres on Cohere 10M (halfvec), proven returns the exact answer in 175 to 241 ms, against 6.1 s for a sequential scan in one process (pg10m.py's check; 9.0 to 12.4 s in the later runs of "Storing the index once"). None of the other Postgres indexes tested has an exact mode. Dedicated databases do (Qdrant's `exact`, Milvus's FLAT, Elasticsearch's exact kNN, Weaviate's flat index), but each is a brute-force scan. proven's exact search uses the index: 13.0 to 15.4 ms at 1M, against 3.2 s for a sequential scan. Measured side by side with PRISM, proven is 1.4 to 1.7 times faster near 0.985 recall, about 2 times near 0.993 and about 3 times at 0.997 and 0.999, and with 4 clients it serves up to 3.2 times PRISM's queries per second there. It is 2.7 to 17 times faster than VectorChord at every recall. pgvector's HNSW on full vectors took about 11 hours to build here (19.5 GB, more than the machine's memory) and reaches 0.963 recall in 35 ms and 0.972 at best (131 ms), where proven gives 0.966 in 2.3 to 2.7 ms and 0.991 in 4.1 to 4.4; its binary-quantized form builds in 32 minutes but stops at 0.95 recall (73 ms), where proven takes 3 ms. The build takes 1,060 s with 4.6 GB peak memory. Shards of 250k rows keep each index in its fastest range. | With the default share (0.5), PRISM's p95 is lower near 0.91 and 0.96 recall. With `proven.tail = 0.35`, set by hand, proven's p95 equals PRISM's there and its median is 20% to 30% lower (see "The memory gap and the low-recall tail, again"). From 0.98 up, proven's p95 is lower. proven stored 14.4 GB at 0.2.0; stored once (pg_proven c2d7438), it is 7.3 GB (6.5 GB with `four_bit_levels`, 5% to 12% slower) against PRISM's 2.4 GB, and 14.4 GB for an hour after each fold (see the next row). |
 | "Its index is too big." | Stored once (pg_proven c2d7438), proven's index at Cohere 10M is 7.3 GB: 158 MB of pages and a 7.1 GB cache, against 14.4 GB before, 19.5 GB for pgvector HNSW and 15.6 GB for the table itself. After each fold, the disk holds the cache twice for `proven.replaced_cache_keep` (an hour by default), so with steady writes at 10M, disk use is about 14.4 GB for that hour. Setting it to 0 removes the old file at once; a node restored from a base backup taken during a fold then makes its cache again from the table. Format 4 holds 14.4 GB at all times. A node that loses its cache makes it again from the table in about 3 minutes, byte for byte, while queries take the exact sequential scan. | PRISM's index is 2.4 GB. `four_bit_levels` makes proven's 6.5 GB, at a cost of 5% to 12% of the median with all memory; with less memory it is as fast as the int8 index, not faster (see "The memory gap and the low-recall tail, again"). |
 | "It needs its whole index in memory." | No. At Cohere 10M (a 7.2 GB cache, a 15.6 GB table), with 4 GiB or 3 GiB for Postgres, its shared buffers and the page cache together, and with queries that the warm-up did not run, proven's median is 1.3 to 2.3 times lower than PRISM's at every recall. With `sketch_dims = 384`, at 4 GiB: 0.986 in 8.3 ms (p95 18.9) against PRISM's 0.984 in 13.0 (p95 22.1); 0.998 in 17.4 ms (p95 45.3) against 31.0 (p95 43.6); 0.9993 in 26.3 ms against 54.4. proven then reads 1.1 to 4.5 MiB a query from disk, PRISM 2.3 to 16.6 (see "Fresh queries at true memory budgets"). | Under memory pressure, proven's p95 is up to 18% higher than PRISM's at equal recall (at 0.9993: 80.5 ms against 72.0 at 4 GiB). With the default 192 or 256-bit sketches it is 1.5 to 2.4 times PRISM's: use `sketch_dims = 384` when the cache does not stay in memory. The earlier memory tables in this report give budgets about 1.65 GiB too high and time repeated queries (see the correction in "When the cache is not all in memory"). |
+| "It slows down when the index is created before the data, or the table outgrows its build." | Created on an empty table and loaded to 800k Cohere rows, proven's index is rebuilt by a background worker with `REINDEX CONCURRENTLY` as it grows (pg_proven 8db0c8b). It ends at 0.979 in 0.79 ms and 0.9993 in 1.02, against 0.972 in 0.68 and 0.997 in 0.89 for a build after the load. Without the rebuild it was 1.75 to 2.3 times as slow. Indexes built on 200k or 400k rows and loaded to 800k were as fast at equal recall as a fresh build. HNSW's load took 3,030 s against proven's 108; VectorChord created empty is 63 to 170 times slower than after a REINDEX. During a rebuild, inserts and queries go on, and exact answers stay exact on the primary and a standby (once.py A1; see "Created empty, then loaded"). | The rebuilds made the load take 108 s rather than 51, since they share the CPU, and no cost limit slows them down. During a rebuild the disk holds two caches. A DDL statement, or a manual `VACUUM` or `ANALYZE`, that waits for the rebuild's lock cancels it; the worker tries again 1, 2 and 4 minutes later. Rows added after a build take about 630 bytes a row of index pages (768 d) until the next build. |
 | "It runs only on the newest Postgres." | Postgres 17.12 and 18.7. On 17.12 (pg_proven 9997edf), `check.sql` passes with and without preloading the library, all 14 correctness tests pass with 0 differences, and `ALTER EXTENSION pg_proven UPDATE` from 0.1.0 leaves a catalog identical to a fresh install. | Nothing older than 17. On 17, EXPLAIN shows no "Index Searches" count (a Postgres 18 feature). Installing needs a superuser, so it cannot run on managed services that do not ship it. |
 
 ### Scorecard on 1M rows, x86
@@ -677,6 +678,69 @@ before, and `bulkload.py`'s rows in `results/log.tsv`.)
   rows encoded one at a time, as before. One row a transaction (`synchronous_commit` off): 0.336 to
   0.352 ms a row against 0.331 to 0.339 before, in turn (1% to 4% slower in both turns, within the host's drift);
   VectorChord, 0.236 to 0.246 in the same turns.
+
+### Created empty, then loaded: `lab/vec/grow.py` (pg_proven 414e00f and 8db0c8b)
+
+The question: a schema migration or an ORM often creates the index while the table is empty, and
+the rows come later. Does each index stay fast? For each engine: `CREATE TABLE` and its index on
+the empty table, then Cohere's first 800,000 rows (`halfvec`) by `INSERT ... SELECT`, 50,000 a
+transaction. Then recall@10 for 300 queries against the exact top 10, and the median time of 300
+other queries, one client. Then the index is dropped and created again, with the same sweep: the
+same rows, indexed after the load. x86, 4 cores.
+
+| | load into the index | build after the load | index created first | index built after the load |
+|---|---|---|---|---|
+| proven, no rebuild (414e00f) | 51 s | 69 s | 0.983 in 1.97 ms; 0.995 in 2.43 | 0.972 in 0.87 ms; 0.997 in 1.39 |
+| proven, rebuilt by its worker (8db0c8b) | 108 s, then 36 s for the last rebuild to end | 55 s | 0.979 in 0.79 ms; 0.9993 in 1.02 | 0.972 in 0.68 ms; 0.997 in 0.89 |
+| HNSW | 3,030 s | 202 s | 0.974 in 5.17 ms; 0.985 in 10.1 | 0.974 in 4.31 ms; 0.984 in 7.93 |
+| VectorChord | 407 s | 124 s | 0.975 in 399 ms; 0.990 in 397 | 0.964 in 3.56 ms; 0.985 in 6.25 |
+
+- **Why proven was slow.** A build makes one list for every 64 rows the table has, and rows added
+  later go to those lists. Created empty, the index makes its lists at its first 10,000 rows (156
+  lists), so at 800k each list holds about 5,000 rows.
+- **The rebuild (pg_proven 8db0c8b).** After a fold, an index that holds `proven.reindex_growth`
+  times its build's rows (4 by default; 0 turns it off) is rebuilt by a background worker with
+  Postgres's own `REINDEX INDEX CONCURRENTLY`. Inserts and queries go on meanwhile. Here the worker
+  rebuilt the index at 43k rows (75 s, since the REINDEX added the 300k rows inserted meanwhile)
+  and at 363k rows (61 s; its lists then came from 400k). At 800k the index held twice its build's
+  rows, under 4, so no third rebuild ran. One rebuild runs at a time on a server. It skips indexes
+  of temporary tables, indexes whose `lists` the user named, and standbys. It does not start
+  without room on the disk for 1.25 times the cache.
+- **Why 4.** The same load into indexes built on part of the rows, with the rebuild off: built on
+  400k (2 times), 0.979 in 0.74 ms and 0.9993 in 1.07; built on 200k (4 times), 0.972 in 0.71 ms
+  (probes 128) and 0.990 in 0.87. Fresh builds in the same runs: 0.972 in 0.72 to 0.79 ms and
+  0.997 in 1.05 to 1.19. So at 4 times its build, the index was as fast at equal recall. On that
+  index `proven.recall = 0.95` chose more probes than it needed: 0.972 in 0.87 ms, against 0.74
+  for the fresh build. From empty, at 80 times, it was 1.75 to 2.3 times as slow.
+- **What it gives way to.** The rebuild holds the table's `ShareUpdateExclusiveLock`, as every
+  `REINDEX CONCURRENTLY` does. The worker is marked as autovacuum's workers are. So a session that
+  waits `deadlock_timeout` for that lock (an `ALTER TABLE`, a manual `VACUUM` or `ANALYZE`, a
+  `CREATE INDEX`) cancels the rebuild. The worker then drops the invalid index that the REINDEX
+  left, and tries again 1, 2 and 4 minutes later. After the fourth failure, the index waits an
+  hour for a fold to try it again. `once.py` tests this:
+  - **A1.** Created empty and loaded to 100k rows by three writers, while a reader compared the
+    index's exact answers with a sequential scan: rebuilt by the worker, 0 differences during and
+    after, on the primary and on a streaming standby.
+  - **A2.** A rebuild that waits for a lock, with `deadlock_timeout` 200 ms: an `ALTER TABLE`
+    ended in 0.21 s. The worker dropped the REINDEX's leftover and rebuilt the index on its retry
+    a minute later, with 0 differences.
+  - **A3.** No rebuild for named lists, a temporary table, or `proven.reindex_growth = 0`.
+- **A fault found on the way.** The first build of the worker crashed the server with a
+  segfault (once.py A2) when it dropped a REINDEX's leftover with `DROP INDEX CONCURRENTLY`. That
+  statement commits inside `RemoveRelations`, and its list of objects to drop was in the
+  transaction's memory, which the commit freed. The worker now runs each statement in a memory
+  context of its own that is also `PortalContext`, as a portal does. A test of the first design
+  also showed that a load which ends with `ANALYZE` cancels the rebuild. So the worker now tries
+  again by itself, and does not wait for a fold an hour later.
+- **What it costs.** The load took 108 s rather than 51, as the rebuilds shared the 4 cores, and
+  no cost limit slows them down. During a rebuild the disk holds two caches. Rows added after a
+  build are kept in the index's pages, about 630 bytes a row here, until the next build: 490 MB of
+  pages after the load from empty without a rebuild, 247 MB with lists from 400k, and 16 MB
+  after a build (plus the cache file). HNSW's index is 1,562 MB; VectorChord's 166 to 182 MB.
+- **The others.** HNSW created first was as good as HNSW built after the load (0.974 in 5.17 ms
+  against 4.31), but its load took 3,030 s: 28 times proven's with the rebuilds and 59 times
+  without. VectorChord created empty answered in 233 to 399 ms, 63 to 170 times its time after a
+  build, until a `REINDEX`.
 
 ### Cohere 10M in Postgres
 

@@ -3057,3 +3057,70 @@ cheaper rotation (a structured one, or one in 16 bits with its error counted in 
 `proven.half_basis` does for queries) would change what the codes prove, and was not tried. The
 three-writer run was not repeated on the final build: rows inserted one per transaction gain
 nothing from batching.
+
+## P48. An index created before its data: a rebuild in the background (2026-12-07)
+
+The question: an ORM or a migration creates the index on an empty table, and the rows come later.
+A competitor's engineer could say that proven is fast only when the index is built after the
+load. `grow.py` measured it for the three engines on Cohere 800k (pg_proven 414e00f): created
+empty and loaded 50,000 rows a transaction, then the same rows built afresh.
+
+**Before.** proven loaded in 51 s, but its index was 1.75 to 2.3 times as slow as one built after
+the load (0.995 in 2.43 ms against 0.997 in 1.39). Its lists came from its first 10,000 rows: 156
+lists for 800k rows. HNSW was as good either way but loaded in 3,030 s. VectorChord loaded in
+407 s and was 63 to 170 times slower than after a build.
+
+**How much growth costs.** With the rebuild off, an index built on 400k rows (2 times) or on 200k
+(4 times) and loaded to 800k was as fast at equal recall as a fresh build: 0.972 in 0.71 ms
+(probes 128) from 200k against 0.72 for the fresh build. Longer lists cost little until the
+growth is large. `proven.recall = 0.95` overshot on the grown index (0.972 in 0.87 ms against 0.74);
+its calibration comes from the build. So the default for the rebuild is 4 times the build's rows:
+a load from empty to N rows ends with lists from N/4 or more, and the builds on the way cost at
+most a third of the last.
+
+**The design.** After a fold, if the index holds `proven.reindex_growth` times its build's rows,
+the backend asks for a dynamic background worker (one at a time on a server, a slot table in
+shared memory). The worker runs Postgres's own `REINDEX INDEX CONCURRENTLY` through
+`ExecReindex`, so standbys replay it as they replay any REINDEX, and inserts and queries go on.
+The REINDEX holds `ShareUpdateExclusiveLock` on the table for its whole length. A DDL statement
+would wait behind it, so the worker sets `PROC_IS_AUTOVACUUM` in its `statusFlags`, as autovacuum's
+workers do. A backend that waits `deadlock_timeout` for that lock then sends it a cancel
+(`ProcSleep`). Before it starts, it checks that the disk has room for 1.25 times the cache, and
+drops invalid `_ccnew`/`_ccold` indexes that an earlier try left.
+
+**Two faults the tests found.**
+- **A segfault.** once.py A2 makes a rebuild wait for a lock, then runs `ALTER TABLE`. The cancel
+  worked, but the server crashed 1.0 s later. The core's backtrace was `deleteOneObject` <
+  `performMultipleDeletions` < `RemoveRelations` < `drop_leftovers`. `DROP INDEX CONCURRENTLY`
+  commits inside `index_drop`, and `RemoveRelations` keeps its list of objects in the current
+  memory context. A backend runs statements in a portal's context, which survives that commit. The
+  worker ran them in the transaction's context, which the commit reset. Each statement now runs
+  in a context of its own, which is also `PortalContext`. `ReindexRelationConcurrently` puts its
+  private context under `PortalContext`, so on an error that context is freed with ours.
+- **A cancel with nothing to retry it.** In A3 the test's own `ANALYZE` at the end of a load
+  cancelled the rebuild under way. The first design then waited an hour for a fold, but no fold
+  came: the `VACUUM` that ends a load folds while the worker still holds its slot. Now the worker
+  tries again by itself 1, 2 and 4 minutes later, and rereads the configuration on SIGHUP
+  meanwhile. A2 checks that the retry a minute later rebuilds the index.
+
+**After (pg_proven 8db0c8b).** Created empty and loaded to 800k with the default growth: rebuilt
+at 43k rows (75 s, since the REINDEX added the 300k rows inserted meanwhile) and at 363k (61 s,
+lists from 400k). It ends at 0.979 in 0.79 ms and 0.9993 in 1.02, against 0.972 in 0.68 and 0.997
+in 0.89 for a build after the load. The load took 108 s instead of 51, and the last rebuild ended
+36 s after it. once.py: 72 of 72 (F3 failed once with core files on, since writing a core delays a
+PANIC's exit and its reconnect raced the restart; W2 failed once for lack of disk; both passed on
+a rerun). `check.sql`: 160 comparisons, 0 differ.
+
+### What holds
+- A load into an index created empty ends within 11 to 16% of a fresh build at equal recall, with
+  no command from the user. HNSW's load is 28 times longer. VectorChord stays 63 to 170 times
+  slower until a REINDEX.
+- Rebuilds give way to DDL as autovacuum does. Answers stay exact during and after a rebuild, on
+  the primary and a standby.
+
+### Where proven loses
+- Rebuilds take CPU from the load (108 s against 51) with no cost limit, and the disk holds two
+  caches during each one.
+- Rows added after a build take about 630 bytes a row of index pages (768 d) until the next build.
+- `proven.recall`'s calibration comes from the build, so on a grown index it can choose more
+  probes than it needs.
