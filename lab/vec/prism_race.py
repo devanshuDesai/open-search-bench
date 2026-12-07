@@ -25,6 +25,8 @@ import writes as W
 from pgvector import HalfVector
 
 INSERT = int(os.environ.get("RACE_INSERT", "60000"))
+ENGINE = os.environ.get("RACE_ENGINE", "prism")  # or proven, vchordrq, hnsw: the same test, each searched as fully as it can be
+FULL = {"prism": ["SET prism.nprobe = 10000"], "proven": [], "vchordrq": ["SET vchordrq.probes = '2000'"], "hnsw": ["SET hnsw.ef_search = 1000"]}
 
 
 def writer(w, n_writers, q):
@@ -49,7 +51,7 @@ def trial(ds, n_writers):
         c.execute("INSERT INTO w SELECT * FROM base")
         c.execute("ALTER TABLE w SET (autovacuum_enabled = off)")
         c.execute("VACUUM ANALYZE w")
-        c.execute("CREATE INDEX w_ix ON w USING prism (embedding vec16_cosine_ops)")
+        c.execute(f"CREATE INDEX w_ix ON w USING {W.ENGINES[ENGINE][0]}")
     q = mp.Queue()
     t0 = time.time()
     ps = [mp.Process(target=writer, args=(w, n_writers, q)) for w in range(n_writers)]
@@ -64,7 +66,8 @@ def trial(ds, n_writers):
     old = rng.choice(W.BASE, 1000, replace=False)
     lost_new, lost_old = [], []
     with W.connect() as c:
-        c.execute("SET prism.nprobe = 10000")
+        for setting in FULL[ENGINE]:
+            c.execute(setting)
         c.execute("SET enable_seqscan = off")
         have = {r[0] for r in c.execute("SELECT id FROM w WHERE id >= %s", (W.BASE,)).fetchall()}
         cur = c.cursor(binary=True)
@@ -77,9 +80,11 @@ def trial(ds, n_writers):
                     lost.append(int(i))
         size = c.execute("SELECT pg_relation_size('w_ix')").fetchone()[0]
         # the second check, by the index's own pages: which inserted rows' tids it holds
-        held = c.execute("SELECT count(DISTINCT tid) FROM prism_tids_clusters('w_ix'::regclass, ARRAY(SELECT ctid FROM w WHERE id >= %s))", (W.BASE,)).fetchone()[0]
-        held_old = c.execute("SELECT count(DISTINCT tid) FROM prism_tids_clusters('w_ix'::regclass, ARRAY(SELECT ctid FROM w WHERE id < %s))", (W.BASE,)).fetchone()[0]
-    print(f"writers={n_writers} inserted={inserted} in {secs:.0f} s, insert errors={len(errors)} {errors[:1]};"
+        held = held_old = None
+        if ENGINE == "prism":
+            held = c.execute("SELECT count(DISTINCT tid) FROM prism_tids_clusters('w_ix'::regclass, ARRAY(SELECT ctid FROM w WHERE id >= %s))", (W.BASE,)).fetchone()[0]
+            held_old = c.execute("SELECT count(DISTINCT tid) FROM prism_tids_clusters('w_ix'::regclass, ARRAY(SELECT ctid FROM w WHERE id < %s))", (W.BASE,)).fetchone()[0]
+    print(f"{ENGINE} writers={n_writers} inserted={inserted} in {secs:.0f} s, insert errors={len(errors)} {errors[:1]};"
           f" table has {len(have)} new rows; search at every list misses {len(lost_new)} of them {lost_new[:5]} and {len(lost_old)} of 1000 built rows;"
           f" the posting pages hold {held} of the new rows' tids and {held_old} of {W.BASE} built; index {size >> 20} MB",
           flush=True)

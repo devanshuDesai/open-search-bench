@@ -2339,3 +2339,56 @@ beyond shards and restores?
   4-client throughput the same or up to 25% higher up to 0.996 recall (1,065 to 1,190 q/s at 0.981
   against 943 to 955). 256 bits at 0.9997: 7.83 to 8.32 ms, p95 19.6; 384 at a share of 0.6: 13.6,
   p95 18.5. PRISM's best (0.9987): 35.9 to 38.9 ms. The pg10m index is 256 bits again.
+
+## P41. Writes under load: folds in a background worker, a copy per query, and PRISM's lost rows (2026-12-07)
+
+The question (from the red-team list): is proven only fast when nothing writes? Three clients
+insert, one row a transaction, while one client queries all the while (`lab/vec/writes.py`, x86,
+4 cores, Cohere: 800k rows built, grown to 1M; fsync, synchronous commit and full page writes on).
+
+- **Folds in a background worker** (pg_proven b67a903, `src/fold.rs`). The insert that brings the
+  unfolded rows to the fold line (both 10,000 and a sixteenth of the folded rows) starts a dynamic
+  background worker that folds, and goes on. The insert folds itself when
+  `proven.background_fold` is off, for a temporary table, during binary upgrade, when no worker can
+  start, or when the index's last worker failed in the last minute; at four times the line it
+  waits for the fold lock. A table in the DSM registry holds one slot per fold under way (64);
+  a slot left by a failed worker, or one that never started, goes to another index after its
+  wait (71c8064). A fold also writes its cache file out as it fills (`sync_file_range` every
+  50 ms), not in one burst at the end. Tests: check.sql (a worker folds; the same answers during and
+  after; with the setting off, the insert folds), once.py W1 (three writers cross the line three
+  times; three folds, all by workers; 61 checks during, 0 differ, primary and standby; a
+  temporary table folds in the insert, with no worker). once.py 65/65.
+- **A copy of the whole delta in every query that followed an insert** (fixed in 71c8064). The
+  first run with the worker gave query p99 18.2 ms during inserts (VectorChord: 4.6 ms). The
+  slow queries came in the seconds before each fold, as the unfolded rows grew. `delta_cost.py`
+  (800k rows built, folds off, one insert before each query) showed it linear in the delta: 1.15,
+  2.40, 3.45, 6.63, 12.0, 16.4 and 18.9 ms in median at 0, 5k, 10k, 20k, 30k, 40k and 48k unfolded
+  rows; with no inserts, about 1 ms at every size. The cause: `store::live` cloned its `Rc` out of
+  the backend's map, so `Rc::make_mut` saw two holders and copied the delta before adding the new
+  rows. It now takes the entry out of the map first: 1.0 ms at every size. It still copies when a
+  scan open in the backend holds the old delta; check.sql now holds a cursor open across inserts
+  and queries in one transaction (its rows, and 240 queries after, as the sequential scan's).
+- **At 1M, three writers, after the fix** (one run each, the same session):
+
+  | engine | rows/s | insert p50 / p99 / max ms | over 100 ms / 1 s | query p50 / p99 / max ms during | recall after |
+  |---|---|---|---|---|---|
+  | proven (worker folds) | 3,006 | 0.85 / 2.1 / 622 | 40 / 0 | 0.90 / 1.7 / 51 | 0.9727 |
+  | proven (insert folds) | 3,074 | 0.85 / 1.9 / 1,304 | 28 / 3 | 0.92 / 1.7 / 44 | 0.9727 |
+  | VectorChord | 4,210 | 0.64 / 2.2 / 266 | 3 / 0 | 2.57 / 4.2 / 9 | 0.9617 |
+  | HNSW | 876 | 3.28 / 6.6 / 140 | 15 / 0 | 3.21 / 5.1 / 26 | 0.9760 |
+  | PRISM | (a writer failed) | 0.35 / 1.3 / 252 | 2 / 0 | 2.77 / 4.3 / 8 | not measured |
+
+  proven's queries are the fastest during inserts; VectorChord inserts 40% more rows a second and
+  has fewer slow inserts. proven's 40 slow inserts came in eight bursts: four within 2 s of a fold
+  (21 inserts), one as the writers started, three elsewhere with no checkpoint in the window.
+- **PRISM loses rows under concurrent inserts.** In `writes.py` one of PRISM's three writers
+  failed in 2 of 2 runs, within its first 100 inserts: `unexpected data beyond EOF in block ...`
+  (PostgreSQL's hint blames the kernel). The cause is in pg_vectorsearch (b7cef3d),
+  `src/pg/bufstorage.c`: `pg_new_page` takes a new page with `ReadBufferExtended(P_NEW)` and no
+  relation extension lock. Since PostgreSQL 16, `P_NEW` passes `EB_SKIP_EXTENSION_LOCK`, so two
+  inserts can be handed the same block: PostgreSQL raises that error only when the first has
+  already written the page; otherwise both use it. `prism_race.py` (100k built, 60,000 inserted,
+  each inserted row then searched for by its own vector at nprobe 10,000, and looked for in the
+  posting pages with `prism_tids_clusters`): one writer, 0 missed; three writers, 1,692 missed by
+  the search and 13 gone from the pages, with no error; eight, 1,040 missed, 14 gone, and one
+  insert failed (`buffer io ... is not owned by resource owner Portal`).
