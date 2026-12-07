@@ -3918,3 +3918,9 @@ levels=128,128,256,256	clip=4	k=10	probe=316/316	recall=1.0000	identical=20/20	m
 2026-12-07T12:38:59	pg_run	cohere-1m	engine=proven	setting=recall=0.9	keep_one_in=10000	k=10	recall=0.9265	ms_median=1.054	ms_mean=1.071	ms_p95=1.183	qps=934	pass_medians=1.03/1.05/1.08	nq=200
 2026-12-07T12:39:00	pg_run	cohere-1m	engine=proven	setting=recall=0.95	keep_one_in=10000	k=10	recall=1.0000	ms_median=1.431	ms_mean=1.554	ms_p95=2.062	qps=644	pass_medians=1.38/1.43/2.00	nq=200
 2026-12-07T12:39:02	pg_run	cohere-1m	engine=proven	setting=recall=0.99	keep_one_in=10000	k=10	recall=1.0000	ms_median=1.381	ms_mean=1.424	ms_p95=1.704	qps=702	pass_medians=1.36/1.38/1.39	nq=200
+2026-12-07T13:25:22	pg_turns	cohere-1m	index=proven exact	set=SETproven.probes=0	where=WHERE(id%1000)=7	k=10	recall=1.0000	ms_median=0.604	rounds=0.64/0.60/0.60/0.62/0.60	nq=200
+2026-12-07T13:25:22	pg_turns	cohere-1m	index=proven 0.95	set=SETproven.recall=0.95	where=WHERE(id%1000)=7	k=10	recall=0.9885	ms_median=1.056	rounds=1.30/0.95/0.92/1.06/1.14	nq=200
+2026-12-07T13:25:22	pg_turns	cohere-1m	index=btree	set=SETmax_parallel_workers_per_gather=0	where=WHERE(id%1000)=7	k=10	recall=1.0000	ms_median=4.391	rounds=4.46/4.36/4.30/4.39/4.40	nq=200
+2026-12-07T13:25:35	pg_turns	cohere-1m	index=proven exact	set=SETproven.probes=0	where=WHERE(id%10000)=7	k=10	recall=1.0000	ms_median=0.427	rounds=0.42/0.56/0.49/0.43/0.42	nq=200
+2026-12-07T13:25:35	pg_turns	cohere-1m	index=proven 0.95	set=SETproven.recall=0.95	where=WHERE(id%10000)=7	k=10	recall=1.0000	ms_median=0.538	rounds=0.61/0.61/0.42/0.46/0.54	nq=200
+2026-12-07T13:25:35	pg_turns	cohere-1m	index=btree	set=SETmax_parallel_workers_per_gather=0	where=WHERE(id%10000)=7	k=10	recall=1.0000	ms_median=0.815	rounds=0.86/0.85/0.82/0.63/0.49	nq=200
