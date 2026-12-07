@@ -3793,3 +3793,4 @@ levels=128,128,256,256	clip=4	k=10	probe=316/316	recall=1.0000	identical=20/20	m
 2026-12-07T11:33:40	pg_turns	openai3072-200k	index=vchordrq 80	set=SETvchordrq.probes='80';SETvchordrq.epsilon=1.9	k=10	recall=0.9883	ms_median=7.027	rounds=7.12/8.09/7.03/6.26/6.92	nq=300
 2026-12-07T11:33:40	pg_turns	openai3072-200k	index=proven 512	set=SETproven.probes=512	k=10	recall=0.9980	ms_median=3.030	rounds=3.62/3.03/2.78/2.99/3.36	nq=300
 2026-12-07T11:33:40	pg_turns	openai3072-200k	index=prism 80	set=SETprism.nprobe=80	k=10	recall=0.9973	ms_median=6.168	rounds=6.52/6.20/6.02/6.04/6.17	nq=300
+2026-12-07T11:39:42	pg_load	cohere-1m	rows=1000000	seconds=52.5	table_mb=4000

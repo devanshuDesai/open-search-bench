@@ -2767,3 +2767,80 @@ three, as the lists choose the rows):
 (The 1,024 build is slow for the same reason: its recall measurement runs exact searches.) The
 default's choice is the right one here; the fixed cost has to come from the rotation itself.
 A sub-agent is testing an f16 copy of the basis for searches that need not prove (P45).
+
+## P45. The basis in 16 bits: a faster rotation for searches that need not prove (2026-12-07)
+
+The question: P44 found that at 3,072 dimensions the product of the query and the basis
+(`rotate_avx512`) is 48% of a backend's samples at 32 lists. The basis is 2,768 by 3,072 floats,
+34 MB, so it is read from the last-level cache at best, once a query. A search of some lists
+already gives up rows. Can it read a copy of half the bytes?
+
+**What changed.** A sub-agent wrote the kernel side; I reviewed it, added a switch, and put it in
+Postgres.
+
+- proven 9a1040a and c391e7f: `HalfBasis`, the basis rounded to f16 (to nearest, ties to even).
+  A process makes it the first time an approximate search reads a segment, and keeps it beside
+  the segment; the stored format does not change. It takes 55 ms at 3,072 dimensions, 12 ms at
+  1,536 and 2.5 ms at 768, and 17 MB, 3.8 MB and 0.8 MB of the process's own memory.
+- Two kernels widen each 16 entries to f32 as they load them (AVX-512, and AVX2 with F16C), then
+  do the same sums in the same order as the f32 rotation. A test checks that they give the bits
+  of a plain loop, and another that `half_of` matches the machine's own conversion on 600,000
+  values, every midpoint included. ARM has no f16 kernel here and keeps the f32 basis.
+- What the rounding does to the rotated query is not bounded the way f32 arithmetic is. The cheap
+  worst-case bound, |E|_F |a|, is 1.1e-2 |a| at 3,072 dimensions: 16 times what the guard already
+  charges for f32 rounding, and charged so it would widen every bound. The kernel instead treats
+  each entry's rounding as it already treats a row's codes: independent, and uniform within half
+  a spacing. The guard takes six standard deviations of a row's share of it, the unseen part of
+  the query takes the expected length of E a plus six deviations, and `spread` adds its variance.
+  Measured on 50 queries, |E a| was 1.96e-4 |a| at 3,072 dimensions, as the model says. The
+  bounds of the rows an approximate search returns are therefore true at six standard deviations
+  of that rounding, not proven. A search of every list, a search at a tail of 1, and a search
+  within a radius use the stored f32 basis: their hits were hashed (id and both bounds) on 200
+  queries at three sizes, and are bit for bit those of the build before.
+- An int8 copy was tried and dropped: faster at 8 and 16 lists, slower from 128, with 20% to 33%
+  more rows handed to the executor, and a test failed under it.
+- proven 3276cb0: `Tail::half_basis`, so a host can turn it off. pg_proven 48d3351:
+  `proven.half_basis` (on by default; a session can set it off).
+
+**In the kernel alone** (`provenlab`, 1,000 queries, one thread, f32 and f16 alternated on one
+saved segment, median of rounds): at 3,072 dimensions 1.25 to 1.60 times faster from 512 lists
+down to 8 (32 lists: 1.732 to 1.131 ms); at 1,536, 1.10 to 1.37 times; at 768, 1.18 times at 8
+lists, 1.0 to 1.1 from 32, and 0.95 at 512 (the f32 basis there is 1.5 MB, so there is little
+to gain). Recall moved by at most 0.0001; the executor got 0.2 to 0.5 more rows a query.
+
+**In Postgres, the same index with `proven.half_basis` on and off in turn** (`turns.py`, 300
+queries, five rounds, OpenAI 500k lifted to 3,072 dimensions as in P44, `vector(3072)`):
+
+| lists | recall (both) | f16 | f32 | speed-up |
+|---|---|---|---|---|
+| 32 | 0.8797 | 1.94 ms | 2.66 ms | 1.37 |
+| 64 | 0.9377 | 2.27 | 2.90 | 1.28 |
+| 128 | 0.9703 | 2.45 | 3.27 | 1.34 |
+| 256 | 0.9873 | 2.79 | 3.39 | 1.22 |
+| 512 | 0.9980 | 3.30 | 4.02 | 1.22 |
+
+**Against PRISM and VectorChord, in turn** (a second run minutes later, f16 on; VectorChord
+rebuilt for it, PRISM from the first):
+
+| recall | proven | PRISM | VectorChord |
+|---|---|---|---|
+| ~0.88 | 0.8797 in 1.76 ms | 0.8710 in 1.45 ms | 0.9030 in 1.45 ms |
+| ~0.94 | 0.9377 in 2.04 ms | 0.9410 in 1.73 ms | 0.9480 in 2.22 ms |
+| ~0.975 | 0.9703 in 2.58 ms | 0.9767 in 2.63 ms | 0.9747 in 3.89 ms |
+| ~0.99 | 0.9873 in 2.91 ms | 0.9920 in 3.91 ms | 0.9883 in 7.03 ms |
+| ~0.997 | 0.9980 in 3.03 ms | 0.9973 in 6.17 ms | |
+
+Against P44 (the f32 basis): PRISM's lead at 0.86 to 0.88 is 1.2 times here, from 1.9; at 0.94
+it is 1.2 times, from 1.6. VectorChord's lead at 0.88 is 1.2 times at a higher recall (0.903),
+from 1.7. From about 0.975 up proven ties PRISM or wins: at 0.998 it is faster than PRISM at
+0.992. Below 0.97 it still loses to both by about 1.2 times. `halfvec` and 4 clients were not run
+again; the HNSW comparison on `halfvec` stays as P44 measured it.
+
+**Checks.** The kernel's tests pass, with a new one: with the switch on or off, a proof gives the
+same hits, an approximate search's hits keep bounds that hold the true distance, and recall moves
+by at most 1%. `check.sql` on the new build: 0 of 152 checks differ.
+
+**The cost.** Each backend that searches an index approximately holds its own copy: 17 MB at
+3,072 dimensions. With 200 connections that is 3.4 GB. `proven.half_basis = off` gives it back.
+A copy in the cache file, shared by every backend, would not cost it, but changes the format; not
+done.
