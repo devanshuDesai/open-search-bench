@@ -113,13 +113,17 @@ def writer(w, lo, hi, setting, stop_at, q):
         for s in setting:
             c.execute(s)
         cur = c.cursor(binary=True)
-        for i in range(lo + w, hi, WRITERS):
-            t = time.time()
-            if t > stop_at:
-                break
-            cur.execute("INSERT INTO w (id, embedding) VALUES (%s, %s)", (i, HalfVector(ds.base[i])))
-            out.append((t, (time.time() - t) * 1e3))
-    q.put(out)
+        try:
+            for i in range(lo + w, hi, WRITERS):
+                t = time.time()
+                if t > stop_at:
+                    break
+                cur.execute("INSERT INTO w (id, embedding) VALUES (%s, %s)", (i, HalfVector(ds.base[i])))
+                out.append((t, (time.time() - t) * 1e3))
+        except Exception as e:  # report it; a writer that dies silently would hang the run
+            q.put((out, f"row {i}: {e}".splitlines()[0]))
+            return
+    q.put((out, ""))
 
 
 def reader(search, stop, q):
@@ -187,7 +191,10 @@ def run(engine, ds):
     reads = q.get()
     rd.join()
     done.set()
-    ins = sorted(x for r in results for x in r)
+    errors = [e for _, e in results if e]
+    for e in errors:
+        print(f"writer failed at {e}", flush=True)
+    ins = sorted(x for r, _ in results for x in r)
     ins_ms = np.array([m for _, m in ins])
     during = np.array([m for t, m in reads if t_start + 2 <= t <= t_end])
     n_ins = len(ins_ms)
@@ -210,7 +217,7 @@ def run(engine, ds):
     np.savez(OUT / f"writes-{engine}.npz", ins=np.array(ins), reads=np.array(reads), folds=np.array(folds), t_start=t_start)
     slow_ins = int((ins_ms > 1000).sum())
     log("writes", DS, engine=engine, build=LABEL, base_rows=BASE, writers=WRITERS, inserted=n_ins, rows_after=rows,
-        index_build_s=f"{build_s:.1f}", insert_rows_per_s=f"{n_ins / wall:.0f}",
+        writer_errors=len(errors), index_build_s=f"{build_s:.1f}", insert_rows_per_s=f"{n_ins / wall:.0f}",
         insert_ms_p50=f"{pct(ins_ms, 50):.3f}", insert_ms_p99=f"{pct(ins_ms, 99):.2f}", insert_ms_p999=f"{pct(ins_ms, 99.9):.1f}",
         insert_ms_max=f"{ins_ms.max():.0f}", inserts_over_100ms=int((ins_ms > 100).sum()), inserts_over_1s=slow_ins,
         folds=len(folds), query_setting=";".join(search), queries_during=len(during),
