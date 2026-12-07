@@ -3399,3 +3399,25 @@ levels=128,128,256,256	clip=4	k=10	probe=316/316	recall=1.0000	identical=20/20	m
 2026-12-07T06:41:24	pg_clients	openai-500k	engine=prism	setting=nprobe=80	keep_one_in=1	k=10	clients=8	qps=1810
 2026-12-07T06:41:28	pg_clients	openai-500k	engine=prism	setting=nprobe=160	keep_one_in=1	k=10	clients=8	qps=1218
 2026-12-07T06:41:36	pg_clients	openai-500k	engine=prism	setting=nprobe=320	keep_one_in=1	k=10	clients=8	qps=706
+2026-12-07T07:01:13	pg_sweep	openai-500k	index=default	probes=1	k=10	recall=0.3208	ms_median=0.786	ms_p95=0.927	pass_medians=0.79/0.82/0.73	nq=500
+2026-12-07T07:01:15	pg_sweep	openai-500k	index=default	probes=8	k=10	recall=0.6956	ms_median=0.788	ms_p95=1.047	pass_medians=0.93/0.79/0.77	nq=500
+2026-12-07T07:01:17	pg_sweep	openai-500k	index=default	probes=16	k=10	recall=0.7830	ms_median=0.968	ms_p95=1.208	pass_medians=0.97/0.99/0.90	nq=500
+2026-12-07T07:01:19	pg_sweep	openai-500k	index=default	probes=32	k=10	recall=0.8592	ms_median=0.915	ms_p95=1.202	pass_medians=0.96/0.92/0.84	nq=500
+2026-12-07T07:01:21	pg_sweep	openai-500k	index=default	probes=64	k=10	recall=0.9158	ms_median=1.044	ms_p95=1.343	pass_medians=1.04/1.03/1.06	nq=500
+2026-12-07T07:01:23	pg_sweep	openai-500k	index=default	probes=128	k=10	recall=0.9528	ms_median=1.176	ms_p95=1.572	pass_medians=1.18/1.14/1.18	nq=500
+2026-12-07T07:01:26	pg_sweep	openai-500k	index=default	probes=256	k=10	recall=0.9790	ms_median=1.286	ms_p95=1.821	pass_medians=1.29/1.20/1.37	nq=500
+2026-12-07T07:01:29	pg_sweep	openai-500k	index=default	probes=512	k=10	recall=0.9914	ms_median=1.448	ms_p95=2.102	pass_medians=1.54/1.41/1.45	nq=500
+2026-12-07T07:01:33	pg_sweep	openai-500k	index=default	probes=1024	k=10	recall=0.9964	ms_median=1.768	ms_p95=2.508	pass_medians=1.57/1.77/1.95	nq=500
+2026-12-07T07:01:48	pg_sweep	openai-500k	index=default	probes=32	k=10	recall=0.8592	ms_median=1.027	ms_p95=1.308	pass_medians=1.08/0.97/1.03	nq=500
+2026-12-07T07:01:51	pg_sweep	openai-500k	index=default	probes=256	k=10	recall=0.9790	ms_median=1.279	ms_p95=1.873	pass_medians=1.26/1.28/1.28	nq=500
+2026-12-07T07:01:55	pg_sweep	openai-500k	index=default	probes=1024	k=10	recall=0.9964	ms_median=1.876	ms_p95=2.579	pass_medians=2.11/1.85/1.88	nq=500
+2026-12-07T07:02:56	pg_run	openai-500k	engine=proven	setting=probes=0	keep_one_in=1	k=10	recall=1.0000	ms_median=23.955	ms_mean=24.337	ms_p95=32.049	qps=41	pass_medians=23.93/23.95/25.62	nq=500
+2026-12-07T07:02:59	pg_run	openai-500k	engine=proven	setting=probes=32	keep_one_in=1	k=10	recall=0.8592	ms_median=1.115	ms_mean=1.130	ms_p95=1.342	qps=885	pass_medians=1.07/1.11/1.12	nq=500
+2026-12-07T07:03:01	pg_run	openai-500k	engine=proven	setting=probes=64	keep_one_in=1	k=10	recall=0.9158	ms_median=1.179	ms_mean=1.256	ms_p95=1.507	qps=796	pass_medians=1.10/1.18/1.20	nq=500
+2026-12-07T07:03:04	pg_run	openai-500k	engine=proven	setting=probes=128	keep_one_in=1	k=10	recall=0.9528	ms_median=1.249	ms_mean=1.278	ms_p95=1.620	qps=783	pass_medians=1.18/1.25/1.26	nq=500
+2026-12-07T07:03:06	pg_run	openai-500k	engine=proven	setting=probes=256	keep_one_in=1	k=10	recall=0.9790	ms_median=1.239	ms_mean=1.311	ms_p95=1.800	qps=763	pass_medians=1.17/1.24/1.28	nq=500
+2026-12-07T07:03:09	pg_run	openai-500k	engine=proven	setting=probes=512	keep_one_in=1	k=10	recall=0.9914	ms_median=1.453	ms_mean=1.513	ms_p95=1.870	qps=661	pass_medians=1.44/1.45/1.52	nq=500
+2026-12-07T07:03:13	pg_run	openai-500k	engine=proven	setting=probes=1024	keep_one_in=1	k=10	recall=0.9964	ms_median=1.930	ms_mean=1.999	ms_p95=2.370	qps=500	pass_medians=1.92/1.93/2.05	nq=500
+2026-12-07T07:03:16	pg_run	openai-500k	engine=proven	setting=recall=0.9	keep_one_in=1	k=10	recall=0.9158	ms_median=1.096	ms_mean=1.135	ms_p95=1.386	qps=881	pass_medians=1.03/1.10/1.11	nq=500
+2026-12-07T07:03:18	pg_run	openai-500k	engine=proven	setting=recall=0.95	keep_one_in=1	k=10	recall=0.9528	ms_median=1.156	ms_mean=1.242	ms_p95=1.590	qps=805	pass_medians=1.15/1.16/1.26	nq=500
+2026-12-07T07:03:21	pg_run	openai-500k	engine=proven	setting=recall=0.99	keep_one_in=1	k=10	recall=0.9914	ms_median=1.549	ms_mean=1.603	ms_p95=2.102	qps=624	pass_medians=1.51/1.55/1.59	nq=500
