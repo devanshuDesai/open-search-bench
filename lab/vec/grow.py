@@ -122,17 +122,23 @@ def run(engine, gt):
         c.execute("CHECKPOINT")
 
 
-if os.environ.get("BULK_REUSE") and W.DIR.exists():
-    W.pg("pg_ctl", "-D", W.DIR, "-l", W.DIR / "log", "-w", "start")
-else:
-    W.setup(ds)
-try:
-    if GROWTH is not None:
-        with W.connect() as c:
-            c.execute(f"ALTER SYSTEM SET proven.reindex_growth = {float(GROWTH)}")
-            c.execute("SELECT pg_reload_conf()")
-    gt = truth()
-    for engine in sys.argv[1:] or ["proven", "hnsw", "vchordrq"]:
-        run(engine, gt)
-finally:
-    W.pg("pg_ctl", "-D", W.DIR, "-m", "fast", "stop", check=False)
+def start():
+    """Starts writes.py's cluster as it is (BULK_REUSE=1), or makes it again."""
+    if os.environ.get("BULK_REUSE") and W.DIR.exists():
+        W.pg("pg_ctl", "-D", W.DIR, "-l", W.DIR / "log", "-w", "start")
+    else:
+        W.setup(ds)
+
+
+if __name__ == "__main__":
+    start()
+    try:
+        if GROWTH is not None:
+            with W.connect() as c:
+                c.execute(f"ALTER SYSTEM SET proven.reindex_growth = {float(GROWTH)}")
+                c.execute("SELECT pg_reload_conf()")
+        gt = truth()
+        for engine in sys.argv[1:] or ["proven", "hnsw", "vchordrq"]:
+            run(engine, gt)
+    finally:
+        W.pg("pg_ctl", "-D", W.DIR, "-m", "fast", "stop", check=False)

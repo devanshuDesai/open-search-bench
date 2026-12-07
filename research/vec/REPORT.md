@@ -81,6 +81,7 @@ The builds:
 | "Its index is too big." | Stored once (pg_proven c2d7438), proven's index at Cohere 10M is 7.3 GB: 158 MB of pages and a 7.1 GB cache, against 14.4 GB before, 19.5 GB for pgvector HNSW and 15.6 GB for the table itself. After each fold, the disk holds the cache twice for `proven.replaced_cache_keep` (an hour by default), so with steady writes at 10M, disk use is about 14.4 GB for that hour. Setting it to 0 removes the old file at once; a node restored from a base backup taken during a fold then makes its cache again from the table. Format 4 holds 14.4 GB at all times. A node that loses its cache makes it again from the table in about 3 minutes, byte for byte, while queries take the exact sequential scan. | PRISM's index is 2.4 GB. `four_bit_levels` makes proven's 6.5 GB, at a cost of 5% to 12% of the median with all memory; with less memory it is as fast as the int8 index, not faster (see "The memory gap and the low-recall tail, again"). |
 | "It needs its whole index in memory." | No. At Cohere 10M (a 7.2 GB cache, a 15.6 GB table), with 4 GiB or 3 GiB for Postgres, its shared buffers and the page cache together, and with queries that the warm-up did not run, proven's median is 1.3 to 2.3 times lower than PRISM's at every recall. With `sketch_dims = 384`, at 4 GiB: 0.986 in 8.3 ms (p95 18.9) against PRISM's 0.984 in 13.0 (p95 22.1); 0.998 in 17.4 ms (p95 45.3) against 31.0 (p95 43.6); 0.9993 in 26.3 ms against 54.4. proven then reads 1.1 to 4.5 MiB a query from disk, PRISM 2.3 to 16.6 (see "Fresh queries at true memory budgets"). | Under memory pressure, proven's p95 is up to 18% higher than PRISM's at equal recall (at 0.9993: 80.5 ms against 72.0 at 4 GiB). With the default 192 or 256-bit sketches it is 1.5 to 2.4 times PRISM's: use `sketch_dims = 384` when the cache does not stay in memory. The earlier memory tables in this report give budgets about 1.65 GiB too high and time repeated queries (see the correction in "When the cache is not all in memory"). |
 | "It slows down when the index is created before the data, or the table outgrows its build." | Created on an empty table and loaded to 800k Cohere rows, proven's index is rebuilt by a background worker with `REINDEX CONCURRENTLY` as it grows (pg_proven 8db0c8b). It ends at 0.979 in 0.79 ms and 0.9993 in 1.02, against 0.972 in 0.68 and 0.997 in 0.89 for a build after the load. Without the rebuild it was 1.75 to 2.3 times as slow. Indexes built on 200k or 400k rows and loaded to 800k were as fast at equal recall as a fresh build. HNSW's load took 3,030 s against proven's 108; VectorChord created empty is 63 to 170 times slower than after a REINDEX. During a rebuild, inserts and queries go on, and exact answers stay exact on the primary and a standby (once.py A1; see "Created empty, then loaded"). | The rebuilds made the load take 108 s rather than 51, since they share the CPU, and no cost limit slows them down. During a rebuild the disk holds two caches. A DDL statement, or a manual `VACUUM` or `ANALYZE`, that waits for the rebuild's lock cancels it; the worker tries again 1, 2 and 4 minutes later. Rows added after a build take about 630 bytes a row of index pages (768 d) until the next build. |
+| "Its recall target is a guess." | `proven.recall` searches the first of 1, 2, 4, ... lists that reached the target in a table the build measured with its own rows as queries. On Cohere's own query set, targets 0.95, 0.97 and 0.99 found 0.955, 0.982 and 0.997 at 10M, and 0.972, 0.985 and 0.997 at 800k. Under filters from 1 row in 10 to 1 in 10,000, every target from 0.8 to 0.99 held (Cohere 1M). The exact answer to check a target against is the default, `proven.recall = 1`. HNSW, VectorChord, PRISM and DiskANN have no recall setting: each is tuned by hand (see "What `proven.recall` finds"). | With no filter, targets below 0.95 can miss: the table is optimistic for queries unlike the rows (at 10M, 128 lists found 0.900 where it says 0.9405, so 0.93 found 0.900; at 800k, 0.8 and 0.85 found 0.773 and 0.844). The margin that holds 0.95 and up costs time: at 10M, 0.95 searched 256 lists in 2.98 ms, where 162 reach 0.95 in the table; but those 162 found 0.911. |
 | "It runs only on the newest Postgres." | Postgres 17.12 and 18.7. On 17.12 (pg_proven 9997edf), `check.sql` passes with and without preloading the library, all 14 correctness tests pass with 0 differences, and `ALTER EXTENSION pg_proven UPDATE` from 0.1.0 leaves a catalog identical to a fresh install. | Nothing older than 17. On 17, EXPLAIN shows no "Index Searches" count (a Postgres 18 feature). Installing needs a superuser, so it cannot run on managed services that do not ship it. |
 
 ### Scorecard on 1M rows, x86
@@ -709,9 +710,11 @@ same rows, indexed after the load. x86, 4 cores.
 - **Why 4.** The same load into indexes built on part of the rows, with the rebuild off: built on
   400k (2 times), 0.979 in 0.74 ms and 0.9993 in 1.07; built on 200k (4 times), 0.972 in 0.71 ms
   (probes 128) and 0.990 in 0.87. Fresh builds in the same runs: 0.972 in 0.72 to 0.79 ms and
-  0.997 in 1.05 to 1.19. So at 4 times its build, the index was as fast at equal recall. On that
-  index `proven.recall = 0.95` chose more probes than it needed: 0.972 in 0.87 ms, against 0.74
-  for the fresh build. From empty, at 80 times, it was 1.75 to 2.3 times as slow.
+  0.997 in 1.05 to 1.19. So at 4 times its build, the index was as fast at equal recall. (We wrote
+  here that on that index `proven.recall = 0.95` chose more probes than it needed, at 0.87 ms. It
+  did not: it searched 128 lists, as probes 128 did a second before, and found the same 0.972.
+  The two searches are the same, so the 0.87 against 0.71 ms is timing noise. See "What
+  `proven.recall` finds".) From empty, at 80 times, it was 1.75 to 2.3 times as slow.
 - **Queries during a rebuild** (`lab/vec/rebuild_impact.py`, Cohere 800k built on 200k, clients
   that query without pause, `proven.recall = 0.95`, 30 s before each rebuild). The clients are Python, and 4 of them on 4
   cores are limited by the client, not the server.
@@ -821,6 +824,36 @@ same rows, indexed after the load. x86, 4 cores.
   against 4.31), but its load took 3,030 s: 28 times proven's with the rebuilds and 59 times
   without. VectorChord created empty answered in 233 to 399 ms, 63 to 170 times its time after a
   build, until a `REINDEX`.
+
+### What `proven.recall` finds: `lab/vec/recall_pick.py`
+
+The build measures the share of the true 10 nearest that 1, 2, 4, ... lists find, with up to 200
+of the index's own rows as queries, and `proven.recall` searches the first count that reached the
+target. That count can be twice the one the target needs in the table, so a target of 0.95 found
+0.972 on Cohere 800k. We tried to read the count between the two measured counts, on a straight
+line in the logarithm of the count, and compared both picks on one index, in turns (one client,
+Cohere's query set, recall@10 against the exact top 10). Both ran on a build of c42c831 that read
+between the counts; the first count ran as `proven.probes`, which is the same search as
+c42c831's `proven.recall`:
+
+| Target | 800k, first count: lists, recall, ms | 800k, between: lists, recall, ms | 10M, first count | 10M, between |
+|---|---|---|---|---|
+| 0.80 | 16, 0.773, 0.62 | 14, 0.762, 0.51 | | |
+| 0.85 | 32, 0.844, 0.54 | 25, 0.819, 0.50 | | |
+| 0.90 | 64, 0.900, 0.72 | 50, 0.881, 0.65 | | |
+| 0.93 | 128, 0.946, 0.74 | 87, 0.923, 0.67 | 128, 0.900, 2.25 | 113, 0.893, 1.90 |
+| 0.95 | 256, 0.972, 0.74 | 144, 0.951, 0.69 | 256, 0.955, 2.98 | 162, 0.911, 1.86 |
+| 0.97 | 512, 0.985, 0.92 | 278, 0.974, 0.83 | 512, 0.982, 4.97 | 267, 0.961, 2.64 |
+| 0.99 | 1024, 0.997, 1.11 | 711, 0.992, 1.03 | 1024, 0.997, 7.47 | 627, 0.986, 4.91 |
+
+800k: a fresh build (12,500 lists), 300 queries, median of 3 rounds. 10M: the
+`proven_sqrt_int8` index (12,649 lists), 100 queries, 1 round, the table's rows read from a disk
+that served about 12 reads a second. The table is optimistic for Cohere's queries where few lists
+are searched: at 800k, 0.814 at 16 lists against 0.773 found; at 10M, 0.9405 at 128 lists against
+0.900. So the count between missed every target at 10M, by up to 0.04, though it was 1.1 to 1.9
+times faster. We kept the first count: its margin held every target from 0.95 up on both. Below
+0.95, with no filter, both picks can miss. The README of pg_proven (b0a832d) now gives these
+numbers, and says to check a target against the exact answer (`proven.recall = 1`).
 
 ### Cohere 10M in Postgres
 

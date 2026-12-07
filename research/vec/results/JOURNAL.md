@@ -3242,3 +3242,57 @@ before B's own check at 1 s. The full suite on bfabb4a passed 75 of 76: W2 faile
 timing ("fold 0 -> 1 -> 1"), and passed its six checks when run again. On c42c831 the full suite
 passed 77 of 77 in one run. `check.sql`
 with the library preloaded: 0 of 160 counts differ.
+
+## P50. What `proven.recall` finds, and a change we did not keep (2026-12-07)
+
+**The question.** P48 noted that `proven.recall = 0.95` "overshot" on an index built on 200k rows
+and loaded to 800k: 0.972 in 0.87 ms, against 0.74 for a fresh build. Is that the growth, and can
+`proven.recall` search fewer lists?
+
+**Not the growth.** In that run, `proven.probes = 128` found 0.9720 in 0.71 ms, and
+`proven.recall = 0.95` found 0.9720 in 0.87 ms a second later. A scan whose lists `proven.recall`
+chose runs at `MEASURED` (tail 0.5, hedge 0.4), the same as the session defaults, so the two were the
+same search of the same 128 lists; the 0.16 ms is timing noise. The "overshoot" is in every index:
+the build measures recall at 1, 2, 4, ... lists, and `proven.recall` takes the first count that
+reached the target, up to twice what the table says the target needs. On a fresh build of Cohere
+800k the table read 128:0.9465 and 256:0.968, so 0.95 searched 256 lists and found 0.972.
+
+**The change we tried.** Read the count between the two measured counts, on a straight line in
+log2 of the count (above a recall of 0.5 the curve bends below that line, so in the table the count
+is enough). `lab/vec/recall_pick.py` compares the two picks on one index, in turns: the first count
+as `proven.probes` (the same search), the other as `proven.recall` on a build with the change.
+
+**800k** (fresh build, 12,500 lists, 300 queries, 3 rounds; recall the same each round, median ms):
+0.8: 16 lists 0.773 0.62 ms / 14 lists 0.762 0.51; 0.85: 32, 0.844, 0.54 / 25, 0.819, 0.50; 0.9:
+64, 0.900, 0.72 / 50, 0.881, 0.65; 0.93: 128, 0.946, 0.74 / 87, 0.923, 0.67; 0.95: 256, 0.972, 0.74 /
+144, 0.951, 0.69; 0.97: 512, 0.985, 0.92 / 278, 0.974, 0.83; 0.98: 512, 0.985, 0.85 / 412, 0.983,
+0.80; 0.99: 1024, 0.997, 1.11 / 711, 0.992, 1.03. From 0.95 the new pick landed on its target, 5% to
+10% faster; below, it missed by up to 0.04.
+
+**Why it misses.** The table is measured with the index's own rows as queries (each row's own
+match set aside), and Cohere's query set is not drawn from the rows. Table against queries at 800k:
+16 lists 0.814 / 0.773; 32: 0.8705 / 0.844; 64: 0.917 / 0.900; 128: 0.9465 / 0.946; 256: 0.968 /
+0.972; 512 and 1024 within 0.002. The first-count rule's margin hides the gap where it is small.
+
+**10M** (the `proven_sqrt_int8` index, 12,649 lists; its table 64:0.8845, 128:0.9405, 256:0.969,
+512:0.9865, 1024:0.9985). Its 16 GB table does not fit in memory with the 7.2 GB cache, and this
+disk served about 12 random reads a second, so the first try (300 queries, 3 rounds) was still
+reading the rows the queries need after 35 minutes; we stopped it and ran 100 queries, 1 round:
+0.93: 128 lists 0.900 2.25 ms / 113 lists 0.893 1.90; 0.95: 256, 0.955, 2.98 / 162, 0.911, 1.86;
+0.97: 512, 0.982, 4.97 / 267, 0.961, 2.64; 0.99: 1024, 0.997, 7.47 / 627, 0.986, 4.91. At 10M the
+table is optimistic further up (0.9405 at 128 lists, against 0.900 found; earlier sweeps of this
+index found 0.913 on 300 queries), and the new pick missed every target, by up to 0.04, while 1.1 to
+1.9 times faster.
+
+**Decision.** Not kept: a recall setting that misses its target by 0.04 is worse than one that
+spends up to twice the lists. pg_proven's source is unchanged; its README (b0a832d) now gives these
+numbers, says the first count held every target from 0.95 up and that below 0.95 targets can miss
+with no filter, and says to check a target against the exact answer (`proven.recall = 1`). It also
+drops P48's wrong note. Under filters P46's results stand: the widening adds lists, and every
+target from 0.8 to 0.99 held at 1 in 10 to 1 in 10,000.
+
+### Where proven loses
+- With no filter, `proven.recall` below 0.95 can miss its target on queries unlike the rows (10M:
+  0.93 found 0.900; 800k: 0.8 found 0.773).
+- The margin that holds 0.95 and up costs time: at 10M, 256 lists (2.98 ms) where the table says
+  162 reach 0.95.
