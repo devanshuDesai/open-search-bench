@@ -48,6 +48,8 @@ ENGINES = {
     # The proven index carries two filter columns; the others have no way to.
     "proven": ("proven (embedding vector_cosine_ops, {cols})", [(f"probes={p}", [f"SET proven.probes = {p}"]) for p in (0, 32, 64, 128, 256, 512, 1024)] + [(f"recall={r}", ["SET proven.probes = 0", f"SET proven.recall = {r}"]) for r in (0.9, 0.95, 0.99)]),
     "hnsw": ("hnsw (embedding vector_cosine_ops) WITH (m = 16, ef_construction = 200)", [(f"ef_search={e}", [f"SET hnsw.ef_search = {e}"]) for e in (10, 20, 40, 80, 160, 320, 640, 1000)]),
+    # a stronger graph (the red team's objection that m 16 under-builds HNSW): twice the links, twice the build effort
+    "hnsw32": ("hnsw (embedding vector_cosine_ops) WITH (m = 32, ef_construction = 400)", [(f"ef_search={e}", [f"SET hnsw.ef_search = {e}"]) for e in (10, 20, 40, 80, 160, 320, 640, 1000)]),
     "vchordrq": (
         "vchordrq (embedding vector_cosine_ops) WITH (options = $$\nresidual_quantization = true\n[build.internal]\nlists = [{lists}]\nspherical_centroids = true\nbuild_threads = 8\n$$)",
         [(f"probes={p},epsilon={e}", [f"SET vchordrq.probes = '{p}'", f"SET vchordrq.epsilon = {e}"]) for p in (10, 20, 40, 80, 160, 320) for e in (1.9,)],

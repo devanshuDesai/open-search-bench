@@ -1,0 +1,159 @@
+"""Drift: an index built on one part of the vector space, then given rows and queries from another part.
+
+Rows: the first BASE rows of Cohere 1M (writes.py's table base). Each row is ranked by its position
+along the main direction of those rows (their first principal component). Side A is the FROM rows of
+lowest rank; side B is the others. That split is harsher than most real drift (a new product line, a
+new market, a new language): side B's rows are the half of the data that differs most from side A.
+
+For each engine, three sweeps of its search settings:
+1. "side A only": the table holds side A, and the index is built on it. The dataset's queries on side
+   B are out of the distribution of the rows (query drift); those on side A are not. Truth: the exact
+   top 10 among side A's rows.
+2. "built on side A, side B loaded": side B loaded by INSERT, CHUNK rows a transaction, in rank order
+   (data drift). The index was trained on side A only. Truth: the exact top 10 among all BASE rows.
+   proven rebuilds by itself only at proven.reindex_growth (4 by default) times its build's rows, so
+   at 2 times it keeps its side-A lists here.
+3. "built on both sides": the index dropped and made again on every row (what a REINDEX gives).
+
+Recall is reported for the queries on each side (NQ queries, split by side), and times for NQ other
+queries, also split by side; one client. One row to results/log.tsv for each engine, phase and setting.
+
+    VECBENCH_PG=~/vecbench/pg-fold python -I lab/vec/drift.py [engine ...]   (default: proven hnsw vchordrq)
+"""
+import os, sys, time
+from pathlib import Path
+import numpy as np
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import grow as G
+import writes as W
+from common import log
+from pgvector import HalfVector
+
+FROM = int(os.environ.get("FROM", str(W.BASE // 2)))
+NQ = int(os.environ.get("NQ", "500"))
+SWEEP = dict(G.SWEEP, proven=G.SWEEP["proven"][:-2] + [["SET proven.recall = %s" % r] for r in ("0.9", "0.95", "0.99")])
+ds = G.ds
+
+
+def unit(x):
+    """As halfvec holds the values, unit length."""
+    x = np.asarray(x).astype(np.float16).astype(np.float32)
+    return x / np.linalg.norm(x, axis=1, keepdims=True)
+
+
+def sides():
+    """Each row's rank along the rows' main direction, and for each query whether it is on side B."""
+    s = unit(ds.base[:W.BASE:8])
+    mean = s.mean(0)
+    c = s - mean
+    u = np.linalg.eigh(c.T @ c)[1][:, -1]
+    proj = np.concatenate([(unit(ds.base[a:min(a + 100_000, W.BASE)]) - mean) @ u for a in range(0, W.BASE, 100_000)])
+    order = np.argsort(proj, kind="stable")
+    rank = np.empty(W.BASE, dtype=np.int64)
+    rank[order] = np.arange(W.BASE)
+    on_b = (unit(ds.queries) - mean) @ u >= proj[order[FROM]]
+    return rank, on_b
+
+
+def truth(keep):
+    """The exact top 10 by cosine distance among the rows that keep marks, for the first NQ queries."""
+    q = unit(ds.queries[:NQ])
+    best_s = np.full((NQ, 10), -np.inf, dtype=np.float32)
+    best_i = np.zeros((NQ, 10), dtype=np.int64)
+    for a in range(0, W.BASE, 100_000):
+        e = min(a + 100_000, W.BASE)
+        sc = q @ unit(ds.base[a:e]).T
+        sc[:, ~keep[a:e]] = -np.inf
+        top = np.argpartition(-sc, 10, axis=1)[:, :10]
+        cand_s = np.concatenate([best_s, np.take_along_axis(sc, top, 1)], 1)
+        cand_i = np.concatenate([best_i, top + a], 1)
+        o = np.argsort(-cand_s, axis=1)[:, :10]
+        best_s, best_i = np.take_along_axis(cand_s, o, 1), np.take_along_axis(cand_i, o, 1)
+    return best_i
+
+
+def sweep(c, engine, phase, rows, gt, on_b, extra):
+    cur = c.cursor(binary=True)
+    rq, tq = on_b[:NQ], on_b[NQ:2 * NQ]
+    for settings in SWEEP[engine]:
+        c.execute("RESET ALL")
+        for s in settings:
+            c.execute(s)
+        plan = "\n".join(r[0] for r in c.execute("EXPLAIN " + G.SQL.replace("%s", "'[%s]'::halfvec" % ",".join(["0.1"] * ds.d))))
+        assert "g_ix" in plan, plan
+        found = [[r[0] for r in cur.execute(G.SQL, (HalfVector(v),)).fetchall()] for v in ds.queries[:NQ]]
+        per = np.array([len(set(f[:10]) & set(g[:10])) / 10 for f, g in zip(found, gt)])
+        ms = []
+        for v in ds.queries[NQ:2 * NQ]:
+            t = time.perf_counter()
+            cur.execute(G.SQL, (HalfVector(v),)).fetchall()
+            ms.append((time.perf_counter() - t) * 1e3)
+        ms = np.array(ms)
+        log("drift", W.DS, engine=engine, build=W.LABEL, phase=phase, rows=rows, side_a_rows=FROM, setting=";".join(settings),
+            recall_a=f"{per[~rq].mean():.4f}", recall_b=f"{per[rq].mean():.4f}", recall=f"{per.mean():.4f}",
+            ms_p50_a=f"{np.median(ms[~tq]):.2f}", ms_p50_b=f"{np.median(ms[tq]):.2f}",
+            ms_p95_a=f"{np.percentile(ms[~tq], 95):.2f}", ms_p95_b=f"{np.percentile(ms[tq], 95):.2f}",
+            nq_a=int((~rq).sum()), nq_b=int(rq.sum()), **extra)
+
+
+def info(c, engine):
+    size = c.execute("SELECT pg_relation_size('g_ix')").fetchone()[0]
+    if engine != "proven":
+        return dict(index_mb=size >> 20)
+    return dict(index_mb=size >> 20, built_rows=c.execute("SELECT built_rows FROM proven_index_info('g_ix'::regclass)").fetchone()[0],
+                recall_table_lists_max=c.execute("SELECT max(lists) FROM proven_recall('g_ix'::regclass)").fetchone()[0])
+
+
+def run(engine, on_b, gt_a, gt_all):
+    using = W.ENGINES[engine][0]
+    with W.connect() as c:
+        c.execute("DROP TABLE IF EXISTS g")
+        c.execute(f"CREATE TABLE g (id int, embedding halfvec({ds.d}))")
+        c.execute("ALTER TABLE g SET (autovacuum_enabled = off)")
+        c.execute("INSERT INTO g SELECT b.* FROM base b JOIN drift_rank d USING (id) WHERE d.r < %s ORDER BY d.r", (FROM,))
+        c.execute("VACUUM ANALYZE g")
+        t = time.perf_counter()
+        c.execute(f"CREATE INDEX g_ix ON g USING {using}")
+        create_s = time.perf_counter() - t
+        sweep(c, engine, "side A only", FROM, gt_a, on_b, dict(create_s=f"{create_s:.1f}", **info(c, engine)))
+        t = time.perf_counter()
+        for s in range(FROM, W.BASE, G.CHUNK):
+            c.execute("INSERT INTO g SELECT b.* FROM base b JOIN drift_rank d USING (id) WHERE d.r >= %s AND d.r < %s ORDER BY d.r",
+                      (s, min(s + G.CHUNK, W.BASE)))
+        load_s = time.perf_counter() - t
+        fold_wait_s = G.wait_for_folds(c) if engine == "proven" else 0.0
+        c.execute("VACUUM ANALYZE g")
+        if engine == "proven":
+            fold_wait_s += G.wait_for_folds(c)
+        sweep(c, engine, "built on side A, side B loaded", W.BASE, gt_all, on_b,
+              dict(load_s=f"{load_s:.1f}", fold_wait_s=f"{fold_wait_s:.1f}", **info(c, engine)))
+        t = time.perf_counter()
+        c.execute("DROP INDEX g_ix")  # not REINDEX: the disk here cannot hold two HNSW indexes at once
+        c.execute(f"CREATE INDEX g_ix ON g USING {using}")
+        build_s = time.perf_counter() - t
+        sweep(c, engine, "built on both sides", W.BASE, gt_all, on_b, dict(build_s=f"{build_s:.1f}", **info(c, engine)))
+        c.execute("DROP TABLE g")
+        c.execute("CHECKPOINT")
+
+
+if __name__ == "__main__":
+    rank, on_b = sides()
+    print(f"side B: {W.BASE - FROM} rows, {on_b[:NQ].sum()} of the first {NQ} queries", flush=True)
+    keep_a = rank < FROM
+    gt_a, gt_all = truth(keep_a), truth(np.ones(W.BASE, dtype=bool))
+    share = np.mean([np.mean(~keep_a[g]) for g in gt_all[on_b[:NQ]]])
+    print(f"share of side B queries' true neighbours on side B: {share:.3f}", flush=True)
+    G.start()
+    try:
+        with W.connect() as c:
+            c.execute("DROP TABLE IF EXISTS drift_rank")
+            c.execute("CREATE TABLE drift_rank (id int PRIMARY KEY, r int)")
+            with c.cursor().copy("COPY drift_rank (id, r) FROM STDIN") as cp:
+                for i in range(W.BASE):
+                    cp.write_row((i, int(rank[i])))
+            c.execute("CREATE INDEX ON drift_rank (r)")
+            c.execute("VACUUM ANALYZE drift_rank")
+        for engine in sys.argv[1:] or ["proven", "hnsw", "vchordrq"]:
+            run(engine, on_b, gt_a, gt_all)
+    finally:
+        W.pg("pg_ctl", "-D", W.DIR, "-m", "fast", "stop", check=False)

@@ -4507,3 +4507,4 @@ levels=128,128,256,256	clip=4	k=10	probe=316/316	recall=1.0000	identical=20/20	m
 2026-12-08T01:49:47	standby_reindex	cohere-1m[:300000]/halfvec	variant=codes_in_pages	rows=300000	rate=100	clients=4	reindex_s=20.7	replayed_s=21.3	new_cache_s=21.5	p99_before_ms=2.4	seconds_bad=1	first_bad=21	last_bad=21	due_after=5156	timeouts=0	failed=0	over_50ms=40
 2026-12-08T01:52:05	standby_reindex	cohere-1m[:300000]/halfvec	variant=nopreload	rows=300000	rate=100	clients=4	reindex_s=21.0	replayed_s=21.0	new_cache_s=48.8	p99_before_ms=2.4	seconds_bad=30	first_bad=20	last_bad=49	due_after=7887	timeouts=0	failed=0	over_50ms=2815
 2026-12-08T01:55:01	standby_reindex	cohere-1m[:300000]/halfvec	variant=preload	rows=300000	rate=2.0	clients=1	reindex_s=20.7	replayed_s=20.7	new_cache_s=24.9	p99_before_ms=5.4	seconds_bad=5	first_bad=20	last_bad=24	due_after=111	timeouts=0	failed=0	over_50ms=8
+2026-12-08T02:02:58	pg_build	glove-1m/halfvec	engine=hnsw	seconds=358.3	index_mb=710	lists=
