@@ -3889,7 +3889,7 @@ We ran 12 rounds of random churn with pg_proven preloaded (so the worker can run
 - By round 7 the vacuum's WAL (202 MB) passed VectorChord's (168 to 206 MB a round), and by round
   9 proven wrote 3.48 GB a round against VectorChord's 1.66 to 2.20.
 
-pg_proven (next commit) adds a rule for a table whose rows are replaced: after a fold, a format 5
+pg_proven 47583a6 adds a rule for a table whose rows are replaced: after a fold, a format 5
 index that holds as many rows that vacuum removed since its build as the build had is rebuilt
 too, at any `proven.reindex_growth` above 0. The metapage now stores the rows the cache holds,
 which each fold that writes a cache sets, so the count of removed rows is exact: the built rows
@@ -3899,7 +3899,8 @@ and the rule waits for a fold that writes a cache.) For the churn above the rule
 hold at most about one build's worth of dead records (482 MB at 800k, 5.9 GB at 10M) before a
 rebuild. once.py A7 tests it: 20,000 rows, 6,000 replaced a round with a vacuum; no rebuild after
 3 rounds (18,000 removed), a rebuild after the 4th (24,000), pages from 16.2 MB back to 1.9 MB, and
-0 of 60 exact queries differing from a sequential scan.
+0 of 60 exact queries differing from a sequential scan. `check.sql` passes with and without preload
+(it now turns autovacuum off for two of its tables, whose fold counts an autovacuum could change).
 
 What the rule does not change: a rebuild costs a build's CPU (about 150 CPU seconds at 800k) once
 for each build's worth of rows replaced, and a manual `VACUUM` that waits for its lock cancels it

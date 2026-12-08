@@ -1107,7 +1107,7 @@ stored). Under query drift at 0.99 the median rose 0.3 to 0.8 ms in two runs, an
 1.6 ms. A first version that stored the plain mean missed 0.9 by sampling error (0.894 and 0.895).
 Details in JOURNAL P57 and P58.
 
-### Churn: rows deleted and replaced (`lab/vec/churn.py`, pg_proven f418b6c)
+### Churn: rows deleted and replaced (`lab/vec/churn.py`, pg_proven f418b6c and 47583a6)
 
 Cohere 800k (`halfvec`), with autovacuum off. Each round deletes 80,000 live rows and inserts
 80,000 others, 1,000 of each a transaction, then runs `VACUUM`. In `random` mode the deleted rows
@@ -1152,7 +1152,7 @@ and after it. VectorChord is writes.py's (2,000 lists, `rerank_in_table`, epsilo
   With pg_proven preloaded and `proven.reindex_growth = 2`, it fired after round 10 (493 MB of
   pages), took 60.6 s while the queries went on (0.9957 at 0.99, p95 1.34 ms), and put the pages
   back to 16 MB. At the default of 4 it would have waited for 3 times the build's rows to be
-  replaced, so pg_proven now also rebuilds an index once vacuum has removed as many rows since its
+  replaced, so pg_proven 47583a6 also rebuilds an index once vacuum has removed as many rows since its
   build as the build had: for this churn, after round 10, as above (once.py A7 tests the rule).
 - Details in JOURNAL P60.
 
