@@ -8,7 +8,7 @@ proven.recall search it (proven.probes = count, proven.tail 0.5, proven.hedge 0.
 matrix the rest is arithmetic, done here as pg_proven does it:
 
 - proven_calibrate on a sample stores, for each count, the mean share less two standard errors
-  (and, after pg_proven 347dfe5, 1.5 |skewness| / sqrt(n) more where the shares are skewed to the
+  (and, since pg_proven 71b3ea6, 1.5 |skewness| / sqrt(n) more where the shares are skewed to the
   low side; SKEW=0 gives the earlier margin), or the Wilson lower bound (z = 2) of the share of all
   the true nearest found, if lower;
 - proven.recall picks the first count whose stored share reaches the target (none: every list,
@@ -80,7 +80,7 @@ def bounds(s, wilson=True, margin=True):
     se = np.sqrt(np.maximum(0, s.var(0, ddof=1)) / n) if n > 1 else np.full(s.shape[1], 0.5)
     mult = 2.0
     if SKEW:
-        # (pg_proven after 347dfe5: 1.5 |skewness| / sqrt(n) more standard errors where the shares
+        # (pg_proven 71b3ea6 and after: 1.5 |skewness| / sqrt(n) more standard errors where the shares
         # are skewed to the low side, the skewness from the first three raw moments, as it computes them)
         x, x2, x3 = s.mean(0), (s * s).mean(0), (s ** 3).mean(0)
         v = x2 - x * x
