@@ -121,13 +121,15 @@ def calibrated(c, engine, phase, rows, gt, on_b, extra):
     sample = [HalfVector(v) for v in ds.queries[NQ:2 * NQ]]
     c.execute("RESET ALL")
     t = time.perf_counter()
-    table = c.execute("SELECT lists, recall FROM proven_calibrate('g_ix', %s::halfvec[])", (sample,)).fetchall()
+    table = c.execute("SELECT lists, recall, mean FROM proven_calibrate('g_ix', %s::halfvec[])", (sample,)).fetchall()
     calibrate_s = time.perf_counter() - t
     built = dict(c.execute("SELECT lists, recall FROM proven_recall('g_ix'::regclass)").fetchall())
-    print(phase, "calibrated in %.1f s:" % calibrate_s, " ".join(f"{p}:{r:.3f}/{built[p]:.3f}" for p, r in table), flush=True)
+    print(phase, "calibrated in %.1f s (lists: stored/mean/build's):" % calibrate_s,
+          " ".join(f"{p}:{r:.3f}/{m:.3f}/{built[p]:.3f}" for p, r, m in table), flush=True)
     sweep(c, engine, phase + ", calibrated", rows, gt, on_b,
           dict(extra, calibrate_s=f"{calibrate_s:.1f}", calibrate_queries=len(sample),
-               calibrated=" ".join(f"{p}:{r:.3f}" for p, r in table), built_table=" ".join(f"{p}:{r:.3f}" for p, r in sorted(built.items()))),
+               calibrated=" ".join(f"{p}:{r:.3f}" for p, r, _ in table), calibrated_mean=" ".join(f"{p}:{m:.3f}" for p, _, m in table),
+               built_table=" ".join(f"{p}:{r:.3f}" for p, r in sorted(built.items()))),
           [s for s in SWEEP[engine] if "proven.recall" in s[0]])
     c.execute("SELECT proven_calibrate('g_ix', '{}'::halfvec[])")
 
