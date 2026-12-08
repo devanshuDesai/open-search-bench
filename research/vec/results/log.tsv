@@ -5417,3 +5417,5 @@ levels=128,128,256,256	clip=4	k=10	probe=316/316	recall=1.0000	identical=20/20	m
 2026-12-08T19:21:17	rls_run	cohere-1m/halfvec	engine=proven	policy=setting	setting=exact	tenant=tenant 10 (1.3%)	in_index=True	recall=1.0000	ms_median=2.410	ms_p95=3.137	short=0	foreign=0	timeouts=0	nq=100
 2026-12-08T19:21:18	rls_run	cohere-1m/halfvec	engine=proven	policy=setting	setting=recall=0.9	tenant=tenant 10 (1.3%)	in_index=True	recall=0.9480	ms_median=0.807	ms_p95=0.999	short=0	foreign=0	timeouts=0	nq=100
 2026-12-08T19:21:19	rls_run	cohere-1m/halfvec	engine=proven	policy=setting	setting=recall=0.99	tenant=tenant 10 (1.3%)	in_index=True	recall=0.9980	ms_median=1.653	ms_p95=1.974	short=0	foreign=0	timeouts=0	nq=100
+2026-12-08T19:22:22	rls_run	cohere-1m/halfvec	engine=proven	policy=in	setting=exact	tenant=tenant 10 (1.3%)	in_index=False	recall=1.0000	ms_median=156.333	ms_p95=207.394	short=0	foreign=0	timeouts=0	nq=100
+2026-12-08T19:23:07	rls_run	cohere-1m/halfvec	engine=proven	policy=in	setting=recall=0.9	tenant=tenant 10 (1.3%)	in_index=False	recall=0.9980	ms_median=106.943	ms_p95=132.805	short=0	foreign=0	timeouts=0	nq=100
