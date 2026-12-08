@@ -165,7 +165,8 @@ def exact(c, engine):
         for s in EXACT[engine]:
             c.execute(s)
         a = [r[0] for r in cur.execute(SQL, (HalfVector(v),)).fetchall()]
-        c.execute("RESET ALL")
+        # (the settings stay: VectorChord's planner needs its probes set even for a plan without its index)
+        c.execute("SET enable_seqscan = on")
         c.execute("SET enable_indexscan = off")
         c.execute("SET enable_bitmapscan = off")
         b = [r[0] for r in cur.execute(SQL, (HalfVector(v),)).fetchall()]
