@@ -9,6 +9,7 @@ For each engine, three sweeps of its search settings:
 1. "side A only": the table holds side A, and the index is built on it. The dataset's queries on side
    B are out of the distribution of the rows (query drift); those on side A are not. Truth: the exact
    top 10 among side A's rows.
+Side A is loaded in id order (random along the main direction), so no engine builds from sorted rows.
 2. "built on side A, side B loaded": side B loaded by INSERT, CHUNK rows a transaction, in rank order
    (data drift). The index was trained on side A only. Truth: the exact top 10 among all BASE rows.
    proven rebuilds by itself only at proven.reindex_growth (4 by default) times its build's rows, so
@@ -31,7 +32,10 @@ from pgvector import HalfVector
 
 FROM = int(os.environ.get("FROM", str(W.BASE // 2)))
 NQ = int(os.environ.get("NQ", "500"))
-SWEEP = dict(G.SWEEP, proven=G.SWEEP["proven"][:-2] + [["SET proven.recall = %s" % r] for r in ("0.9", "0.95", "0.99")])
+SWEEP = dict(G.SWEEP, proven=G.SWEEP["proven"][:-2] + [["SET proven.recall = %s" % r] for r in ("0.9", "0.95", "0.99")],
+             hnsw=[["SET hnsw.ef_search = %d" % e] for e in (40, 80, 160, 320, 640)])
+# HNSW as in the scorecard (pgbench.py), not writes.py's ef_construction 64
+ENGINES = dict(W.ENGINES, hnsw=("hnsw (embedding halfvec_cosine_ops) WITH (m = 16, ef_construction = 200)",))
 ds = G.ds
 
 
@@ -55,6 +59,12 @@ def sides():
     return rank, on_b
 
 
+def busy_cpu_s():
+    """Busy CPU seconds of the whole machine so far (every core: counts proven's fold workers too)."""
+    f = [int(x) for x in Path("/proc/stat").read_text().split("\n", 1)[0].split()[1:]]
+    return (f[0] + f[1] + f[2] + f[5] + f[6] + f[7]) / os.sysconf("SC_CLK_TCK")
+
+
 def truth(keep):
     """The exact top 10 by cosine distance among the rows that keep marks, for the first NQ queries."""
     q = unit(ds.queries[:NQ])
@@ -75,18 +85,21 @@ def truth(keep):
 def sweep(c, engine, phase, rows, gt, on_b, extra):
     cur = c.cursor(binary=True)
     rq, tq = on_b[:NQ], on_b[NQ:2 * NQ]
+    assert 0 < rq.sum() < NQ and 0 < tq.sum() < NQ, "each side needs queries"
+    recall_q = [HalfVector(v) for v in ds.queries[:NQ]]
+    timed_q = [HalfVector(v) for v in ds.queries[NQ:2 * NQ]]
     for settings in SWEEP[engine]:
         c.execute("RESET ALL")
         for s in settings:
             c.execute(s)
         plan = "\n".join(r[0] for r in c.execute("EXPLAIN " + G.SQL.replace("%s", "'[%s]'::halfvec" % ",".join(["0.1"] * ds.d))))
         assert "g_ix" in plan, plan
-        found = [[r[0] for r in cur.execute(G.SQL, (HalfVector(v),)).fetchall()] for v in ds.queries[:NQ]]
+        found = [[r[0] for r in cur.execute(G.SQL, (v,)).fetchall()] for v in recall_q]
         per = np.array([len(set(f[:10]) & set(g[:10])) / 10 for f, g in zip(found, gt)])
         ms = []
-        for v in ds.queries[NQ:2 * NQ]:
+        for v in timed_q:
             t = time.perf_counter()
-            cur.execute(G.SQL, (HalfVector(v),)).fetchall()
+            cur.execute(G.SQL, (v,)).fetchall()
             ms.append((time.perf_counter() - t) * 1e3)
         ms = np.array(ms)
         log("drift", W.DS, engine=engine, build=W.LABEL, phase=phase, rows=rows, side_a_rows=FROM, setting=";".join(settings),
@@ -100,33 +113,42 @@ def info(c, engine):
     size = c.execute("SELECT pg_relation_size('g_ix')").fetchone()[0]
     if engine != "proven":
         return dict(index_mb=size >> 20)
-    return dict(index_mb=size >> 20, built_rows=c.execute("SELECT built_rows FROM proven_index_info('g_ix'::regclass)").fetchone()[0],
-                recall_table_lists_max=c.execute("SELECT max(lists) FROM proven_recall('g_ix'::regclass)").fetchone()[0])
+    built, name = c.execute("SELECT built_rows, cache_file FROM proven_index_info('g_ix'::regclass)").fetchone()
+    cache = c.execute("SELECT (pg_stat_file('pg_proven/' || (SELECT oid FROM pg_database WHERE datname = current_database()) || '/' || %s)).size",
+                      (name,)).fetchone()[0]
+    return dict(index_mb=size >> 20, cache_mb=cache >> 20, built_rows=built,
+                recall_table_lists_max=c.execute("SELECT max(lists) FROM proven_recall('g_ix'::regclass)").fetchone()[0],
+                reindex_growth=c.execute("SELECT current_setting('proven.reindex_growth')").fetchone()[0])
 
 
 def run(engine, on_b, gt_a, gt_all):
-    using = W.ENGINES[engine][0]
+    using = ENGINES[engine][0]
     with W.connect() as c:
         c.execute("DROP TABLE IF EXISTS g")
         c.execute(f"CREATE TABLE g (id int, embedding halfvec({ds.d}))")
         c.execute("ALTER TABLE g SET (autovacuum_enabled = off)")
-        c.execute("INSERT INTO g SELECT b.* FROM base b JOIN drift_rank d USING (id) WHERE d.r < %s ORDER BY d.r", (FROM,))
+        c.execute("INSERT INTO g SELECT b.* FROM base b JOIN drift_rank d USING (id) WHERE d.r < %s ORDER BY id", (FROM,))
         c.execute("VACUUM ANALYZE g")
         t = time.perf_counter()
         c.execute(f"CREATE INDEX g_ix ON g USING {using}")
         create_s = time.perf_counter() - t
         sweep(c, engine, "side A only", FROM, gt_a, on_b, dict(create_s=f"{create_s:.1f}", **info(c, engine)))
-        t = time.perf_counter()
+        cpu0, t = busy_cpu_s(), time.perf_counter()
         for s in range(FROM, W.BASE, G.CHUNK):
             c.execute("INSERT INTO g SELECT b.* FROM base b JOIN drift_rank d USING (id) WHERE d.r >= %s AND d.r < %s ORDER BY d.r",
                       (s, min(s + G.CHUNK, W.BASE)))
         load_s = time.perf_counter() - t
         fold_wait_s = G.wait_for_folds(c) if engine == "proven" else 0.0
-        c.execute("VACUUM ANALYZE g")
+        load_cpu_s = busy_cpu_s() - cpu0
+        cpu0, t = busy_cpu_s(), time.perf_counter()
+        c.execute("VACUUM (PARALLEL 0) g")
+        c.execute("ANALYZE g")
+        vacuum_s = time.perf_counter() - t
         if engine == "proven":
             fold_wait_s += G.wait_for_folds(c)
         sweep(c, engine, "built on side A, side B loaded", W.BASE, gt_all, on_b,
-              dict(load_s=f"{load_s:.1f}", fold_wait_s=f"{fold_wait_s:.1f}", **info(c, engine)))
+              dict(load_s=f"{load_s:.1f}", load_cpu_s=f"{load_cpu_s:.1f}", vacuum_s=f"{vacuum_s:.1f}",
+                   vacuum_cpu_s=f"{busy_cpu_s() - cpu0:.1f}", fold_wait_s=f"{fold_wait_s:.1f}", **info(c, engine)))
         t = time.perf_counter()
         c.execute("DROP INDEX g_ix")  # not REINDEX: the disk here cannot hold two HNSW indexes at once
         c.execute(f"CREATE INDEX g_ix ON g USING {using}")
