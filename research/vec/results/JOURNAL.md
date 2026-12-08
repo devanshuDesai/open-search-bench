@@ -3479,8 +3479,8 @@ search was right everywhere. Under `proven.recall`, the tenants and the common t
 target, but tag 100 gave 0.771, 0.810 and 0.825 at targets 0.9, 0.95 and 0.99, and "any of tags
 300 to 303" gave 0.164 to 0.168 in 107 to 132 ms, with up to 36 of 100 queries short of 10 rows. A
 sub-agent's review had predicted it. A tag's 64-bit signature also passes rows whose other tags
-happen to set the same two bits. The kept count of "any of tags 300 to 303" was about 50,000 rows,
-of which 7,260 match. The search sized itself by the kept count (`widened`), so it read too few
+happen to set the same two bits. The signatures of tags 300 to 303 kept 2,806 to 20,524 rows
+each, against 1,778 to 1,865 rows that hold each tag. The search sized itself by the kept count (`widened`), so it read too few
 lists, and it counted every kept row as a hit when it decided whether it had enough rows. The
 short answers had a second cause: the scan reports, with each row, a lower bound on the distance
 of every row after it. Rows that only collide raised that bound and were then dropped by the
@@ -3509,7 +3509,8 @@ Three attempts, in order:
    (recall 0.365 to 0.745): where a mask's bits are each in half the rows, taking t rows out lowers
    the estimate by about t, so each round doubled the error. ed52090 does it once, from the low
    estimate with the margin. Grouped tags then reach 1.0 at every rare tag, in about the exact time
-   (1.0 to 2.1 ms against 1.1 to 1.7 ms), and the common tags keep their approximate speed.
+   (1.0 to 2.1 ms against 1.1 to 1.7 ms). The commonest grouped tag also falls back to every list
+   (1.08 ms, against 0.37 ms before the margin); two common tags together still take 0.27 ms.
 
 check.sql now tests recall at 0.9 and 0.99 on the dense signatures (it was 0.15) and on grouped
 tags, that `Rows Removed by Index Recheck` is above 0, and a domain over `int4[]` (the second fault
