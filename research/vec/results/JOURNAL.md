@@ -3546,8 +3546,8 @@ what a client of the standby sees. A primary and a streaming standby hold 300,00
   2 ms when the cache appeared. No query failed or timed out. I first read the wait as a backend
   stuck where `statement_timeout` could not reach it; the sampling showed every statement under
   0.3 s old.
-- **Without preload:** the same (27.8 s). The first query after the swap starts the rebuild, as
-  preload's check does when the old index's file is removed.
+- **Without preload:** the same (27.8 s). Preload gained nothing here: with or without it, the
+  rebuild ran from about the swap on.
 - **At 2 queries a second:** the cache appeared 4.2 s after the swap. Under load, the sequential
   scans' processes (each query with two parallel workers) take the CPU the rebuild's threads need,
   and the rebuild takes 6.5 times as long.
