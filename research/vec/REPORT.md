@@ -84,7 +84,7 @@ The builds:
 | "Its index is too big." | Stored once (pg_proven c2d7438), proven's index at Cohere 10M is 7.3 GB: 158 MB of pages and a 7.1 GB cache, against 14.4 GB before, 19.5 GB for pgvector HNSW and 15.6 GB for the table itself. After each fold, the disk holds the cache twice for `proven.replaced_cache_keep` (an hour by default), so with steady writes at 10M, disk use is about 14.4 GB for that hour. Setting it to 0 removes the old file at once; a node restored from a base backup taken during a fold then makes its cache again from the table. Format 4 holds 14.4 GB at all times. A node that loses its cache makes it again from the table in about 3 minutes, byte for byte, while queries take the exact sequential scan. | PRISM's index is 2.4 GB. `four_bit_levels` makes proven's 6.5 GB, at a cost of 5% to 12% of the median with all memory; with less memory it is as fast as the int8 index, not faster (see "The memory gap and the low-recall tail, again"). |
 | "It needs its whole index in memory." | No. At Cohere 10M (a 7.2 GB cache, a 15.6 GB table), with 4 GiB or 3 GiB for Postgres, its shared buffers and the page cache together, and with queries that the warm-up did not run, proven's median is 1.3 to 2.3 times lower than PRISM's at every recall. With `sketch_dims = 384`, at 4 GiB: 0.986 in 8.3 ms (p95 18.9) against PRISM's 0.984 in 13.0 (p95 22.1); 0.998 in 17.4 ms (p95 45.3) against 31.0 (p95 43.6); 0.9993 in 26.3 ms against 54.4. proven then reads 1.1 to 4.5 MiB a query from disk, PRISM 2.3 to 16.6 (see "Fresh queries at true memory budgets"). | Under memory pressure, proven's p95 is up to 18% higher than PRISM's at equal recall (at 0.9993: 80.5 ms against 72.0 at 4 GiB). With the default 192 or 256-bit sketches it is 1.5 to 2.4 times PRISM's: use `sketch_dims = 384` when the cache does not stay in memory. The earlier memory tables in this report give budgets about 1.65 GiB too high and time repeated queries (see the correction in "When the cache is not all in memory"). |
 | "It slows down when the index is created before the data, or the table outgrows its build." | Created on an empty table and loaded to 800k Cohere rows, proven's index is rebuilt by a background worker with `REINDEX CONCURRENTLY` as it grows (pg_proven 8db0c8b). It ends at 0.979 in 0.79 ms and 0.9993 in 1.02, against 0.972 in 0.68 and 0.997 in 0.89 for a build after the load. Without the rebuild it was 1.75 to 2.3 times as slow. Indexes built on 200k or 400k rows and loaded to 800k were as fast at equal recall as a fresh build. HNSW's load took 3,030 s against proven's 108; VectorChord created empty is 63 to 170 times slower than after a REINDEX. During a rebuild, inserts and queries go on, and exact answers stay exact on the primary and a standby (once.py A1; see "Created empty, then loaded"). | The rebuilds made the load take 108 s rather than 51, since they share the CPU, and no cost limit slows them down. During a rebuild the disk holds two caches. A standby that serves queries has no cache of the rebuilt index until it makes one, and meanwhile answers with sequential scans: at 300k rows and 100 queries a second, queries waited up to 24 s for 28 s (see "Storing the index once"); `codes_in_pages` removes the gap. A DDL statement, or a manual `VACUUM` or `ANALYZE`, that waits for the rebuild's lock cancels it; the worker tries again 1, 2 and 4 minutes later. Rows added after a build take about 630 bytes a row of index pages (768 d) until the next build. |
-| "It breaks when the data drifts." | Cohere 800k split in two along its main direction, the index built on one half (see "Drift"). Queries from the other half cost every engine recall, HNSW's graph too (ef_search 40: 0.920 on the built half, 0.7825 on the other); at equal recall there proven was the fastest, 0.983 in 1.03 ms against HNSW's 0.985 in 20.5 and VectorChord's best of 0.935 in 3.75. Loading the other half into the index cost proven no recall; it took 23.5 s, against 2,853 s for HNSW and 25.7 s for VectorChord, whose searches were then 1.5 to 1.8 times slower until rebuilt. `proven_calibrate` on 500 real queries made every `proven.recall` target hold, in 12.5 to 21 s. | Without calibration, `proven.recall` missed its targets for queries from the other half (0.903 at 0.95). Calibration holds the target for the mix of queries it was given, not for each part: after a rebuild, the built half's queries found 0.948 at 0.95. It doubles the lists where the build's table was optimistic. |
+| "It breaks when the data drifts." | Cohere 800k split in two along its main direction, the index built on one half (see "Drift"). Queries from the other half cost every engine recall, HNSW's graph too (ef_search 40: 0.920 on the built half, 0.7825 on the other); there proven's 0.983 in 1.03 ms was 7 times faster than HNSW's 0.969 at ef_search 320, and above the highest VectorChord setting we ran (0.935 in 3.75 ms). Loading the other half into the index cost proven no recall; it took 23.5 s (38 CPU seconds, folds included), against 25.7 s for VectorChord, whose searches for the other half's queries were then 1.5 to 1.8 times slower until rebuilt, and 2,853 s for HNSW (with other work on one core). `proven_calibrate` on 500 real queries made every `proven.recall` target hold on a held-out set of 500, in 12.5 to 21 s. | Without calibration, `proven.recall` missed its targets for queries from the other half (0.903 at 0.95). Calibration holds the target for the mix of queries it was given, not for each part: after a rebuild, the built half's queries found 0.948 at 0.95. Its margin searches up to twice the lists. A rebuild (REINDEX, the automatic one, a restore) clears it. One split along the main direction; drift that rotates the space (a new embedding model) is not tested. VectorChord here is writes.py's, not the scorecard's. |
 | "Its recall target is a guess." | `proven.recall` searches the first of 1, 2, 4, ... lists that reached the target in a table the build measured with its own rows as queries, or in one `proven_calibrate` measured on a sample of the user's queries (pg_proven bf143b4). On Cohere 800k with queries from outside the rows, calibrated targets 0.9, 0.95 and 0.99 found 0.927, 0.968 and 0.9986, where the build's table gave 0.870, 0.927 and 0.988; after a rebuild, 0.939, 0.965 and 0.995 against 0.895, 0.965 and 0.985 (see "Drift"). On Cohere's own query set, targets 0.95, 0.97 and 0.99 found 0.955, 0.982 and 0.997 at 10M, and 0.972, 0.985 and 0.997 at 800k. Under filters from 1 row in 10 to 1 in 10,000, every target from 0.8 to 0.99 held (Cohere 1M). The exact answer to check a target against is the default, `proven.recall = 1`. HNSW, VectorChord, PRISM and DiskANN have no recall setting: each is tuned by hand (see "What `proven.recall` finds"). | Without `proven_calibrate`, targets can miss: the build's table is optimistic for queries unlike the rows (at 10M, 128 lists found 0.900 where it says 0.9405, so 0.93 found 0.900; at 800k, 0.8 and 0.85 found 0.773 and 0.844). From 0.95 up the misses on the datasets' own queries were small: on SIFT 500k 0.995 found 0.9930, on GloVe 1M 0.99 found 0.9886 (see "Few dimensions"). Under query drift they were larger (0.95 found 0.927, and 0.903 for the queries from outside the rows) until calibrated. A calibrated table holds for the mix of queries in the sample, and searches more lists where the build's was optimistic. The margin costs time: at 10M, 0.95 searched 256 lists in 2.98 ms, where 162 reach 0.95 in the table; but those 162 found 0.911. |
 | "It runs only on the newest Postgres." | Postgres 17.12 and 18.7. The build of these results did not compile on 17 (two Postgres 18 calls in the background workers); pg_proven ded7431 fixes that. On 17.12 with ded7431, `check.sql` passes with and without preloading the library, and all 14 correctness tests of `lab/vec/robust.py` pass with 0 differences (crash, replica, promotion, damaged and deleted caches, writes under load, dump and restore, partitions). The dump test failed once, when our own table load beside it filled the disk, and passed when run again. Earlier, on 9997edf, `ALTER EXTENSION pg_proven UPDATE` from 0.1.0 left a catalog identical to a fresh install. | Nothing older than 17. On 17, EXPLAIN shows no "Index Searches" count (a Postgres 18 feature). Installing needs a superuser, so it cannot run on managed services that do not ship it. |
 
@@ -1046,32 +1046,44 @@ Cohere 800k (`halfvec`), split along the rows' first principal component: side A
 of lowest rank, side B the others, the half that differs most from side A. Of 500 queries, 240 lie
 on side B. Recall is over those 500, times over 500 others, one client. Three phases for each
 engine: the index built on side A alone, with side B's queries from outside the rows (query
-drift); side B then inserted into that index, 100k rows a transaction (data drift); and the index
-built again on all rows. HNSW is m 16, ef_construction 200; VectorChord as in the scorecard.
+drift); side B then inserted into that index, 50,000 rows a transaction (data drift); and the
+index built again on all rows. HNSW is m 16, ef_construction 200. VectorChord is writes.py's (2,000
+lists, `rerank_in_table = true`, epsilon 1.9), not the scorecard's, and its sweep stopped at probes
+160 with side-B recall still rising. Each engine ran in its own window, one run, one client.
 
-| Engine, setting | Side A only: recall A / B, B median ms | Side B loaded: recall B, B median ms | Load of side B |
+| Engine, setting | Side A only: recall A / B, B median ms | Side B loaded: recall B, B median ms | Load of side B, wall (CPU of all cores) |
 |---|---|---|---|
-| proven `proven.recall` 0.95 | 0.9485 / 0.903, 0.75 | 0.9875, 0.71 | 23.5 s |
+| proven `proven.recall` 0.95 | 0.9485 / 0.903, 0.75 | 0.9875, 0.71 | 23.5 s (38 s) |
 | proven `proven.recall` 0.99 | 0.9935 / 0.983, 1.03 | 0.9992, 1.16 | |
-| HNSW ef_search 160 | 0.983 / 0.932, 4.77 | 0.9929, 5.38 | 2,852.8 s |
+| HNSW ef_search 160 | 0.983 / 0.932, 4.77 | 0.9929, 5.38 | 2,852.8 s (see below) |
+| HNSW ef_search 320 | 0.9915 / 0.969, 7.61 | 0.9946, 8.57 | |
 | HNSW ef_search 640 | 0.9954 / 0.985, 20.5 | 0.9958, 17.3 | |
-| VectorChord probes 80 | 0.934 / 0.886, 2.36 | 0.975, 5.53 | 25.7 s |
+| VectorChord probes 80 | 0.934 / 0.886, 2.36 | 0.975, 5.53 | 25.7 s (29 s) |
 | VectorChord probes 160 | 0.971 / 0.935, 3.75 | 0.986, 10.15 | |
 
 - Query drift costs every engine recall, the graph too: HNSW at ef_search 40 went from 0.920 on
-  side A to 0.7825 on side B. At equal side-B recall proven was the fastest: 0.983 in 1.03 ms
-  against HNSW's 0.985 in 20.5; VectorChord's best was 0.935 in 3.75.
-- Data drift did not cost proven recall: its targets held on both sides. HNSW took 121 times
-  proven's time to load the 400k rows. VectorChord's side-B searches were 1.5 to 1.8 times slower
-  than after a rebuild, since its side-A lists took the new rows.
+  side A to 0.7825 on side B. On side B proven's 0.983 in 1.03 ms was 7 times faster than HNSW's
+  0.969 at ef_search 320 (7.61 ms); HNSW passed 0.983 only at ef_search 640 (0.985 in 20.5 ms, a
+  point slower than the same setting on 800k rows, so we do not quote a ratio for it). The highest
+  VectorChord setting we ran gave 0.935 in 3.75 ms, recall still rising.
+- Data drift did not cost proven recall: its targets held on both sides. Its load took 23.5 s of
+  wall time, with folds on other cores (38 CPU seconds), against VectorChord's 25.7 s (29). HNSW
+  took 2,852.8 s, about 140 rows a second; pg_proven builds and test runs on one core shared the
+  machine for part of it, so this is an upper bound (in P48 HNSW loaded about 260 rows a second
+  into an empty index). VectorChord's searches for side-B queries were 1.5 to 1.8 times slower than
+  after a rebuild, since its side-A lists took the new rows; side-A queries were not slower.
+- After the load proven's index was 241 MB of pages and a 449 MB cache, VectorChord's 159 MB, and
+  HNSW's 1,562 MB.
 - Builds of all 800k: proven 51.4 s, VectorChord 112.4 s, HNSW 499.8 s.
 
 With the build's table, `proven.recall` missed its targets under query drift (0.870, 0.927 and
-0.988 overall for 0.9, 0.95 and 0.99), and even after the rebuild (0.895 and 0.985 for 0.9 and
-0.99): the table is measured with the index's own rows as queries. `proven_calibrate(index,
-queries)` measures it again on a sample of real queries and stores it in the index; it stores the
-mean share less two standard errors, so a target holds on other queries like the sample's. Here it
-ran on the 500 timing queries (none of the recall queries), in 12.5 to 21 s:
+0.988 overall for 0.9, 0.95 and 0.99): the table is measured with the index's own rows (up to 200)
+as queries. After the rebuild it missed 0.9 and 0.99 (0.895 and 0.985) for two reasons: at 0.99
+the table was optimistic (512 lists: 0.991 in it, 0.986 on real queries), and at 0.9 it was right
+(64 lists: 0.902 in it, 0.903 on the sample) but has no margin, so another set of queries found
+0.895. `proven_calibrate(index, queries)` measures the table again on a sample of real queries and
+stores, for each count, the mean share less two standard errors. Here it ran on the 500 timing
+queries (none of the recall queries), in 12.5 to 21 s:
 
 | Phase | Build's table: 0.9, 0.95, 0.99 found | Calibrated | Side B, calibrated |
 |---|---|---|---|
@@ -1079,11 +1091,15 @@ ran on the 500 timing queries (none of the recall queries), in 12.5 to 21 s:
 | Side B loaded | 0.938, 0.970, 0.9964 | 0.938, 0.970, 0.9964 | 0.965, 0.9875, 0.9992 |
 | Rebuilt | 0.895, 0.965, 0.985 | 0.939, 0.965, 0.995 | 0.970, 0.984, 0.9975 |
 
-Every target held after calibration, overall and on side B. One part of the mix missed: after the
-rebuild, side A alone found 0.948 at 0.95. The cost is lists: where the build's table was
-optimistic, the calibrated one searches twice as many, and the median rose by up to 0.4 ms (side B
-at 0.99: 1.39 ms against 1.00). A first version that stored the plain mean missed 0.9 by sampling
-error (0.894 and 0.895). Details in JOURNAL P57 and P58.
+On this one held-out set of 500 queries, mixed like the sample, every target held, overall and on
+side B; the smallest margin was 0.003 (side B at 0.9: 0.9029). One part of the mix missed: after
+the rebuild, side A alone found 0.948 at 0.95. The bound makes the mean over all such queries reach
+the target at about 97.5% confidence; another set of 500 would fall short about 8% of the time.
+The cost is lists: up to twice as many, where the build's table was optimistic and also where the
+margin takes a count below the target (after the rebuild at 0.9: 0.903 on the sample, 0.889
+stored). Under query drift at 0.99 the median rose 0.3 to 0.8 ms in two runs, and the p95 1.0 to
+1.6 ms. A first version that stored the plain mean missed 0.9 by sampling error (0.894 and 0.895).
+Details in JOURNAL P57 and P58.
 
 ### Cohere 10M in Postgres
 

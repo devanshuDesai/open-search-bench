@@ -3600,13 +3600,16 @@ true 10 nearest are side-B rows. Recall is over those 500 queries, split by side
 
 1. **Side A only** (query drift): the table holds side A, and the index is built on it. Side B's
    queries come from outside the rows. Truth: the exact top 10 among side A.
-2. **Built on side A, side B loaded** (data drift): side B inserted into the same index, 100k rows
-   a transaction, in rank order (the rows furthest from side A last), then `VACUUM (PARALLEL 0)`.
+2. **Built on side A, side B loaded** (data drift): side B inserted into the same index, 50,000
+   rows a transaction (grow.py's CHUNK), in rank order (the rows furthest from side A last), then `VACUUM (PARALLEL 0)`.
    Truth: the exact top 10 among all 800k. proven does not rebuild by itself here
    (`proven.reindex_growth` is 4).
 3. **Built on both sides**: the index dropped and made again on all 800k.
 
-HNSW is m 16, ef_construction 200 (the scorecard's); VectorChord is the scorecard's (epsilon 1.9).
+HNSW is m 16, ef_construction 200 (the scorecard's). VectorChord is writes.py's: 2,000 lists,
+`rerank_in_table = true`, `build_threads = 4`, epsilon 1.9; the scorecard's has no
+`rerank_in_table`. Its sweep stopped at probes 160, with side-B recall still rising. Each engine
+ran in its own window, one run each.
 
 **Phase 1, query drift.** Every engine finds less for side B's queries:
 
@@ -3624,9 +3627,11 @@ HNSW is m 16, ef_construction 200 (the scorecard's); VectorChord is the scorecar
 | VectorChord probes 160 | 0.971 | 0.935 | 3.75 |
 
 A graph is not immune: HNSW at ef_search 40 loses more on side B (0.920 to 0.7825) than proven at
-0.9 (0.905 to 0.833). At equal side-B recall proven is the fastest: 0.983 in 1.03 ms against
-HNSW's 0.985 in 20.5 (20 times) and 0.969 in 7.61; VectorChord's best, 0.935 in 3.75 ms, is below
-proven's 0.983 in 1.03. But `proven.recall` missed its targets on side B, and overall (0.870,
+0.9 (0.905 to 0.833). On side B proven's 0.983 in 1.03 ms is 7 times faster than HNSW's 0.969 in
+7.61 (ef_search 320). HNSW passes 0.983 only at ef_search 640 (0.985 in 20.5 ms); that point is
+slower than the same setting on twice the rows (17.3 and 12.9 ms in phases 2 and 3), and a
+pg_proven build may have shared the machine then, so we quote no ratio for it. The highest
+VectorChord setting we ran, 0.935 in 3.75 ms, is below proven's 0.983 in 1.03. But `proven.recall` missed its targets on side B, and overall (0.870,
 0.927 and 0.988 for 0.9, 0.95 and 0.99). P58 fixes that.
 
 **Phase 2, data drift.**
@@ -3638,15 +3643,19 @@ proven's 0.983 in 1.03. But `proven.recall` missed its targets on side B, and ov
 | VectorChord probes 20 / 80 / 160 | 25.7 s | 0.897 in 2.59, 0.975 in 5.53, 0.986 in 10.15 | 159 MB |
 
 The loaded rows did not hurt proven's recall: the targets held on both sides (side A 0.913, 0.9535
-and 0.9938). HNSW took 121 times proven's time to load the rows. VectorChord kept its recall but
-its side-B searches were 1.5 to 1.8 times slower than after a rebuild (2.59 against 1.44 ms at
+and 0.9938). HNSW took 121 times proven's wall time to load the rows (with other work on one core;
+see below). proven's folds ran on other cores: 38 CPU seconds for its load against
+VectorChord's 29. VectorChord kept its recall but
+its searches for side-B queries (not side A's) were 1.5 to 1.8 times slower than after a rebuild (2.59 against 1.44 ms at
 probes 20; 10.15 against 6.16 at 160): its side-A lists took the new rows. At side-B recall near
 0.986, proven took 0.71 ms, HNSW 2.48 (3.5 times) and VectorChord 10.15 (14 times).
 
 **Phase 3, rebuilt.** Builds of 800k: proven 51.4 s, VectorChord 112.4 s, HNSW 499.8 s. proven's
-`proven.recall` missed 0.9 and 0.99 overall here (0.895 and 0.985; side A 0.855 and 0.976): the
-build's table, measured on the index's own rows, was optimistic for these queries. P58 fixes that
-too. At side-B recall 0.984 to 0.988, proven took 0.54 ms and HNSW 2.71 (ef_search 80).
+`proven.recall` missed 0.9 and 0.99 overall here (0.895 and 0.985; side A 0.855 and 0.976). At
+0.99 the build's table was optimistic (512 lists: 0.991 in it, 0.986 on real queries); at 0.9 it
+was right (64 lists: 0.902 in it, 0.903 on the calibration sample), but it keeps no margin, so the
+other 500 queries found 0.895. P58 fixes both. At side-B recall 0.984 to 0.988, proven took 0.61
+ms in this session (0.54 to 0.82 over three runs) and HNSW 2.71 (ef_search 80, 0.9875).
 
 A caution on HNSW's load: pg_proven builds and `check.sql` runs (one core, `nice 19`) overlapped it,
 so its 2,852.8 s may be a little high, and its `load_cpu_s` (3,690 s, which counts every core) is
@@ -3656,9 +3665,10 @@ P48 it loaded 800k rows into an empty index in 3,030 s, about 260 a second).
 ## P58. `proven_calibrate`: the recall table measured on real queries (2026-12-08)
 
 The miss in P57 has one cause: `proven.recall` reads a table that the build measured with the
-index's own rows as queries, and real queries can lie elsewhere. First we tried to predict a
-query's list count from what the search sees (`lab/vec/recall_features.py`, offline: the distance
-to the nearest centre, to the 10th, and their contrast). The best feature raised side B at 0.95
+index's own rows as queries (up to 200), and real queries can lie elsewhere. First we tried to
+predict a query's list count from what the search sees (`lab/vec/recall_features.py`, offline: an
+IVF model of the index with k-means lists on side A, not proven's own; the distance to the nearest
+centre, to the 10th, and their contrast). In that model the best feature raised side B at 0.95
 from 0.879 to 0.921 and read more lists for every query: not enough. Side-B queries are not far
 from the centres in a way the index can see; their neighbours are spread over more lists.
 
@@ -3683,12 +3693,18 @@ Results (`build=pg-cal2`), overall recall for targets 0.9, 0.95 and 0.99:
 | Side B loaded (data drift) | 0.938, 0.970, 0.9964 | 0.938, 0.970, 0.9964 | 0.965, 0.9875, 0.9992 |
 | Rebuilt on both sides | 0.895, 0.965, 0.985 | 0.939, 0.965, 0.995 | 0.970, 0.984, 0.9975 |
 
-Every target holds overall after calibration, and on side B alone. One subgroup misses: after the
-rebuild, side A alone found 0.948 at 0.95. The sample mixes both sides as the queries do, so the
-promise is for that mix, not for each part of it. The calibration took 12.5 s on 400k rows and 20
-to 21 s on 800k (500 queries, 13 or 14 counts each). Its cost is lists: where the build's table was
-optimistic it doubles the count (query drift: 256, 512 and 2048 lists for the three targets, not
-128, 256 and 1024), and the median rose by up to 0.4 ms (side B at 0.99: 1.39 ms against 1.00).
+On this one held-out set of 500 queries every target holds overall after calibration, and on side
+B alone; the smallest margin is 0.003 (side B at 0.9: 0.9029 on 240 queries). One subgroup
+misses: after the rebuild, side A alone found 0.948 at 0.95. The sample mixes both sides as the
+queries do, so the promise is for that mix, not for each part of it. The bound is for the mean
+over all queries like the sample's (about 97.5% confidence); another finite set of 500 falls
+below it about 8% of the time (the difference of two means has √2 times the standard error). The calibration took 12.5 s on 400k rows and 20
+to 21 s on 800k (500 queries, 13 or 14 counts each). Its cost is lists: up to twice the count, where the
+build's table was optimistic (query drift: 256, 512 and 2048 lists for the three targets, not 128,
+256 and 1024) and also where the margin takes a count below the target (after the rebuild at 0.9:
+0.903 measured, 0.889 stored, so 128 lists, not 64). Under query drift at 0.99 the median rose 0.3
+to 0.8 ms (pg-cal2: 1.39 against 1.00; pg-cal: 1.70 against 0.90) and the p95 1.0 to 1.6 ms.
+Timing noise at the same list count reaches 0.3 ms between phases.
 
 `check.sql` tests it: off-row queries (8,000 rows, 64 dimensions) where the build's table picks 8
 lists for 0.9 and they find 0.867, and the calibrated table picks 16, which find all; each mean and
