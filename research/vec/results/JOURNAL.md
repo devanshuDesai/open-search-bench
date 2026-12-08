@@ -3461,3 +3461,69 @@ their own default classes: an exact type match wins over `anyarray`.
 `check.sql` (177 comparisons, 0 differ, with and without preloading) covers arrays through build,
 2,000 inserts, a fold, updates, deletes and vacuum, a rebuild from the table, a generic plan's
 parameter, a JSONB expression, NULL arrays, empty arrays and NULL elements.
+
+## P54. Skewed tenants and tags; array filters under `proven.recall` (2026-12-08)
+
+**The test** (`lab/vec/skewfilters.py`). Cohere 1M as halfvec, with 2,000 tenants of Zipf sizes
+(exponent 1.1; the largest tenant holds 169,502 rows and the 1,000th holds 86) and an `int4[]` of
+1 to 6 tags a row from 500 tags, tag t chosen with weight 1/t (tag 1 is on 41% of rows). Ten
+filters: four tenants, three single tags, two tags with `@>`, four tags with `&&`, and a tenant with
+a tag. Engines: one proven index on (embedding, tenant, tags); HNSW with its iterative scan
+(ef_search 40 and 200, max_scan_tuples 20,000 and 1,000,000, relaxed order); VectorChord with its
+prefilter at probes 20, 80 and 320 of 2,000 lists; a b-tree on the tenant and a GIN index on the
+tags, then a sort. Each engine runs with the other engines' indexes dropped in a rolled-back
+transaction. 100 queries a filter; truth is the exact float32 answer.
+
+**The first run found a fault** (pg_proven f1f18c4, the build that added array filters). Exact
+search was right everywhere. Under `proven.recall`, the tenants and the common tags met every
+target, but tag 100 gave 0.771, 0.810 and 0.825 at targets 0.9, 0.95 and 0.99, and "any of tags
+300 to 303" gave 0.164 to 0.168 in 107 to 132 ms, with up to 36 of 100 queries short of 10 rows. A
+sub-agent's review had predicted it. A tag's 64-bit signature also passes rows whose other tags
+happen to set the same two bits. The kept count of "any of tags 300 to 303" was about 50,000 rows,
+of which 7,260 match. The search sized itself by the kept count (`widened`), so it read too few
+lists, and it counted every kept row as a hit when it decided whether it had enough rows. The
+short answers had a second cause: the scan reports, with each row, a lower bound on the distance
+of every row after it. Rows that only collide raised that bound and were then dropped by the
+executor, and a later, wider search had to skip the true matches it found nearer than the bound.
+
+**The fix** (pg_proven ed52090). For each `@>` or `&&` qual, the scan estimates how many kept rows
+only collide, and uses the share that truly match twice: `widened` counts only those rows, and a
+search returns k divided by the share (at most 100 k) so that k rows survive the executor's check.
+Three attempts, in order:
+
+1. Uniform bits: a row with p bits set has a mask's b bits with probability C(64 - b, p - b) /
+   C(64, p). On a check.sql table of dense signatures (24 tags a row, about 34 bits set), recall
+   at 0.9 rose from 0.15 to 0.56. The estimate was 5,507 rows by chance against 6,240: the mask's
+   two bits are set in 56% of rows, the mean bit in 53%. On the skew table the bits range from 2%
+   to 50% of rows, because common tags set their bits everywhere.
+2. Each bit's frequency: the chance is multiplied, for each mask bit, by that bit's frequency over
+   the mean. The column's count of bits set a row and of rows a bit is set are read once a map.
+   Crowd test: 6,238 by chance against 6,240, recall 0.995. But on a table of grouped tags (400
+   groups of 6 tags; 2 to 4 groups a row), the estimate was 8% to 10.5% low for 4 of 8 rare tags,
+   whose true matches were 400 among 6,000 to 12,000 kept rows: recall at 0.9 was 0.585 to 0.775.
+   A tenth of the colliding rows is more than all the rows that match.
+3. A margin: the scan takes a quarter more rows than the estimate to collide. Where they are then
+   most of the kept rows, it reads every list. I also took the rows that match out of the bit counts
+   before estimating, because a common tag's own rows make its bits look common (tag 1 seemed to
+   collide in 245,000 rows; in truth 5,000). Done until it settled, this made grouped tags worse
+   (recall 0.365 to 0.745): where a mask's bits are each in half the rows, taking t rows out lowers
+   the estimate by about t, so each round doubled the error. ed52090 does it once, from the low
+   estimate with the margin. Grouped tags then reach 1.0 at every rare tag, in about the exact time
+   (1.0 to 2.1 ms against 1.1 to 1.7 ms), and the common tags keep their approximate speed.
+
+check.sql now tests recall at 0.9 and 0.99 on the dense signatures (it was 0.15) and on grouped
+tags, that `Rows Removed by Index Recheck` is above 0, and a domain over `int4[]` (the second fault
+the review found: `get_element_type` refused a domain; `get_base_element_type` accepts it). Both
+modes pass, 165 comparisons, 0 differ.
+
+**Results on ed52090** (REPORT, "Skewed tenants and tags"). Every target held at every filter, no
+query was short of its LIMIT, and proven was the fastest engine at every filter. Tag 100: 0.948,
+0.989 and 0.997 in 0.90 to 1.42 ms. Any of tags 300 to 303: 0.999 in 7.6 to 8.5 ms (every list).
+HNSW's best was 0.94 to 0.99 in 5.7 to 947 ms; its iterative scan is weakest on small tenants (the
+1,000th: 0.943 in 947 ms, or 0.15 at 20,000 tuples). VectorChord's prefilter reached 0.518 to 0.985
+at probes 320, in 13.7 to 224 ms.
+
+**What remains.** On columns where most kept rows only collide, `proven.recall` buys nothing: the
+search costs what exact search costs (8 ms for tags 300 to 303). Tags grouped more tightly than in
+the test could beat the margin; exact search is not affected. Common tags lose some speed at a
+target (tag 1 at 0.9: 0.83 ms against 0.70 ms) because the estimate stays cautious for them.
