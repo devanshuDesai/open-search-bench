@@ -99,7 +99,10 @@ def fill(room_mb):
 
 def dconnect():
     c = psycopg.connect(f"host=localhost port={PORT} user=bench dbname=postgres", autocommit=True, prepare_threshold=None)
-    register_vector(c)
+    try:
+        register_vector(c)
+    except psycopg.ProgrammingError:
+        pass  # (before CREATE EXTENSION vector)
     return c
 
 
@@ -192,6 +195,8 @@ def disk(engine):
         c = dconnect()
         for ext in ("vector", "pg_proven", "vchord"):
             c.execute(f"CREATE EXTENSION IF NOT EXISTS {ext} CASCADE")
+        c.close()
+        c = dconnect()
         c.execute(f"CREATE TABLE g (id int, embedding halfvec({ds.d})) WITH (autovacuum_enabled = off)")
         copy_rows(c, 0, ROWS)
         c.execute("VACUUM ANALYZE g")
