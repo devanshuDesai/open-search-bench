@@ -4432,3 +4432,128 @@ in the run queue, not search time. A pooler (PgBouncer) in front was not tested.
 dimensions each backend still makes its own 16-bit copy (3.8 MB at 1,536, 17 MB at 3,072), and the
 same cache contention may cost queries a second there with many clients; not measured. A copy in
 the cache file, shared by all backends, would remove both costs but changes the file's format.
+
+## P66. Row-level security: tenant policies on a membership table (2026-12-08)
+
+The objection: "a SaaS isolates its tenants with row-level security, not with a WHERE clause that
+each query must remember. Postgres adds the policy to every query of a role that does not own the
+table. Does the index still find the tenant's nearest rows, as fast, and never another tenant's?"
+
+**The fault.** A common policy reads the tenants from a membership table:
+`tenant_id IN (SELECT tenant_id FROM membership WHERE member = current_user)`, or the same as
+`EXISTS (SELECT 1 FROM membership m WHERE m.tenant_id = t.tenant_id AND m.member = current_user)`.
+Postgres applies a policy before the query's own quals, and does not turn a policy's subquery
+into a join. So the subquery stays a filter above the index scan, and the planner takes it to
+keep half the rows. `check.sql` on pg_proven 80bd2ee, a policy that keeps 1 row in 25: exact search
+gave the owner's answer, but at `proven.recall = 0.9` the role found 138 of the 420 true rows, and
+at 0.99 two of 42 queries returned fewer than 10 rows. The scan prepared for half the rows to
+pass, and searched too few lists. When the executor asked for more rows, a later search handed out
+only rows past the value the first search closed with, and that value was the closing row's own
+bound, which can be far past the rows found (0.87 against 0.61 on the 64-d test rows). The rows
+between were lost.
+
+**First fix (pg_proven c1a53de).**
+- The scan plans the share of an uncorrelated `col = ANY (SubPlan)` qual as a semi-join would:
+  the subquery's estimated rows over the column's distinct values.
+- When the executor wants more rows than planned, the scan lowers its share to at most LIMIT over
+  the rows handed out, and widens its lists for that share.
+- A search's closing value is at most the need-th smallest upper bound of the rows it found
+  (`cap_closing`), so a later search still hands out every row past the last row handed out.
+
+`check.sql`: 393 of 420 at 0.9 (404 after a fold), 417 of 420 at 0.99, no query short. With
+80bd2ee and c1a53de swapped in turn on one server, two turns each, the `corrfilters.py` filters
+(no filter, same topic, far topic, `price < 10`, `price < 1`, and the two pairs) found the same
+recall to three places at 0.9 and 0.99, and no query came back short. The medians differed by up
+to 40% in both directions between turns of the same build, this machine's drift.
+
+**The benchmark** (`lab/vec/rls.py`). Table `cohere_1m_s` of `skewfilters.py`: Cohere 1M as
+`halfvec(768)` with 2,000 tenants of Zipf sizes. Tenants 10 (1.3% of the rows,
+13,387), 100 (0.1%, 1,071) and 1000 (86 rows). The same policy in four forms, each for its own
+role:
+
+| form | policy |
+|---|---|
+| setting | `tenant = NULLIF(current_setting('app.tenant', true), '')::int` |
+| in | `tenant IN (SELECT m.tenant FROM rls_member m WHERE m.member = current_user)` |
+| any | `tenant = ANY (ARRAY(SELECT m.tenant FROM rls_member m WHERE m.member = current_user))` |
+| exists | `EXISTS (SELECT 1 FROM rls_member m WHERE m.tenant = cohere_1m_s.tenant AND m.member = current_user)` |
+
+Each query asks for the 10 nearest rows the role can see, scored against the tenant's true 10.
+100 queries; one untimed pass, then the median of three timed passes. `foreign` counts rows of
+another tenant.
+
+On c1a53de (proven only; the run was stopped after 17 rows), tenant 10:
+
+| form | exact | 0.9 | 0.99 |
+|---|---|---|---|
+| setting | 2.41 ms | 0.948 in 0.81 ms | 0.998 in 1.65 ms |
+| in | 156 ms | 0.998 in 107 ms | 1.000 in 150 ms |
+| any | 2.19 ms | 0.948 in 1.02 ms | 0.998 in 1.58 ms |
+| exists | 173 ms | 0.571 in 17.5 ms | 0.654 in 25.5 ms |
+
+Tenant 100: setting 0.64 ms exact; in 225 ms exact, 0.952 in 169 ms at 0.9. No foreign row, no
+short query. As a filter above the scan, the `in` and `exists` policies leave the index to hand
+out every tenant's rows in order until 10 pass: tens of thousands of rows for a tenant of 1.3% or
+0.1%. And the semi-join estimate is the average tenant's share (1 in 1,809), 24 times too low for
+tenant 10. `exists` refers to the row, so it got no estimate, and the scan planned for half.
+
+**Second fix (pg_proven ea1f302): rewrite the policy.** `x IN (S)` and `x = ANY (ARRAY(S))` give
+the same result for every row, nulls included, and the second is an index condition: an
+InitPlan computes the array once, and the index takes it as `tenant = ANY ($0)`. A planner hook
+(`policy.rs`) rewrites each table's policy quals when a proven index on the table holds the
+column as a filter column:
+- `col IN (SELECT e FROM ...)`, uncorrelated and with no volatile function, becomes
+  `col = ANY (ARRAY(SELECT e FROM ...))`.
+- `EXISTS (SELECT ... FROM ... WHERE e = col AND rest)`, a plain subquery whose only reference to
+  the row is that one equality, becomes `col = ANY (ARRAY(SELECT e FROM ... WHERE rest))`. EXISTS
+  is never null, where the `= ANY` can be, so the rewrite applies only at the top of a policy or
+  in a term of its ANDs and ORs, where null and false both reject the row.
+- `proven.rewrite_policies` (on by default) turns the rewrite off.
+
+`check.sql` adds an EXISTS policy, a null tenant in the membership table, and each form with the
+rewrite off. Rewritten, both forms are index conditions; exact search equals the owner's
+sequential scan before and after updates, inserts and a fold; 0.9 finds 393 of 420 (395 after the
+fold) and 0.99 finds 420. With the rewrite off, they stay filters, exact search still equals the
+scan, and `in` finds 382 of 420 at 0.9.
+
+**On the rewrite** (pg_proven ea1f302, all 84 rows; proven, then HNSW, then VectorChord in one
+session, each with only its own index; HNSW and VectorChord at the cheaper settings of
+`skewfilters.py`). No engine returned a row of another tenant. Recall, and median ms:
+
+| tenant | form | proven exact | proven 0.9 | proven 0.99 |
+|---|---|---|---|---|
+| 10 | setting | 2.20 | 0.948, 1.13 | 0.998, 2.22 |
+| 10 | in | 1.59 | 0.948, 0.81 | 0.998, 2.12 |
+| 10 | any | 2.02 | 0.948, 0.99 | 0.998, 1.56 |
+| 10 | exists | 2.26 | 0.948, 0.98 | 0.998, 2.39 |
+| 100 | each form | 0.55 to 0.70 | 1.0, 0.59 to 0.67 | 1.0, 0.56 to 0.67 |
+| 1000 | each form | 0.38 to 0.50 | 1.0, 0.38 to 0.53 | 1.0, 0.37 to 0.54 |
+
+| tenant | HNSW ef 40, max_scan 20,000 | HNSW ef 200 | VectorChord probes 20, prefilter | VectorChord probes 80 |
+|---|---|---|---|---|
+| 10 | 0.956, 21.5 to 25.1 | 0.962, 22.1 to 27.5 | 0.633, 4.4 to 5.5 | 0.853, 8.3 to 9.9 |
+| 100 | 0.717, 54.6 to 58.3 | 0.725, 55.7 to 63.1 | 0.339, 19.0 to 23.4 (8 short) | 0.617, 31.2 to 39.3 |
+| 1000 | 0.149, 67.1 to 86.1 (all short) | 0.157, 77.8 to 89.8 (all short) | 0.079, 22.3 to 25.8 (all short) | 0.206, 89.0 to 108.5 (all short) |
+
+Each HNSW and VectorChord row is the range over the four forms; the recall was the same in each
+form. Their scans apply the policy as a filter in every form, so the form does not matter to
+them. At their best settings in `skewfilters.py` (HNSW with 1,000,000 tuples, VectorChord at 320
+probes, no policy) they found 0.990 in 189 ms and 0.881 in 44.7 ms for tenant 100, and 0.943 in
+947 ms and 0.518 in 224 ms for tenant 1000. Under every policy form, proven answers exactly in
+0.38 to 2.26 ms, and at 0.9 finds 0.948 or more in 0.38 to 1.13 ms.
+
+**What remains.**
+- The rewrite takes only the two forms above, on a column a proven index holds. Any other
+  policy (a join through a view, a function that checks one row at a time) stays a filter, and
+  the scan plans its share as before: the semi-join estimate for an uncorrelated `IN`, half
+  otherwise. A policy that calls a STABLE function returning the tenants
+  (`tenant = ANY (my_tenants())`) needs no rewrite: Postgres makes it an index condition (not
+  tested here).
+- Without `shared_preload_libraries`, the library loads while Postgres plans the first query in a
+  backend that uses a proven index, after the hook would have run, so that query is not
+  rewritten. Its answer is still right; it is as slow as on c1a53de.
+- With a b-tree on the tenant, Postgres could answer the `setting` and `any` forms for a small
+  tenant through the b-tree, then a sort (0.44 ms for tenant 1000 in `skewfilters.py`). For the
+  `in` and `exists` forms it cannot use the b-tree, since the policy stays a filter; proven's
+  rewrite changes that for every index on the table.
+- A review of `policy.rs` by a sub-agent is under way; its findings follow.
