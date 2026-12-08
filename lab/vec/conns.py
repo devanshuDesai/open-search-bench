@@ -13,10 +13,12 @@ processes counts 1/n to each) of shared memory (shared_buffers) and of mapped fi
 cache file), and the machine's MemAvailable. Private_Clean and Private_Dirty are not used: they
 also count shared pages that only one backend has touched yet.
 
-Then one connection runs 1,000 queries and its anonymous memory is read again, idle: what a
-backend keeps between queries.
+Then one connection runs the 1,000 queries and its anonymous memory is read again, idle: what a
+backend keeps between queries. Their recall of the true 10 is logged with it, so that each engine's
+queries a second can be read beside what its setting finds on this table.
 
     python -I lab/vec/conns.py [engine ...]   (default: proven hnsw vchordrq; the scorecard cluster, table cohere_1m)
+    TABLE=cohere_1m_s python -I lab/vec/conns.py   (skewfilters.py's table, halfvec, which has all three indexes)
 """
 import os, re, subprocess, sys, tempfile, threading, time
 from pathlib import Path
@@ -24,7 +26,7 @@ import numpy as np
 import psycopg
 from pgvector.psycopg import register_vector
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from common import Dataset, log
+from common import Dataset, log, recall
 
 PORT = int(os.environ.get("PORT", "28900"))
 DSN = f"host=localhost port={PORT} user=bench dbname=postgres"
@@ -144,13 +146,13 @@ def run(c, engine):
             pid = one.execute("SELECT pg_backend_pid()").fetchone()[0]
             before = mem_kb(pid)
             cur = one.cursor(binary=True)
-            for q in ds.queries:
-                cur.execute(f"SELECT id FROM {T} ORDER BY embedding <=> %s LIMIT 10", (q,), prepare=True).fetchall()
+            found = [[r[0] for r in cur.execute(f"SELECT id FROM {T} ORDER BY embedding <=> %s::{TYP} LIMIT 10", (q,), prepare=True).fetchall()]
+                     for q in ds.queries]
             after = mem_kb(pid)
             if before is None or after is None:
                 sys.exit("the backend's smaps_rollup could not be read (run as root)")
             log("conns", ds.name, engine=engine, index=own, settings=" ".join(settings), clients="1, idle after 1,000 queries",
-                backend_anon_mb_before=f"{before['anon'] / 1024:.1f}", backend_anon_mb_after=f"{after['anon'] / 1024:.1f}",
+                recall=f"{recall(found, ds.gt):.4f}", backend_anon_mb_before=f"{before['anon'] / 1024:.1f}", backend_anon_mb_after=f"{after['anon'] / 1024:.1f}",
                 backend_pss_shmem_mb_after=f"{after['shmem'] / 1024:.1f}", backend_pss_file_mb_after=f"{after['file'] / 1024:.1f}")
     finally:
         c.execute("RESET ALL")
@@ -164,12 +166,17 @@ if __name__ == "__main__":
         have = int(c.execute("SHOW max_connections").fetchone()[0])
         if have < need:
             sys.exit(f"max_connections is {have}: set it to {need} or more and restart")
+        # the queries as the table's column holds its vectors (vector or halfvec)
+        TYP = text(c.execute("SELECT format_type(atttypid, atttypmod) FROM pg_attribute WHERE attrelid = %s::regclass AND attname = 'embedding'", (T,)).fetchone()[0])
+        c.execute("CREATE EXTENSION IF NOT EXISTS pg_prewarm")
         c.execute("DROP TABLE IF EXISTS conns_q")
         c.execute(f"CREATE TABLE conns_q (i int PRIMARY KEY, q vector({ds.d}))")
         with c.cursor(binary=True).copy("COPY conns_q (i, q) FROM STDIN WITH (FORMAT BINARY)") as cp:
             cp.set_types(["int4", "vector"])
             for i, q in enumerate(ds.queries, 1):
                 cp.write_row((i, q))
+        if TYP != f"vector({ds.d})":
+            c.execute(f"ALTER TABLE conns_q ALTER COLUMN q TYPE {TYP}")
         c.execute("ANALYZE conns_q")
         try:
             for engine in sys.argv[1:] or ["proven", "hnsw", "vchordrq"]:
