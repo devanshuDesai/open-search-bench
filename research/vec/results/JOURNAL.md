@@ -3584,3 +3584,120 @@ the start.
 The REPORT's "Few dimensions" section and a new objection row ("You tuned the competitors badly")
 carry this. Not done: a stronger HNSW at Cohere 10M (ef_construction 64 took 11 hours there), and
 any retuning of VectorChord.
+
+## P57. Drift: rows and queries from another part of the space (2026-12-08)
+
+The red team's objection (round 4, item 9): a learned partition (proven's lists, VectorChord's) is
+fitted to the rows it was built on, so rows or queries from elsewhere go wrong, and a graph does
+not have this problem. `lab/vec/drift.py`, Cohere 800k (the first 800k rows of Cohere 1M,
+`halfvec`), one session on pg-fold (pg_proven ed52090), one client.
+
+The split: each row is ranked along the rows' first principal component. Side A is the 400k rows
+of lowest rank, side B the others. That is harsher than most real drift: side B is the half of the
+data that differs most from side A. Of the first 500 queries, 240 lie on side B, and 94.3% of their
+true 10 nearest are side-B rows. Recall is over those 500 queries, split by side; times are over
+500 other queries, also split by side. Three phases for each engine:
+
+1. **Side A only** (query drift): the table holds side A, and the index is built on it. Side B's
+   queries come from outside the rows. Truth: the exact top 10 among side A.
+2. **Built on side A, side B loaded** (data drift): side B inserted into the same index, 100k rows
+   a transaction, in rank order (the rows furthest from side A last), then `VACUUM (PARALLEL 0)`.
+   Truth: the exact top 10 among all 800k. proven does not rebuild by itself here
+   (`proven.reindex_growth` is 4).
+3. **Built on both sides**: the index dropped and made again on all 800k.
+
+HNSW is m 16, ef_construction 200 (the scorecard's); VectorChord is the scorecard's (epsilon 1.9).
+
+**Phase 1, query drift.** Every engine finds less for side B's queries:
+
+| Engine, setting | Side A recall | Side B recall | Side B median ms |
+|---|---|---|---|
+| proven `proven.recall` 0.9 | 0.905 | 0.833 | 0.65 |
+| proven `proven.recall` 0.95 | 0.9485 | 0.903 | 0.75 |
+| proven `proven.recall` 0.99 | 0.9935 | 0.983 | 1.03 |
+| HNSW ef_search 40 | 0.920 | 0.7825 | 1.32 |
+| HNSW ef_search 160 | 0.983 | 0.932 | 4.77 |
+| HNSW ef_search 320 | 0.9915 | 0.969 | 7.61 |
+| HNSW ef_search 640 | 0.9954 | 0.985 | 20.5 |
+| VectorChord probes 40 | 0.892 | 0.800 | 1.19 |
+| VectorChord probes 80 | 0.934 | 0.886 | 2.36 |
+| VectorChord probes 160 | 0.971 | 0.935 | 3.75 |
+
+A graph is not immune: HNSW at ef_search 40 loses more on side B (0.920 to 0.7825) than proven at
+0.9 (0.905 to 0.833). At equal side-B recall proven is the fastest: 0.983 in 1.03 ms against
+HNSW's 0.985 in 20.5 (20 times) and 0.969 in 7.61; VectorChord's best, 0.935 in 3.75 ms, is below
+proven's 0.983 in 1.03. But `proven.recall` missed its targets on side B, and overall (0.870,
+0.927 and 0.988 for 0.9, 0.95 and 0.99). P58 fixes that.
+
+**Phase 2, data drift.**
+
+| Engine | Load of 400k rows | Side B recall, median ms | Index after |
+|---|---|---|---|
+| proven `proven.recall` 0.9 / 0.95 / 0.99 | 23.5 s | 0.965 in 0.67, 0.9875 in 0.71, 0.9992 in 1.16 | 241 MB pages, 449 MB cache |
+| HNSW ef_search 40 / 80 / 640 | 2,852.8 s | 0.970 in 1.89, 0.9854 in 2.48, 0.9958 in 17.3 | 1,562 MB |
+| VectorChord probes 20 / 80 / 160 | 25.7 s | 0.897 in 2.59, 0.975 in 5.53, 0.986 in 10.15 | 159 MB |
+
+The loaded rows did not hurt proven's recall: the targets held on both sides (side A 0.913, 0.9535
+and 0.9938). HNSW took 121 times proven's time to load the rows. VectorChord kept its recall but
+its side-B searches were 1.5 to 1.8 times slower than after a rebuild (2.59 against 1.44 ms at
+probes 20; 10.15 against 6.16 at 160): its side-A lists took the new rows. At side-B recall near
+0.986, proven took 0.71 ms, HNSW 2.48 (3.5 times) and VectorChord 10.15 (14 times).
+
+**Phase 3, rebuilt.** Builds of 800k: proven 51.4 s, VectorChord 112.4 s, HNSW 499.8 s. proven's
+`proven.recall` missed 0.9 and 0.99 overall here (0.895 and 0.985; side A 0.855 and 0.976): the
+build's table, measured on the index's own rows, was optimistic for these queries. P58 fixes that
+too. At side-B recall 0.984 to 0.988, proven took 0.54 ms and HNSW 2.71 (ef_search 80).
+
+A caution on HNSW's load: pg_proven builds and `check.sql` runs (one core, `nice 19`) overlapped it,
+so its 2,852.8 s may be a little high, and its `load_cpu_s` (3,690 s, which counts every core) is
+not HNSW's alone. Its rate here was about 140 rows a second into a graph of 400k to 800k rows (in
+P48 it loaded 800k rows into an empty index in 3,030 s, about 260 a second).
+
+## P58. `proven_calibrate`: the recall table measured on real queries (2026-12-08)
+
+The miss in P57 has one cause: `proven.recall` reads a table that the build measured with the
+index's own rows as queries, and real queries can lie elsewhere. First we tried to predict a
+query's list count from what the search sees (`lab/vec/recall_features.py`, offline: the distance
+to the nearest centre, to the 10th, and their contrast). The best feature raised side B at 0.95
+from 0.879 to 0.921 and read more lists for every query: not enough. Side-B queries are not far
+from the centres in a way the index can see; their neighbours are spread over more lists.
+
+So pg_proven gains `proven_calibrate(index, queries, k)` (pg_proven 3c4083d, bf143b4). For each
+query in the sample it runs the exact search, then a search of each count in the build's table (1,
+2, 4, ... lists) as `proven.recall` searches them, and compares the rows. It stores the table in
+the metapage, tied to the build's generation; `proven.recall` reads it in place of the build's,
+under filter quals too, until the index is built again. Inserts and folds keep it; a rebuild, or
+an empty array, clears it. It needs MAINTAIN on the table.
+
+The first version stored the mean share. drift.py calibrated on the 500 timing queries (none of
+the 500 whose recall it reports) after each phase, and swept again (`build=pg-cal`). Query drift
+was fixed, but a target of 0.9 then missed by sampling error alone after the load and the rebuild
+(0.894 and 0.895): the sample said 64 lists find 0.903, and on the other queries they found 0.894.
+The second version (bf143b4) stores the mean less two standard errors of it, so that a target the
+stored share reaches holds at about 97.5% confidence on other queries like the sample's.
+Results (`build=pg-cal2`), overall recall for targets 0.9, 0.95 and 0.99:
+
+| Phase | Build's table | Calibrated (bound) | Side B, calibrated |
+|---|---|---|---|
+| Side A only (query drift) | 0.870, 0.927, 0.988 | 0.927, 0.968, 0.9986 | 0.903, 0.958, 0.9975 |
+| Side B loaded (data drift) | 0.938, 0.970, 0.9964 | 0.938, 0.970, 0.9964 | 0.965, 0.9875, 0.9992 |
+| Rebuilt on both sides | 0.895, 0.965, 0.985 | 0.939, 0.965, 0.995 | 0.970, 0.984, 0.9975 |
+
+Every target holds overall after calibration, and on side B alone. One subgroup misses: after the
+rebuild, side A alone found 0.948 at 0.95. The sample mixes both sides as the queries do, so the
+promise is for that mix, not for each part of it. The calibration took 12.5 s on 400k rows and 20
+to 21 s on 800k (500 queries, 13 or 14 counts each). Its cost is lists: where the build's table was
+optimistic it doubles the count (query drift: 256, 512 and 2048 lists for the three targets, not
+128, 256 and 1024), and the median rose by up to 0.4 ms (side B at 0.99: 1.39 ms against 1.00).
+
+`check.sql` tests it: off-row queries (8,000 rows, 64 dimensions) where the build's table picks 8
+lists for 0.9 and they find 0.867, and the calibrated table picks 16, which find all; each mean and
+bound recomputed by hand; a cosine index; a filtered scan; fold, clear and REINDEX; one query
+(every share 0, so an exact search); and the refusals. Both runs (with and without preload) pass,
+0 of 173 comparisons differ. The 0.2.0 to 0.3.0 update now also drops two 0.2.0 functions that the
+0.3.0 library lacks (`proven_pin_bench`, `proven_reencode_bench`): through the 0.2.0 binary, the
+updated catalog equals a fresh install, 86 objects, function bodies included.
+
+Not done: once.py on this build; a calibration that keeps a table per k (it measures one k, 10 by
+default); and a calibration under filters (the widening's exponent still comes from the build's
+filtered table).
