@@ -3414,3 +3414,50 @@ the objection table, which we checked and corrected:
 ### Where proven loses
 - `proven.recall` targets the top 10: at LIMIT 100 and 1000 it finds less than its target.
 - Large LIMITs on GloVe need many lists (8,192 of 15,625 for 0.95 of the top 1,000).
+
+## P53. Postgres 17 again; array filter columns; a check that compared the index with itself (2026-12-08)
+
+**Postgres 17.** The red team's point B was right in a stronger form: the build of the current
+results did not compile on Postgres 17. The background workers (fold, rebuild, automatic
+REINDEX) set their signal handlers with `pqsignal_be`, which only Postgres 18 has, and the
+automatic REINDEX called `PortalRun` with 18's six arguments. pg_proven ded7431 calls `pqsignal`
+on 17 and passes 17's `run_once`. On 17.12 with that build, `check.sql` passes with and without
+`shared_preload_libraries`, and all 14 tests of `lab/vec/robust.py` pass with 0 differences. The
+first robust run filled the disk twice: in the concurrent test (3 of 368,815 writes failed with
+"No space left on device"; the fold worker and an automatic REINDEX each failed to write a cache
+file, logged it and went on; the readers saw 0 differences) and in the dump test, which failed
+when our own table load for the next experiment ran beside it. The dump, partition, files and
+check tests passed when run again.
+
+**Array filter columns** (red-team objection 4). pg_proven f1f18c4 adds an operator class
+`array_ops` for any array whose element type has an extended hash function (`int4[]`, `text[]`,
+`uuid[]`; a JSONB array through an IMMUTABLE expression). Each row's array is kept in the filter
+column's int8 as a 64-bit signature: each non-NULL element sets two bits, picked by the element
+type's own hash under the column's collation. `@>` keeps a row whose signature has every bit of
+the asked elements; `&&` one with both bits of one asked element. A row that has the elements has
+their bits, so no matching row is left out; a row whose bits come from other elements passes too,
+and the executor's check of every returned row drops it, as for a hash collision of text. With
+six elements a row sets at most 12 bits, so `@> ARRAY[x]` passes such a row falsely with a chance
+of at most (12/64)^2, about 1 in 28. `=` and `<@` on arrays stay with the executor.
+
+**The fault the first test run found.** The index answered `tags @> ARRAY[3]` with no rows. The
+bitmap of the rows a set of quals keeps (`kept_bits`) matched on (comparison, number of values),
+and its arm for `=` with a short list of values took any comparison, so `@>` kept only rows whose
+signature equalled the asked mask. The arm now takes `=` only, and `@>` has its own.
+
+**Why check.sql did not see it at first.** Each check compares the index scan with the same query
+under `enable_indexscan = off`, meant as a sequential scan. For a filtered query the planner then
+picked a bitmap scan of the same proven index, which builds its bitmap with the same `kept_bits`.
+Both sides were wrong alike. Only `tags @> '{}'` differed: it keeps every row, so for its
+reference the planner chose a true sequential scan. The checks with filters now also turn bitmap scans off. All the older filter
+checks (integers, uuid, text, a nondeterministic collation, the hash-collision test, filtered bit
+vectors) pass against the true sequential scan, so no older result rested on this blind spot.
+
+**Also found:** `array_ops` is the DEFAULT class for `anyarray`, so `CREATE INDEX ... USING proven
+(tags)` picked it for the first column, and the build read a NULL operator name, which would
+crash the backend. Such an index is now refused with an error. `vector[]` and `halfvec[]` keep
+their own default classes: an exact type match wins over `anyarray`.
+
+`check.sql` (177 comparisons, 0 differ, with and without preloading) covers arrays through build,
+2,000 inserts, a fold, updates, deletes and vacuum, a rebuild from the table, a generic plan's
+parameter, a JSONB expression, NULL arrays, empty arrays and NULL elements.

@@ -4327,3 +4327,26 @@ levels=128,128,256,256	clip=4	k=10	probe=316/316	recall=1.0000	identical=20/20	m
 2026-12-07T23:17:41	pg_clients	glove-1m/halfvec	engine=vchordrq	setting=probes=320,epsilon=1.9	keep_one_in=1	k=1000	clients=4	qps=48
 2026-12-07T23:18:12	pg_clients	glove-1m/halfvec	engine=vchordrq	setting=probes=640,epsilon=1.9	keep_one_in=1	k=1000	clients=4	qps=28
 2026-12-07T23:19:13	pg_clients	glove-1m/halfvec	engine=vchordrq	setting=probes=2000,epsilon=1.9	keep_one_in=1	k=1000	clients=4	qps=14
+2026-12-07T23:33:30	robust	cohere-100k	test=setup	result=pass	build=pg17-as-bench	rows=100000	build_s=7.8
+2026-12-07T23:34:05	robust	cohere-100k	test=exact	result=pass	build=pg17-as-bench	queries=200	mismatched=0
+2026-12-07T23:34:22	robust	cohere-100k	test=mvcc	result=pass	build=pg17-as-bench	failures=none	mismatched=0
+2026-12-07T23:37:19	robust	cohere-100k	test=setup	result=pass	build=pg17.12-e4fd48c+sig	rows=100000	build_s=7.1
+2026-12-07T23:37:53	robust	cohere-100k	test=exact	result=pass	build=pg17.12-e4fd48c+sig	queries=200	mismatched=0
+2026-12-07T23:38:09	robust	cohere-100k	test=mvcc	result=pass	build=pg17.12-e4fd48c+sig	failures=none	mismatched=0
+2026-12-07T23:42:45	robust	cohere-100k	test=concurrent	result=pass	build=pg17.12-e4fd48c+sig	insert=368815	update=123463	delete=122520	error=3	reader_checked=289	reader_mismatched=0	reader_errors=0	after_mismatched=0	after_vacuum_mismatched=0
+2026-12-07T23:56:16	robust	cohere-100k	test=approx	result=pass	build=pg17.12-e4fd48c+sig	probes=256	insert=363912	update=121864	delete=120831	error=0	checked=512	invalid=0	why=none	recall_quiet=0.9935	recall_during=0.9839	recall_after=0.9780	reader_errors=0	fold=12
+2026-12-08T00:01:25	robust	cohere-100k	test=crash	result=pass	build=pg17.12-e4fd48c+sig	inserts_before_kill=0	rows_after=761955	mismatched=0	insert_after_recovery=found
+2026-12-08T00:10:10	robust	cohere-100k	test=cache_deleted	result=pass	build=pg17.12-e4fd48c+sig	files_before=2	files_remade=1	first_plan=seq scan	rebuilt_s=10.3	mismatched=0
+2026-12-08T00:10:10	robust	cohere-100k	test=cache_damaged	result=pass	build=pg17.12-e4fd48c+sig	damage=zeroed 64 KiB of 16911-0-16911-8690bbce4a0e8f63-13.30c6342ce3983e19.seg (655 MiB)	mismatched=0	error=none	still_damaged=False
+2026-12-08T00:10:10	robust	cohere-100k	test=cache_killed	result=pass	build=pg17.12-e4fd48c+sig	killed=True	temporary_files=none	mismatched_after=0
+2026-12-08T00:19:16	robust	cohere-100k	test=replica	result=pass	build=pg17.12-e4fd48c+sig	before_mismatched=0	after_mismatched=0	after_second_fold_mismatched=0	failures=none	standby_cache_files=2
+2026-12-08T00:21:36	robust	cohere-100k	test=promote	result=pass	build=pg17.12-e4fd48c+sig	failures=none	mismatched=0	fold_result=1
+2026-12-08T00:26:27	skew_load	cohere-1m/halfvec	rows=1000000	seconds=23.3	table_mb=1562
+2026-12-08T00:28:22	skew_build	cohere-1m/halfvec	index=cohere_1m_s_proven	seconds=88.1	index_mb=35
+2026-12-08T00:28:22	skew_build	cohere-1m/halfvec	index=cohere_1m_s_tenant	seconds=0.6	index_mb=6
+2026-12-08T00:28:23	skew_build	cohere-1m/halfvec	index=cohere_1m_s_tags	seconds=0.7	index_mb=11
+2026-12-08T00:33:50	robust	cohere-100k	test=setup	result=pass	build=pg17.12-ded7431	rows=100000	build_s=7.1
+2026-12-08T00:35:29	robust	cohere-100k	test=dump_restore	result=pass	build=pg17.12-ded7431	mismatched=0	restore_s=18.9
+2026-12-08T00:36:37	robust	cohere-100k	test=partition	result=pass	build=pg17.12-ded7431	partitions=4	mismatched=0	merge_append=True
+2026-12-08T00:36:45	robust	cohere-100k	test=files	result=pass	build=pg17.12-ded7431	tablespace_cache_files=1->1	mismatched=0	dropped_index_files=0	dropped_database_dir=removed
+2026-12-08T00:37:01	robust	cohere-100k	test=check_sql	result=pass	build=pg17.12-ded7431	exit=0	tail=psql:/root/vecbench/src/pg_proven/sql/check.sql:4: NOTICE:  extension "vector" already exists, skipping | psql:/root/vecbench/src/pg_proven/sql/check.sql:6: NOTICE:  table "proven_check" does not exist, skipping | psql:/root/vecbench/src/pg_proven/sql/check.sql:71: NOTICE:  table "proven_photos" doe
