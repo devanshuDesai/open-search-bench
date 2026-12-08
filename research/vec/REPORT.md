@@ -1083,7 +1083,12 @@ the table was optimistic (512 lists: 0.991 in it, 0.986 on real queries), and at
 (64 lists: 0.902 in it, 0.903 on the sample) but has no margin, so another set of queries found
 0.895. `proven_calibrate(index, queries)` measures the table again on a sample of real queries and
 stores, for each count, the mean share less two standard errors. Here it ran on the 500 timing
-queries (none of the recall queries), in 12.5 to 21 s:
+queries (none of the recall queries), in 12.5 to 21 s. (After review, pg_proven 4e4ee6d stores the
+smaller of that and a Wilson lower bound on all hits pooled, so a count where every query found
+every neighbor stores less than 1. It also records k, and only the table's owner may calibrate.
+The runs below came before that change. The Wilson bound is the lower one only where nearly every
+query finds every neighbor, so it can move a count only near a share of 1; `calsplits.py` applies
+the new rule to 20 splits.)
 
 | Phase | Build's table: 0.9, 0.95, 0.99 found | Calibrated | Side B, calibrated |
 |---|---|---|---|
