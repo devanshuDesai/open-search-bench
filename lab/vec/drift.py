@@ -15,6 +15,9 @@ Side A is loaded in id order (random along the main direction), so no engine bui
    proven rebuilds by itself only at proven.reindex_growth (4 by default) times its build's rows, so
    at 2 times it keeps its side-A lists here.
 3. "built on both sides": the index dropped and made again on every row (what a REINDEX gives).
+For proven, after each sweep, the recall table is measured again on the NQ timing queries (none of the
+recall queries) with proven_calibrate, and its proven.recall settings are swept again (phase "..., calibrated";
+CALIBRATE=0 skips this).
 
 Recall is reported for the queries on each side (NQ queries, split by side), and times for NQ other
 queries, also split by side; one client. One row to results/log.tsv for each engine, phase and setting.
@@ -32,6 +35,7 @@ from pgvector import HalfVector
 
 FROM = int(os.environ.get("FROM", str(W.BASE // 2)))
 NQ = int(os.environ.get("NQ", "500"))
+CALIBRATE = os.environ.get("CALIBRATE", "1") == "1"
 SWEEP = dict(G.SWEEP, proven=G.SWEEP["proven"][:-2] + [["SET proven.recall = %s" % r] for r in ("0.9", "0.95", "0.99")],
              hnsw=[["SET hnsw.ef_search = %d" % e] for e in (40, 80, 160, 320, 640)])
 # HNSW as in the scorecard (pgbench.py), not writes.py's ef_construction 64
@@ -82,13 +86,13 @@ def truth(keep):
     return best_i
 
 
-def sweep(c, engine, phase, rows, gt, on_b, extra):
+def sweep(c, engine, phase, rows, gt, on_b, extra, settings_list=None):
     cur = c.cursor(binary=True)
     rq, tq = on_b[:NQ], on_b[NQ:2 * NQ]
     assert 0 < rq.sum() < NQ and 0 < tq.sum() < NQ, "each side needs queries"
     recall_q = [HalfVector(v) for v in ds.queries[:NQ]]
     timed_q = [HalfVector(v) for v in ds.queries[NQ:2 * NQ]]
-    for settings in SWEEP[engine]:
+    for settings in settings_list or SWEEP[engine]:
         c.execute("RESET ALL")
         for s in settings:
             c.execute(s)
@@ -107,6 +111,25 @@ def sweep(c, engine, phase, rows, gt, on_b, extra):
             ms_p50_a=f"{np.median(ms[~tq]):.2f}", ms_p50_b=f"{np.median(ms[tq]):.2f}",
             ms_p95_a=f"{np.percentile(ms[~tq], 95):.2f}", ms_p95_b=f"{np.percentile(ms[tq], 95):.2f}",
             nq_a=int((~rq).sum()), nq_b=int(rq.sum()), **extra)
+
+
+def calibrated(c, engine, phase, rows, gt, on_b, extra):
+    """proven: the recall table measured on the NQ timing queries (none of those whose recall is reported), stored
+    with proven_calibrate; then the proven.recall settings swept again. The table is cleared after."""
+    if engine != "proven" or not CALIBRATE:
+        return
+    sample = [HalfVector(v) for v in ds.queries[NQ:2 * NQ]]
+    c.execute("RESET ALL")
+    t = time.perf_counter()
+    table = c.execute("SELECT lists, recall FROM proven_calibrate('g_ix', %s::halfvec[])", (sample,)).fetchall()
+    calibrate_s = time.perf_counter() - t
+    built = dict(c.execute("SELECT lists, recall FROM proven_recall('g_ix'::regclass)").fetchall())
+    print(phase, "calibrated in %.1f s:" % calibrate_s, " ".join(f"{p}:{r:.3f}/{built[p]:.3f}" for p, r in table), flush=True)
+    sweep(c, engine, phase + ", calibrated", rows, gt, on_b,
+          dict(extra, calibrate_s=f"{calibrate_s:.1f}", calibrate_queries=len(sample),
+               calibrated=" ".join(f"{p}:{r:.3f}" for p, r in table), built_table=" ".join(f"{p}:{r:.3f}" for p, r in sorted(built.items()))),
+          [s for s in SWEEP[engine] if "proven.recall" in s[0]])
+    c.execute("SELECT proven_calibrate('g_ix', '{}'::halfvec[])")
 
 
 def info(c, engine):
@@ -133,6 +156,7 @@ def run(engine, on_b, gt_a, gt_all):
         c.execute(f"CREATE INDEX g_ix ON g USING {using}")
         create_s = time.perf_counter() - t
         sweep(c, engine, "side A only", FROM, gt_a, on_b, dict(create_s=f"{create_s:.1f}", **info(c, engine)))
+        calibrated(c, engine, "side A only", FROM, gt_a, on_b, info(c, engine))
         cpu0, t = busy_cpu_s(), time.perf_counter()
         for s in range(FROM, W.BASE, G.CHUNK):
             c.execute("INSERT INTO g SELECT b.* FROM base b JOIN drift_rank d USING (id) WHERE d.r >= %s AND d.r < %s ORDER BY d.r",
@@ -149,11 +173,13 @@ def run(engine, on_b, gt_a, gt_all):
         sweep(c, engine, "built on side A, side B loaded", W.BASE, gt_all, on_b,
               dict(load_s=f"{load_s:.1f}", load_cpu_s=f"{load_cpu_s:.1f}", vacuum_s=f"{vacuum_s:.1f}",
                    vacuum_cpu_s=f"{busy_cpu_s() - cpu0:.1f}", fold_wait_s=f"{fold_wait_s:.1f}", **info(c, engine)))
+        calibrated(c, engine, "built on side A, side B loaded", W.BASE, gt_all, on_b, info(c, engine))
         t = time.perf_counter()
         c.execute("DROP INDEX g_ix")  # not REINDEX: the disk here cannot hold two HNSW indexes at once
         c.execute(f"CREATE INDEX g_ix ON g USING {using}")
         build_s = time.perf_counter() - t
         sweep(c, engine, "built on both sides", W.BASE, gt_all, on_b, dict(build_s=f"{build_s:.1f}", **info(c, engine)))
+        calibrated(c, engine, "built on both sides", W.BASE, gt_all, on_b, info(c, engine))
         c.execute("DROP TABLE g")
         c.execute("CHECKPOINT")
 
