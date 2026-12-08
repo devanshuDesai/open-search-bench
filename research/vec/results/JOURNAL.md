@@ -4068,3 +4068,44 @@ What remains:
 - proven's build needs about 290 MB of anonymous memory at 1M rows whatever
   `maintenance_work_mem` says (the rows' leading coordinates as int8, 128 MB, and the build's
   arrays and buffers); 384 MiB is about the least it builds in.
+
+## P62. Two ways to cut the build's k-means, neither kept (2026-12-08)
+
+P61 named the k-means as most of proven's build time, and Hamerly's bounds as a way to cut it. Kernel
+proven dd09384, `examples/buildbench` on Cohere 1M (cosine, 4 threads, no other load). The
+partition (k-means and the placings) takes 22 to 24 s of a 39 to 43 s build; the 7 placings
+(each row against about 3,000 centres) take 2.3 to 2.8 s each, 17.5 s in all.
+
+**Hamerly's bounds.** Each row keeps an upper bound on its distance to its list's centre and a
+lower bound on its distance to every other centre it is compared with. After a round, the first
+grows by its centre's move and the second shrinks by the largest move among those centres. A row is
+not compared again while the bounds stay apart by more than the f32 scores' rounding (1e-4 of
+(|x| + |c|)^2, about 13 times Higham's bound for 128 terms), so the lists and centres stay the same,
+bit for bit. A test checked that on 40,000 clustered rows, a quarter of them repeats, at 1 and 4
+threads; on Cohere 1M the segment's hash was the same (`cec41623ccb474cd`).
+
+It passed over almost no rows: 0, 141, 425, 2,370, 2,313, 7,934 and 26,322 of 1,000,000 in the 7
+placings. Among about 3,000 centres at 128 dimensions, the largest move of any of them in a round
+is wider than the gap between a row's two nearest centres. The build took the same time (39.5 s
+against 39.2 s, three runs each). P61's guess that the bounds "change the lists" was wrong too:
+with the rounding allowed for, they cannot.
+
+**Fewer centres a round.** After the first placing, compare each row only with the K centres
+nearest its own list's centre (found among the lists its group is compared with); the last placing
+stays whole. Recall@10 on Cohere's 1,000 queries (proven's own search, `tail` 0.5):
+
+| K | build s | k-means objective | 4 lists | 16 | 64 | 128 | 256 |
+|---|---|---|---|---|---|---|---|
+| all (now) | 42.1, 42.7 | 0.112064 | 0.6506 | 0.8017 | 0.9040 | 0.9443 | 0.9703 |
+| 32 | 32.0 | 0.113026 | 0.6381 | 0.7918 | 0.8977 | 0.9402 | 0.9685 |
+| 64 | 33.8 | 0.112789 | 0.6412 | 0.7939 | 0.8994 | 0.9418 | 0.9690 |
+| 128 | 36.7 | 0.112589 | 0.6447 | 0.7963 | 0.9008 | 0.9447 | 0.9714 |
+
+A round with fewer centres placed 2% to 5% of the rows elsewhere than a whole placing would have.
+The build is 13% to 25% faster and the lists are worse: recall falls by 0.003 to 0.012 below 128
+lists. proven's lead is its search, so a faster build that costs recall at every list count is not
+worth having. Not kept.
+
+What remains: the build's k-means is as fast as this design allows. A faster build would need
+fewer rows in the rounds (VectorChord trains on 32 rows a list), which also costs recall, or a
+cheaper comparison (int8 products in place of f32).
