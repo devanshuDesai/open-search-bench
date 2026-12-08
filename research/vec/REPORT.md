@@ -86,6 +86,8 @@ The builds:
 | "It slows down when the index is created before the data, or the table outgrows its build." | Created on an empty table and loaded to 800k Cohere rows, proven's index is rebuilt by a background worker with `REINDEX CONCURRENTLY` as it grows (pg_proven 8db0c8b). It ends at 0.979 in 0.79 ms and 0.9993 in 1.02, against 0.972 in 0.68 and 0.997 in 0.89 for a build after the load. Without the rebuild it was 1.75 to 2.3 times as slow. Indexes built on 200k or 400k rows and loaded to 800k were as fast at equal recall as a fresh build. HNSW's load took 3,030 s against proven's 108; VectorChord created empty is 63 to 170 times slower than after a REINDEX. During a rebuild, inserts and queries go on, and exact answers stay exact on the primary and a standby (once.py A1; see "Created empty, then loaded"). | The rebuilds made the load take 108 s rather than 51, since they share the CPU, and no cost limit slows them down. During a rebuild the disk holds two caches. A standby that serves queries has no cache of the rebuilt index until it makes one, and meanwhile answers with sequential scans: at 300k rows and 100 queries a second, queries waited up to 24 s for 28 s (see "Storing the index once"); `codes_in_pages` removes the gap. A DDL statement, or a manual `VACUUM` or `ANALYZE`, that waits for the rebuild's lock cancels it; the worker tries again 1, 2 and 4 minutes later. Rows added after a build take about 630 bytes a row of index pages (768 d) until the next build. |
 | "It breaks when the data drifts." | Cohere 800k split in two along its main direction, the index built on one half (see "Drift"). Queries from the other half cost every engine recall, HNSW's graph too (ef_search 40: 0.920 on the built half, 0.7825 on the other); there proven's 0.983 in 1.03 ms was 7 times faster than HNSW's 0.969 at ef_search 320, and above the highest VectorChord setting we ran (0.935 in 3.75 ms). Loading the other half into the index cost proven no recall; it took 23.5 s (38 CPU seconds, folds included), against 25.7 s for VectorChord, whose searches for the other half's queries were then 1.5 to 1.8 times slower until rebuilt, and 2,853 s for HNSW (with other work on one core). `proven_calibrate` on 500 real queries made every `proven.recall` target hold on a held-out set of 500, in 12.5 to 21 s. | Without calibration, `proven.recall` missed its targets for queries from the other half (0.903 at 0.95). Calibration holds the target for the mix of queries it was given, not for each part: after a rebuild, the built half's queries found 0.948 at 0.95. Its margin searches up to twice the lists. A rebuild (REINDEX, the automatic one, a restore) clears it. One split along the main direction; drift that rotates the space (a new embedding model) is not tested. VectorChord here is writes.py's, not the scorecard's. |
 | "It works only on data that never changes: updates and deletes break it." | Cohere 800k, 80,000 rows deleted and 80,000 inserted a round with a vacuum after each, at random or as a hole around one row (see "Churn"). After each vacuum every engine kept its recall. Before it, with the dead rows still in the index, `proven.recall = 0.99` found 0.991 to 0.996 (random) and 0.985 to 0.988 (hole), where VectorChord found 0.981 to 0.984 and 0.979 to 0.985 at probes 160 (pg_proven f418b6c; the build before it found 0.868 at worst). A round cost proven 6.7 to 8.4 s of deletes and inserts and 1.6 to 3.1 s of vacuum, VectorChord 6.8 to 10.0 and 1.4 to 3.6, HNSW 626 s and 3,352 s (34.8 GB written). The automatic rebuild frees the dead records the index pages keep: after 10 rounds it took 60.6 s, while queries found 0.9957 at 0.99. | Near a hole of deleted rows, before vacuum, the p95 is 29 to 77 ms at 0.99 against VectorChord's 8.5 to 9.4 (medians 1.1 to 2.8 ms against 5.5 to 6.5). Each vacuum that removes rows writes a whole cache (464 MB here, 7.1 GB at 10M): proven writes 1.2 to 1.4 GB a round more than the table alone, VectorChord 0.35 to 0.4. The pages grow 632 bytes for each row inserted until a rebuild (at most about one build's worth of dead records), and the vacuum's WAL grows with them. A standby searches as before the fixes until the primary's vacuum reaches it. |
+| "It needs room for two caches, and fails when the disk fills." | A cluster on a 1,100 MB volume, kept at 60 MB free while 100,000 rows were inserted in 100 batches (see "A full disk and a memory limit"): with pg_proven b3a0f16 no insert failed (75 of 100 batches failed on 47583a6), and at each step every exact query matched a sequential scan. A fold without room does not start: an insert goes on unfolded, and a vacuum that must fold fails at once with SQLSTATE 53100 and the room it needs, before it writes; `VACUUM (INDEX_CLEANUP OFF)` vacuums the table meanwhile. VectorChord's search of every list differed from the scan in 5 or 6 of 20 queries. | A vacuum that removes rows needs room for a whole new cache (186 MB here, about 7.1 GB at Cohere 10M), where VectorChord's and HNSW's need none. A build needs room for its spool and its cache (410 MB at its peak here, against VectorChord's 86 MB). Searches slow down while rows stay unfolded. |
+| "Its build needs a big machine." | Cohere 1M built with Postgres, its page cache included, in a memory cgroup (pg_proven e273ed7; see "A full disk and a memory limit"): 62.2 s with no limit, 73.2 s in 1,024 MiB, 90.1 s in 512 and 105.7 s in 384, recall 0.969 each time (b3a0f16: 76.0 s to 645 s). VectorChord with its defaults was killed by the OOM killer under 1 GiB, which restarts the server. | VectorChord with a sample of 32 rows a list builds in about 25 s at every limit, 2.4 to 4 times faster, at the same recall. proven's build needs about 290 MB of anonymous memory at 1M rows whatever `maintenance_work_mem` says, and under a limit it writes its cache several times over. |
 | "Its recall target is a guess." | `proven.recall` searches the first of 1, 2, 4, ... lists that reached the target in a table the build measured with its own rows as queries, or in one `proven_calibrate` measured on a sample of the user's queries (pg_proven bf143b4). On Cohere 800k with queries from outside the rows, calibrated targets 0.9, 0.95 and 0.99 found 0.927, 0.968 and 0.9986, where the build's table gave 0.870, 0.927 and 0.988; after a rebuild, 0.939, 0.965 and 0.995 against 0.895, 0.965 and 0.985 (see "Drift"). On Cohere's own query set, targets 0.95, 0.97 and 0.99 found 0.955, 0.982 and 0.997 at 10M, and 0.972, 0.985 and 0.997 at 800k. Under filters from 1 row in 10 to 1 in 10,000, every target from 0.8 to 0.99 held (Cohere 1M). The exact answer to check a target against is the default, `proven.recall = 1`. HNSW, VectorChord, PRISM and DiskANN have no recall setting: each is tuned by hand (see "What `proven.recall` finds"). | Without `proven_calibrate`, targets can miss: the build's table is optimistic for queries unlike the rows (at 10M, 128 lists found 0.900 where it says 0.9405, so 0.93 found 0.900; at 800k, 0.8 and 0.85 found 0.773 and 0.844). From 0.95 up the misses on the datasets' own queries were small: on SIFT 500k 0.995 found 0.9930, on GloVe 1M 0.99 found 0.9886 (see "Few dimensions"). Under query drift they were larger (0.95 found 0.927, and 0.903 for the queries from outside the rows) until calibrated. A calibrated table holds for the mix of queries in the sample, and searches more lists where the build's was optimistic. The margin costs time: at 10M, 0.95 searched 256 lists in 2.98 ms, where 162 reach 0.95 in the table; but those 162 found 0.911. |
 | "It runs only on the newest Postgres." | Postgres 17.12 and 18.7. The build of these results did not compile on 17 (two Postgres 18 calls in the background workers); pg_proven ded7431 fixes that. On 17.12 with ded7431, `check.sql` passes with and without preloading the library, and all 14 correctness tests of `lab/vec/robust.py` pass with 0 differences (crash, replica, promotion, damaged and deleted caches, writes under load, dump and restore, partitions). The dump test failed once, when our own table load beside it filled the disk, and passed when run again. Earlier, on 9997edf, `ALTER EXTENSION pg_proven UPDATE` from 0.1.0 left a catalog identical to a fresh install. | Nothing older than 17. On 17, EXPLAIN shows no "Index Searches" count (a Postgres 18 feature). Installing needs a superuser, so it cannot run on managed services that do not ship it. |
 
@@ -1157,6 +1159,70 @@ and after it. VectorChord is writes.py's (2,000 lists, `rerank_in_table`, epsilo
   pg_proven b3a0f16 counts those rows in the metapage, fold by fold, so that the rule also holds
   on a node that lost its cache file or emptied its table (once.py A8; JOURNAL P61).
 - Details in JOURNAL P60.
+
+### A full disk and a memory limit (`lab/vec/limits.py`, pg_proven b3a0f16 and e273ed7)
+
+The objections: proven writes a whole new cache beside the old one when it folds, so it needs room
+for two, and may stop writes or vacuum when the disk is nearly full; and its build needs a big
+machine.
+
+**A full disk.** The data directory is on a tmpfs of 1,100 MB, its WAL on the real disk. The table
+holds 200,000 rows of Cohere 1M (312 MB). A file on the volume sets the room left: after each batch
+of 1,000 inserted rows the script sets it again so that 60 MB stay free, which lets the table grow
+but not a fold's new cache (more than 120 MB). 100 batches, then 5,000 rows deleted and the table
+vacuumed with 60 MB free, then vacuumed again with room. After each step, 20 queries that search
+every list are compared with a sequential scan.
+
+| Step | pg_proven 47583a6 | pg_proven b3a0f16 | VectorChord |
+|---|---|---|---|
+| Build with 150 MB free | fails at once, leaves nothing | the same | builds (86 MB) |
+| Build with room | 13.2 s, 410 MB at its peak, 122 MB kept | the same | 39.8 s, 86 MB |
+| Insert batches that failed, of 100 | 75 | 0 | 0 |
+| `VACUUM` after the deletes | fails (XX000, the cache file could not be written) | fails at once, before it writes: SQLSTATE 53100, "needs about 186 MB, and the disk has 60 MB free" | succeeds |
+| `VACUUM (INDEX_CLEANUP OFF)` | succeeds | succeeds | |
+| With room again | `VACUUM` succeeds | the same | the same |
+| Exact answers that differ from the scan, of 20, at each step | 0 | 0 | 5 or 6 (its search of every list is not exact) |
+
+- On 47583a6, 73 of the 75 failed batches were inserts that folded themselves and filled the disk.
+  b3a0f16 checks for room before a fold writes. Without room, an insert does not fold and goes on
+  (the log says so at most once a minute a backend), and vacuum's optional cleanup fold is
+  skipped. A worker, `proven_fold` and a vacuum that removed rows fail at once with SQLSTATE 53100
+  and the room needed; the hint names `VACUUM (INDEX_CLEANUP OFF)`. Searches meanwhile read every
+  unfolded row, so they slow down as those grow.
+- What remains: a vacuum that removes rows needs room for a whole new cache (186 MB here, about
+  7.1 GB at Cohere 10M), where VectorChord's and HNSW's need none; and a build needs room for its
+  spool and its cache (410 MB at its peak here, against VectorChord's 86 MB).
+
+**A memory limit on the build.** Postgres runs in a memory cgroup that holds the postmaster, every
+backend and the page cache they cause; `shared_buffers` is 128 MB and `maintenance_work_mem` half
+the limit. Each engine builds on Cohere 1M (`halfvec`), then 100 queries measure recall. Build
+seconds:
+
+| Limit | proven b3a0f16 | proven e273ed7 | VectorChord, defaults | VectorChord, 32 rows a list |
+|---|---|---|---|---|
+| none | 76.0 | 62.2 | 92.4 | 25.6 to 26.7 |
+| 2,048 MiB | 80.7 | 67.0 | 103.8 | 24.5 |
+| 1,024 MiB | 114.0 | 73.2 | killed by the OOM killer | 24.6 to 27.6 |
+| 512 MiB | 414.2 | 90.1 | killed | 25.3 to 25.6 |
+| 384 MiB | 645.4 | 105.7 | killed | 24.4 to 28.1 |
+
+- proven's recall is 0.969 in every row; VectorChord's 0.962 to 0.968 with its defaults and 0.965
+  to 0.980 with the smaller sample (two sessions). An OOM kill restarts the whole server.
+- VectorChord's default build holds a sample of 256 rows a list in memory and cannot build under
+  1 GiB. With 32 rows a list (`sampling_factor = 32`) it builds in about 25 s at every limit, 2.4
+  times faster than proven with no limit and 4 times faster at 384 MiB: a loss for proven, whose
+  k-means runs on every row.
+- b3a0f16 slowed down under a limit for two reasons: its measurement of recall searched every list
+  for each of 200 queries, which read the whole cache each time (about 450 s at 512 MiB), and its
+  encoding wrote the cache's pages many times (9 GB for 608 MB). e273ed7 takes the
+  exact answers from one pass over the rows for all the queries (6 s at 512 MiB; the same recall
+  tables to the last digit), encodes in windows of `maintenance_work_mem`, and keeps glibc from
+  holding the build's freed buffers (its peak of anonymous memory from 351 to 286 MB; the build
+  before this fix was killed at 384 MiB).
+- What remains: the encoding still writes its cache several times over under a limit (6.9 GB for
+  608 MB at 512 MiB); the build needs about 290 MB of anonymous memory at 1M rows whatever
+  `maintenance_work_mem` says (VectorChord with the small sample 262 to 272 MB); and k-means is
+  most of the build. Details in JOURNAL P61.
 
 ### Cohere 10M in Postgres
 

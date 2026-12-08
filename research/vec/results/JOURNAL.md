@@ -3906,3 +3906,165 @@ rebuild. once.py A7 tests it: 20,000 rows, 6,000 replaced a round with a vacuum;
 What the rule does not change: a rebuild costs a build's CPU (about 150 CPU seconds at 800k) once
 for each build's worth of rows replaced, and a manual `VACUUM` that waits for its lock cancels it
 (the worker tries again 1, 2 and 4 minutes later); autovacuum does not.
+
+
+## P61. A full disk and a memory limit on the build (2026-12-08)
+
+The objections: a fold writes a whole new cache beside the old one, so proven needs room on the
+disk for a second cache, and may stop writes or vacuum when the disk is nearly full; and its build
+may need a large machine. `lab/vec/limits.py` tests both, against VectorChord.
+
+### A full disk
+
+Setup: a cluster whose data directory is on a tmpfs of 1,100 MB, its WAL on the real disk (a
+separate WAL volume, as many servers have). A table of 200,000 rows of Cohere 1M (312 MB). A file
+on the volume sets the room left. In the insert and vacuum steps, the script sets that file again
+after each batch of 1,000 rows, so that 60 MB stay free and the table can always grow, while a
+fold's new cache (more than 120 MB) cannot fit. 100 batches are inserted, 1,000 rows each, one a
+transaction. Then 5,000 rows are deleted and the table vacuumed, still with 60 MB free. Then the
+file is removed and the table vacuumed again. After each step, 20 queries by the index (every list)
+are compared with a sequential scan.
+
+| Step | pg_proven 47583a6 | pg_proven b3a0f16 | VectorChord |
+|---|---|---|---|
+| Build with 150 MB free | fails at once (the build's temporary file), nothing left behind | the same | builds (it needs 86 MB) |
+| Build with room | 13.2 s; takes 410 MB at its peak, keeps 122 MB | 13.1 s, the same room | 39.8 s; 86 MB |
+| Insert batches that failed, of 100 | 75 | 0 | 0 |
+| VACUUM after the deletes | fails (XX000: the cache file could not be written) | fails at once, writing nothing: SQLSTATE 53100, "needs about 186 MB, and the disk has 60 MB free" | succeeds |
+| `VACUUM (INDEX_CLEANUP OFF)` | succeeds | succeeds | (not needed) |
+| With room again | VACUUM folds all in | the same | VACUUM succeeds |
+| Exact answers that differ, of 20, at each step | 0 | 0 | (VectorChord's search of every list is not exact: 5 or 6 differ) |
+
+On 47583a6, 73 of the 75 failed batches were inserts that folded themselves (the insert at four
+times the fold line, or within a minute of a worker's failed fold) and wrote until the disk was
+full. The other 2 failed to extend the table: a fold's partial file had taken the room. One fold
+succeeded, because the script gave room back after each batch while the fold wrote; that is an
+effect of the script, not of the build.
+
+pg_proven b3a0f16 checks for room before a fold writes. It needs room in some cache directory for
+the cache's bytes a row, times the rows the cache holds and the unfolded ones, and a sixteenth more.
+Without room:
+- an insert does not fold and goes on, and the server's log says so at most once a minute a
+  backend;
+- vacuum's cleanup fold, which only makes searches faster, is skipped, so the vacuum finishes;
+- a worker, `proven_fold`, and a vacuum that removed rows fail at once with SQLSTATE 53100, before
+  they write a byte, and the message gives the room needed. The hint names `VACUUM (INDEX_CLEANUP
+  OFF)`, which vacuums the table without its indexes. Postgres's failsafe does the same by itself
+  near transaction ID wraparound.
+Searches read every unfolded row meanwhile, so they slow down as those grow (59 MB of unfolded
+records after the 100,000 rows here).
+
+What remains, honestly: a vacuum that removes rows needs room for a whole new cache (186 MB here,
+about 7.1 GB at Cohere 10M), where VectorChord's and HNSW's vacuums need none. And a build needs room
+for its spool and its cache (410 MB at its peak here, against VectorChord's 86 MB).
+
+once.py D1 tests this on a 300 MB tmpfs: 50,000 rows inserted with 12 MB kept free, past four times
+the fold line. On 47583a6, 40 of 50 inserts failed; on b3a0f16, none, and the rest holds as above.
+
+### A review of the rule for replaced rows (47583a6)
+
+A sub-agent reviewed 47583a6 and found three faults, all in how the removed rows were counted (the
+built rows and the folded records, less the rows the cache holds):
+- F1: a vacuum fold on a node with no cache file (none under its name, none in the history to
+  fold forward from) set the cache's rows to 0, and the rule waited for a fold that writes a cache.
+  A primary that lost its caches and serves no index queries (reads on standbys, no preload) never
+  makes one, so its pages would grow to the old 4x bound again.
+- F2: a table emptied by DELETE and vacuumed wrote a cache of 0 rows, which reads as "not counted".
+- F3: after a downgrade to an older binary and back, a stale count could cause or skip one rebuild.
+b3a0f16 counts the rows each fold removes in the metapage (`removed_since_build`), whether or not
+a cache is written; a build and `adopt` set it to 0. That fixes F1 and F2. F3 can now only under-count
+(an older binary's folds add nothing). once.py A8 is A7 on a node whose cache file was removed while
+the server was down: on 47583a6 no rebuild came; on b3a0f16 the index is rebuilt after round 4 and
+not after round 3. The review found the arithmetic, the metapage layout and the WAL logging sound.
+
+### once.py
+
+On 47583a6, 78 of 79 checks passed. W2 (e) failed: a fold by hand under `statement_timeout` at half
+an equal fold's time ended before the timeout took effect, so it moved the fold on (both exact
+checks found 0 of 20 different). The test now sets the timeout at a quarter of that time. On
+b3a0f16: D1, A7, A8 and W2 pass, and `check.sql` gives the same output with and without preload.
+
+### A memory limit on the build
+
+The objection: proven's build needs a big machine. `limits.py memory` builds each index on the
+writes cluster's `base` table (Cohere 1M as `halfvec`, 1,000,000 rows) with Postgres in a memory
+cgroup (v1) of 2,048, 1,024, 512 and 384 MiB. The cgroup holds the postmaster, every backend and
+the page cache they cause. `shared_buffers` is 128 MB and `maintenance_work_mem` half the limit (1 GB
+with no limit). After the build, 100 queries measure recall against the exact top 10 (proven at
+`proven.recall = 0.95`, VectorChord at probes 80). Build seconds, with recall:
+
+| Limit | proven b3a0f16 | proven e273ed7 | VectorChord, defaults | VectorChord, 32 rows a list |
+|---|---|---|---|---|
+| none | 76.0 (0.969) | 62.2 (0.969) | 92.4 (0.962) | 25.6 to 26.7 (0.966) |
+| 2,048 MiB | 80.7 | 67.0 | 103.8 (0.968) | 24.5 (0.978) |
+| 1,024 MiB | 114.0 | 73.2 | killed by the OOM killer after 1.9 s | 24.6 to 27.6 (0.976 to 0.980) |
+| 512 MiB | 414.2 | 90.1 | killed after 1.1 s | 25.3 to 25.6 (0.966 to 0.973) |
+| 384 MiB | 645.4 | 105.7 | killed after 0.6 s | 24.4 to 28.1 (0.965 to 0.975) |
+
+(proven's recall is 0.969 in every row. The VectorChord ranges are two sessions, b3a0f16's and
+2931a58's.)
+
+- VectorChord's default build reads a sample of 256 rows a list into memory (512,000 rows for its
+  2,000 lists) and is killed under 1 GiB; the OOM kill restarts the whole server (crash recovery).
+  With 32 rows a list (`sampling_factor = 32`, 64,000 rows) it builds in about 25 s at every limit,
+  2.4 times faster than proven with no limit and 4 times faster at 384 MiB, at the same recall
+  within its build-to-build spread (about 0.01). That is a loss: VectorChord's k-means on a small
+  sample is cheaper than proven's on every row, and its build needs less memory (a peak of 262 to
+  272 MB of anonymous memory, against proven's 283 to 302).
+- proven never failed at b3a0f16, but it took 5.4 times as long at 512 MiB as with no limit, and
+  8.5 times at 384 MiB.
+
+Why, by phase (`/proc/PID/io` and the cgroup's `memory.stat` at 512 MiB):
+- The recall measurement searched every list for each of its 200 queries, twice (once under its
+  filter), to get their exact answers. Each search read the whole cache, which did not fit in the
+  memory left: 8 million page faults and 50 GB read, 452 s of a 556 s build (measured with the
+  queries already in parallel, before 2931a58).
+- The encoding wrote each page of the new cache many times: 9 GB written for a 608 MB cache. It
+  writes each row at its place, in list order, so it writes all over the cache at once; under the
+  limit the system writes dirty pages out, and the next rows dirty them again.
+
+The fixes:
+- kernel e45f147: an argmin on vector lanes for the k-means assignment, and pass 1 rotates only the
+  coordinates it keeps. The same bytes; the kernel's build of Cohere 1M from 51 to 54 s down to 39
+  to 42 s.
+- kernel 0a2e162: `BuildOptions::window`. The encoding goes over the rows once for each window of
+  places and encodes the rows whose places fall in it. The same bytes for any window (a test builds
+  with 2, 3, 7, 1,000 and n windows).
+- kernel 5f3795b and dd09384: `nearest_rows`, the exact nearest rows of many queries in one pass
+  over the rows (a GEMM a block at a time, the nearest k + 8 then ranked in f64): 1.8 s for 200
+  queries on Cohere 1M, 2.0 s with the filter.
+- pg_proven 2931a58: the measurement runs its queries in parallel on the build's threads (11.7 s to
+  3.5 s with no limit), takes the exact answers from `nearest_rows`, and stops a query's ladder once
+  a search finds all ten (a search of more lists reads the same lists and more). The recall tables
+  of Cohere 1M are the same to the last digit as before, filtered and not. At 512 MiB the
+  measurement takes 6 s, not 452. The encoding's window is `maintenance_work_mem`.
+- pg_proven e273ed7: 2931a58 was killed by the OOM killer at 384 MiB, 45 s in, where b3a0f16 had
+  finished. Its peak of anonymous memory was 351 MB, 146 MB of it in glibc's per-thread arenas:
+  glibc raises its threshold for mapping a block of its own each time it frees one (up to 32 MB),
+  so the build's buffers of a few MB stayed in the arenas once freed. b3a0f16 had peaked at 350 MB
+  and finished by a few MB. e273ed7 fixes the threshold at 1 MB during a build: the peak is 286 MB,
+  and the build finishes at every limit.
+
+What did not work, measured at 512 MiB:
+- Windows do not stop the rewriting. In 3 windows of 256 MB the encoding wrote 6.9 GB for the
+  608 MB cache (9.1 GB in one); in 5 of 128 MB, 5.5 GB; in 10 of 64 MB, 4.3 GB but it read the
+  rows 10 times, and it took as long (about 55 s, against 10 s with no limit). The system writes a
+  window's dirty pages out while the window is still being written, so a page is written more than
+  once whatever its size. A fix would encode the rows in their order into a file a window apiece,
+  and then copy each window to its place in one go; not done.
+- Marking the spooled rows as cold (`MADV_COLD`) once a pass has read them changed nothing (8.3 GB
+  written); nor did reading them at random during the measurement (`MADV_RANDOM`; the cause was the
+  cache, not the spool).
+
+What remains:
+- With no limit proven builds Cohere 1M in about 60 s, VectorChord with a small sample in 25.
+  Most of proven's build is k-means: each of 7 rounds compares each row with about 3,000 centres
+  (24 groups of lists) at 128 dimensions, about 2.7e12 multiply-adds in all. Bounds that skip rows
+  that cannot move (Hamerly's) would cut most rounds after the first; they change the lists, so
+  they need a test of recall. Not done.
+- Under a limit, the encoding still writes its cache several times over (above), and before
+  k-means the build reads the spool about 6 times (1.5 GB each: the checks, the mean, the
+  covariance's sample, pass 1).
+- proven's build needs about 290 MB of anonymous memory at 1M rows whatever
+  `maintenance_work_mem` says (the rows' leading coordinates as int8, 128 MB, and the build's
+  arrays and buffers); 384 MiB is about the least it builds in.
