@@ -7,8 +7,10 @@ table: the exact search (proven.recall = 1) and then each count, searched as pro
 proven.recall search it (proven.probes = count, proven.tail 0.5, proven.hedge 0.4). With that
 matrix the rest is arithmetic, done here as pg_proven does it:
 
-- proven_calibrate on a sample stores, for each count, the mean share less two standard errors,
-  or the Wilson lower bound (z = 2) of the share of all the true nearest found, if lower;
+- proven_calibrate on a sample stores, for each count, the mean share less two standard errors
+  (and, after pg_proven 347dfe5, 1.5 |skewness| / sqrt(n) more where the shares are skewed to the
+  low side; SKEW=0 gives the earlier margin), or the Wilson lower bound (z = 2) of the share of all
+  the true nearest found, if lower;
 - proven.recall picks the first count whose stored share reaches the target (none: every list,
   which is exact);
 - the held-out queries then find their mean share at that count.
@@ -42,6 +44,7 @@ from pgvector import HalfVector
 
 SPLITS = int(os.environ.get("SPLITS", "1000"))
 SIZES = [int(x) for x in os.environ.get("SIZES", "100,200,500").split(",")]
+SKEW = os.environ.get("SKEW", "1") == "1"  # 0: the margin of pg_proven 347dfe5 and before (two standard errors)
 TARGETS = (0.9, 0.95, 0.99)
 K = 10
 ds = G.ds
@@ -75,7 +78,15 @@ def bounds(s, wilson=True, margin=True):
     if not margin:
         return p
     se = np.sqrt(np.maximum(0, s.var(0, ddof=1)) / n) if n > 1 else np.full(s.shape[1], 0.5)
-    b = p - 2 * se
+    mult = 2.0
+    if SKEW:
+        # (pg_proven after 347dfe5: 1.5 |skewness| / sqrt(n) more standard errors where the shares
+        # are skewed to the low side, the skewness from the first three raw moments, as it computes them)
+        x, x2, x3 = s.mean(0), (s * s).mean(0), (s ** 3).mean(0)
+        v = x2 - x * x
+        g = np.where(v > 1e-12, (x3 - 3 * x * x2 + 2 * x ** 3) / np.where(v > 1e-12, v, 1) ** 1.5, 0.0)
+        mult = 2 + 1.5 * np.maximum(0, -g) / math.sqrt(n)
+    b = p - mult * se
     if wilson:
         asked = n * K
         b = np.minimum(b, (p + 2 / asked - 2 * np.sqrt(p * (1 - p) / asked + 1 / asked ** 2)) / (1 + 4 / asked))
