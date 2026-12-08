@@ -66,9 +66,13 @@ SQL = "SELECT id FROM g ORDER BY embedding <=> %s LIMIT 10"
 USING = {
     "proven": "proven (embedding halfvec_cosine_ops)",
     "vchordrq": W.ENGINES["vchordrq"][0],
+    # VectorChord's build samples sampling_factor x lists rows for k-means (256 x 2,000 by default:
+    # about 1.5 GB at 768 d), whatever maintenance_work_mem says; a smaller sample for small machines.
+    "vchordrq_small": W.ENGINES["vchordrq"][0].replace("[build.internal]\n", "[build.internal]\nsampling_factor = 32\n"),
     "hnsw": W.ENGINES["hnsw"][0],
 }
-SEARCH = {"proven": ["SET proven.recall = 0.95"], "vchordrq": W.ENGINES["vchordrq"][2], "hnsw": W.ENGINES["hnsw"][2]}
+SEARCH = {"proven": ["SET proven.recall = 0.95"], "vchordrq": W.ENGINES["vchordrq"][2], "vchordrq_small": W.ENGINES["vchordrq"][2],
+          "hnsw": W.ENGINES["hnsw"][2]}
 # (every list, so the answer is exact or nearly: proven.recall = 1 is exact)
 EXACT = {"proven": ["SET proven.recall = 1"], "vchordrq": ["SET vchordrq.probes = '2000'", "SET vchordrq.epsilon = 4"]}
 
