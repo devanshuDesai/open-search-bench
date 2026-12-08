@@ -180,7 +180,8 @@ def run(ds, engines, nq, only):
     gt = truth(ds, Q)
     with psycopg.connect(DSN, autocommit=True) as c:
         register_vector(c)
-        names = [r[0] for r in c.execute("SELECT indexrelid::regclass::text FROM pg_index WHERE indrelid = %s::regclass", (T,)).fetchall()]
+        # (the benchmark database is SQL_ASCII: text comes back as bytes)
+        names = [bytes(r[0]).decode() for r in c.execute("SELECT indexrelid::regclass::text FROM pg_index WHERE indrelid = %s::regclass", (T,)).fetchall()]
         for e in engines:
             with c.transaction(force_rollback=True):
                 for other in names:
