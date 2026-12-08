@@ -4556,4 +4556,36 @@ probes, no policy) they found 0.990 in 189 ms and 0.881 in 44.7 ms for tenant 10
   tenant through the b-tree, then a sort (0.44 ms for tenant 1000 in `skewfilters.py`). For the
   `in` and `exists` forms it cannot use the b-tree, since the policy stays a filter; proven's
   rewrite changes that for every index on the table.
-- A review of `policy.rs` by a sub-agent is under way; its findings follow.
+
+**Review (pg_proven e86b671).** A sub-agent read `policy.rs` at ea1f302 and tried to make the
+rewrite change a result, show a row of another tenant, or crash the backend. It found no such
+case, and three faults, which e86b671 fixes:
+
+1. The hook called the previous planner hook (`pg_stat_statements`, for example) without
+   `pg_guard_ffi_boundary`, so an error in that hook crossed our Rust frames. pgrx requires the
+   guard. The hook now has it.
+2. The rewritten `tenant_id = ANY (ARRAY(SELECT ...))` stays in the plan where no index takes it,
+   for example in a count by a sequential scan. There it compared each row with every element:
+   for a role in 5,000 tenants, about 2,500 comparisons per row, where the `IN` it replaces did
+   one hash lookup. The rewrite now gives the condition the operator's hash function, as
+   Postgres does for a constant array. The executor builds the hash table at the first row from
+   the subquery's array. An uncorrelated subquery gives the same array for the whole plan, and an
+   `ARRAY(...)` is never null, so the table stays correct.
+3. A rewritten `EXISTS` applies its other conditions to every membership row, not only to the
+   rows of the tenant in question. A condition such as `100 / m.weight > 0` can then fail on a row
+   of another tenant and stop the query. The rewrite now takes an `EXISTS` only when its subquery
+   reads tables (or joins of tables) and no condition, output column, join condition or table
+   policy in it applies a function that is not leakproof to a column (Postgres's
+   `contain_leaked_vars`). Stock Postgres 18 has the same behavior: with the rewrite off, it
+   planned our test `EXISTS` as a hashed `ANY` subquery and raised the same division by zero.
+
+Also, a change to `proven.rewrite_policies` now clears the backend's saved plans, as `DISCARD
+PLANS` does. Before, a prepared generic plan or a PL/pgSQL plan kept the old form.
+
+`check.sql` adds an `EXISTS` policy that divides by a membership column (not rewritten; exact
+search equals the owner's sequential scan), counts by a sequential scan under the `IN`, `EXISTS`
+and leaky `EXISTS` policies (each equals the owner's count, with a null tenant in the membership
+table), and a prepared generic plan that follows the setting off and on. With and without
+`shared_preload_libraries`: no query differs from the owner's sequential scan, no check is false,
+and only the 10 expected errors occur. The timings above are for ea1f302; e86b671 changes the
+plan only for leaky `EXISTS` policies and for filters that no index takes.
