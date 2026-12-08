@@ -3717,3 +3717,47 @@ updated catalog equals a fresh install, 86 objects, function bodies included.
 Not done: once.py on this build; a calibration that keeps a table per k (it measures one k, 10 by
 default); and a calibration under filters (the widening's exponent still comes from the build's
 filtered table).
+
+## P59. A fifth review; `proven_calibrate` made safe to ship (2026-12-08)
+
+A red-team sub-agent read P57, P58 and the REPORT's drift section against log.tsv. It found claims
+that the data did not support, and we corrected them in place (09ea622):
+
+- The HNSW comparison on side B is now at ef_search 320 (proven 7 times faster at 0.983), not at
+  ef_search 640. That point was slower than the same setting on twice the rows, and a pg_proven
+  build may have shared the machine then.
+- HNSW's load time in phase 2 is an upper bound, for the same reason.
+- Side B was loaded 50,000 rows a transaction, not 100,000.
+- The VectorChord configuration is writes.py's (with `rerank_in_table`), not the scorecard's.
+- The calibration bound holds at about 97.5% confidence for the mean over all queries like the
+  sample's. Another finite set of 500 queries falls below it about 8% of the time.
+- A rebuild clears a calibration, and the automatic rebuild runs without one.
+
+A second sub-agent reviewed the code of `proven_calibrate` (pg_proven 3c4083d, bf143b4) as a
+hostile reviewer would. pg_proven 4e4ee6d fixes what it found:
+
+| Finding | Fix |
+|---|---|
+| `LOCK TABLE` in the function can deadlock with `CREATE INDEX CONCURRENTLY` or `REINDEX CONCURRENTLY`, and fails under REPEATABLE READ | No lock. The store refuses an index that is not valid, or that was built again during the calibration (the generation changed). |
+| A count where every query found every neighbor stored 1.0 (the standard error is 0) | The stored share is the smaller of the mean less two standard errors and the Wilson lower bound (z 2) on all hits pooled. 30 queries that find all 10 now store 300/304. |
+| The table did not record its k | k is stored, and `proven_calibration` returns it. |
+| A role with MAINTAIN could change what every role's searches find | Only the table's owner may calibrate. |
+| A `search_path` with look-alike functions could take over the calls | The function pins its `search_path` and qualifies each call with `@extschema@`. The test shadows `proven_calibration`, `proven_set_calibration`, `cardinality` and `<->`. |
+| An index of sets failed with an unclear error | It is refused with a message that says why (its build measures no list counts). |
+| Errors raised the generic SQLSTATE, so a test that expected one code stopped `check.sql` | Each error has its own SQLSTATE. |
+| The reindex worker read the calibration before it held the index | It reads it after, and warns in the log when a rebuild clears one. |
+
+`check.sql` passes with and without preload (the outputs differ only in timings and file names).
+`ALTER EXTENSION pg_proven UPDATE` from 0.2.0 gives the same 86 objects as a fresh install,
+function bodies included.
+
+Four tests for the round's remaining objections are written but not yet run (30b18e9):
+
+- `calsplits.py`: 20 random splits of the 1,000 drift queries, to measure how often a calibrated
+  table misses its target on held-out queries, in place of the one split of P58.
+- `corrfilters.py`: filters that depend on the vector (a k-means topic: the query's own, or a far
+  one) and a numeric filter that no index holds.
+- `reembed.py`: every row's vector replaced in place by a new model's (a fixed rotation, which
+  keeps all distances, so any loss comes from an index trained on the old vectors).
+- `conns.py`: 8 to 256 pgbench clients; queries a second, latency, and each backend's private and
+  proportional memory.
