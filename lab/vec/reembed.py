@@ -6,8 +6,9 @@ centres) was trained on the old vectors; a graph (HNSW) takes each new vector as
 
 The new model here is a fixed random rotation of the space (seeded): each row's new vector is its
 old one rotated, and so is each query. A rotation keeps every distance, so an index built afresh
-on the new vectors should do exactly as well as the old index on the old ones (the last phase
-checks that), and any loss in between comes from an index trained on the old vectors. Real models
+on the new vectors should do about as well as the old index on the old ones (the last phase
+checks that; not exactly, since the rotated vectors are rounded to f16 again and the updates
+changed the heap's order), and any loss in between comes from an index trained on the old vectors. Real models
 differ by more than a rotation; this isolates the cost of a stale index.
 
 Rows: the first ROWS rows of writes.py's table base. Phases, for each engine:

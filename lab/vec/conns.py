@@ -5,12 +5,16 @@ may run a server with hundreds of connections out of memory, or slow down under 
 own pgbench client (C, JOBS threads) holds CLIENTS connections, each sending one query after
 another for SECONDS: the 10 nearest rows to one of the dataset's 1,000 queries, picked at random,
 through one engine's index (the others are marked invalid for the run, as pgbench.py --clients
-does). Every 2 s each backend's memory is read from /proc/<pid>/smaps_rollup: its private pages
-(Private_Clean + Private_Dirty: what it alone holds) and its proportional share of shared pages
-(Pss: a page shared by n processes counts 1/n to each), and the machine's MemAvailable.
+does). Each engine starts warm: the table read into the page cache, the index into shared_buffers
+(proven's cache file into the page cache), then 10 s of 8 clients, untimed. Every 2 s each
+backend's memory is read from /proc/<pid>/smaps_rollup: Anonymous (its own heap and working
+memory: what each further connection costs) and its proportional shares (Pss: a page shared by n
+processes counts 1/n to each) of shared memory (shared_buffers) and of mapped files (proven's
+cache file), and the machine's MemAvailable. Private_Clean and Private_Dirty are not used: they
+also count shared pages that only one backend has touched yet.
 
-Then one connection runs 1,000 queries and its private memory is read again, idle: what a backend
-keeps between queries.
+Then one connection runs 1,000 queries and its anonymous memory is read again, idle: what a
+backend keeps between queries.
 
     python -I lab/vec/conns.py [engine ...]   (default: proven hnsw vchordrq; the scorecard cluster, table cohere_1m)
 """
@@ -25,7 +29,7 @@ from common import Dataset, log
 PORT = int(os.environ.get("PORT", "28900"))
 DSN = f"host=localhost port={PORT} user=bench dbname=postgres"
 T = os.environ.get("TABLE", "cohere_1m")
-PG = Path(os.environ.get("VECBENCH_PG", "/root/vecbench/pg-fold/18.7"))
+PG = Path(os.environ.get("VECBENCH_PG", "/root/vecbench/pg-fold")).expanduser().resolve() / "18.7"  # as writes.BIN
 CLIENTS = [int(x) for x in os.environ.get("CLIENTS", "8,64,256").split(",")]
 SECONDS = int(os.environ.get("SECONDS", "30"))
 JOBS = int(os.environ.get("JOBS", "4"))
@@ -38,18 +42,17 @@ ENGINES = {
 ds = Dataset("cohere-1m")
 
 
-def kb(pid, field):
+def mem_kb(pid):
+    """A backend's memory from smaps_rollup, in kB: Anonymous (its own heap: what it alone costs;
+    Private_* would also count shared_buffers and cache-file pages that only it has touched),
+    and its proportional shares of shared memory (shared_buffers) and of mapped files (proven's
+    cache). None if the file cannot be read."""
     try:
         text = Path(f"/proc/{pid}/smaps_rollup").read_text()
     except OSError:
         return None
-    m = re.search(rf"^{field}:\s+(\d+) kB", text, re.M)
-    return int(m.group(1)) if m else 0
-
-
-def private_kb(pid):
-    a, b = kb(pid, "Private_Clean"), kb(pid, "Private_Dirty")
-    return None if a is None else a + b
+    get = lambda f: int(m.group(1)) if (m := re.search(rf"^{f}:\s+(\d+) kB", text, re.M)) else 0
+    return dict(anon=get("Anonymous"), pss=get("Pss"), shmem=get("Pss_Shmem"), file=get("Pss_File"))
 
 
 def available_kb():
@@ -57,15 +60,20 @@ def available_kb():
 
 
 def sample(stop, out):
-    """Every 2 s: the private and Pss kB of each pgbench backend, and MemAvailable."""
+    """Every 2 s: each pgbench backend's memory (mem_kb), and MemAvailable."""
     with psycopg.connect(DSN, autocommit=True) as c:
         while not stop.is_set():
             pids = [r[0] for r in c.execute("SELECT pid FROM pg_stat_activity WHERE application_name = 'pgbench'").fetchall()]
-            priv = [p for p in (private_kb(x) for x in pids) if p is not None]
-            pss = [p for p in (kb(x, "Pss") for x in pids) if p is not None]
-            if priv:
-                out.append((len(priv), max(priv), float(np.mean(priv)), sum(priv), sum(pss), available_kb()))
+            ms = [m for m in (mem_kb(x) for x in pids) if m is not None]
+            if ms:
+                anon = [m["anon"] for m in ms]
+                out.append((len(ms), max(anon), float(np.mean(anon)), sum(anon), sum(m["pss"] for m in ms),
+                            sum(m["shmem"] for m in ms), sum(m["file"] for m in ms), available_kb()))
             stop.wait(2)
+
+
+def text(v):
+    return v.decode() if isinstance(v, bytes) else v  # the benchmark database is SQL_ASCII
 
 
 def index_of(c, am):
@@ -73,13 +81,13 @@ def index_of(c, am):
                      "WHERE i.indrelid = %s::regclass AND a.amname = %s ORDER BY x.relname", (T, am)).fetchall()
     if not rows:
         sys.exit(f"{T} has no {am} index")
-    return rows[0][0]
+    return text(rows[0][0])
 
 
 def run(c, engine):
     am, settings = ENGINES[engine]
     own = index_of(c, am)
-    others = [r[0] for r in c.execute("SELECT indexrelid::regclass::text FROM pg_index WHERE indrelid = %s::regclass", (T,)).fetchall() if r[0] != own]
+    others = [text(r[0]) for r in c.execute("SELECT indexrelid::regclass::text FROM pg_index WHERE indrelid = %s::regclass", (T,)).fetchall() if text(r[0]) != own]
     flip = "UPDATE pg_index SET indisvalid = %s WHERE indexrelid = ANY(%s::regclass[])"
     script = Path(tempfile.mkdtemp(prefix="conns-")) / "q.sql"
     script.write_text(f"\\set i random(1, {ds.nq})\nSELECT id FROM {T} ORDER BY embedding <=> (SELECT q FROM conns_q WHERE i = :i) LIMIT 10;\n")
@@ -89,18 +97,26 @@ def run(c, engine):
         for s in settings:
             c.execute(f"SET {s.replace('=', ' = ', 1)}")
         c.execute("SET enable_seqscan = off")
-        plan = "\n".join(r[0] for r in c.execute(f"EXPLAIN SELECT id FROM {T} ORDER BY embedding <=> (SELECT q FROM conns_q WHERE i = 1) LIMIT 10").fetchall())
+        plan = "\n".join(text(r[0]) for r in c.execute(f"EXPLAIN SELECT id FROM {T} ORDER BY embedding <=> (SELECT q FROM conns_q WHERE i = 1) LIMIT 10").fetchall())
         assert own.split(".")[-1] in plan, plan
         c.execute("RESET ALL")
+        # Every engine starts warm: the table's pages read into the page cache, the index into
+        # shared_buffers (proven's cache file into the page cache), then 10 s of 8 clients untimed.
+        c.execute(f"SELECT pg_prewarm('{T}', 'read')")
+        c.execute("SELECT proven_prewarm(%s::regclass::oid)" if am == "proven" else "SELECT pg_prewarm(%s::regclass)", (own,))
+        bench = lambda clients, seconds, extra: subprocess.run(
+            [PG / "bin" / "pgbench", "-n", "-h", "localhost", "-p", str(PORT), "-U", "bench", "-c", str(clients), "-j", str(min(JOBS, clients)),
+             "-T", str(seconds), "-M", "prepared", "-f", script, *extra, "postgres"], env=env, capture_output=True, text=True, cwd=script.parent)
+        warm = bench(8, 10, [])
+        if warm.returncode:
+            sys.exit(warm.stdout + warm.stderr)
         for clients in CLIENTS:
             logs = script.parent / f"c{clients}"
             logs.mkdir()
             stop, mem = threading.Event(), []
             th = threading.Thread(target=sample, args=(stop, mem))
             th.start()
-            p = subprocess.run([PG / "bin" / "pgbench", "-n", "-h", "localhost", "-p", str(PORT), "-U", "bench", "-c", str(clients),
-                                "-j", str(min(JOBS, clients)), "-T", str(SECONDS), "-M", "prepared", "-f", script, "-l",
-                                "--log-prefix", logs / "tx", "postgres"], env=env, capture_output=True, text=True, cwd=logs)
+            p = bench(clients, SECONDS, ["-l", "--log-prefix", logs / "tx"])
             stop.set()
             th.join()
             if p.returncode:
@@ -109,28 +125,33 @@ def run(c, engine):
             tps = float(re.search(r"tps = ([\d.]+)", p.stdout).group(1))
             failed = re.search(r"number of failed transactions: (\d+)", p.stdout)
             full = [m for m in mem if m[0] == clients] or mem
+            if not full:
+                sys.exit("no backend's smaps_rollup could be read (run as root)")
             log("conns", ds.name, engine=engine, index=own, settings=" ".join(settings), clients=clients, seconds=SECONDS,
                 qps=f"{tps:.0f}", queries=len(lat), failed=int(failed.group(1)) if failed else 0,
                 ms_p50=f"{np.median(lat):.2f}", ms_p95=f"{np.percentile(lat, 95):.2f}", ms_p99=f"{np.percentile(lat, 99):.2f}",
-                backend_private_mb_max=f"{max(m[1] for m in full) / 1024:.1f}", backend_private_mb_mean=f"{np.mean([m[2] for m in full]) / 1024:.1f}",
-                backends_private_mb_sum=f"{max(m[3] for m in full) / 1024:.0f}", backends_pss_mb_sum=f"{max(m[4] for m in full) / 1024:.0f}",
-                mem_available_mb_min=f"{min(m[5] for m in mem) / 1024:.0f}")
+                backend_anon_mb_max=f"{max(m[1] for m in full) / 1024:.1f}", backend_anon_mb_mean=f"{np.mean([m[2] for m in full]) / 1024:.1f}",
+                backends_anon_mb_sum=f"{max(m[3] for m in full) / 1024:.0f}", backends_pss_mb_sum=f"{max(m[4] for m in full) / 1024:.0f}",
+                backends_pss_shmem_mb_sum=f"{max(m[5] for m in full) / 1024:.0f}", backends_pss_file_mb_sum=f"{max(m[6] for m in full) / 1024:.0f}",
+                mem_available_mb_min=f"{min(m[7] for m in mem) / 1024:.0f}")
             print(engine, clients, "clients:", f"{tps:.0f} q/s", f"p99 {np.percentile(lat, 99):.1f} ms",
-                  f"private max {max(m[1] for m in full) / 1024:.1f} MB", flush=True)
-        # one backend: its private memory before any query, and idle after 1,000
+                  f"anon max {max(m[1] for m in full) / 1024:.1f} MB", flush=True)
+        # one backend: its own (anonymous) memory before any query, and idle after 1,000
         with psycopg.connect(DSN, autocommit=True) as one:
             register_vector(one)
             for s in settings + ["enable_seqscan=off"]:
                 one.execute(f"SET {s.replace('=', ' = ', 1)}")
             pid = one.execute("SELECT pg_backend_pid()").fetchone()[0]
-            before = private_kb(pid)
+            before = mem_kb(pid)
             cur = one.cursor(binary=True)
             for q in ds.queries:
                 cur.execute(f"SELECT id FROM {T} ORDER BY embedding <=> %s LIMIT 10", (q,), prepare=True).fetchall()
-            after = private_kb(pid)
+            after = mem_kb(pid)
+            if before is None or after is None:
+                sys.exit("the backend's smaps_rollup could not be read (run as root)")
             log("conns", ds.name, engine=engine, index=own, settings=" ".join(settings), clients="1, idle after 1,000 queries",
-                backend_private_mb_before=f"{before / 1024:.1f}", backend_private_mb_after=f"{after / 1024:.1f}",
-                backend_pss_mb_after=f"{kb(pid, 'Pss') / 1024:.1f}")
+                backend_anon_mb_before=f"{before['anon'] / 1024:.1f}", backend_anon_mb_after=f"{after['anon'] / 1024:.1f}",
+                backend_pss_shmem_mb_after=f"{after['shmem'] / 1024:.1f}", backend_pss_file_mb_after=f"{after['file'] / 1024:.1f}")
     finally:
         c.execute("RESET ALL")
         c.execute(flip, (True, others))

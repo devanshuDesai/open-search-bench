@@ -12,8 +12,9 @@ Filters, per query (the 10 nearest rows that pass, scored against the exact ones
   same topic    topic = the query's nearest centre: the kept rows are near the query.
   far topic     topic = the query's FARth nearest centre: the kept rows are far from it, so its
                 nearest kept rows are not among its nearest rows at all.
-  price < 10    10% of the rows, unindexed in every engine.
-  price < 1     1%, unindexed.
+  price < 10    10% of the rows, in no vector index (the prefilter engine has a b-tree on it; VectorChord
+                checks it inside its scan with its prefilter on, proven and HNSW leave it to the executor).
+  price < 1     1%, likewise.
   same topic and price < 10, far topic and price < 10.
 Engines, each through its own index alone (as skewfilters.py):
   proven     (embedding halfvec_cosine_ops, topic): topic answered in the index, price by the executor.
@@ -24,6 +25,7 @@ Engines, each through its own index alone (as skewfilters.py):
   load:  python -I lab/vec/corrfilters.py load      (from skewfilters.py's table cohere_1m_s)
   index: python -I lab/vec/corrfilters.py index proven hnsw vchordrq support
   run:   python -I lab/vec/corrfilters.py run proven hnsw vchordrq prefilter [--nq 100]
+  each:  python -I lab/vec/corrfilters.py each proven hnsw vchordrq prefilter   (build, run, drop: one index at a time)
 """
 import argparse, sys, time
 import numpy as np
@@ -51,8 +53,8 @@ SETTINGS = dict(S.SETTINGS, prefilter=[("bitmap, then sort", ["SET enable_indexs
 FILTERS = [
     ("same topic", "topic = %s", "same"),
     ("far topic", "topic = %s", "far"),
-    ("price < 10 (10%, unindexed)", "price < 10", None),
-    ("price < 1 (1%, unindexed)", "price < 1", None),
+    ("price < 10 (10%, in no vector index)", "price < 10", None),
+    ("price < 1 (1%, in no vector index)", "price < 1", None),
     ("same topic and price < 10", "topic = %s AND price < 10", "same"),
     ("far topic and price < 10", "topic = %s AND price < 10", "far"),
 ]
@@ -61,6 +63,12 @@ FILTERS = [
 def unit(x):
     x = np.asarray(x, dtype=np.float32)
     return x / np.linalg.norm(x, axis=1, keepdims=True)
+
+
+def half(x):
+    """Unit vectors as the halfvec column and the ::halfvec query hold them (rounded to f16), so
+    that the truth is the exact answer of the table as stored."""
+    return unit(np.asarray(x).astype(np.float16).astype(np.float32))
 
 
 def model(ds):
@@ -89,14 +97,14 @@ def model(ds):
 
 def truth(ds, m, nq, k=10):
     """For each filter and query, the exact k nearest rows that pass."""
-    path = ROOT / ds.name / f"corr_gt_{nq}.npz"
+    path = ROOT / ds.name / f"corr_gt16_{nq}.npz"
     if path.exists():
         return dict(np.load(path))
-    q = unit(ds.queries[:nq])
+    q = half(ds.queries[:nq])
     best = {label: (np.full((nq, k), -np.inf), np.zeros((nq, k), dtype=np.int64)) for label, _, _ in FILTERS}
     kept = {label: np.zeros(nq, dtype=np.int64) for label, _, _ in FILTERS}
     for s in range(0, ds.n, 100_000):
-        sims = q @ np.asarray(ds.base[s:s + 100_000], dtype=np.float32).T  # unit vectors: cosine similarity
+        sims = q @ half(ds.base[s:s + 100_000]).T  # unit vectors: cosine similarity
         topic, price = m["topic"][s:s + 100_000], m["price"][s:s + 100_000]
         for label, cond, which in FILTERS:
             mask = np.ones((nq, len(topic)), dtype=bool)
@@ -133,7 +141,8 @@ def load(ds):
                 cp.write_row((i, int(m["topic"][i]), f"{m['price'][i]:.2f}"))
         c.execute(f"DROP TABLE IF EXISTS {T}")
         t = time.perf_counter()
-        c.execute(f"CREATE TABLE {T} AS SELECT s.id, s.embedding, k.topic, k.price FROM {S.T} s JOIN corr_cols k USING (id) ORDER BY s.id")
+        # (no ORDER BY: on this disk a sort would spill about as many bytes as the table)
+        c.execute(f"CREATE TABLE {T} AS SELECT s.id, s.embedding, k.topic, k.price FROM {S.T} s JOIN corr_cols k USING (id)")
         c.execute("DROP TABLE corr_cols")
         c.execute(f"VACUUM (ANALYZE) {T}")
         size = c.execute(f"SELECT pg_total_relation_size('{T}')").fetchone()[0]
@@ -171,9 +180,12 @@ def run(ds, engines, nq, only):
                     if other not in READS[e]:
                         c.execute(f"DROP INDEX {other}")
                 c.execute("CREATE EXTENSION IF NOT EXISTS pg_prewarm")
+                # the table into the page cache first (not shared_buffers, where it would push the
+                # index out), then the index: into shared_buffers, or proven's cache file into the
+                # page cache
+                c.execute(f"SELECT pg_prewarm('{T}'::regclass, 'read')")
                 for name in READS[e]:
                     c.execute(f"SELECT {'proven_prewarm' if e == 'proven' else 'pg_prewarm'}('{name}'::regclass)")
-                c.execute(f"SELECT pg_prewarm('{T}'::regclass)")
                 c.execute("SET LOCAL enable_seqscan = off")
                 c.execute("SET LOCAL statement_timeout = '20s'")
                 for label, cond, which in FILTERS:
@@ -192,7 +204,7 @@ def run(ds, engines, nq, only):
                             slow = e == "prefilter"
                             n = min(nq, 20) if slow else nq
                             passes, timeouts = [], 0
-                            for timed in ([True] if slow else [False, True, True, True]):
+                            for timed in ([False, True] if slow else [False, True, True, True]):
                                 ids, ms = [], np.empty(n)
                                 for i in range(n):
                                     try:
@@ -221,7 +233,7 @@ def run(ds, engines, nq, only):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("what", choices=["load", "index", "run", "truth"])
+    ap.add_argument("what", choices=["load", "index", "run", "truth", "each"])
     ap.add_argument("engines", nargs="*")
     ap.add_argument("--nq", type=int, default=100)
     ap.add_argument("--only", default="")
@@ -235,6 +247,16 @@ def main():
         gt = truth(ds, model(ds), a.nq)
         for label, _, _ in FILTERS:
             print(f"{int(np.median(gt[f'n:{label}'])):>8}  {label}")
+    elif a.what == "each":
+        # one engine's index at a time (the disk need not hold all three): build, run, drop
+        index(ds, ["support"])
+        for e in a.engines:
+            if e != "prefilter":
+                index(ds, [e])
+            run(ds, [e], a.nq, a.only)
+            if e != "prefilter":
+                with psycopg.connect(DSN, autocommit=True) as c:
+                    c.execute(f"DROP INDEX {T}_{e}")
     else:
         run(ds, a.engines, a.nq, a.only)
 
