@@ -339,6 +339,13 @@ def ooms():
 
 def memory(engines):
     stop()
+    # The truth below is taken from the first WRITES_BASE rows: the table must hold those and no more
+    # (churn.py's runs leave base at 1,000,000 rows).
+    start_in_cgroup(0, "1GB")
+    with W.connect() as c:
+        n, top = c.execute("SELECT count(*), max(id) + 1 FROM base").fetchone()
+    stop()
+    assert n == top == W.BASE, f"base holds {n} rows (ids to {top}); set WRITES_BASE={n}"
     q = ds.queries[:NQ].astype(np.float16).astype(np.float32)
     x = ds.base[:W.BASE].astype(np.float16).astype(np.float32)
     gt = R.top10(q, x)
