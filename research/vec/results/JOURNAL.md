@@ -4333,3 +4333,102 @@ On the final build (542204fb0adf, kernel from git at bb39729): `check.sql` with 
 `shared_preload_libraries` (0 of 175 comparisons differ, the 10 expected errors, the three new
 checks 1,000 of 1,000) and Q9 pass. The full `tests/once.py` passed 82 of 82 on the build before it,
 made from the same kernel source through a local path.
+
+## P65. Many connections: 8 to 256 clients, and each backend's memory (2026-12-08)
+
+A buyer's objection (round 5, D3): "your throughput tables stop at 8 clients on 4 cores. Our
+application keeps a pool of hundreds of connections. An index that maps its data into each backend,
+or keeps memory in each, may run such a server out of memory, or slow down under it."
+
+**Setup.** `lab/vec/conns.py` on the scorecard cluster (`max_connections = 300`), table
+`cohere_1m_s` (Cohere 1M as `halfvec`, which holds a proven, an HNSW and a VectorChord index; the
+other indexes are marked invalid for each engine's run). Postgres's own `pgbench` (C, 4 threads,
+`-M prepared`) holds 8, 64 or 256 connections for 30 s each; every query asks for the 10 nearest
+rows to one of the 1,000 Cohere queries, picked at random. Each engine starts warm. Every 2 s the
+script reads each backend's `/proc/<pid>/smaps_rollup`: its anonymous memory (its own heap: what
+each further connection costs) and its proportional shares of shared memory and of mapped files.
+Then one connection runs the 1,000 queries; its recall of the true 10 and its idle anonymous memory
+are logged. Each engine runs at its scorecard setting for about 0.95 recall. conns.py now reads the
+table's column type and casts the queries to it, and logs that recall (open-search-bench 457f1bb).
+
+**First run** (pg_proven 542204fb0adf; queries a second, and p50 / p99 in ms):
+
+| clients | proven, `proven.recall` 0.95 (found 0.9710) | HNSW, `ef_search` 80 (0.9679) | VectorChord, 40 probes (0.9319) |
+|---|---|---|---|
+| 8 | 6,990; 1.04 / 2.84 | 1,272; 5.66 / 16.3 | 1,579; 4.71 / 11.7 |
+| 64 | 4,621; 12.5 / 34.0 | 1,212; 46.8 / 175 | 1,306; 44.5 / 125 |
+| 256 | 4,433; 37.7 / 135 | 893; 156 / 3,021 | 1,032; 195 / 756 |
+| a backend's own memory, idle after 1,000 queries | 7.5 MB (6.2 before) | 6.5 MB (6.2) | 24.3 MB (6.2) |
+
+No transaction failed. proven served 3.8 to 5.5 times HNSW's queries a second, and 3.5 to 4.4
+times VectorChord's (whose setting found less). But proven lost 34% from 8 to 64 clients, where
+HNSW lost 5% and VectorChord 17%. At 256 clients HNSW's p99 was 3.0 s. (HNSW's memory sums at 256
+clients are not reliable: no 2 s sample saw all its backends.)
+
+**Why proven lost a third at 64 clients.** `perf` at 8 and 64 clients (`profconns.py`): one
+function, `rotate_half_avx512`, rose from 0.054 to 0.142 ms of CPU a query, while the rest of the
+query grew about 6%. The likely cause: that function rotates the query with each backend's own
+16-bit copy of the basis (P45's `proven.half_basis`, on by default). At 768 dimensions the copy is 0.8 MB, in each
+backend's own memory. With 64 backends on 4 cores, each core runs 16 of them in turn, and their
+copies (13 MB a core) do not stay in the core's 2 MB L2 cache. The stored basis (1.5 MB in f32) is
+one map of the cache file for all backends, so its lines stay in each core's cache whichever
+backend runs. With `proven.half_basis` set off and on in turn (`abhalf.py`, 20 s each, the same
+pgbench query):
+
+| clients | on | off | off | on |
+|---|---|---|---|---|
+| 8 | 6,088 | 6,626 | 6,954 | 6,991 |
+| 64 | 5,035 | 5,669 | 5,733 | 4,756 |
+
+At 8 clients the two are about even; at 64, off serves 11% to 17% more in each pair of turns. At 768
+dimensions the copy gained little even alone: 1.0 to 1.1 times from 32 lists in the kernel, 0.95
+times at 512 lists (P45). At 1,536 dimensions it was 1.10 to 1.37 times faster, and at 3,072 1.22
+to 1.37 times in Postgres, where the basis (7.9 MB and 34 MB) does not fit in a core's cache
+anyway.
+
+**What changed.** pg_proven 80bd2ee: `proven.half_basis` is now `auto` (the default), `on` or
+`off`. `auto` makes the copy only above 1,024 dimensions. The build measures its recall table with
+the same rule, so a search at `proven.recall` finds what the table says. The other spellings
+Postgres takes for a boolean (`true`, `false`, `yes`, `no`, `1`, `0`) stay valid as hidden
+values, so a configuration written for the old setting still loads. `check.sql` with and without
+`shared_preload_libraries`: no query differs from the sequential scan, and the 10 errors are the
+10 the script expects.
+
+**Second run** (pg_proven 80bd2ee; proven only; about 30 minutes after the first run, so not in
+turn with it):
+
+| clients | proven | change from the first run |
+|---|---|---|
+| 8 | 6,895; 1.08 / 2.83 | -1% |
+| 64 | 6,185; 9.05 / 30.1 | +34% |
+| 256 | 5,520; 30.8 / 128 | +25% |
+| a backend's own memory, idle | 6.7 MB (6.2 before), recall 0.9711 | -0.8 MB |
+
+In turn on 80bd2ee, `auto` (no copy at 768 dimensions) and `on` (the copy, as before), 20 s each
+in the order auto, on, on, auto, auto, on (queries a second):
+
+| clients | auto | on | auto's lead in each pair of turns |
+|---|---|---|---|
+| 64 | 6,063, 6,783, 5,982 | 5,075, 5,589, 4,672 | 19%, 21%, 28% |
+| 256 | 5,654, 5,464, 5,419 | 4,819, 4,910, 4,681 | 17%, 11%, 16% |
+
+With the two settings in turn, `auto` served 11% to 28% more in each pair.
+
+proven now loses 10% from 8 to 64 clients (HNSW 5%) and 20% from 8 to 256 (HNSW 30%). Against
+HNSW's and VectorChord's first run (their indexes did not change), at 64 clients it serves 5.1
+times HNSW's queries a second and 4.7 times VectorChord's; at 256, 6.2 and 5.3 times, with a p99
+of 128 ms against 3.0 s and 756 ms.
+
+**Memory.** A proven backend holds 6.7 MB of its own when idle, 0.5 MB more than a backend that
+has not searched: 256 connections hold about 130 MB more for it. An HNSW backend holds 0.3 MB
+more, a VectorChord backend 18 MB more (about 4.6 GB for 256 connections that have each
+searched). proven's index lives in its cache file, mapped by every backend: the backends'
+proportional shares of mapped files summed to about 590 MB at 64 and 256 clients, one copy, not
+one a backend. At 256 clients the machine's available memory fell to 14.3 GB at its lowest with
+proven, to 12.4 GB with HNSW and to 11.0 GB with VectorChord.
+
+**What remains.** The machine has 4 cores, so at 64 and 256 clients most of each latency is time
+in the run queue, not search time. A pooler (PgBouncer) in front was not tested. Above 1,024
+dimensions each backend still makes its own 16-bit copy (3.8 MB at 1,536, 17 MB at 3,072), and the
+same cache contention may cost queries a second there with many clients; not measured. A copy in
+the cache file, shared by all backends, would remove both costs but changes the file's format.

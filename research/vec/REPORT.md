@@ -69,7 +69,7 @@ The builds:
 | Objection | What we measured | Where proven still falls short |
 |---|---|---|
 | "It is fast only because it gives up consistency." | Each check compares the index's top 10 with a sequential scan in the same REPEATABLE READ snapshot. All checks give 0 differences. They run after the build, under MVCC, and during 120 s of concurrent writes (411,642 inserts, 137,567 updates, 136,724 deletes, while a reader made 402 checks, each against a full sequential scan; pg_proven 3b33f4e, with the harness fixed: see "Correctness under load"). They also run after vacuum, after a kill without a checkpoint, on a streaming replica, after its promotion, after dump and restore, and across partitions, and on a synchronous standby 2 ms away during writes (540 checks; every write read back through the index on the standby right after its commit: 2,867 of 2,867). The index pages are WAL-logged. A node makes its search cache from the rows of the table that the pages name (or, with `codes_in_pages`, from the pages alone), so a standby's cache follows what it has replayed. | |
-| "It gives up concurrency." | Cohere 1M, recall about 0.99, 8 clients on 4 cores: proven 3,248 queries/s, HNSW 839, PRISM 1,233, VectorChord 534. Three clients inserting into a 1M index, one row a transaction, while a fourth queries (two runs): proven 2,679 to 3,006 rows/s with its queries at 0.90 to 1.11 ms median and 1.7 to 2.2 ms p99 throughout; VectorChord 3,710 to 4,210 rows/s, queries 2.57 to 4.07 and 4.2 to 6.9 ms; HNSW 876 rows/s, 3.21 and 5.1 ms. Folds run in a background worker: no insert waited over 1 s. PRISM, with three writers, failed a writer in 2 of 2 runs and, in a separate test, silently lost 2.8% of the rows inserted (see "Writes under load"). Loading 50,000 rows into the 800k index in one statement, in turn with VectorChord: by `COPY`, 0.069 to 0.076 ms a row against 0.082 to 0.090; by `INSERT ... SELECT`, 0.064 to 0.073 against 0.074 to 0.087; and 0 of 20 exact queries differed from a sequential scan after each load (see "Bulk loads"). | With one row a transaction, VectorChord still inserts more rows a second: 20% more in one run after proven 96c9304 (3,336 against 2,771), down from 38% to 40%. A row inserted alone costs proven 0.34 to 0.40 ms of CPU, against VectorChord's 0.24 to 0.31, timed in turn. At 100 rows a statement the two are even (0.120 to 0.137 ms a row against 0.124 to 0.142). VectorChord has fewer slow inserts (3 to 6 over 100 ms in 200,000, against 23 to 40, in three runs). The slow inserts of every engine wait for the WAL's fsync; proven's come near its folds and when the kernel flushes, every 30 s. |
+| "It gives up concurrency." | Cohere 1M, recall about 0.99, 8 clients on 4 cores: proven 3,248 queries/s, HNSW 839, PRISM 1,233, VectorChord 534. With 64 and 256 connections near 0.97 recall: 6,185 and 5,520 queries/s against HNSW's 1,212 and 893 and VectorChord's 1,306 and 1,032 (at 0.93), with a p99 at 256 of 128 ms against 3.0 s and 756 ms; an idle backend holds 0.5 MB more of its own memory after searching, VectorChord's 18 MB (see "Many connections"). Three clients inserting into a 1M index, one row a transaction, while a fourth queries (two runs): proven 2,679 to 3,006 rows/s with its queries at 0.90 to 1.11 ms median and 1.7 to 2.2 ms p99 throughout; VectorChord 3,710 to 4,210 rows/s, queries 2.57 to 4.07 and 4.2 to 6.9 ms; HNSW 876 rows/s, 3.21 and 5.1 ms. Folds run in a background worker: no insert waited over 1 s. PRISM, with three writers, failed a writer in 2 of 2 runs and, in a separate test, silently lost 2.8% of the rows inserted (see "Writes under load"). Loading 50,000 rows into the 800k index in one statement, in turn with VectorChord: by `COPY`, 0.069 to 0.076 ms a row against 0.082 to 0.090; by `INSERT ... SELECT`, 0.064 to 0.073 against 0.074 to 0.087; and 0 of 20 exact queries differed from a sequential scan after each load (see "Bulk loads"). | With one row a transaction, VectorChord still inserts more rows a second: 20% more in one run after proven 96c9304 (3,336 against 2,771), down from 38% to 40%. A row inserted alone costs proven 0.34 to 0.40 ms of CPU, against VectorChord's 0.24 to 0.31, timed in turn. At 100 rows a statement the two are even (0.120 to 0.137 ms a row against 0.124 to 0.142). VectorChord has fewer slow inserts (3 to 6 over 100 ms in 200,000, against 23 to 40, in three runs). The slow inserts of every engine wait for the WAL's fsync; proven's come near its folds and when the kernel flushes, every 30 s. From 8 to 64 connections proven loses 10% of its queries a second, HNSW 5%. Above 1,024 dimensions each backend still makes its own 16-bit copy of the basis (3.8 MB at 1,536); many connections were not measured there. |
 | "It is fast only on Apple silicon." | On Cohere 1M on x86, HNSW is 2.5 to 6.2 times slower than proven at nearby recall (0.9446 to 0.9856 for proven; HNSW's recall is 0.001 higher in each pair), and 7.1 to 8.4 times slower at its 0.9966 than proven at 0.998 (1.09 to 1.29 ms, in two later sessions of 200 queries); 3.3 to 8 times on ARM. Exact search takes 13.0 ms on the final build (2b958f4, 200 queries, the index with filter columns) and 15.4 ms in the scorecard below (9d432c3, 500 queries), before HNSW reaches 0.998 (19.2 ms). | Exact search is still 3.5 to 4.2 times slower than on ARM (3.7 ms): it reads about 7 GB/s, this machine's memory bandwidth for one thread. |
 | "It is fast only at 768 dimensions." | OpenAI 500k, 1,536 d, x86, all five engines in one session with their plans checked: from 0.95 recall up proven is the fastest, 0.9914 in 1.53 ms against HNSW's 6.46, VectorChord's 12.0, PRISM's 3.67 to 4.13 and DiskANN's 16.6; 8 clients near 0.99: 2,475 queries/s against 689, 453, 1,118 and 295. At LIMIT 100 it is faster than PRISM at every recall and than HNSW wherever HNSW reaches the recall. Exact in 24.6 ms, against 2.66 s for a sequential scan (see "OpenAI 500k, 1,536 d, x86"). At 3,072 d (OpenAI 500k lifted; HNSW refuses `vector(3072)`), with the engines timed in turn and the 16-bit basis (`proven.half_basis`): near 0.975 recall PRISM is a little ahead (0.9767 in 2.63 ms against proven's 0.9703 in 2.58), and VectorChord's 0.9747 in 3.89 ms is slower than proven's 0.9873 in 2.91; from 0.99 up proven is the fastest: its 0.9980 in 3.03 ms beats PRISM's 0.9920 in 3.91 (1.3 times) and 0.9973 in 6.17 (2.0 times), and VectorChord's 0.9883 in 7.03 (2.3 times); on `halfvec` (before the 16-bit basis) 1.11 to 1.56 times HNSW from 0.984, 5.9 times at 0.999 (see "3,072 d, x86"). | Near 0.85 recall PRISM is 1.2 to 1.4 times faster and VectorChord 1.1 times; at LIMIT 100 below 0.90 VectorChord is 8% to 14% faster. proven rotates each query by a dense PCA basis (7.9 MB at 1,536 d), where the others use a Hadamard transform. `proven.recall` targets the top 10, so at LIMIT 100 it finds less than its target. At 3,072 d, below 0.95 recall PRISM and VectorChord are about 1.2 times faster even with the 16-bit basis (1.6 to 1.9 times without it), and HNSW on `halfvec` was 1.1 to 1.5 times faster before it. The basis there is 34 MB; its 16-bit copy costs each backend that searches the index 17 MB of its own memory (`proven.half_basis = off` gives it back). |
 | "It is fast only on LLM embeddings." | On SIFT 500k (128 d, L2) and GloVe 1M (200 d, cosine), each HNSW and VectorChord setting is slower than a proven setting of equal or higher recall: on SIFT by 1.6 to 5.7 times (0.9922 in 0.55 ms; HNSW 0.9946 in 3.34, VectorChord 0.9918 in 2.11), on GloVe by 1.6 to 10 times (0.955 in 2.13 ms; VectorChord 0.928 in 9.39, HNSW 0.929 in 21.9). With 4 clients, 1,881 queries a second at 0.955 on GloVe against HNSW's 193 at 0.929 and VectorChord's 393 at 0.928. proven reached 0.9986 on SIFT (2.92 ms, with `proven.tail = 1`) and 0.989 on GloVe (3.47 ms); our sweeps of HNSW stopped at 0.997 and 0.929, of VectorChord at 0.993 and 0.964. Exact search takes 10.1 and 81.5 ms, against 122 and 962 ms for a sequential scan. The indexes are smaller: 134 and 353 MB with the cache file, against 385 and 710 MB for HNSW and 349 and 547 MB for VectorChord (see "Few dimensions"). | On GloVe, whose neighbours stand out least from the other rows, exact search takes 81.5 ms, 5 to 6 times its time on Cohere 1M. On SIFT the default `proven.tail` stops near 0.994, so `proven.recall = 0.995` found 0.993; above 0.993, set `proven.probes` and `proven.tail = 1` by hand. With 4 clients below 0.85 recall on SIFT, the three engines are within 10% of each other. |
@@ -132,6 +132,49 @@ Throughput with more clients, near recall 0.99:
 | 8 | 3,248 | 839 | 1,233 | 534 |
 
 proven scales almost linearly up to the 4 cores.
+
+### Many connections: `lab/vec/conns.py` (pg_proven 80bd2ee)
+
+The objection: an application keeps a pool of hundreds of connections, and an index that keeps
+data or memory in each backend may run the server out of memory or slow down. Postgres's
+`pgbench` (`-M prepared`, 4 threads) held 8, 64 and 256 connections for 30 s each on Cohere 1M as
+`halfvec` (one table with all three indexes, the others marked invalid for each run), each
+connection sending one query after another. Each engine ran at its scorecard setting for about
+0.95 recall; the recall column is what its queries found on this table. Queries a second, and p50
+/ p99 in ms (journal P65):
+
+| clients | proven, `proven.recall` 0.95 (found 0.971) | HNSW, `ef_search` 80 (0.968) | VectorChord, 40 probes (0.932) |
+|---|---|---|---|
+| 8 | 6,895; 1.08 / 2.83 | 1,272; 5.66 / 16.3 | 1,579; 4.71 / 11.7 |
+| 64 | 6,185; 9.05 / 30.1 | 1,212; 46.8 / 175 | 1,306; 44.5 / 125 |
+| 256 | 5,520; 30.8 / 128 | 893; 156 / 3,021 | 1,032; 195 / 756 |
+| a backend's own memory, idle, after 1,000 queries | 6.7 MB | 6.5 MB | 24.3 MB |
+
+A backend that has not searched holds 6.2 MB. No transaction failed. With 4 cores, the latencies
+at 64 and 256 clients are mostly time in the run queue. proven's index is one map of its cache
+file for all backends: their proportional shares of mapped files summed to about 590 MB at 64 and
+256 clients.
+
+The first run, on the build before (542204fb0adf), lost 34% from 8 to 64 clients (4,621 queries a
+second), where HNSW lost 5%. `perf` put the loss in one function: the rotation with each
+backend's own 16-bit copy of the basis (`proven.half_basis`), 0.8 MB at 768 dimensions. The
+likely cause: with 16 backends a core, their copies do not stay in the processor's cache, where
+the stored basis, shared by all backends, does. With the setting off and on in turn at 64 clients, off served 11% to 17% more.
+pg_proven 80bd2ee makes the setting `auto` by default: the copy only above 1,024 dimensions, where
+it is 1.10 to 1.37 times faster. HNSW and VectorChord were measured on the build before; their
+indexes did not change.
+
+In turn on 80bd2ee, `auto` (no copy at 768 dimensions) and `on` (the copy, as before), 20 s each
+in the order auto, on, on, auto, auto, on (queries a second):
+
+| clients | auto | on | auto's lead in each pair of turns |
+|---|---|---|---|
+| 64 | 6,063, 6,783, 5,982 | 5,075, 5,589, 4,672 | 19%, 21%, 28% |
+| 256 | 5,654, 5,464, 5,419 | 4,819, 4,910, 4,681 | 17%, 11%, 16% |
+
+proven now loses 10% from 8 to 64 clients (HNSW 5%) and 20% from 8 to 256 (HNSW 30%). Above 1,024
+dimensions each backend still makes its own copy (3.8 MB at 1,536, 17 MB at 3,072); many
+connections were not measured there.
 
 ### OpenAI 500k, 1,536 d, x86 (pg_proven 027445c)
 
@@ -257,9 +300,10 @@ rows go to the executor: 2,048 coordinates are 20% to 50% slower than the defaul
 
 **The basis in 16 bits (pg_proven 48d3351, proven 3276cb0).** A search of some lists now rotates
 the query with a copy of the basis rounded to f16, half the bytes, and widens each row's bounds by
-six standard deviations of what that rounding can do (`proven.half_basis`, on by default; journal
-P45). Exact searches use the stored basis and return the same bits. The same index with it on and
-off in turn was 1.22 to 1.37 times faster at the same recall, to four places. The engines in turn
+six standard deviations of what that rounding can do (`proven.half_basis`; journal P45; since
+pg_proven 80bd2ee, `auto` by default: only above 1,024 dimensions, see "Many connections").
+Exact searches use the stored basis and return the same bits. The same index with it on and off
+in turn was 1.22 to 1.37 times faster at the same recall, to four places. The engines in turn
 again, with it on:
 
 | recall | proven | PRISM | VectorChord |
@@ -272,8 +316,8 @@ again, with it on:
 
 Below 0.95 PRISM and VectorChord are now about 1.2 times faster (from 1.6 to 1.9); near 0.975
 PRISM is a little ahead (0.9767 in 2.63 ms against 0.9703 in 2.58); from 0.99 up proven is the fastest: 0.9980 in 3.03 ms, against PRISM's 0.9920 in 3.91 and 0.9973 in 6.17 (2.0 times). The cost is memory:
-each backend that searches the index holds its own copy, 17 MB at 3,072 d (3.8 MB at 1,536, 0.8
-at 768). `halfvec` and 4 clients were not run again.
+each backend that searches the index holds its own copy, 17 MB at 3,072 d (3.8 MB at 1,536; at
+768, 0.8 MB, but `auto`, the default since pg_proven 80bd2ee, makes none there). `halfvec` and 4 clients were not run again.
 
 ### Few dimensions: SIFT 500k (128 d, L2) and GloVe 1M (200 d, cosine) (pg_proven c42c831)
 
