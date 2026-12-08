@@ -3761,3 +3761,146 @@ Four tests for the round's remaining objections are written but not yet run (30b
   keeps all distances, so any loss comes from an index trained on the old vectors).
 - `conns.py`: 8 to 256 pgbench clients; queries a second, latency, and each backend's private and
   proportional memory.
+
+## P60. Churn: rows deleted and replaced, before and after vacuum (2026-12-08)
+
+The red team asked what happens when rows go as well as come: a catalogue that drops and adds
+products each day, or a tenant that deletes all its documents at once. `lab/vec/churn.py` tests
+this on Cohere (`halfvec`, 768 d, cosine):
+
+- A table of 800,000 rows of Cohere 1M, with its index built and autovacuum off.
+- Four rounds. Each round deletes 80,000 live rows and inserts 80,000 of the 200,000 rows not in
+  the table, 1,000 of each a transaction, and then runs `VACUUM (PARALLEL 0)`.
+- Two modes. `random` deletes rows picked at random. `region` deletes the 80,000 live rows
+  nearest one live row: a hole in one part of the space, as when a topic or a tenant goes.
+- Recall is over 300 queries, against the exact top 10 of the live rows; times are over 300
+  other queries, one client. Each round is measured before vacuum (the dead rows still in the
+  index) and after it. At the end the index is built again and measured.
+- Costs per round: wall and CPU time of the deletes and inserts and of the vacuum, the whole
+  disk's writes from `/proc/diskstats` (heap, WAL, index pages and cache files), and WAL.
+
+The engines: proven (`proven.recall` 0.9, 0.95, 0.99 and 1, and `proven.probes` 64);
+VectorChord as in writes.py (2,000 lists, `rerank_in_table`, epsilon 1.9; probes 20 to 160);
+HNSW (m 16, ef_construction 200; `ef_search` 40 to 640); and no vector index, as the baseline.
+Nothing else ran on the machine.
+
+### Costs per round (both modes)
+
+| Engine | Deletes and inserts | Vacuum | Disk written | WAL of the vacuum | Index |
+|---|---|---|---|---|---|
+| No vector index | 2.3 to 2.8 s | 0.4 to 0.7 s | 1.31 to 1.79 GB | 5 to 10 MB | |
+| proven | 6.7 to 8.4 s | 1.6 to 3.1 s | 2.55 to 3.16 GB | 26 to 123 MB | pages 16 MB at the build, 207 MB after 4 rounds; cache 464 MB |
+| VectorChord | 6.8 to 10.0 s | 1.4 to 3.6 s | 1.66 to 2.20 GB | 168 to 206 MB | 166 MB at the build and after |
+| HNSW (round 1, random) | 626 s | 3,352 s | 34.8 GB | 13.5 GB | 1,562 MB at the build, 1,718 MB after |
+
+- proven writes 1.2 to 1.4 GB a round more than the table alone. Two whole caches make 0.93 GB
+  of it: one fold in a background worker during the inserts (80,000 rows pass the fold line of
+  50,000) and one in the vacuum, which folds whenever it removes rows.
+- VectorChord's index does not grow: its vacuum frees the dead rows' space for new rows.
+  proven's pages grow 48 MB a round. Each inserted row adds a delta record of 632 bytes (at 768
+  d), and vacuum marks a deleted row's record dead but does not free it. The vacuum's WAL grows
+  with the pages (26, 50, 84 and 115 MB in random mode). See "Page growth" below.
+- HNSW kept its recall, but one round took 626 s of deletes and inserts and a vacuum of 3,352 s
+  that wrote 34.8 GB, 13.5 GB of it WAL. The job's two-hour limit stopped it in round 2. We did
+  not run HNSW in region mode: one round would take more than an hour.
+
+### Recall after vacuum
+
+Every engine kept its recall. Over the 8 rounds proven found 0.896 to 0.903, 0.967 to 0.972 and
+0.9947 to 0.9970 at `proven.recall` 0.9, 0.95 and 0.99, against 0.900, 0.972 and 0.997 on the
+fresh build. (The build's table has no margin at 0.9, so a sample of 300 queries misses it by up
+to 0.004, as in P57.) VectorChord at probes 160 found 0.979 to 0.984 (0.982 built). After the
+index was built again at the end, proven found 0.907 to 0.909, 0.971 to 0.975 and 0.995 to
+0.998.
+
+### Recall before vacuum: two faults, found and fixed
+
+The first runs (build pg-cal2, pg_proven bf143b4) found that `proven.recall` missed its targets
+while deleted rows were still in the index, and badly near a hole:
+
+| Build | Mode | 0.9 found | 0.95 found | 0.99 found | p95 at 0.99 |
+|---|---|---|---|---|---|
+| bf143b4 | random | 0.886 to 0.894 | 0.958 to 0.965 | 0.978 to 0.988 | 2.7 to 4.4 ms |
+| bf143b4 | region | 0.794 to 0.850 | 0.847 to 0.913 | 0.868 to 0.932 | 15 to 1,368 ms |
+| 0e17fc6 | random | 0.887 to 0.894 | 0.959 to 0.966 | 0.980 to 0.989 | 2.6 to 5.1 ms |
+| 0e17fc6 | region | 0.895 to 0.903 | 0.956 to 0.962 | 0.976 to 0.982 | 31 to 76 ms |
+| f418b6c | random | 0.894 to 0.900 | 0.969 to 0.972 | 0.991 to 0.996 | 2.3 to 3.8 ms |
+| f418b6c | region | 0.904 to 0.911 | 0.964 to 0.971 | 0.985 to 0.988 | 29 to 77 ms |
+| VectorChord, probes 160 | random | | | 0.981 to 0.984 | 7.6 to 10.8 ms |
+| VectorChord, probes 160 | region | | | 0.979 to 0.985 | 8.5 to 9.4 ms |
+
+The two faults:
+
+1. Near a hole, a search handed out the dead rows first. Each raised the scan's order bound, so
+   live rows nearer than a dead row's bound were dropped later, and the next searches grew k but
+   read the same lists. In round 1 of region mode, a p95 of 1.25 to 1.37 s. pg_proven 0e17fc6
+   reads `kill_prior_tuple`: a row the executor found dead to every transaction gives its order
+   bound back (the executor never saw that row or its value). When at least 3 of the rows a
+   search handed out were dead, and more than half of them, the scan searches again with four
+   times the lists (at last every list) before it hands out another row. `check.sql` has a new
+   test: 3,000 of 20,000 rows deleted around one row, 20 queries inside the hole, `proven.recall`
+   0.9. The old build found 7 of the exact 200 nearest live rows; 0e17fc6 finds 200.
+2. A search asked for k rows, so each dead row among them made the executor ask for one more,
+   and the next search could not hand out rows nearer than those already handed out, which the
+   first search's tail had dropped. pg_proven f418b6c reads the table's live and dead tuple
+   counts from the cumulative statistics and asks the first search for k over the live share.
+
+With both, every target held before vacuum in random mode at 0.95 and 0.99 (0.9 found 0.894 to
+0.900, within a sample's error of the build's 0.900), and in region mode at every target.
+
+What remains:
+- Near a hole, queries still cost more before vacuum: at 0.99 a median of 1.1 to 2.8 ms and a p95
+  of 29 to 77 ms, against VectorChord's 5.5 to 6.5 ms and 8.5 to 9.4 ms at probes 160 (0.979 to
+  0.985). After vacuum, 1.1 to 1.7 ms.
+- A standby sees neither `kill_prior_tuple` nor the primary's statistics, so it searches as the
+  old build did until the primary's vacuum reaches it. We did not measure a standby under churn.
+- Each vacuum that removes rows writes a whole cache (464 MB here, 7.1 GB at 10M), however few
+  rows it removes.
+
+### Page growth
+
+proven's index pages grow 48 MB a round under churn, as VectorChord's do not. Each inserted row
+adds a delta record of 632 bytes (768 d), and vacuum marks a removed row's record dead but does not
+free it, so the pages hold the dead records until the index is built again. With the vacuum's WAL
+(each round's deletes touch most delta pages) they would grow without bound. The automatic rebuild
+counted every record as a row held, dead or alive, so it fired under churn only when the records
+reached `proven.reindex_growth` times the build's rows: at the default 4, after 3 times the build's
+rows were replaced (about 1.4 GB of pages at 800k, 17.7 GB at 10M).
+
+We ran 12 rounds of random churn with pg_proven preloaded (so the worker can run) and
+`proven.reindex_growth = 2`, on f418b6c:
+
+| Round | Deletes and inserts | Vacuum | Disk written | WAL of the vacuum | Pages after vacuum |
+|---|---|---|---|---|---|
+| 1 | 9.7 s | 2.2 s | 2.55 GB | 26 MB | 63 MB |
+| 5 | 8.2 s | 2.4 s | 3.22 GB | 146 MB | 254 MB |
+| 9 | 8.0 s | 2.8 s | 3.48 GB | 249 MB | 445 MB |
+| 10 (the rebuild) | 8.3 s | 4.1 s | 4.90 GB | 286 MB | 16 MB |
+| 11 | 7.6 s | 2.0 s | 2.94 GB | 14 MB | 63 MB |
+| 12 | 7.3 s | 2.6 s | 3.00 GB | 50 MB | 111 MB |
+
+- After round 10's vacuum the index held 1.6M records, twice the build's 800k, and the worker
+  rebuilt it with `REINDEX CONCURRENTLY` in 60.6 s, while the script's queries ran. Round 10's
+  counters include the rebuild: 153.6 CPU seconds (the build's parallel workers) and about 1.4 GB
+  more written than round 9.
+- Queries during the rebuild kept their recall: 0.9957 at 0.99 (p95 1.34 ms). Over the 12 rounds,
+  after vacuum, 0.9, 0.95 and 0.99 found 0.896 to 0.902, 0.963 to 0.973 and 0.9947 to 0.9977;
+  before vacuum 0.894 to 0.900, 0.960 to 0.972 and 0.991 to 0.996.
+- By round 7 the vacuum's WAL (202 MB) passed VectorChord's (168 to 206 MB a round), and by round
+  9 proven wrote 3.48 GB a round against VectorChord's 1.66 to 2.20.
+
+pg_proven (next commit) adds a rule for a table whose rows are replaced: after a fold, a format 5
+index that holds as many rows that vacuum removed since its build as the build had is rebuilt
+too, at any `proven.reindex_growth` above 0. The metapage now stores the rows the cache holds,
+which each fold that writes a cache sets, so the count of removed rows is exact: the built rows
+and the folded records, less the cached rows. (A metapage written before the field reads 0 there,
+and the rule waits for a fold that writes a cache.) For the churn above the rule fires after round
+10, as `proven.reindex_growth = 2` did, so the table shows the default's behavior; the pages then
+hold at most about one build's worth of dead records (482 MB at 800k, 5.9 GB at 10M) before a
+rebuild. once.py A7 tests it: 20,000 rows, 6,000 replaced a round with a vacuum; no rebuild after
+3 rounds (18,000 removed), a rebuild after the 4th (24,000), pages from 16.2 MB back to 1.9 MB, and
+0 of 60 exact queries differing from a sequential scan.
+
+What the rule does not change: a rebuild costs a build's CPU (about 150 CPU seconds at 800k) once
+for each build's worth of rows replaced, and a manual `VACUUM` that waits for its lock cancels it
+(the worker tries again 1, 2 and 4 minutes later); autovacuum does not.
