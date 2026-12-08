@@ -87,6 +87,7 @@ The builds:
 | "It slows down when the index is created before the data, or the table outgrows its build." | Created on an empty table and loaded to 800k Cohere rows, proven's index is rebuilt by a background worker with `REINDEX CONCURRENTLY` as it grows (pg_proven 8db0c8b). It ends at 0.979 in 0.79 ms and 0.9993 in 1.02, against 0.972 in 0.68 and 0.997 in 0.89 for a build after the load. Without the rebuild it was 1.75 to 2.3 times as slow. Indexes built on 200k or 400k rows and loaded to 800k were as fast at equal recall as a fresh build. HNSW's load took 3,030 s against proven's 108; VectorChord created empty is 63 to 170 times slower than after a REINDEX. During a rebuild, inserts and queries go on, and exact answers stay exact on the primary and a standby (once.py A1; see "Created empty, then loaded"). | The rebuilds made the load take 108 s rather than 51, since they share the CPU, and no cost limit slows them down. During a rebuild the disk holds two caches. A standby that serves queries has no cache of the rebuilt index until it makes one, and meanwhile answers with sequential scans: at 300k rows and 100 queries a second, queries waited up to 24 s for 28 s (see "Storing the index once"); `codes_in_pages` removes the gap. A DDL statement, or a manual `VACUUM` or `ANALYZE`, that waits for the rebuild's lock cancels it; the worker tries again 1, 2 and 4 minutes later. Rows added after a build take about 630 bytes a row of index pages (768 d) until the next build. |
 | "It breaks when the data drifts." | Cohere 800k split in two along its main direction, the index built on one half (see "Drift"). Queries from the other half cost every engine recall, HNSW's graph too (ef_search 40: 0.920 on the built half, 0.7825 on the other); there proven's 0.983 in 1.03 ms was 7 times faster than HNSW's 0.969 at ef_search 320, and above the highest VectorChord setting we ran (0.935 in 3.75 ms). Loading the other half into the index cost proven no recall; it took 23.5 s (38 CPU seconds, folds included), against 25.7 s for VectorChord, whose searches for the other half's queries were then 1.5 to 1.8 times slower until rebuilt, and 2,853 s for HNSW (with other work on one core). `proven_calibrate` on 500 real queries made every `proven.recall` target hold on a held-out set of 500, in 12.5 to 21 s. | Without calibration, `proven.recall` missed its targets for queries from the other half (0.903 at 0.95). Calibration holds the target for the mix of queries it was given, not for each part: after a rebuild, the built half's queries found 0.948 at 0.95. Its margin searches up to twice the lists. A rebuild (REINDEX, the automatic one, a restore) clears it. One split along the main direction; drift that rotates the space (a new embedding model) is not tested. VectorChord here is writes.py's, not the scorecard's. |
 | "It works only on data that never changes: updates and deletes break it." | Cohere 800k, 80,000 rows deleted and 80,000 inserted a round with a vacuum after each, at random or as a hole around one row (see "Churn"). After each vacuum every engine kept its recall. Before it, with the dead rows still in the index, `proven.recall = 0.99` found 0.991 to 0.996 (random) and 0.985 to 0.988 (hole), where VectorChord found 0.981 to 0.984 and 0.979 to 0.985 at probes 160 (pg_proven f418b6c; the build before it found 0.868 at worst). A round cost proven 6.7 to 8.4 s of deletes and inserts and 1.6 to 3.1 s of vacuum, VectorChord 6.8 to 10.0 and 1.4 to 3.6, HNSW 626 s and 3,352 s (34.8 GB written). The automatic rebuild frees the dead records the index pages keep: after 10 rounds it took 60.6 s, while queries found 0.9957 at 0.99. | Near a hole of deleted rows, before vacuum, the p95 is 29 to 77 ms at 0.99 against VectorChord's 8.5 to 9.4 (medians 1.1 to 2.8 ms against 5.5 to 6.5). Each vacuum that removes rows writes a whole cache (464 MB here, 7.1 GB at 10M): proven writes 1.2 to 1.4 GB a round more than the table alone, VectorChord 0.35 to 0.4. The pages grow 632 bytes for each row inserted until a rebuild (at most about one build's worth of dead records), and the vacuum's WAL grows with them. A standby searches as before the fixes until the primary's vacuum reaches it. |
+| "When we change embedding models, the index goes stale." | Cohere 200k, every row's vector replaced in place by a new model's (a random rotation, which keeps every distance), 10,000 rows a transaction (see "Re-embedding in place"). pg_proven 347dfe5 rebuilds the index in the background when the rows a fold adds went to lists 4 times as long as the build's: it rebuilt twice during the migration, and queries took 2.11 ms at `proven.recall = 0.9` (0.945) and 3.42 ms at 0.99 (0.9998) half-way, against 0.59 and 1.03 ms before and 356 and 393 ms on e86b671. At the end it matched a hand rebuild at equal lists. VectorChord took 63 to 116 ms half-way and 106 to 205 ms after, until rebuilt by hand; HNSW did not slow, but writing the vectors took it 583 and 744 s for each half against proven's 6.3 and 6.2 s. | The rule waits until the rows added since the build are an eighth of the build's (25,000 here): until then, queries like the new rows read long lists, as on e86b671. After a rebuild, rows re-embedded later can make its new lists up to 4 times as long before the next, so queries can take up to about 4 times as long (3 to 4 here); `proven.reindex_growth = 2` halves that, for more rebuilds. A real model change is not a rotation; this measures an index trained on vectors unlike the rows. |
 | "It needs room for two caches, and fails when the disk fills." | A cluster on a 1,100 MB volume, kept at 60 MB free while 100,000 rows were inserted in 100 batches (see "A full disk and a memory limit"): with pg_proven b3a0f16 no insert failed (75 of 100 batches failed on 47583a6), and at each step every exact query matched a sequential scan. A fold without room does not start: an insert goes on unfolded, and a vacuum that must fold fails at once with SQLSTATE 53100 and the room it needs, before it writes; `VACUUM (INDEX_CLEANUP OFF)` vacuums the table meanwhile. VectorChord's search of every list differed from the scan in 5 or 6 of 20 queries. | A vacuum that removes rows needs room for a whole new cache (186 MB here, about 7.1 GB at Cohere 10M), where VectorChord's and HNSW's need none. A build needs room for its spool and its cache (410 MB at its peak here, against VectorChord's 86 MB). Searches slow down while rows stay unfolded. |
 | "Its build needs a big machine." | Cohere 1M built with Postgres, its page cache included, in a memory cgroup (pg_proven e273ed7; see "A full disk and a memory limit"): 62.2 s with no limit, 73.2 s in 1,024 MiB, 90.1 s in 512 and 105.7 s in 384, recall 0.969 each time (b3a0f16: 76.0 s to 645 s). VectorChord with its defaults was killed by the OOM killer under 1 GiB, which restarts the server. | VectorChord with a sample of 32 rows a list builds in about 25 s at every limit, 2.4 to 4 times faster, at the same recall. proven's build needs about 290 MB of anonymous memory at 1M rows whatever `maintenance_work_mem` says, and under a limit it writes its cache several times over. |
 | "Its recall target is a guess." | `proven.recall` searches the first of 1, 2, 4, ... lists that reached the target in a table the build measured with its own rows as queries, or in one `proven_calibrate` measured on a sample of the user's queries (pg_proven bf143b4). On Cohere 800k with queries from outside the rows, calibrated targets 0.9, 0.95 and 0.99 found 0.927, 0.968 and 0.9986, where the build's table gave 0.870, 0.927 and 0.988; after a rebuild, 0.939, 0.965 and 0.995 against 0.895, 0.965 and 0.985 (see "Drift"). On Cohere's own query set, targets 0.95, 0.97 and 0.99 found 0.955, 0.982 and 0.997 at 10M, and 0.972, 0.985 and 0.997 at 800k. Under filters from 1 row in 10 to 1 in 10,000, every target from 0.8 to 0.99 held (Cohere 1M). The exact answer to check a target against is the default, `proven.recall = 1`. HNSW, VectorChord, PRISM and DiskANN have no recall setting: each is tuned by hand (see "What `proven.recall` finds"). | Without `proven_calibrate`, targets can miss: the build's table is optimistic for queries unlike the rows (at 10M, 128 lists found 0.900 where it says 0.9405, so 0.93 found 0.900; at 800k, 0.8 and 0.85 found 0.773 and 0.844). From 0.95 up the misses on the datasets' own queries were small: on SIFT 500k 0.995 found 0.9930, on GloVe 1M 0.99 found 0.9886 (see "Few dimensions"). Under query drift they were larger (0.95 found 0.927, and 0.903 for the queries from outside the rows) until calibrated. A calibrated table holds for the mix of queries in the sample, and searches more lists where the build's was optimistic. The margin costs time: at 10M, 0.95 searched 256 lists in 2.98 ms, where 162 reach 0.95 in the table; but those 162 found 0.911. |
@@ -1132,6 +1133,20 @@ same rows, indexed after the load. x86, 4 cores.
   against 4.31), but its load took 3,030 s: 28 times proven's with the rebuilds and 59 times
   without. VectorChord created empty answered in 233 to 399 ms, 63 to 170 times its time after a
   build, until a `REINDEX`.
+- **Loaded topic by topic (pg_proven 347dfe5, `ORDER=topic`).** pg_proven 347dfe5 also rebuilds
+  an index when the rows a fold adds went to lists 4 times as long as the build's (see
+  "Re-embedding in place"). Does that rebuild again and again when rows arrive one topic at a
+  time? The rows were grouped by the nearest of 32 k-means centres and loaded topic after topic,
+  50,000 a transaction. Built on 200k and loaded to 800k, the index was rebuilt once, at 800k rows
+  (4.0 times the build's), as when loaded by id: when later rows are like the build's, each list
+  gets its share at once and ends at the table's growth. Created empty, it was rebuilt three
+  times: at 41,808 and 306,784 rows by growth, and at 800k by the new rule, as the build at 350k
+  had seen only the first topics and the rows of the later ones went to lists 5.3 times as long
+  (by growth alone, the next rebuild would have waited for 1.4M rows). The final indexes found
+  0.969 and 0.996 at targets 0.95 and 0.99, as a build after the load did; the drift between
+  runs (0.63 to 0.94 ms for the same index at 0.95) hides any difference in time. VectorChord
+  loaded topic by topic onto a build on 200k matched its build after the load (0.984 at 160
+  probes). Details in JOURNAL P67.
 
 ### What `proven.recall` finds: `lab/vec/recall_pick.py`
 
@@ -1279,6 +1294,49 @@ and after it. VectorChord is writes.py's (2,000 lists, `rerank_in_table`, epsilo
   pg_proven b3a0f16 counts those rows in the metapage, fold by fold, so that the rule also holds
   on a node that lost its cache file or emptied its table (once.py A8; JOURNAL P61).
 - Details in JOURNAL P60.
+
+### Re-embedding in place (`lab/vec/reembed.py`, pg_proven e86b671 and 347dfe5)
+
+A team that changes embedding models can write the new vectors over the old ones
+(`UPDATE ... SET embedding = ...`) and keep the index. Here the new model is a fixed random
+rotation of the space: it keeps every distance, so an index built on the new vectors does as well
+as the old index on the old ones, and a loss between comes from an index trained on the old
+vectors. Cohere 200k (`halfvec`); half the rows (every other id) given their new vectors, 10,000
+rows a transaction, then the other half and a `VACUUM`; new queries after the first update. Recall
+on 500 queries, median ms on 500 others, one client.
+
+| | built | half re-embedded | all re-embedded | rebuilt by hand |
+|---|---|---|---|---|
+| proven e86b671, `recall = 0.9` | 0.955 in 0.61 | 1.000 in 356 | 0.916 in 0.53 | 0.916 in 0.46 |
+| proven 347dfe5, `recall = 0.9` | 0.955 in 0.59 | 0.945 in 2.11 | 0.961 in 1.14 | 0.916 in 0.46 |
+| proven 347dfe5, `recall = 0.99` | 0.995 in 1.03 | 0.9998 in 3.42 | 0.996 in 1.18 | 0.995 in 0.69 |
+| VectorChord, probes 40 | 0.908 in 1.38 | 0.835 in 80.2 | 0.843 in 145 | 0.911 in 0.86 |
+| VectorChord, probes 160 | 0.972 in 2.53 | 0.957 in 116 | 0.963 in 205 | 0.977 in 2.03 |
+| HNSW, ef_search 40 | 0.942 in 1.84 | 0.945 in 1.75 | 0.939 in 2.23 | 0.938 in 1.43 |
+| HNSW, ef_search 160 | 0.988 in 5.21 | 0.987 in 5.03 | 0.985 in 5.04 | 0.990 in 4.12 |
+
+- The new vectors are unlike those the lists were made from, so an IVF index files most of them
+  under a few lists, and a query like them reads those long lists. On e86b671 proven took 265 to
+  393 ms in the middle of the migration, about 450 times its built time; its rule that rebuilds
+  an index once vacuum has removed as many rows as the build had fired after the last `VACUUM`.
+  VectorChord, which has no automatic rebuild, took 63 to 116 ms in the middle and 106 to 205 ms
+  after, until it was rebuilt by hand.
+- pg_proven 347dfe5 rebuilds an index when the rows a fold adds went to lists `proven.reindex_growth`
+  times as long as the build's (4 by default) and the rows added since the build are an eighth of
+  the build's. Here the worker rebuilt the index after 30,000 rows had their new vectors (lists
+  50.6 times as long; 13.7 s, while the updates went on) and again in the second half (12.9 times;
+  13.9 s). In the middle proven took 2.11 to 3.42 ms: still 3 to 4 times its built time, as the
+  rows re-embedded after the first rebuild made its new lists about 3 times as long, below the
+  factor 4. The rule waits until the rows added since the build are an eighth of the build's
+  (25,000 here), so that a load sorted by topic does not rebuild at every fold: before that,
+  queries like the new rows read long lists, as on e86b671. At the end proven was as fast as the
+  hand rebuild at equal lists; its recall target overshot (0.961 at 0.9, in 1.14 ms) until
+  `proven_calibrate` (0.70 ms).
+- HNSW takes each new vector as an insert, and its search did not slow. Writing the new vectors
+  took it 583 and 744 s for the two halves, against proven's 6.3 and 6.2 s and VectorChord's
+  17.2 and 19.7 s.
+- once.py A9 tests the rule: rows like the build's (lists 1.27 times as long) leave the index;
+  rows rotated in place (16.4 times) rebuild it. Details in JOURNAL P67.
 
 ### A full disk and a memory limit (`lab/vec/limits.py`, pg_proven b3a0f16 and e273ed7)
 

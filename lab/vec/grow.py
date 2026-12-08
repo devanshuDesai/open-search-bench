@@ -13,6 +13,12 @@ results/log.tsv for each engine, phase and setting.
 FROM (0) rows are in g when the index is created, so that the index grows from FROM to BASE: 0 is a
 table created empty. GROWTH, if set, is put in proven.reindex_growth (ALTER SYSTEM). BULK_REUSE=1 starts writes.py's cluster as it is (table base kept) instead of
 making it again.
+
+ORDER=topic loads the rows from FROM on grouped by topic, as data that arrives one source or one
+customer at a time does: the nearest of TOPICS (32) k-means centres (cosine, 10 rounds on 20,000
+of those rows), topic after topic, by id within a topic. The rows, the queries and the truth are
+the same as for ORDER=id (the default); only the order of the load differs. For proven, the
+server log's count of automatic rebuilds goes to the result rows (rebuilds).
 """
 import os, sys, time
 from pathlib import Path
@@ -26,6 +32,8 @@ CHUNK = int(os.environ.get("CHUNK", "50000"))
 FROM = int(os.environ.get("FROM", "0"))
 GROWTH = os.environ.get("GROWTH")
 NQ = int(os.environ.get("NQ", "300"))
+ORDER = os.environ.get("ORDER", "id")
+TOPICS = int(os.environ.get("TOPICS", "32"))
 SQL = "SELECT id FROM g ORDER BY embedding <=> %s LIMIT 10"
 SWEEP = {
     "proven": [["SET proven.probes = %d" % p] for p in (8, 16, 32, 64, 128, 256)]
@@ -52,6 +60,47 @@ def truth():
         o = np.argsort(-cand_s, axis=1)[:, :10]
         best_s, best_i = np.take_along_axis(cand_s, o, 1), np.take_along_axis(cand_i, o, 1)
     return best_i
+
+
+def topic_order():
+    """The ids FROM..BASE-1 grouped by topic (ORDER=topic): the order the load inserts them in."""
+    n = W.BASE - FROM
+    rng = np.random.default_rng(5)
+
+    def unit(x):
+        x = np.asarray(x, dtype=np.float32)
+        return x / np.linalg.norm(x, axis=1, keepdims=True)
+
+    sample = unit(ds.base[np.sort(rng.choice(n, min(20_000, n), replace=False)) + FROM])
+    centres = sample[rng.choice(len(sample), TOPICS, replace=False)].copy()
+    for _ in range(10):
+        near = np.argmax(sample @ centres.T, axis=1)
+        for k in range(TOPICS):
+            if (near == k).any():
+                centres[k] = unit(sample[near == k].mean(0, keepdims=True))[0]
+    topic = np.concatenate([np.argmax(unit(ds.base[s:min(s + 100_000, W.BASE)]) @ centres.T, axis=1)
+                            for s in range(FROM, W.BASE, 100_000)])
+    ids = np.arange(FROM, W.BASE)
+    sizes = np.bincount(topic, minlength=TOPICS)
+    print(f"topics: {TOPICS}, rows a topic from {sizes.min()} to {sizes.max()} (median {int(np.median(sizes))})", flush=True)
+    return ids[np.lexsort((ids, topic))]
+
+
+def load_order(c):
+    """Table ord (id, rank): the rank each row from FROM on is loaded at (ORDER=topic)."""
+    order = topic_order()
+    c.execute("DROP TABLE IF EXISTS ord")
+    c.execute("CREATE TABLE ord (id int, rank int)")
+    with c.cursor().copy("COPY ord (id, rank) FROM STDIN") as cp:
+        for r, i in enumerate(order):
+            cp.write_row((int(i), FROM + r))
+    c.execute("ANALYZE ord")
+
+
+def rebuilds():
+    """The automatic rebuilds the server log shows so far."""
+    log = W.DIR / "log"
+    return log.read_text(errors="replace").count("rebuilt it with REINDEX CONCURRENTLY") if log.exists() else 0
 
 
 def wait_for_folds(c):
@@ -95,9 +144,14 @@ def run(engine, gt):
         t = time.perf_counter()
         c.execute(f"CREATE INDEX g_ix ON g USING {using}")
         empty_s = time.perf_counter() - t
+        rebuilt0 = rebuilds()
         t = time.perf_counter()
         for s in range(FROM, W.BASE, CHUNK):
-            c.execute("INSERT INTO g SELECT * FROM base WHERE id >= %s AND id < %s", (s, min(s + CHUNK, W.BASE)))
+            if ORDER == "topic":
+                c.execute("INSERT INTO g SELECT b.* FROM base b JOIN ord o USING (id) WHERE o.rank >= %s AND o.rank < %s",
+                          (s, min(s + CHUNK, W.BASE)))
+            else:
+                c.execute("INSERT INTO g SELECT * FROM base WHERE id >= %s AND id < %s", (s, min(s + CHUNK, W.BASE)))
         load_s = time.perf_counter() - t
         fold_wait_s = wait_for_folds(c) if engine == "proven" else 0.0
         c.execute("VACUUM ANALYZE g")  # proven folds what is left; every engine gets the same statistics
@@ -108,9 +162,11 @@ def run(engine, gt):
         growth = (c.execute("SELECT current_setting('proven.reindex_growth', true)").fetchone()[0] or "none") if engine == "proven" else ""
         size = c.execute("SELECT pg_relation_size('g_ix')").fetchone()[0]
         lists = c.execute("SELECT max(lists) FROM proven_recall('g_ix'::regclass)").fetchone()[0] if engine == "proven" else ""
-        sweep(c, engine, f"created on {FROM} rows, then loaded" if FROM else "created empty, then loaded", gt,
+        phase = f"created on {FROM} rows, then loaded" if FROM else "created empty, then loaded"
+        sweep(c, engine, phase + (" by topic" if ORDER == "topic" else ""), gt,
               dict(create_s=f"{empty_s:.1f}", load_s=f"{load_s:.1f}", fold_wait_s=f"{fold_wait_s:.1f}", vacuum_s=f"{vacuum_s:.1f}",
-                   index_mb=size >> 20, recall_table_lists_max=lists, built_rows=built, reindex_growth=growth))
+                   index_mb=size >> 20, recall_table_lists_max=lists, built_rows=built, reindex_growth=growth,
+                   rebuilds=(rebuilds() - rebuilt0) if engine == "proven" else ""))
         t = time.perf_counter()
         c.execute("DROP INDEX g_ix")  # not REINDEX: the disk here cannot hold two HNSW indexes at once
         c.execute(f"CREATE INDEX g_ix ON g USING {using}")
@@ -138,6 +194,9 @@ if __name__ == "__main__":
                 c.execute(f"ALTER SYSTEM SET proven.reindex_growth = {float(GROWTH)}")
                 c.execute("SELECT pg_reload_conf()")
         gt = truth()
+        if ORDER == "topic":
+            with W.connect() as c:
+                load_order(c)
         for engine in sys.argv[1:] or ["proven", "hnsw", "vchordrq"]:
             run(engine, gt)
     finally:

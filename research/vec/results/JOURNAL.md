@@ -4589,3 +4589,147 @@ table), and a prepared generic plan that follows the setting off and on. With an
 `shared_preload_libraries`: no query differs from the owner's sequential scan, no check is false,
 and only the 10 expected errors occur. The timings above are for ea1f302; e86b671 changes the
 plan only for leaky `EXISTS` policies and for filters that no index takes.
+
+## P67. Re-embedding in place: a new model's vectors written over the old (2026-12-08)
+
+The objection: "an IVF index is trained on the vectors it was built from. When we move to a new
+embedding model, we rewrite the column in place and keep the index. Does search stay fast and
+correct while the migration runs, and after it?"
+
+**The benchmark** (`lab/vec/reembed.py`). The first 200,000 rows of `writes.py`'s Cohere base,
+as `halfvec(768)`. The new model is a fixed random rotation of the space: each row's new vector
+is its old one rotated, and so is each query. A rotation keeps every distance, so an index built
+on the new vectors should do as well as the old index on the old ones; a loss between comes from
+an index trained on the old vectors. Real models differ by more than a rotation; this isolates
+the stale index. Phases: built (old vectors, old queries); half re-embedded (every other id
+given its new vector, 10,000 rows a transaction; new queries; truth is the exact top 10 of the
+column as it is); all re-embedded (the other half too, then `VACUUM`); proven only, calibrated;
+rebuilt (index dropped and made again). Recall on 500 queries, times on 500 others, one client.
+pg_proven e86b671, on the 18.7 cluster `pg-fold`.
+
+Median ms, with recall:
+
+| engine, setting | built | half re-embedded | all re-embedded | rebuilt |
+|---|---|---|---|---|
+| proven `recall = 0.9` | 0.955 in 0.61 | 1.000 in 356 | 0.916 in 0.53 | 0.916 in 0.46 |
+| proven `recall = 0.99` | 0.995 in 0.83 | 1.000 in 393 | 0.995 in 0.63 | 0.995 in 0.62 |
+| proven `probes = 8` | 0.647 in 0.71 | 0.893 in 265 | 0.656 in 0.40 | 0.656 in 0.52 |
+| VectorChord `probes = 40` | 0.908 in 1.38 | 0.835 in 80.2 | 0.843 in 145 | 0.911 in 0.86 |
+| VectorChord `probes = 160` | 0.972 in 2.53 | 0.957 in 116 | 0.963 in 205 | 0.977 in 2.03 |
+| HNSW `ef_search = 40` | 0.942 in 1.84 | 0.945 in 1.75 | 0.939 in 2.23 | 0.938 in 1.43 |
+| HNSW `ef_search = 160` | 0.988 in 5.21 | 0.987 in 5.03 | 0.985 in 5.04 | 0.990 in 4.12 |
+
+Time to write the new vectors: proven 6.3 s for the first half and 6.2 s for the second;
+VectorChord 17.2 and 19.7 s; HNSW 583 and 744 s.
+
+- **proven, half re-embedded: 265 to 393 ms**, about 450 times its built time. The fold files
+  each new row under the nearest of the build's lists. The rotated rows are unlike the rows the
+  lists were made from, and most of them go to a few lists, which grow to thousands of rows. A
+  query like the new rows reads those lists whole: recall is high (1.000 at 0.9) and the time is
+  that of a scan of tens of thousands of rows.
+- **proven, all re-embedded:** the existing rule that rebuilds an index from which vacuum has
+  removed as many rows as the build had fired after the `VACUUM` ("held 400000 rows, 2.0 times
+  ... (200000 of them removed by vacuum since)"). The rebuilt index was as fast as the hand
+  rebuild. So proven was slow only during the migration, but for all of it.
+- **VectorChord** has no automatic rebuild. It stayed slow after the migration: 106 to 205 ms
+  until the index was rebuilt by hand, then 0.65 to 2.03 ms.
+- **HNSW** takes each new vector as an insert, and its search did not slow. Writing the vectors
+  took 94 to 120 times as long as proven's (583 and 744 s against 6.3 and 6.2).
+
+**Fix (pg_proven 347dfe5, kernel a5c93ca): rebuild when the rows a fold adds crowd a few
+lists.** The kernel's `Segment::off` and `Fold::off` give the lists' offsets in the row order.
+- At build, pg_proven notes `build_crowd`: the mean, over the build's rows, of the length of the
+  list each is in (Σn²/Σn over the lists).
+- A fold that adds at least 10,000 rows and a thirty-second of the cache's rows notes
+  `fold_crowd`: the mean, over the rows it added, of the length of the list each went to, after
+  the fold.
+- The reindex worker rebuilds the index when `fold_crowd` is `proven.reindex_growth` times
+  `build_crowd` or more (4 by default) and the rows added since the build are an eighth of the
+  build's or more. When rows grow evenly over the lists, every list grows by the same factor, so
+  this fires at about the growth the growth rule fires at. The eighth limits a load sorted by
+  topic to one rebuild for each eighth of growth.
+- `proven_index_info` gives both figures, and the server log line of the rebuild says the rows
+  "went to lists N times as long as the build's".
+
+Test A9 (`once.py`): 40,000 Cohere rows. 10,000 more rows like them went to lists 1.27 times as
+long as the build's, and the index stayed. Then 10,000 rows rotated in place went to lists 16.4
+times as long; the worker rebuilt the index (new oid, 50,000 built rows), and exact search
+equals a sequential scan before, after and for rotated queries.
+
+**`reembed.py` again, proven on pg_proven 347dfe5** (the same table, queries and phases). The
+worker rebuilt the index twice during the migration. In the first half, after 30,000 rows had
+their new vectors, the rows added since the build had gone to lists 50.6 times as long as the
+build's (rebuilt in 13.7 s while the updates went on). In the second half, at 277,296 rows held,
+they had gone to lists 12.9 times as long (13.9 s). Median ms, with recall:
+
+| setting | built | half re-embedded | all re-embedded | rebuilt by hand |
+|---|---|---|---|---|
+| `recall = 0.9` | 0.955 in 0.59 | 0.945 in 2.11 | 0.961 in 1.14 | 0.916 in 0.46 |
+| `recall = 0.99` | 0.995 in 1.03 | 0.9998 in 3.42 | 0.996 in 1.18 | 0.995 in 0.69 |
+| `probes = 8` | 0.647 in 0.38 | 0.481 in 0.91 | 0.634 in 0.46 | 0.656 in 0.53 |
+| `probes = 64` | 0.910 in 0.50 | 0.855 in 1.52 | 0.916 in 0.73 | 0.916 in 0.44 |
+| `probes = 128` | 0.955 in 0.76 | 0.945 in 2.05 | 0.961 in 0.68 | 0.959 in 0.58 |
+
+- Half re-embedded: 2.11 to 3.42 ms, against 356 to 393 ms on e86b671. That is still 3 to 4
+  times the built index's time. The rows re-embedded after the first rebuild went to the new
+  lists that rebuild made, and made them about 3 times as long: below the factor 4 of
+  `proven.reindex_growth`, as for an index that has grown 3 times. HNSW took 1.75 to 13.9 ms in
+  this phase, VectorChord 62.8 to 116 ms.
+- The rule waits until the rows added since the build are an eighth of the build's: 25,000 here.
+  Before that, queries like the new rows read long lists, as on e86b671. The eighth keeps a load
+  sorted by topic from rebuilding at every fold; the cost is this window.
+- All re-embedded: at equal lists, as fast as the hand rebuild (64 lists: 0.916 in 0.73 ms against
+  0.44; 128: 0.961 in 0.68 against 0.58). The recall target overshot: `recall = 0.9` searched 128
+  lists and found 0.961 in 1.14 ms, as the second rebuild measured its table with rows of which
+  only part were re-embedded. `proven_calibrate` on 500 new queries brought it to 0.961 in 0.70
+  ms.
+- The updates took as long (6.2 and 6.3 s). The machine's CPU during them rose from 8.7 to 37.5
+  and from 8.5 to 39.7 s, the two rebuilds' work. The fold wait after the first half rose from 2.0
+  to 11.6 s, as it waits for the rebuild too.
+
+**A load sorted by topic (`grow.py ORDER=topic`, pg_proven 347dfe5).** Does the new rule rebuild
+an index again and again when rows arrive one topic at a time, as from one source or one customer
+at a time? `grow.py` now takes `ORDER=topic`: the rows are grouped by the nearest of 32 k-means
+centres (8,699 to 35,722 rows a topic) and loaded topic after topic, 50,000 rows a transaction.
+Cohere 800k, `proven.reindex_growth` 4. One client, 300 queries; times are medians.
+
+| load | rebuilds (rows held, rows built, crowding) | load s | fold wait s | 0.95 | 0.99 |
+|---|---|---|---|---|---|
+| A: 200k built, then 600k by topic | 1 (800k, 200k, 4.2) | 34.9 | 45.5 | 0.968 in 0.66 | 0.997 in 1.02 |
+| B: as A, `reindex_growth = 0` | 0 | 33.3 | 4.0 | 0.972 in 0.93 | 0.997 in 1.38 |
+| C: as A, by id | 1 (800k, 200k, 4.1) | 31.5 | 47.9 | 0.972 in 0.94 | 0.997 in 1.35 |
+| D: empty, then 800k by topic | 3 (41,808, 10,000, 5.1; 306,784, 50,000, 21.8; 800k, 350,000, 5.3) | 52.8 | 68.2 | 0.969 in 0.66 | 0.996 in 1.36 |
+
+The same index after `DROP INDEX` and `CREATE INDEX` took 0.63 to 0.94 ms at 0.95 and 1.02 to
+1.31 ms at 0.99 in these four runs: the drift between runs is as large as the differences above.
+
+- When the new rows are like the build's, loading them topic by topic does not crowd the lists
+  more than loading them by id: each list gets its whole share of the later rows at once, so the
+  lists that a topic's rows go to end at about the growth of the table. A rebuilt once, at 4.0
+  times the build's rows, as C did.
+- From an empty table, the build at 350,000 rows had seen only the first topics. The rows of the
+  later topics went to lists 5.3 times as long as that build's, and the worker rebuilt the index
+  at 2.3 times its rows, which the growth rule alone would not have done until 1.4M rows. The
+  three rebuilds started with 1.15M rows held in all, 1.4 times the last one's. (Loaded by id on
+  an earlier build, the same table was rebuilt twice, at 43k and 363k rows; README.)
+- VectorChord in A's order (probes 20 to 160): 0.893 to 0.984 in 1.23 to 7.24 ms, against 0.878
+  to 0.984 in 1.44 to 7.14 ms built after the load. Its lists come from a sample of the first
+  200k, and the later rows were like them.
+- Without the rule, B kept 363 MB of index pages (each added row a record) against 16 MB, and the
+  lists 4 times as long. Its times were within the drift of the rebuilt index's.
+
+**A WAL flush past the end of WAL (pg_proven 347dfe5).** `check.sql` with `shared_preload_libraries
+= 'pg_proven'` failed once on the crowding build before this fix: `xlog flush request 0/1AEFE018 is
+not satisfied --- flushed only to 0/1AEFE000`, in the first query after `ALTER INDEX ... SET
+TABLESPACE`. That query takes the old cache over under the new file's name, and before it removes
+the old file it flushes WAL to `GetXLogInsertRecPtr()`, the place the next record would start. When
+the last record ends a WAL page, that place is after the next page's header, past all the WAL there
+is, and `XLogFlush` raises an ERROR. The same flush runs after a rebuild from the table publishes
+its cache. The fault is old (it came with the cache takeover) and depends on where WAL ends, about
+one takeover in 1,000 (records end on 8-byte steps, on 8,192-byte pages). The fix flushes to
+`GetXLogInsertEndRecPtr()`, the end of the WAL written. Test X8 pads WAL to the end of a page with
+logical messages (`pg_logical_emit_message`), then takes the cache over: on the old build, 5 of 5
+attempts failed with that ERROR; on the fix, 0 of 5, answers equal a sequential scan's, and one
+cache file is left. `check.sql` passes with and without preload, and once.py passes all 82 tests (W2
+failed once for want of disk while 3.3 GB of old check clusters were on it, and passed alone once
+they were removed).
