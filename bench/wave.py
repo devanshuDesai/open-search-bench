@@ -280,15 +280,69 @@ def _native_sh(cmd: str) -> str:
     return "SwapTotal: 0 kB\nSwapFree: 0 kB\n" if cmd == gate.VM_MEMINFO else gate._sh(cmd)
 
 
+PRESSURE_WAIT = 10  # minutes memory pressure level 4 may last before a workload before the gate stops
+
+
 def _guard(step: str) -> None:
-    """Before every workload: under 10 GB free on the system disk, or at memory pressure level 4,
-    the gate stops (each side's server stops with it)."""
+    """Before every workload: under 10 GB free on the system disk the gate stops (each side's server
+    stops with it); at memory pressure level 4 it waits up to PRESSURE_WAIT minutes for the pressure
+    to ease, then stops. Session swap growth still keeps the gate from extending (`machine_check`)."""
     # ponytail: macOS's sysctl only; a Linux host (bench/cloud/setup.sh) needs PSI here and in _native_sh
     free = shutil.disk_usage("/System/Volumes/Data" if sys.platform == "darwin" else "/").free
     if free < gate.MIN_FREE_DISK:
         raise gate.GateStop(f"stop: disk: {free / 2**30:.1f} GB free before {step}")
-    if gate._sh("sysctl -n kern.memorystatus_vm_pressure_level").strip() == "4":
-        raise gate.GateStop(f"stop: memory pressure level 4 before {step}")
+    for minute in range(PRESSURE_WAIT + 1):
+        if gate._sh("sysctl -n kern.memorystatus_vm_pressure_level").strip() != "4":
+            if minute:
+                print(f"waited {minute} min at memory pressure level 4 before {step}", file=sys.stderr, flush=True)
+            return
+        if minute < PRESSURE_WAIT:
+            time.sleep(60)
+    raise gate.GateStop(f"stop: memory pressure level 4 for {PRESSURE_WAIT} min before {step}")
+
+
+def replay(path: pathlib.Path, upto: int, baselines: list[str], names: list[str]) -> tuple[dict, dict]:
+    """--resume: run_pair's results and errors for pairs 0..upto-1, rebuilt from the raw-runs log by
+    replaying run_pair's session order. A session's runs are consecutive and in `names` order (so a
+    head session straight after another starts again at an earlier name); a name with no run in its
+    session raised before its run was logged; a logged run `check_run` refuses is an error, as in
+    `workload`. A record that fits no session stops the resume."""
+    idx = {n: i for i, n in enumerate(names)}
+    fields = [f.name for f in dataclasses.fields(gate.Run)]
+    recs = []
+    with open(path) as f:
+        for line in f:
+            d = json.loads(line)
+            if d["pair"] < upto:
+                d.pop("latencies_ms", None)
+                recs.append(d)
+    res, errors, at = {}, {}, 0
+    for p in range(upto):
+        for b in baselines:
+            for role in gate.pair_order(p):
+                side, seen, last = b if role == "baseline" else "head", set(), -1
+                while at < len(recs) and recs[at]["pair"] == p and recs[at]["side"] == side and idx.get(recs[at]["workload"], -1) > last:
+                    d, at = recs[at], at + 1
+                    n = d["workload"]
+                    last = idx[n]
+                    seen.add(n)
+                    if n == "size-build":
+                        out = (d["size_bytes"], d["build_s"])
+                    else:
+                        out = gate.Run(**{k: d[k] for k in fields})
+                        try:
+                            gate.check_run(out)
+                        except gate.GateStop as e:
+                            errors.setdefault((side, n), _err(e))
+                            continue
+                    res.setdefault(b, {}).setdefault(side, {}).setdefault(n, []).append(out)
+                for n in names:
+                    if n not in seen:
+                        errors.setdefault((side, n), "raised before its run was logged (replayed by --resume)")
+    if at != len(recs):
+        d = recs[at]
+        raise SystemExit(f"--resume: {path}: record {at} (pair {d['pair']} {d['side']} {d['workload']}) fits no session")
+    return res, errors
 
 
 def _p99(lat: list[float]) -> float:
@@ -348,9 +402,19 @@ def _gate(a, sides: dict) -> int:
     max_pairs = a.pairs if a.pairs <= 1 else max(a.pairs, a.max_pairs)  # a smoke never extends
     path = a.report or pathlib.Path("bench") / "reports" / f"wave-{a.n}.md"
     path.parent.mkdir(parents=True, exist_ok=True)
-    log = open(path.with_suffix(".jsonl"), "a")
+    raw = path.with_suffix(".jsonl")
     state = {"machine": None, "grew": False, "setup": set(), "steady": None, "pair": 0}
     facts = {"setup": {}, "setup errors": {}, "steady inserts": {}, "machine per session": []}
+    res, errors, pair = {}, {}, 0
+    if a.resume:  # the sides' data hold their setup; the log keeps only the completed pairs
+        res, errors = replay(raw, a.resume, baselines, names)
+        whole = raw.with_name(f"{raw.name}.before-resume-{a.resume}")
+        raw.rename(whole)
+        with open(whole) as src, open(raw, "w") as dst:
+            dst.writelines(line for line in src if json.loads(line)["pair"] < a.resume)
+        state["setup"], pair = set(sides), a.resume
+        facts["resumed"] = f"at pair {a.resume}: the pairs before it replayed from {whole}"
+    log = open(raw, "a")
 
     def machine_check(s):
         for attempt in range(4):
@@ -443,7 +507,6 @@ def _gate(a, sides: dict) -> int:
         gate.check_run(run)
         return run
 
-    res, errors, pair = {}, {}, 0
     shared = _running(RELEASE, SHARED_DATA)
     if shared:
         _cmd("sh", PG_SH, "stop")
@@ -493,6 +556,8 @@ def main(argv: list[str], lock: pathlib.Path = LOCK, quiet: pathlib.Path = QUIET
     ap.add_argument("--modules", default="", help="comma-separated modules with WAVE_WORKLOADS, e.g. bench.functions")
     ap.add_argument("--pg-search-docker", action="store_true")
     ap.add_argument("--report", type=pathlib.Path, help="default bench/reports/wave-<n>.md")
+    ap.add_argument("--resume", type=int, default=0, metavar="PAIR",
+                    help="continue a stopped run at this pair: the pairs before it come from the raw-runs log (`replay`), on the sides' set-up data")
     a = ap.parse_args(argv)
     if a.pg_search_docker:
         raise SystemExit("--pg-search-docker isn't built yet (D6 adds it, with Docker started by the user); pg_search rows read 'not run'")
@@ -504,6 +569,8 @@ def main(argv: list[str], lock: pathlib.Path = LOCK, quiet: pathlib.Path = QUIET
     if "head" not in sides or not {"pre", "prev"} & set(sides) or not set(sides) <= {"pre", "prev", "head"}:
         raise SystemExit("--side: head and at least one of pre, prev")
     check_sides(sides, a.dataset)
+    if a.resume and not all((s.data / "wave.stamp").exists() for s in sides.values()):
+        raise SystemExit(f"--resume: {', '.join(str(s.data) for s in sides.values() if not (s.data / 'wave.stamp').exists())} not set up: nothing to resume")
     # a SIGTERM or SIGHUP (a stopped background task) unwinds like Ctrl-C: servers stopped, the shared
     # server restarted, the lock removed
     old = {sig: signal.signal(sig, lambda signum, frame: sys.exit(128 + signum)) for sig in (signal.SIGTERM, signal.SIGHUP)}

@@ -2,6 +2,7 @@
 attribution, report, verdicts and bench lock, without a server."""
 
 import contextlib
+import dataclasses
 import json
 import pathlib
 import subprocess
@@ -360,3 +361,101 @@ def test_every_side_is_set_up_before_any_timed_pair(tmp_path, monkeypatch):
     rc = wave.main(sides_argv(tmp_path) + ["--pairs", "1", "--report", str(tmp_path / "r.md")], lock=tmp_path / "l", quiet=tmp_path / "q")
     assert events == [("setup", "prev"), ("setup", "head"), ("pair", 0)]
     assert rc == 1  # the stub failed every workload on head
+
+
+def logging_runner(log, fail=frozenset(), refused=frozenset()):
+    """fake(), writing each run to the raw-runs log the way wave's `workload` does: a size-build its
+    bytes and seconds; a run `check_run` refuses is logged, then raises. Every qps is distinct, so a
+    run's place in the results shows which session it ran in."""
+    state = {"pair": 0, "n": 0}
+
+    def runner(side, name):
+        if (side, name) in fail:
+            raise RuntimeError(f"{name} on {side}")
+        state["n"] += 1
+        if name == "size-build":
+            log.write(json.dumps({"pair": state["pair"], "side": side, "workload": name, "size_bytes": state["n"], "build_s": 2.0}) + "\n")
+            return state["n"], 2.0
+        run = gate.Run(name, qps=float(state["n"]), p99_ms=10.0, status="error" if (side, name) in refused else "ok")
+        log.write(json.dumps({"pair": state["pair"], "side": side, **dataclasses.asdict(run), "latencies_ms": [10.0]}) + "\n")
+        gate.check_run(run)
+        return run
+
+    return runner, state
+
+
+def test_replay_rebuilds_completed_pairs(tmp_path):
+    """--resume: the completed pairs' raw runs give back run_pair's results, each head run under the
+    baseline whose session it ran in (two head sessions in a row in odd pairs), a run that raised
+    before it was logged and one check_run refused as errors, and a pair cut short left out."""
+    names = ["sparse", "snippet", "size-build"]
+    path = tmp_path / "r.jsonl"
+    res, errors = {}, {}
+    with open(path, "w") as log:
+        runner, state = logging_runner(log, fail={("pre", "snippet")}, refused={("prev", "sparse")})
+        for pair in (0, 1):
+            state["pair"] = pair
+            wave.run_pair(pair, ["pre", "prev"], names, runner, res, errors, lambda side: contextlib.nullcontext())
+        log.write(json.dumps({"pair": 2, "side": "pre", **dataclasses.asdict(gate.Run("sparse", 1.0, 1.0)), "latencies_ms": [1.0]}) + "\n")
+    got, got_errors = wave.replay(path, 2, ["pre", "prev"], names)
+    assert got == res and len(res["prev"]["head"]["sparse"]) == 2
+    assert set(got_errors) == set(errors) == {("pre", "snippet"), ("prev", "sparse")}
+    assert got_errors["prev", "sparse"] == errors["prev", "sparse"]  # check_run's own message
+    with pytest.raises(SystemExit, match="fits no session"):
+        wave.replay(path, 2, ["prev", "pre"], names)  # another session order: the log doesn't replay
+
+
+def test_resume_continues_at_its_pair(tmp_path, monkeypatch):
+    """--resume N: no side set up again, the pairs from N on, the raw-runs log cut back to the pairs
+    before N (the whole log kept beside it)."""
+    from bench import corpus
+
+    (tmp_path / "data" / "synthetic-10000").mkdir(parents=True)
+    (tmp_path / "data" / "synthetic-10000" / "queries.jsonl").write_text(json.dumps({"kind": "or", "terms": ["w1"]}) + "\n")
+    monkeypatch.setattr(corpus, "DATA", tmp_path / "data")
+    monkeypatch.setattr(corpus, "load", lambda name: ["w1 w2"])
+    monkeypatch.setattr(gate, "machine_ok", lambda prev, sh=None: (True, (0.0, 0, "1")))
+    argv = sides_argv(tmp_path)
+    for s in ("prev", "head"):
+        (tmp_path / f"data-{s}").mkdir()
+        (tmp_path / f"data-{s}" / "wave.stamp").write_text("ed045fb207a0c9 synthetic-10000\n")
+    raw = tmp_path / "r.jsonl"
+    raw.write_text("".join(json.dumps({"pair": p, "side": s, "workload": "size-build", "size_bytes": 1, "build_s": 1.0}) + "\n"
+                           for p in (0, 1) for s in ("prev", "head") if (p, s) != (1, "head")))
+    monkeypatch.setattr(wave, "replay", lambda path, upto, baselines, names: ({}, {("head", "x"): "replayed"}))
+    events = []
+
+    def run_pair(pair, baselines, names, runner, res, errors, session, guard):
+        events.append(("pair", pair, errors.get(("head", "x"))))
+        errors.update({("head", n): "stub" for n in names})
+
+    monkeypatch.setattr(wave, "start", lambda side: "postgresql://bench@localhost:1/postgres")
+    monkeypatch.setattr(wave, "stop", lambda side: None)
+    monkeypatch.setattr(wave, "_running", lambda pg, data: data != wave.SHARED_DATA)
+    monkeypatch.setattr(gate, "_setup", lambda *a, **k: events.append(("setup",)) or {})
+    monkeypatch.setattr(wave, "run_pair", run_pair)
+    (tmp_path / "q").mkdir()
+    wave.main(argv + ["--pairs", "2", "--max-pairs", "2", "--resume", "1", "--report", str(tmp_path / "r.md")], lock=tmp_path / "l", quiet=tmp_path / "q")
+    assert events == [("pair", 1, "replayed")]
+    assert [json.loads(line)["pair"] for line in raw.read_text().splitlines()] == [0, 0]
+    assert len((tmp_path / "r.jsonl.before-resume-1").read_text().splitlines()) == 3
+    fresh = tmp_path / "fresh"
+    fresh.mkdir()
+    with pytest.raises(SystemExit, match="--resume: .*data-prev"):  # no data directory to resume on
+        wave.main(sides_argv(fresh) + ["--resume", "1"], lock=tmp_path / "l", quiet=tmp_path / "q")
+
+
+def test_guard_waits_out_critical_pressure(monkeypatch):
+    """Memory pressure level 4 before a workload waits up to PRESSURE_WAIT minutes for it to ease (a
+    passing spike doesn't throw away hours of pairs); still critical after that, the gate stops."""
+    slept = []
+    monkeypatch.setattr(wave.time, "sleep", slept.append)
+    monkeypatch.setattr(wave.shutil, "disk_usage", lambda p: type("U", (), {"free": 10**12})())
+    levels = iter(["4", "4", "1"])
+    monkeypatch.setattr(gate, "_sh", lambda cmd: next(levels))
+    wave._guard("pair 0 head sparse")
+    assert slept == [60, 60]
+    monkeypatch.setattr(gate, "_sh", lambda cmd: "4")
+    with pytest.raises(gate.GateStop, match="memory pressure level 4"):
+        wave._guard("pair 0 head sparse")
+    assert len(slept) == 2 + wave.PRESSURE_WAIT
