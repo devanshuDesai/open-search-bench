@@ -10,8 +10,12 @@ indexes. The policy, for a role that does not own the table, in three forms:
   setting  tenant = NULLIF(current_setting('app.tenant', true), '')::int
   in       tenant IN (SELECT tenant FROM rls_member WHERE member = current_user)
   any      tenant = ANY (ARRAY(SELECT tenant FROM rls_member WHERE member = current_user))
-`setting` and `any` give the planner a value it can hand to an index as a condition; `in` is a
-subquery, which the planner keeps as a filter above the scan and estimates to keep half the rows.
+  exists   EXISTS (SELECT 1 FROM rls_member m WHERE m.tenant = cohere_1m_s.tenant AND m.member = current_user)
+`setting` and `any` give the planner a value it can hand to an index as a condition; `in` and
+`exists` are subqueries, which the planner keeps as filters above the scan (a policy runs before
+the query's own quals, so it cannot become a join) and estimates to keep half the rows. pg_proven
+plans `in` as a semi-join would (the subquery's rows over the column's distinct values); `exists`,
+which refers to the row, it plans at half. The membership table is analyzed, as autovacuum would.
 Tenants 10 (1.3% of the rows), 100 (0.1%) and 1000 (86 rows). Each query: the 10 nearest rows of
 the table as the role sees it, scored against the exact 10 nearest of the tenant (skewfilters.py's
 truth); a row of another tenant would count as a miss, and is counted apart (`foreign`).
@@ -38,6 +42,7 @@ POLICIES = {
     "setting": "tenant = NULLIF(current_setting('app.tenant', true), '')::int",
     "in": "tenant IN (SELECT m.tenant FROM rls_member m WHERE m.member = current_user)",
     "any": "tenant = ANY (ARRAY(SELECT m.tenant FROM rls_member m WHERE m.member = current_user))",
+    "exists": f"EXISTS (SELECT 1 FROM rls_member m WHERE m.tenant = {T}.tenant AND m.member = current_user)",
 }
 TENANTS = [(10, "tenant 10 (1.3%)"), (100, "tenant 100 (0.1%)"), (1000, "tenant 1000 (86 rows)")]
 SETTINGS = {
@@ -71,6 +76,7 @@ def run(ds, engines, nq=100):
                     c.execute(f"GRANT SELECT ON {T}, rls_member TO rls_{form}")
                     c.execute(f"CREATE POLICY by_{form} ON {T} TO rls_{form} USING ({cond})")
                     c.execute("INSERT INTO rls_member VALUES (%s, 0)", (f"rls_{form}",))
+                c.execute("ANALYZE rls_member")
                 c.execute("SET LOCAL enable_seqscan = off")
                 c.execute("SET LOCAL statement_timeout = '20s'")
                 sql = f"SELECT id FROM {T} ORDER BY embedding <=> %s::halfvec LIMIT 10"
