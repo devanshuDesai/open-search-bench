@@ -3892,9 +3892,10 @@ We ran 12 rounds of random churn with pg_proven preloaded (so the worker can run
 pg_proven 47583a6 adds a rule for a table whose rows are replaced: after a fold, a format 5
 index that holds as many rows that vacuum removed since its build as the build had is rebuilt
 too, at any `proven.reindex_growth` above 0. The metapage now stores the rows the cache holds,
-which each fold that writes a cache sets, so the count of removed rows is exact: the built rows
-and the folded records, less the cached rows. (A metapage written before the field reads 0 there,
-and the rule waits for a fold that writes a cache.) For the churn above the rule fires after round
+which each fold that writes a cache sets, and counts the removed rows as the built rows and the
+folded records, less the cached rows. (A metapage written before the field reads 0 there, and the
+rule waits for a fold that writes a cache.) We called that count exact; it was not, where a fold
+writes no cache or the table is emptied (P61). b3a0f16 counts the removed rows in the metapage. For the churn above the rule fires after round
 10, as `proven.reindex_growth = 2` did, so the table shows the default's behavior; the pages then
 hold at most about one build's worth of dead records (482 MB at 800k, 5.9 GB at 10M) before a
 rebuild. once.py A7 tests it: 20,000 rows, 6,000 replaced a round with a vacuum; no rebuild after

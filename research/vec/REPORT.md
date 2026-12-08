@@ -1154,6 +1154,8 @@ and after it. VectorChord is writes.py's (2,000 lists, `rerank_in_table`, epsilo
   back to 16 MB. At the default of 4 it would have waited for 3 times the build's rows to be
   replaced, so pg_proven 47583a6 also rebuilds an index once vacuum has removed as many rows since its
   build as the build had: for this churn, after round 10, as above (once.py A7 tests the rule).
+  pg_proven b3a0f16 counts those rows in the metapage, fold by fold, so that the rule also holds
+  on a node that lost its cache file or emptied its table (once.py A8; JOURNAL P61).
 - Details in JOURNAL P60.
 
 ### Cohere 10M in Postgres
