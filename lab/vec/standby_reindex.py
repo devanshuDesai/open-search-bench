@@ -60,6 +60,7 @@ def main():
     ap.add_argument("--settle", type=float, default=20)
     ap.add_argument("--after", type=float, default=240)
     ap.add_argument("--variant", choices=["preload", "nopreload", "codes_in_pages"], default="preload")
+    ap.add_argument("--probe", action="store_true", help="print the standby's backends (state, wait event, statement age) every 0.5 s after the REINDEX")
     a = ap.parse_args()
     ds = Dataset("cohere-1m")
     n = a.rows
@@ -135,6 +136,13 @@ def main():
                     ready = time.time()
             if replayed and ready and time.time() > max(replayed, ready) + 30:
                 break
+            if a.probe and (ready is None or time.time() < ready + 3):
+                with ops.connect(S) as c:
+                    for r in c.execute("SELECT pid, backend_type, state, wait_event_type, wait_event, round(extract(epoch FROM now() - query_start)::numeric, 1), left(query, 40) "
+                                       "FROM pg_stat_activity WHERE pid <> pg_backend_pid() AND (state = 'active' OR backend_type NOT IN ('client backend')) "
+                                       "AND backend_type NOT IN ('checkpointer', 'background writer', 'walwriter', 'logical replication launcher', 'io worker', 'archiver')").fetchall():
+                        print(f"probe {time.time() - events['reindex_start']:6.1f}", *r, sep="\t", flush=True)
+                time.sleep(0.3)
             time.sleep(0.2)
         events["standby_replayed"] = replayed
         events["standby_new_cache"] = ready

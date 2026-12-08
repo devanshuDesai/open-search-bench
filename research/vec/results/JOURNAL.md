@@ -3528,3 +3528,36 @@ at probes 320, in 13.7 to 224 ms.
 search costs what exact search costs (8 ms for tags 300 to 303). Tags grouped more tightly than in
 the test could beat the margin; exact search is not affected. Common tags lose some speed at a
 target (tag 1 at 0.9: 0.83 ms against 0.70 ms) because the estimate stays cautious for them.
+
+## P55. A standby under load after a REINDEX on the primary (2026-12-08)
+
+The red team's objection: in format 5 a standby has no cache for an index that the primary
+REINDEXed, so its queries fall back to sequential scans. `lab/vec/standby_reindex.py` measures
+what a client of the standby sees. A primary and a streaming standby hold 300,000 Cohere rows
+(halfvec). Four clients query the standby at a fixed total rate (LIMIT 10, `proven.recall` 0.95,
+`statement_timeout` 1 s), each query timed from when it was due. After 20 s the primary runs
+`REINDEX INDEX CONCURRENTLY` (20 to 21 s). pg_proven ed52090.
+
+- **Format 5 with `proven.preload`, 100 queries a second** (two runs): the standby replayed the
+  swap 20.4 and 21.4 s after the REINDEX began, and its new cache appeared 28.0 and 27.1 s
+  later. In between, the planner chose parallel sequential scans (exact; 0.2 to 0.3 s each, by
+  `pg_stat_activity` sampled every 0.5 s). Four clients cannot keep up with 100 queries a second
+  at that cost, so queries queued: the wait from a query's due time rose to 24 s, and fell back to
+  2 ms when the cache appeared. No query failed or timed out. I first read the wait as a backend
+  stuck where `statement_timeout` could not reach it; the sampling showed every statement under
+  0.3 s old.
+- **Without preload:** the same (27.8 s). The first query after the swap starts the rebuild, as
+  preload's check does when the old index's file is removed.
+- **At 2 queries a second:** the cache appeared 4.2 s after the swap. Under load, the sequential
+  scans' processes (each query with two parallel workers) take the CPU the rebuild's threads need,
+  and the rebuild takes 6.5 times as long.
+- **`codes_in_pages`:** the cache appeared 0.2 s after the swap; one second had a p99 of 477 ms,
+  and 40 of 5,156 queries took over 50 ms.
+
+Starting the standby's rebuild when it replays the end of the primary's build, not the swap,
+would gain only the validation phase (about 1.5 s here): the rebuild needs the new build's basis
+and row list, which the primary writes at the end of its build. A build that wrote those first
+would let a standby encode beside the primary; it is not built. The pg_proven README (b6f0a0f) now
+gives these numbers, and says to use `codes_in_pages`, or `proven.reindex_growth = 0` and a
+REINDEX at a quiet hour, for standbys that serve many queries. The automatic REINDEX makes the same
+gap on each standby.
