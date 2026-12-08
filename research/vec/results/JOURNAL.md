@@ -4211,3 +4211,125 @@ each filter, proven at 0.9 finds more on four filters of six, in 0.56 to 0.006 o
   estimate is high (a skewed column without statistics), the scan searches again for more rows,
   and rows that come too late to hand out in order are left out. A saved plan keeps the estimate
   of the last plan this backend made for the index.
+
+## P64. A review of the filter fixes: each scan takes its share from its own plan (2026-12-08)
+
+A sub-agent read the code of P63's fixes (pg_proven f5794f8 to afd8d10, kernel fb6ccd3 to db402e2)
+and ran nothing. Its findings, and what we did with each:
+
+1. **The planner's figures reached the scan through one value a backend, not through the plan.**
+   amcostestimate wrote the LIMIT and the share for the last path it costed for an index, and every
+   later scan of that index read it. A saved plan (a generic plan, PL/pgSQL's static SQL, a
+   driver's prepared statement after five runs) took the share of whatever query was planned last;
+   in one statement with two scans of the index (UNION ALL, a CTE, a LATERAL subquery) the last
+   planned set both; on a partitioned table only the last partition costed had its own.
+   **Fixed.** amcostestimate now writes the share into the path's row estimate, in its fraction
+   (the rows are a whole number; the fraction holds one of 1,001 steps from 1 down to a
+   millionth, and EXPLAIN, which prints rows with no decimals, shows the same). The executor's start hook walks
+   the plan: for each ordered scan of a proven index it takes the share from that scan's plan
+   rows, the LIMIT and OFFSET of the Limit node above it (a constant or a statement parameter),
+   and the share of rows kept by the quals and joins between them (a join counts for its outer
+   side: its rows over the outer side's). The scan takes these at its first rescan, by the address
+   of its ORDER BY keys, which the executor hands to every rescan of that scan.
+   `tests/once.py` Q9 reads what each scan prepared (a DEBUG1 line) in each case: plain, `price <
+   10`, OFFSET, a generic plan with another plan of the index made between its runs (with and
+   without `price`), UNION ALL of the two, a partial index, a semi-join, and LATERAL. Each gets its
+   own share and LIMIT. `sql/check.sql` gains three checks at `proven.recall` 0.99, 1,000 rows:
+   a saved plan run after another plan of the index, one branch of a UNION ALL, and a partitioned
+   table; each found 1,000 of the true 1,000 (the check asks for 950), with no query short. On
+   afd8d10 the first of them fails: 500 of 1,000. (A CTE is not tested.)
+2. **A partial index made the share far too small.** The planner drops a qual that the index's
+   predicate implies from the index's quals, but not from the table's rows, so `WHERE tenant = 42`
+   on an index `WHERE tenant = 42` counted as a filter that keeps one row in 100. **Fixed:** the
+   index's own quals now include its predicate (`add_predicate_to_index_quals`). Q9 checks it.
+3. **The share misses what the executor drops above the scan, and depends on estimates.**
+   - Joins and semi-joins: **fixed** for the outer side of a join, as in 1. (Q9: semi-join 240 rows
+     at LIMIT 10, share 0.1.)
+   - `LIMIT $1`: **fixed** (the Limit node's count is evaluated when it is a parameter).
+   - A generic plan estimates `price < $1` at one row in 3, whatever `$1` is; a table never
+     analyzed has default estimates; the planner multiplies the shares of correlated quals. **Not
+     fixed:** the scan prepares for what its plan estimates. Where the estimate is high it searches
+     again for four times as many rows, and rows it can no longer hand out in order are left out.
+     Where it is low it prepares more rows than it needs. The README says so.
+   - Quals on columns the index does not hold that go with the vector get no read-on. **Not
+     fixed.**
+4. **The kernel's "fewer kept rows than chance explains" took the average list's size.** A query
+   whose nearest lists are small read on under any filter, even one that keeps every row, and
+   under a sparse filter could go to a search of every list. **Fixed** in kernel bb39729: the
+   rows a random filter would leave are the rows in the lists asked for times the share kept, and
+   the bar is three standard deviations of that count (the "or half" bar is gone). A random
+   filter falls below it in about one search in 700. Reading on now selects the nearest lists in
+   batches that double, not by sorting every list that holds kept rows. The search of every list
+   so reached runs with no read-ahead, as other searches of every list do. `tests/exact.rs` now
+   checks that at most one search in 50 under its random filters reads every list (bb39729's
+   message says "as often as they read on", which is wrong).
+5. **Low.** pg_proven's retry loop asked the kernel again with four times the lists after the
+   search had found every kept row; it no longer does (`hits < kept rows`). `waited()` still counts
+   the faults of the search of every list that a search of some lists turns into: not fixed.
+
+**What the fixes do on Cohere 1M.** pg_proven afd8d10 (proven db402e2) and 497e7bf (proven
+bb39729) were swapped in and out of the scorecard cluster in turns (old, new, new, old), with the
+same 100 queries each time. Found of the true 10 at targets 0.9 and 0.99; times are the mean of
+two medians of a build's two turns, in ms. No query of either build came back short.
+
+| Filter | afd8d10 0.9 | new 0.9 | afd8d10 0.99 | new 0.99 |
+|---|---|---|---|---|
+| same topic | 0.991, 1.96 | 0.991, 1.85 | 1.000, 2.48 | 1.000, 2.56 |
+| far topic | 0.976, 3.48 | 0.994, 3.06 | 0.973, 2.73 | 0.990, 3.35 |
+| price < 10 | 0.942, 2.58 | 0.942, 2.62 | 0.995, 4.39 | 0.995, 4.94 |
+| price < 1 | 0.944, 18.8 | 0.944, 16.2 | 0.998, 24.0 | 0.998, 23.0 |
+| same topic, price < 10 | 0.999, 3.55 | 0.999, 3.85 | 1.000, 4.10 | 1.000, 4.29 |
+| far topic, price < 10 | 0.951, 4.02 | 0.969, 3.49 | 0.979, 4.55 | 0.987, 4.15 |
+
+A topic far from the query now meets its target at 0.99 (0.990, against 0.973). We did not measure
+why. The likely cause: the lists nearest these queries hold more rows than the average list, so
+counted by their own sizes they should hold more of the topic's rows than before, and the search
+reads on further. Exact search took the same time on both builds (49 to 57 ms under `price < 10`,
+80 to 85 ms under `price < 1`). The times differ by no more than this machine's drift between
+turns (one build's own medians for one filter differ by up to 1.2 ms).
+
+On `skewfilters.py`'s ten filters, which keep rows at random (tenants and tags of Zipf sizes), in
+turns the same way, the new build found as much as afd8d10 in each of the 40 cases (ten filters,
+four targets), and 0.001 to 0.003 more in five of them (tag 10 at 0.9: 0.937 against 0.935; tag
+100 at 0.9: 0.951 against 0.948). No query came back short. The times were within the drift: the
+slowest filter, "any of tags 300 to 303", took 12.9 to 15.5 ms on both.
+
+`corrfilters.py run proven` on the new build (log.tsv, 24 rows; found of the true 10, and median
+ms; no query short). Most of this run's times are above those of the turns just before it, for
+the same build and filter, by up to 40% (same topic at 0.9: 2.50 ms, against 1.82 and 1.87), and
+one is below (far topic at 0.9: 2.73 ms, against 2.98 and 3.14): this machine's speed drifts.
+
+| Filter | 0.9 | 0.95 | 0.99 | exact |
+|---|---|---|---|---|
+| same topic | 0.991, 2.50 | 0.998, 2.72 | 1.000, 3.50 | 2.74 |
+| far topic | 0.994, 2.73 | 0.985, 2.96 | 0.990, 4.65 | 3.18 |
+| price < 10 | 0.942, 3.02 | 0.979, 3.80 | 0.995, 4.92 | 53.5 |
+| price < 1 | 0.944, 16.0 | 0.979, 18.7 | 0.998, 22.3 | 86.6 |
+| same topic, price < 10 | 0.999, 3.13 | 1.000, 4.56 | 1.000, 4.66 | 4.05 |
+| far topic, price < 10 | 0.969, 4.24 | 0.971, 4.22 | 0.987, 4.66 | 3.52 |
+
+Every target holds on every filter but one: far topic and `price < 10` at 0.99 found 0.987 (0.979
+on afd8d10). Far topic finds more at 0.9 (0.994) than at 0.95 (0.985): the
+lists a search reads on to depend on how many it was asked for, and we did not look further. Against
+HNSW and VectorChord on the same table (P63's D1 run), far topic at 0.9 is now 0.994 in 2.7 ms,
+against HNSW's 0.883 in 261 ms and VectorChord's 0.473 in 68.5 ms.
+
+**What remains.**
+
+- The scan prepares for what its plan estimates. A generic plan estimates `price < $1` at one row
+  in 3, whatever `$1` is; a table never analyzed has default estimates; the planner multiplies the
+  shares of correlated quals. Where the estimate is high, the scan searches again for four times
+  as many rows, and rows it can no longer hand out in order are left out; where it is low, the
+  first search prepares more rows than it needs.
+- Quals on columns the index does not hold that go with the vector (a `price` that rises with a
+  topic) get no read-on: the search reads its lists as for a random filter.
+- A scan with no LIMIT the walk can reach (one below a sort, an aggregate or a join's inner side,
+  or a LIMIT of an expression) prepares for 10 rows over its own share, and searches again for more
+  as the executor asks.
+- `waited()` counts the page faults of a search of every list that a search of some lists turns
+  into.
+
+On the final build (542204fb0adf, kernel from git at bb39729): `check.sql` with and without
+`shared_preload_libraries` (0 of 175 comparisons differ, the 10 expected errors, the three new
+checks 1,000 of 1,000) and Q9 pass. The full `tests/once.py` passed 82 of 82 on the build before it,
+made from the same kernel source through a local path.
