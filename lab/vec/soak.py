@@ -48,6 +48,8 @@ WRITERS = int(os.environ.get("WRITERS", "2"))
 BATCH = int(os.environ.get("BATCH", "50"))
 RATE = float(os.environ.get("RATE", "300"))  # rows changed a second, all writers together (an hour uses 650k new vectors)
 SB = os.environ.get("SB", "1GB")
+WAL_KEEP = os.environ.get("WAL_KEEP", "2GB")  # wal_keep_size and max_wal_size: lower them on a small disk
+MAX_WAL = os.environ.get("MAX_WAL", "2GB")
 SQL = "SELECT id, embedding <=> %s AS d FROM s ORDER BY embedding <=> %s LIMIT 10"
 NODES = {"primary": (PDIR, PORT), "standby": (SDIR, PORT + 1)}
 
@@ -69,8 +71,8 @@ def setup():
     W.pg("initdb", "-D", PDIR, "-U", "bench", "--data-checksums")
     with open(PDIR / "postgresql.conf", "a") as f:
         f.write(f"listen_addresses = 'localhost'\nport = {PORT}\nunix_socket_directories = ''\nshared_buffers = {SB}\n"
-                "wal_level = replica\nmax_wal_senders = 4\nwal_keep_size = 2GB\nhot_standby = on\nhot_standby_feedback = on\n"
-                "max_wal_size = 2GB\nmax_connections = 40\nmax_worker_processes = 16\njit = off\n"
+                f"wal_level = replica\nmax_wal_senders = 4\nwal_keep_size = {WAL_KEEP}\nhot_standby = on\nhot_standby_feedback = on\n"
+                f"max_wal_size = {MAX_WAL}\nmax_connections = 40\nmax_worker_processes = 16\njit = off\n"
                 "shared_preload_libraries = 'pg_proven'\nproven.preload = on\nproven.replaced_cache_keep = 0\n"
                 "autovacuum_naptime = 10s\nlog_autovacuum_min_duration = 0\nlog_line_prefix = '%m [%p] %b '\n")
     with open(PDIR / "pg_hba.conf", "a") as f:

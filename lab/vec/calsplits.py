@@ -13,7 +13,12 @@ matrix the rest is arithmetic, done here as pg_proven does it:
   which is exact);
 - the held-out queries then find their mean share at that count.
 
-So SPLITS random splits of the 1,000 queries cost no more searches than one. Reported, for each
+So SPLITS random splits of the 1,000 queries cost no more searches than one.
+
+Phase 2 studies an index that keeps its side-A lists, so proven.reindex_growth is 0 (ALTER SYSTEM)
+for it: since pg_proven 347dfe5 the default rebuilds the index while side B loads, as side B's rows
+go to lists several times as long as the build's (twice in one run: at 593k and 800k rows held).
+The setting is reset afterwards. Reported, for each
 phase and sample size: how often the held-out set's mean misses the target, overall and for its
 side-B queries alone; the same for the plain mean (the first version) and the build's table; a
 sample of side-A queries alone applied to side-B queries (a stale sample); and the phase-1 table
@@ -220,6 +225,8 @@ def main():
 
             s1, counts1 = phase("side A only")
             check(c, s1, counts1, rng)
+            c.execute("ALTER SYSTEM SET proven.reindex_growth = 0")
+            c.execute("SELECT pg_reload_conf()")
             for lo in range(D.FROM, W.BASE, G.CHUNK):
                 c.execute("INSERT INTO g SELECT b.* FROM base b JOIN drift_rank d USING (id) WHERE d.r >= %s AND d.r < %s ORDER BY d.r",
                           (lo, min(lo + G.CHUNK, W.BASE)))
@@ -228,6 +235,8 @@ def main():
             c.execute("ANALYZE g")
             G.wait_for_folds(c)
             phase("side B loaded", kept=s1, same_counts=counts1)
+            c.execute("ALTER SYSTEM RESET proven.reindex_growth")
+            c.execute("SELECT pg_reload_conf()")
             c.execute("DROP INDEX g_ix")
             c.execute(f"CREATE INDEX g_ix ON g USING {D.ENGINES['proven'][0]}")
             phase("rebuilt on both sides")
