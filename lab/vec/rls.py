@@ -14,8 +14,9 @@ indexes. The policy, for a role that does not own the table, in three forms:
 `setting` and `any` give the planner a value it can hand to an index as a condition; `in` and
 `exists` are subqueries, which the planner keeps as filters above the scan (a policy runs before
 the query's own quals, so it cannot become a join) and estimates to keep half the rows. pg_proven
-plans `in` as a semi-join would (the subquery's rows over the column's distinct values); `exists`,
-which refers to the row, it plans at half. The membership table is analyzed, as autovacuum would.
+(proven.rewrite_policies, on by default) rewrites both as the `any` form when a proven index holds
+the column; HNSW and VectorChord get them as written. The membership table is analyzed, as
+autovacuum would.
 Tenants 10 (1.3% of the rows), 100 (0.1%) and 1000 (86 rows). Each query: the 10 nearest rows of
 the table as the role sees it, scored against the exact 10 nearest of the tenant (skewfilters.py's
 truth); a row of another tenant would count as a miss, and is counted apart (`foreign`).
