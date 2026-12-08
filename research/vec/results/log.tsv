@@ -5588,3 +5588,4 @@ levels=128,128,256,256	clip=4	k=10	probe=316/316	recall=1.0000	identical=20/20	m
 2026-12-08T21:55:25	reembed	cohere-1m	engine=hnsw	build=pg-fold	phase=rebuilt	rows=200000	setting=SET hnsw.ef_search = 40	recall=0.9378	recall_p5=0.70	ms_p50=1.43	ms_p95=1.79	build_s=101.2	index_mb=390
 2026-12-08T21:55:28	reembed	cohere-1m	engine=hnsw	build=pg-fold	phase=rebuilt	rows=200000	setting=SET hnsw.ef_search = 80	recall=0.9752	recall_p5=0.90	ms_p50=2.43	ms_p95=2.95	build_s=101.2	index_mb=390
 2026-12-08T21:55:32	reembed	cohere-1m	engine=hnsw	build=pg-fold	phase=rebuilt	rows=200000	setting=SET hnsw.ef_search = 160	recall=0.9896	recall_p5=0.90	ms_p50=4.12	ms_p95=5.12	build_s=101.2	index_mb=390
+2026-12-08T21:55:41	reembed	cohere-1m	engine=hnsw	build=pg-fold	phase=rebuilt	rows=200000	setting=SET hnsw.ef_search = 320	recall=0.9936	recall_p5=0.90	ms_p50=9.00	ms_p95=12.18	build_s=101.2	index_mb=390
