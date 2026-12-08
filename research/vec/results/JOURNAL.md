@@ -3561,3 +3561,26 @@ would let a standby encode beside the primary; it is not built. The pg_proven RE
 gives these numbers, and says to use `codes_in_pages`, or `proven.reindex_growth = 0` and a
 REINDEX at a quiet hour, for standbys that serve many queries. The automatic REINDEX makes the same
 gap on each standby.
+
+## P56. A stronger HNSW graph on GloVe 1M (2026-12-08)
+
+The red team's objection (round 4, item 6): HNSW ran only at m 16, so its ceiling of 0.929 on
+GloVe 1M shows our settings, not HNSW. `pgbench.py` gains the engine `hnsw32` (m 32,
+ef_construction 400: twice the links and twice the build effort). One session on pg-fold (pg_proven
+ed52090), 200 queries, halfvec: the m 16 graph built again (358.3 s, 710 MB), the m 32 graph
+(1,559.2 s, 871 MB), then each engine's sweep. A container restart stopped the first attempt during
+the m 32 build; the m 16 index had committed, and the second attempt reused it and built m 32 from
+the start.
+
+- **HNSW m 32** found 0.5565 to 0.9665 for `ef_search` 10 to 1,000, in 0.94 to 42.9 ms: about twice
+  the time of the m 16 graph at each `ef_search`, with more recall. Its best, 0.9665 in 42.9 ms,
+  is above m 16's best (0.9235 in 16.7 ms) and below proven's 0.9855 in 3.17 ms.
+- **At nearby recall** proven is 11 times faster near 0.91 (0.9085 in 1.24 ms; m 32 0.918 in
+  13.6) and 16 times near 0.95 (0.947 in 1.71; m 32 0.952 in 27.0).
+- **proven.recall** found 0.9085, 0.947 and 0.9855 for 0.9, 0.95 and 0.99 on these 200 queries:
+  misses of 0.003 and 0.0045 at the two higher targets (on 500 queries in P51: 0.914, 0.955,
+  0.9886).
+
+The REPORT's "Few dimensions" section and a new objection row ("You tuned the competitors badly")
+carry this. Not done: a stronger HNSW at Cohere 10M (ef_construction 64 took 11 hours there), and
+any retuning of VectorChord.
