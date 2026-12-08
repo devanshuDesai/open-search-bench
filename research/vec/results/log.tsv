@@ -5504,3 +5504,4 @@ levels=128,128,256,256	clip=4	k=10	probe=316/316	recall=1.0000	identical=20/20	m
 2026-12-08T19:49:21	rls_run	cohere-1m/halfvec	engine=vchordrq	policy=in	setting=probes=20,prefilter	tenant=tenant 100 (0.1%)	in_index=False	recall=0.3390	ms_median=19.509	ms_p95=30.330	short=8	foreign=0	timeouts=0	nq=100
 2026-12-08T19:49:36	rls_run	cohere-1m/halfvec	engine=vchordrq	policy=in	setting=probes=80,prefilter	tenant=tenant 100 (0.1%)	in_index=False	recall=0.6170	ms_median=38.569	ms_p95=59.269	short=0	foreign=0	timeouts=0	nq=100
 2026-12-08T19:49:45	rls_run	cohere-1m/halfvec	engine=vchordrq	policy=any	setting=probes=20,prefilter	tenant=tenant 100 (0.1%)	in_index=False	recall=0.3390	ms_median=19.572	ms_p95=27.949	short=8	foreign=0	timeouts=0	nq=100
+2026-12-08T19:50:00	rls_run	cohere-1m/halfvec	engine=vchordrq	policy=any	setting=probes=80,prefilter	tenant=tenant 100 (0.1%)	in_index=False	recall=0.6170	ms_median=39.174	ms_p95=57.624	short=0	foreign=0	timeouts=0	nq=100
