@@ -395,6 +395,16 @@ def memory(engines):
                     maintenance_work_mem=mwm, ok=e is None, s=f"{s:.1f}", error=err(e), recall=rec, setting=";".join(SEARCH[engine]),
                     peak_rss_mb=max(p[0] for p in peak) >> 20, peak_usage_mb=int(cg("memory.max_usage_in_bytes")) >> 20,
                     failcnt=cg("memory.failcnt").strip(), oom_kills=ooms() - oom0)
+                if e is not None:
+                    # A fast shutdown sent while the postmaster begins its crash recovery left it in
+                    # "stopping" with no startup process (Postgres 18.7): wait until it serves again.
+                    cg("memory.limit_in_bytes", -1)
+                    for _ in range(120):
+                        try:
+                            with W.connect():
+                                break
+                        except psycopg.Error:
+                            time.sleep(0.5)
                 stop()
                 if e is not None:
                     # (a backend killed by the OOM killer: the server restarted itself; the index may be left invalid)
