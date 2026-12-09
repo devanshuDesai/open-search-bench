@@ -4933,3 +4933,227 @@ What it does not show: days of writes, a crash during the run, or a failover (on
 multi-machine tests cover those). The query time grew with the table (1.9 times the rows; the
 index's pages grew to 150 MB before the rebuild). The primary's largest backend grew to 38 MB and
 held there for the last 16 minutes; a longer run would show whether that is a ceiling.
+
+## P70. Red-team round 6: assertions on, an amcheck for proven, and the objections a buyer can still raise (2026-12-09)
+
+A sub-agent read the REPORT, the README, the code and the journal as a competitor's engineer
+would, and listed the 15 strongest reasons left not to migrate, most damaging first, with ten
+quotes in the REPORT that claim more than the evidence shows. It ran nothing. This round acts on
+what one machine can test.
+
+**What we cannot close here.** Managed services (RDS, Cloud SQL, Azure) do not ship pg_proven,
+and it needs a superuser, `shared_preload_libraries` for some features, background workers and
+files under the data directory. pg_proven is days old, most of its recent commits are on a draft
+branch, and no production user runs it. Every review so far, security included, was by our own
+sub-agents. The REPORT says all of this; this round adds nothing to change it.
+
+**The overclaims (open-search-bench ba79ca9).** Each quote now carries its condition:
+- 64 and 256 connections: proven's rates there came from a run on its fixed build, not in turn
+  with HNSW's and VectorChord's (whose indexes did not change). In turn with them, on the build
+  before, proven served 4,621 queries a second at 64. VectorChord's setting found 0.932, not 0.97.
+- x86, 7.1 to 8.4 times HNSW at 0.998: a ratio across sessions on a host that drifts by up to
+  about 20%.
+- 3,072 d: 200,000 rows of OpenAI 500k lifted with noise, not a real 3,072-d set.
+- Scale-out: the four shards ran on one 4-core machine, so 3.3 times HNSW is throughput on one
+  machine. The tests across simulated machines used Cohere 100k; 10M across machines is untested.
+- Row-level security: for the smallest tenant (86 rows), a b-tree on the tenant column, then a
+  sort, answers in 0.44 ms against proven's 0.38. For small tenants the competition is a b-tree.
+- 10M: VectorChord was measured earlier the same day, with 10,000 lists, and not rebuilt; shards
+  of 250k rows are a design, since we sharded at most 1M rows in all.
+- Memory: the median lead holds with the default sketches (1.4 to 3.0 times PRISM's), but the p95
+  needs `sketch_dims = 384`, a build option; one client, 300 queries a setting.
+- Drift: HNSW's load time ran while other work used a core.
+
+**User-named lists and the automatic rebuild (item 3).** The rebuild worker passed over every
+index whose `lists` the user named. The 10M results use `lists = 12649`, so at that setting no
+rebuild ran for removed rows or crowded lists either: the pages would grow 632 bytes for each
+inserted row until a REINDEX by hand, and re-embedded rows would crowd a few lists, as in P67
+before its fix. pg_proven 7e183f1 keeps only the growth rule off for such an index (a rebuild keeps
+the user's number of lists, so growth alone gives it nothing). The rule for removed rows applies,
+and so does the rule for crowded lists, measured past what the index's growth explains (a review
+sub-agent found that list lengths grow with the rows, so the plain rule would rebuild a named
+index at each doubling for nothing). The rebuild keeps `lists`. once.py A3 checks both halves:
+growth from 20,000 to 50,000 rows starts no rebuild of the named index, and after 25,000 of its
+rows are deleted and vacuumed, the worker rebuilds it, `lists=50` kept, and 0 of 20 exact queries
+differ. A9 (re-embedded rows) still passes: 16.4 times crowded, rebuilt; 1.27 times, not.
+
+**Assertions on (items 2 and 12).** Postgres 18.7 built with `--enable-cassert --enable-debug`
+(`/root/vecbench/pg-cassert`), pgvector and pg_proven built against it. `check.sql` with and
+without the library preloaded: no assertion failure, all counts of queries that differ from a
+sequential scan are 0, and the 20 errors are the 20 the script expects (the same list as on the
+release build). once.py, all 57 tests, on the same build: 87 of 88 checks passed in the first run.
+The one that failed is F4's check that today's layout (`codes_in_pages`) makes VACUUM wait for the
+copy of the cache from the pages: VACUUM completed in 0.5 s. The test started the query's thread,
+slept 0.1 s, then ran VACUUM; with assertions on, a new backend starts slower, and the query did
+not yet hold the fold lock. F4 alone passed. pg_proven 0c826cf makes F4 wait until the query holds
+that lock (in pg_locks), and F4 passes on both builds: VACUUM times out on the lock in 0.2 s. No
+check failed for a crash. The nodes' logs were removed with the nodes, so we did not search them
+for assertion failures; a failed assertion ends its process, the postmaster then ends every
+backend, and a test with a connection open would have failed.
+
+**An amcheck for proven (item 7).** `proven_verify(index, queries => 100, k => 10)` checks an index
+without changing it. 'cache file' reads, from disk, the whole cache file the metapage names, and
+checks its trailer and checksum. A server reads each file whole once, when a backend first maps
+it, and then trusts it; so bytes that change under the file system later (bad media or memory)
+were found by nothing before. 'exact answers' uses rows of the table as queries; through this
+backend's own map, the index's exact top k must have the same distances as a sequential scan's,
+in one statement and so in one snapshot. A row is its own nearest, so a damaged code of a row
+fails the query made of its vector.
+
+A review sub-agent read the first version and found seven faults; all are fixed:
+- Security: the queries compute the index's expression and predicate, which can call functions
+  of the table's owner, as the caller. A table owner could so take a superuser's rights when the
+  superuser verified the index. Now only the owner may run the answers check on an index whose
+  first key is an expression or that has a predicate. `proven_calibrate` had the same hole (it
+  let a superuser or a member of the owner's role through) and has the same rule now.
+- The cache check went through the backend's map, so in a new backend the open path found the
+  damage, removed the file and made a new one, and the check then reported "no cache" or a sound
+  new file. It now reads the file from disk and changes nothing.
+- A cast to `bit` without a length cut bit queries to one bit; zero vectors under cosine and NULLs
+  counted as differences; "not checked" came back as false; an error in a search lost the cache
+  row; a damaged cache was searched. All fixed, with tests in check.sql for each (an expression
+  and partial index as owner and not, NULLs and zero vectors with every row as a query, k = 1000
+  past the rows, bit vectors under Hamming distance).
+
+once.py V1 damages 1 MiB in the middle of a 13 MB cache file through a second mapping and puts its
+modification time back. proven_verify finds it in the backend that has the file mapped and in a
+new one, and leaves the file. A new backend that searches finds the damage when it maps the file,
+removes it and makes the cache again; 0 of 40 queries differ. But the backend that mapped the file
+before keeps its map until the next fold: there, 41 to 43 of 100 exact queries were wrong, and
+proven_verify's answers check said so, until REINDEX INDEX CONCURRENTLY. Postgres's page checksums
+do not cover the cache file, so the README now says to run proven_verify on a schedule, as one
+runs amcheck.
+
+**SERIALIZABLE (item 5; lab/vec/serial.py).** proven sets `ampredlocks` off, as pgvector's HNSW
+does, so under SERIALIZABLE Postgres locks the whole index for each scan, and an insert conflicts
+with every search beside it. The test: 100,000 rows of Cohere 1M, 8 clients for 60 s, each
+transaction the 10 nearest rows to a new vector, then an INSERT of it, then COMMIT ("is there a near
+duplicate? if not, add it"). A transaction that fails with SQLSTATE 40001 is counted, not retried.
+
+| index | level | commits/s | 40001 share of attempts | p50 ms | p99 ms |
+|---|---|---|---|---|---|
+| proven (recall 0.95) | SERIALIZABLE | 221 | 0.693 | 8.89 | 18.35 |
+| HNSW (ef_search 40) | SERIALIZABLE | 260 | 0.689 | 6.90 | 19.51 |
+| none (sequential scan) | SERIALIZABLE | 12 | 0.857 | 87.06 | 118.93 |
+| proven | READ COMMITTED | 783 | 0 | 9.58 | 21.84 |
+| HNSW | READ COMMITTED | 661 | 0 | 11.23 | 26.98 |
+| none | READ COMMITTED | 83 | 0 | 96.23 | 143.71 |
+
+SERIALIZABLE works with proven: no other errors, and the same share of serialization failures as
+HNSW (0.693 against 0.689). It costs what it costs HNSW: about 7 of 10 such transactions fail at 8
+clients, and a client must retry them. proven commits 15% fewer than HNSW there, and 18% more at
+READ COMMITTED. Predicate locks on the lists a scan reads would cut the failures for both; they
+are not done (a list's bounds would have to cover the rows not yet folded).
+
+**Incremental backup (item 6; once.py B4).** Postgres 17's `pg_basebackup --incremental` copies
+only changed blocks of relation files. proven's cache files are not relation files, so it copies
+each one whole. B4: a full backup of 20,000 rows; then 600 rows inserted in two folds, 1,000 rows
+deleted and vacuumed; then an incremental backup on the full one's manifest, and
+`pg_combinebackup`. The restored node holds the primary's 19,600 rows, the index at the
+primary's fold (3 of 3), the cache as backed up, and 0 of 40 exact queries differ. The cost: the
+full backup was 85 MB and the incremental 77 MB, of which 26 MB are the two cache files it holds
+(13 and 12.5 MB). An index's cache is copied whole into each incremental backup after a fold.
+
+**Generic plans (item 4; corrfilters.py --generic).** A prepared statement gets a generic plan
+after five runs if that plan costs no more than the custom ones, and a PL/pgSQL function's queries
+do the same. A generic plan has `$1` where a qual has its value, so the planner guesses the share
+`price < $1` keeps: one row in 3. proven sizes its first search by that share. The test: Cohere 1M
+in 100 topics, 100 queries, statements prepared on the server as drivers prepare them.
+
+Before the fix, with the plan forced generic, at proven.recall 0.9 / 0.95 / 0.99:
+
+| filter | generic | custom |
+|---|---|---|
+| price < 1 (1 row in 100) | 0.569 / 0.615 / 0.655 | 0.944 / 0.979 / 0.998 |
+| price < 10 (1 row in 10) | 0.783 / 0.815 / 0.839 | 0.942 / 0.979 / 0.995 |
+| same topic and price < 10 | 0.847 / 0.846 / 0.860 | 0.999 / 1.000 / 1.000 |
+
+The scan did not know how few rows the qual kept. Each time the executor asked for more rows, it
+searched more lists, and rows nearer than those it had handed out could not be handed out in
+order any more. Exact mode stayed exact.
+
+The fix (pg_proven 239a97b) has two parts. First, a path whose executor quals hold a `$n` is
+priced as if they kept one row, so its LIMIT reads all the rows the scan can hand out. The generic
+plan then costs more than the custom plans, and in auto mode (the default) the plan cache keeps
+making custom plans. Second, when the executor starts a scan whose quals hold a `$n` (a plan
+forced generic), every search of that scan reads every list. Each row it leaves out is then left
+out with proof, so a later search for four times as many rows hands out every nearer row. The
+answers are exact, at the cost of exact search. The first version of the fix sized that search
+for one kept row in the whole index: exact, but 350 to 400 ms. Starting from the planner's guess
+instead cut that to the numbers below.
+
+| filter | auto (prepared, default) | forced generic | custom |
+|---|---|---|---|
+| price < 10 | 0.942 / 0.979 / 0.995, 1.9 / 2.3 / 3.1 ms | 1.0, 45 / 51 / 47 ms | 0.942 / 0.979 / 0.995, 2.2 / 2.7 / 3.4 ms |
+| price < 1 | 0.944 / 0.979 / 0.998, 9.4 / 9.8 / 11.2 ms | 1.0, 121 / 122 / 111 ms | same recall, 12.3 / 13.5 / 14.6 ms |
+| same topic and price < 10 | 0.999 / 1.0 / 1.0, 2.0 / 2.4 / 2.5 ms | 1.0, 17 / 17 / 15 ms | same recall, 2.4 / 2.7 / 2.9 ms |
+| far topic and price < 10 | 0.969 / 0.971 / 0.987, 2.5 / 2.5 / 2.6 ms | 1.0, 15 / 14 / 14 ms | same recall, 2.8 / 3.0 / 2.6 ms |
+
+Medians; all runs in one hour on the same build. In auto mode the recall is the custom plans'
+recall to the third decimal place. With the plan forced generic, recall is 1.0 at 5 to 20 times
+the custom plans' time. For the topic filters, the forced generic plan does not use the ordered
+scan: priced as reading all rows, it costs more than a bitmap scan of the index for the topic,
+then a sort, which is also exact. check.sql checks that 8 runs of a prepared statement still get
+custom plans, and that a plan forced generic through the index finds the exact 10 rows of 20
+queries.
+
+**Page tables at many connections (item 8; conns.py now reads VmPTE).** Each backend maps proven's
+cache file, and the kernel keeps a page-table entry for each 4 KiB page a process touches.
+smaps_rollup does not count these, so P65 did not either. conns.py now reads VmPTE from
+/proc/<pid>/status. Same setup as P65: `cohere_1m_s` (halfvec, all three indexes), pgbench, 30 s
+for each count, proven.recall 0.95, HNSW ef_search 80, VectorChord probes 40.
+
+| engine (recall) | clients | q/s | p99 ms | page tables, largest backend | page tables, all backends |
+|---|---|---|---|---|---|
+| proven (0.971) | 8 | 7,676 | 2.1 | 1.6 MB | 13 MB |
+| | 64 | 7,474 | 22.4 | 1.6 MB | 104 MB |
+| | 256 | 6,577 | 118.9 | 1.6 MB | 415 MB |
+| HNSW (0.968) | 8 | 2,085 | 8.4 | 4.3 MB | 35 MB |
+| | 64 | 1,971 | 107.4 | 4.3 MB | 277 MB |
+| | 256 | 1,602 | 589.6 | 4.3 MB | 447 MB |
+| VectorChord (0.932) | 8 | 2,523 | 6.4 | 4.0 MB | 32 MB |
+| | 64 | 2,209 | 80.5 | 4.0 MB | 257 MB |
+| | 256 | 1,733 | 526.1 | 4.0 MB | 626 MB |
+
+A backend's page tables cover what it touches of shared_buffers as well as of mapped files.
+HNSW's and VectorChord's backends read their 1.9 and 1.8 GB indexes through shared_buffers;
+proven's read a 0.6 GB cache file. So proven's page tables are the smallest per backend, and at
+256 connections all three cost 0.4 to 0.6 GB. Huge pages for shared_buffers (not set here) would
+shrink HNSW's and VectorChord's; proven's file mapping uses 4 KiB pages here. proven served 3.7 to
+4.1 times HNSW's queries a second at each count, at higher recall, with no failed queries.
+
+**The kernel against Faiss in one process (item 9).** The REPORT's only in-process comparison set
+the kernel's best of seven passes on the M4 against Faiss HNSW from round 1, one pass, another
+day. Here both ran on this x86 machine within 30 minutes, one thread, Cohere 1M, 200 queries, each
+query's best of seven passes: `provenlab` at the kernel pg_proven uses (a5c93ca; lab binary at proven
+f7f9786, which adds `--half-basis`, off at 768 d as in pg_proven), and Faiss
+`IndexHNSWFlat(M = 32, efConstruction = 200)`, built in 435 s on 4 threads
+(`baselines.py --passes 7`).
+
+| lists read | recall | proven, tail 1 | proven, tail 0.5 (pg_proven's default) |
+|---|---|---|---|
+| 64 | 0.9050 | | 0.245 |
+| 128 | 0.9455 | 0.541 | 0.265 |
+| 256 | 0.9715 | 0.892 | 0.299 |
+| 512 | 0.9900 | 1.502 | 0.370 |
+| 1,024 | 0.9980 | 2.622 | 0.512 |
+| 2,048 | 0.9995 | 4.013 | 0.694 |
+| every list | 1 | 21.4 | |
+
+| Faiss HNSW efSearch | recall | ms |
+|---|---|---|
+| 16 | 0.8725 | 0.244 |
+| 32 | 0.9450 | 0.395 |
+| 64 | 0.9765 | 0.565 |
+| 128 | 0.9930 | 1.023 |
+| 256 | 0.9970 | 2.100 |
+| 512 | 0.9980 | 3.815 |
+
+Medians in ms. At tail 1 (each list read to the end of its proof), the kernel is slower than Faiss
+HNSW below 0.998: 0.541 against 0.395 ms at 0.945, and about 1.5 against 0.95 ms at 0.99. It is
+faster from 0.998 (2.6 against 3.8 ms), and Faiss's HNSW does not reach 0.9995. At tail 0.5, which
+pg_proven searches with, the kernel found the same recall at each list count on these queries, and
+is faster than Faiss at every recall: 1.5 times at 0.945, about 2.5 times at 0.99, 7.4 times at
+0.998. The REPORT's round-2 line ("2 to 3 times faster across the range") came from the M4 and an
+unequal rule; on x86 by one rule, the kernel's lead depends on the tail, and at the setting
+pg_proven ships it holds at every recall measured.
