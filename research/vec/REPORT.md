@@ -1947,19 +1947,28 @@ What a competitor can still say:
 - A node with no cache (a standby after a REINDEX on the primary, a backup restored without caches,
   a pg_upgrade) serves sequential scans for about 3 minutes at 10M. These are exact but slow.
   `codes_in_pages = true` avoids this at twice the disk. Under load the gap is longer, because
-  the sequential scans take the CPU the rebuild needs (`lab/vec/standby_reindex.py`, pg_proven
-  ed52090; a primary and a standby of 300,000 Cohere rows, 4 clients querying the standby at a
-  fixed rate, REINDEX CONCURRENTLY on the primary):
+  the sequential scans take the CPU the rebuild needs (`lab/vec/standby_reindex.py`; a primary
+  and a standby of 300,000 Cohere rows, 4 clients querying the standby at a fixed rate with a 1 s
+  `statement_timeout`, REINDEX CONCURRENTLY on the primary). `proven.rebuild_wait` (pg_proven
+  e031cca) has new queries take the index and wait for the cache instead, which leaves the CPU
+  to the rebuild (JOURNAL P74):
 
-  | standby | queries a second | cache ready after the swap | seconds with p99 over 50 ms | worst wait |
-  |---|---|---|---|---|
-  | format 5, `proven.preload` (two runs) | 100 | 27.1 and 28.0 s | 28 and 29 | 24 s |
-  | format 5, no preload | 100 | 27.8 s | 30 | 24 s |
-  | format 5, `proven.preload` | 2 | 4.2 s | 5 | |
-  | `codes_in_pages` | 100 | 0.2 s | 1 (p99 477 ms) | |
+  | standby | queries a second | cache ready after the swap | seconds with p99 over 50 ms | queries over 50 ms (of about 5,000 to 8,400) | timed out |
+  |---|---|---|---|---|---|
+  | format 5, `proven.preload`, ed52090 (two runs) | 100 | 27.1 and 28.0 s | 28 and 29 | | 0 |
+  | format 5, no preload, ed52090 | 100 | 27.8 s | 30 | | 0 |
+  | format 5, `proven.preload`, 5a5da97 (P73's before; two runs) | 100 | 30.6 and 30.5 s | 33 and 32 | 3,144 and 3,115 | 0 |
+  | format 5, `proven.preload`, a72aaa0 (P73's faster rebuild; two runs) and e031cca at `rebuild_wait = 0` | 100 | 27.4, 29.4 and 29.4 s | 30, 31 and 31 | 2,812 to 3,028 | 0 |
+  | the same, `proven.rebuild_wait = 30s` (two runs) | 100 | 3.6 and 3.2 s | 5 and 5 | 366 and 334 | 12 and 12 |
+  | the same, `rebuild_wait = 30s`, `statement_timeout` 30 s (two runs) | 100 | 3.2 and 3.4 s | 4 and 5 | 340 and 370 | 0 |
+  | format 5, `proven.preload`, ed52090 | 2 | 4.2 s | 5 | | |
+  | `codes_in_pages` | 100 | 0.2 s | 1 (p99 477 ms) | 40 | 0 |
 
-  No query failed or timed out (1 s): each sequential scan took 0.2 to 0.3 s, but four clients
-  could not keep up with 100 queries a second, and later queries waited behind them. proven's
+  Without the wait, each sequential scan took 0.2 to 0.3 s, but four clients could not keep up
+  with 100 queries a second, and later queries waited behind them, up to 26 s. The rebuild took
+  29.5 to 31.7 s under that load (9.7 s reading the table, 19 to 20 s waiting for the encoding),
+  against 3.3 to 3.6 s with the queries waiting. `rebuild_wait` is 0 by default: on a lightly
+  loaded node a sequential scan answers sooner than a rebuild of minutes at 10M. proven's
   automatic REINDEX, when an index outgrows its build, makes the same gap on each standby. HNSW
   and VectorChord keep their whole index in WAL-logged pages, so a standby has it when the swap
   replays.
@@ -2571,6 +2580,10 @@ neither gave a wrong exact answer:
   20% less time at 1M (JOURNAL P73: 11.2 to 12.5 s against 13.6 to 15.6 s on 4 cores, and a read
   of a table not in memory twice as fast), but was not measured at 10M: the disk here has no room
   for a second 10M index. Most of the time is the encoding, which must give the build's bytes.
+  Under load the sequential scans slow the rebuild itself (30 s instead of 3.5 s at 300,000 rows
+  and 100 queries a second); `proven.rebuild_wait` above 0 has queries wait for the cache
+  instead (P74: the cache 3.2 to 3.6 s after a standby replays a REINDEX), but is off by default,
+  and was not measured at 10M.
 - A check of each cache page when the system reads it again from disk, as Postgres checks a page
   read into shared_buffers. Damage to a cache file is found when the whole file is read: by
   `proven_verify`, by a backend's first map of a file the server has not noted, or by the check

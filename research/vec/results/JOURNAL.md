@@ -5406,3 +5406,58 @@ columns fixed at CREATE INDEX, no ranges on numeric columns in the index, no hyb
 about 20 settings, `proven.tail` set by hand; backups and HA tested narrowly; memory (7.3 GB
 against PRISM's 2.4 GB at 10M); SERIALIZABLE and ingest (10,000 to 15,000 rows a second with 8
 clients). This entry acts on the third; the first two cannot be closed on this machine.
+
+## P74. A standby under load after a REINDEX: queries that wait for the cache (2026-12-09)
+
+**The question.** Red-team round 7: a replica on sequential scans after a cache loss. P73 made
+the rebuild about 20% faster on an idle CPU. Does a standby under load gain as much?
+
+**Before and after P73.** `lab/vec/standby_reindex.py` as in P55 (a primary and a streaming
+standby of 300,000 Cohere rows, 4 cores; 4 clients query the standby at 100 a second in all with
+a 1 s `statement_timeout`; after 20 s the primary runs `REINDEX INDEX CONCURRENTLY`). One
+Postgres install, its pg_proven library swapped between runs, old and new in turn: pg_proven
+5a5da97 on proven 5949bc0, and a72aaa0 on baa9a2c. From the standby's replay of the swap to its
+new cache: old 30.6 and 30.5 s with `proven.preload` (31.6 s without); new 27.4 and 29.4 s
+(30.2 s without). 30 to 34 seconds had a p99 over 50 ms in each run. The faster code gained 5%
+to 10%.
+
+The standby's log line (added in P73) gave the reason: the rebuild took 29.5 to 31.7 s, 9.6 to
+9.7 s reading the table and 19 to 20 s waiting for the encoding, against about 3.5 s on an idle
+CPU. Each query was a parallel sequential scan with two workers: 12 processes on 4 cores beside
+the rebuild's threads. The clients' queue grew while the scans held the CPU, and a query due at
+the start of the gap waited up to 26 s.
+
+**The change** (pg_proven e031cca). `proven.rebuild_wait` (default 0) already made an index scan
+that found no cache wait for the rebuild, then read the table; but the planner priced the index
+out on a node with no cache, so only plans made before (generic plans) used it. Now, with
+`rebuild_wait` above 0 and a rebuild of the index's build starting or under way, the planner
+keeps the index: new queries wait for the cache, and the waits use no CPU. After a failed
+rebuild the planner prices the index out again. once.py Q1b (new): at 0 a sequential scan; above
+0 the index, whose scan waits (still waiting 1.5 s in, while the rebuild is held) and returns a
+sequential scan's rows; after a cancelled rebuild, a sequential scan. Q1 to Q9, R4, P5 and P6
+pass.
+
+**The result.** The same standby with `proven.rebuild_wait = '30s'`:
+
+| `statement_timeout` | cache ready after the swap | rebuild | seconds with p99 over 50 ms | queries over 50 ms | timed out |
+|---|---|---|---|---|---|
+| 1 s (two runs) | 3.6 and 3.2 s | 3.6 and 3.3 s | 5 and 5 | 366 and 334 of about 5,300 | 12 and 12 |
+| 30 s (two runs) | 3.2 and 3.4 s | 3.3 and 3.5 s | 4 and 5 | 340 and 370 of about 5,200 | 0 |
+| control: `rebuild_wait = 0`, 1 s | 29.4 s | 29.6 s | 31 | 3,028 of 7,710 | 0 |
+
+The gap fell from about 30 s to about 3.5 s, and the queries over 50 ms from about 3,000 to about
+350. With a 1 s timeout, the 4 clients' waits that passed 1 s timed out (12 in each run); with
+30 s, none did.
+
+**Why it is not the default.** A wait is worse for a lightly loaded node: a sequential scan of
+300,000 rows takes 0.2 to 0.3 s, and at 10M a rebuild takes minutes, so a query that waits up to
+`rebuild_wait` and then reads the table in one process answers later than a parallel sequential
+scan would. The README now tells operators of standbys that serve many queries to set it (beside
+`codes_in_pages` and `proven.reindex_growth = 0`).
+
+**Not done.**
+- 10M: not measured (disk). There a wait of 30 s would end before the rebuild, and each query
+  would then read the table in one process.
+- A limit on the number of table passes at once (so that a node under load serves some queries
+  from the table and still leaves CPU to the rebuild) is not built.
+- The automatic REINDEX takes the same path on each standby; not measured on its own.
