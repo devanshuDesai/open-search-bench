@@ -112,9 +112,10 @@ def stop(side, d):
     run(INSTALL[side] / "bin" / "pg_ctl", "-D", d, "-m", "fast", "-w", "stop", check=False)
 
 
-def connect():
+def connect(register=True):
     c = psycopg.connect(f"host=localhost port={PORT} user=bench dbname=postgres", autocommit=True, prepare_threshold=None)
-    register_vector(c)
+    if register:
+        register_vector(c)
     return c
 
 
@@ -263,7 +264,7 @@ def main():
     a, b = ROOT / "a", ROOT / "b"
     initdb("old", a)
     start("old", a)
-    with connect() as c:
+    with connect(register=False) as c:
         c.execute("CREATE EXTENSION vector")
         c.execute("CREATE EXTENSION pg_proven")
         for t in TABLES:
@@ -290,5 +291,19 @@ def main():
         say("  ", p)
 
 
+def stop_all():
+    """Stops whichever test cluster runs (after an error too)."""
+    for d in (ROOT / "a", ROOT / "b"):
+        if (d / "postmaster.pid").exists():
+            for side in ("old", "new"):
+                if (INSTALL[side] / "bin" / "pg_ctl").exists():
+                    r = run(INSTALL[side] / "bin" / "pg_ctl", "-D", d, "-m", "fast", "-w", "stop", check=False)
+                    if r.returncode == 0:
+                        break
+
+
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    finally:
+        stop_all()
