@@ -6196,6 +6196,41 @@ distance, and recall at 0.95.
   reach a database only by a new version with an update script. 0.3.0 is not released (`main` is
   at 0.2.0), so a release of it fixes this; the README now says so.
 
+**robust.py on 4cf1a30.** Every test passed on Cohere 100k (pg-sb, Postgres 18.7). The first run
+used 120 s of writers, as before, and passed `setup`, `exact`, `mvcc` and `concurrent`: 397,241
+inserts, 132,759 updates and 131,971 deletes, 0 errors, 0 differences in 292 reader checks, after
+the writers and after VACUUM. With 120 s of writers, `approx` and then `replica` (a copy of the
+primary) would not fit on the disk, so the rest ran with `ROBUST_LOAD_S=40`, a new setting for the
+writers' time:
+
+- `approx`: 93,414 inserts, 31,169 updates and 30,769 deletes in 40 s, 12 folds; 0 invalid rows
+  in 645 checks; recall 0.9935 before, 0.9914 during and 0.9880 after the writers.
+- `crash` (the server killed during inserts), the three `cache` tests (cache file deleted, 64 KiB
+  of it zeroed, a fold killed), `replica` (before and after two folds on the primary), `promote`,
+  `dump` (restore 39.7 s), `partition` (4 partitions, Merge Append), `files` and `checksql`: 0
+  differences from a sequential scan in each.
+
+The disk filled during the first `dump`: `pg_restore` made a second copy of the table beside the
+primary and the stopped standby. A parallel worker of the primary-key build hit a PANIC when it
+could not write WAL, and the server restarted. We removed the standby's copy, capped the test
+server's WAL at 512 MB, and ran `dump`, `partition`, `files` and `checksql` again, in two steps.
+This was the test's disk, not pg_proven.
+
+**A Postgres 18 fault the run found.** After that PANIC, robust.py asked for a fast shutdown 88 ms
+after the postmaster began its crash restart. The postmaster never exited: it stayed in
+`PM_WAIT_BACKENDS` with `FatalError` set, with only the checkpointer and three I/O workers left.
+The cause is in the postmaster. With `FatalError` set, that state waits for the checkpointer and
+I/O workers to exit, and the fast shutdown sends them SIGTERM, which both ignore
+(`checkpointer.c`, `method_worker.c`). `FatalError` is cleared when the startup process signals
+that redo started, but the postmaster ignores that signal once a shutdown is requested. So a fast
+shutdown sent between "all server processes terminated; reinitializing" and "redo starts" (about
+300 ms here) never ends; `pg_ctl stop -m fast` times out, and only `-m immediate` stops the
+server. `lab/vec/pg18-shutdown-hang.sh` reproduces it on Postgres 18.7 with no extension: 3 runs of
+3 hung, and 1 more with `io_method = sync` (then the checkpointer alone is left). A fast shutdown
+sent after "redo starts" ended in 3 s. A tool that stops a server soon after it crashes (a
+failover manager, a service manager) can hit this window. It affects every index type equally. We
+did not report it upstream.
+
 **Not done.** HNSW, VectorChord and PRISM on Cohere 1M with 4cf1a30 (their indexes are not on
 this disk). `inserts.py` on Cohere 1M (it copies the 1M table). A primary and a standby on
 different builds at once. A downgrade to the 0.2.0 library (the README says a format 5 index
