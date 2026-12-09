@@ -6501,3 +6501,7 @@ levels=128,128,256,256	clip=4	k=10	probe=316/316	recall=1.0000	identical=20/20	m
 2026-12-09T21:27:08	robust	cohere-100k	test=exact	result=pass	build=pg-sb	queries=200	mismatched=0
 2026-12-09T21:27:20	robust	cohere-100k	test=mvcc	result=pass	build=pg-sb	failures=none	mismatched=0
 2026-12-09T21:32:40	robust	cohere-100k	test=concurrent	result=pass	build=pg-sb	insert=397241	update=132759	delete=131971	error=0	reader_checked=292	reader_mismatched=0	reader_errors=0	after_mismatched=0	after_vacuum_mismatched=0
+2026-12-09T21:33:21	robust	cohere-100k	test=setup	result=pass	build=pg-sb	rows=100000	build_s=6.3
+2026-12-09T21:33:49	robust	cohere-100k	test=exact	result=pass	build=pg-sb	queries=200	mismatched=0
+2026-12-09T21:36:42	robust	cohere-100k	test=approx	result=pass	build=pg-sb	probes=256	load_s=40	insert=93414	update=31169	delete=30769	error=0	checked=645	invalid=0	why=none	recall_quiet=0.9935	recall_during=0.9914	recall_after=0.9880	reader_errors=0	fold=12
+2026-12-09T21:38:18	robust	cohere-100k	test=crash	result=pass	build=pg-sb	inserts_before_kill=0	rows_after=166500	mismatched=0	insert_after_recovery=found
