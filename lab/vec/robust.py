@@ -27,6 +27,9 @@ from common import Dataset, log
 BIN = Path(os.environ.get("VECBENCH_PG", "~/vecbench/pg-bench")).expanduser().resolve() / "18.7" / "bin"
 TEST = Path(os.environ.get("ROBUST_DIR", "~/vecbench/test")).expanduser().resolve()
 PORT = int(os.environ.get("ROBUST_PORT", "28911"))  # the primary's; the standby's is the next
+# How long the writers of `concurrent` and `approx` run (120 s: each adds about 370,000 rows, 1.1 GB with its
+# cache and WAL; the standby of `replica` copies all of it). ROBUST_LOAD_S makes them shorter where the disk is short.
+LOAD_S = float(os.environ.get("ROBUST_LOAD_S", "120"))
 PRIMARY, STANDBY = (TEST / "primary", PORT), (TEST / "standby", PORT + 1)
 AS = ["runuser", "-u", "vecbench", "--"] if os.geteuid() == 0 else []
 DS = "cohere-100k"
@@ -338,14 +341,14 @@ def load(seconds, writers=3, readers=1, start_id=1_000_000, crash_after=None):
 
 
 def t_concurrent(ds):
-    """Three writers and one reader for 120 s; enough inserts to cross the fold line several times."""
-    w, r = load(120)
+    """Three writers and one reader for LOAD_S (120 s); enough inserts to cross the fold line several times."""
+    w, r = load(LOAD_S)
     bad1 = exact(PRIMARY, ds.queries[:100])
     with connect(PRIMARY) as c:
         c.execute(f"VACUUM {T}")
     bad2 = exact(PRIMARY, ds.queries[100:200])
     ok = r["bad"] == 0 and not bad1 and not bad2 and r["checked"] > 0
-    record("concurrent", ok, **w, reader_checked=r["checked"], reader_mismatched=r["bad"], reader_errors=r["errors"],
+    record("concurrent", ok, load_s=f"{LOAD_S:g}", **w, reader_checked=r["checked"], reader_mismatched=r["bad"], reader_errors=r["errors"],
            after_mismatched=len(bad1), after_vacuum_mismatched=len(bad2))
 
 
@@ -422,8 +425,8 @@ def t_approx(ds):
         quiet = [approx_check(c, q, probes) for q in ds.queries[:200]]
         c.rollback()
     out = multiprocessing.Queue()
-    ps = [multiprocessing.Process(target=writer, args=(i, 120, 100_000, 5_000_000 + i * 1_000_000, out)) for i in range(3)]
-    ps += [multiprocessing.Process(target=approx_reader, args=(200 + i, 120, probes, out)) for i in range(2)]
+    ps = [multiprocessing.Process(target=writer, args=(i, LOAD_S, 100_000, 5_000_000 + i * 1_000_000, out)) for i in range(3)]
+    ps += [multiprocessing.Process(target=approx_reader, args=(200 + i, LOAD_S, probes, out)) for i in range(2)]
     for p in ps:
         p.start()
     got = [out.get() for _ in ps]
@@ -442,7 +445,7 @@ def t_approx(ds):
     invalid = sum(g["invalid"] for g in rd) + sum(not x[0] for x in quiet + after)
     why = next((g["why"] for g in rd if g["why"]), "") or next((x[2] for x in quiet + after if x[2]), "")
     ok = invalid == 0 and len(during) > 0 and rd_ >= rq - 0.02 and ra >= rq - 0.02 and sum(g["errors"] for g in rd) == 0
-    record("approx", ok, probes=probes, **w, checked=len(during) + len(quiet) + len(after), invalid=invalid, why=why or "none",
+    record("approx", ok, probes=probes, load_s=f"{LOAD_S:g}", **w, checked=len(during) + len(quiet) + len(after), invalid=invalid, why=why or "none",
            recall_quiet=f"{rq:.4f}", recall_during=f"{rd_:.4f}", recall_after=f"{ra:.4f}", reader_errors=sum(g["errors"] for g in rd), fold=fold)
 
 
