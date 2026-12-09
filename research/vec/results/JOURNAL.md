@@ -5369,8 +5369,9 @@ encoding threads (12.8 and 11.4 s) and five (11.5 to 12.8 s) were no better than
   the cache format. `codes_in_pages` remains the answer for standbys that serve many queries.
 
 **Checks.** The kernel's 85 tests pass on baa9a2c. once.py P5, P6 and R1 to R9 (19 checks) pass
-on the release build: R1, R2, R3, R7 and R7b find the build's bytes after the rebuild, and R5,
-R6 and R9 run the rebuild on a standby during a ctid reuse, a truncation and recovery conflicts.
+on the release build and on a build with assertions on (Postgres's `--enable-cassert`): R1, R2,
+R3, R7 and R7b find the build's bytes after the rebuild, and R5, R6 and R9 run the rebuild on a
+standby during a ctid reuse, a truncation and recovery conflicts.
 
 **Red-team round 7.** A sub-agent read the REPORT, the README and the code, as a competitor
 would, and ran nothing. It found these overclaims, now corrected:
