@@ -5813,7 +5813,8 @@ between sets M and O with nothing changed for it: noise of 10% to 15% between ru
 What we see:
 - At READ COMMITTED every index made duplicates: 92% to 99.8% of the vectors got two rows, as
   expected, since nothing stops two transactions from both finding a vector absent.
-- Under SERIALIZABLE, proven and the exact scan made none in 8 runs. HNSW made duplicates in every
+- Under SERIALIZABLE, proven and the exact scan made none in 8 runs (proven 6, in sets M, N and O;
+  the exact scan 2). HNSW made duplicates in every
   run: about 1,000 a minute on one table (8% of the rows it inserted), and about 2,800 a minute
   on partitions (12%). In sets N and O, 95% of HNSW's duplicates came from two transactions whose
   snapshots did not see each other and which both committed; the rest came from a search that
