@@ -21,7 +21,8 @@ Checks for each table, in each phase, after its inserts and fold:
             proven.recall = 1 against a sequential scan's, by distance (a row missed or out of
             order counts once a query)
   recall    the index's top 10 at proven.recall = 0.95 against the sequential scan's
-  plan      the query plan uses the table's proven index
+  plan      how many of the index's searches were planned without it (a format 5 index whose cache
+            file is lost is left out of plans until a background worker makes the file again)
   errors    any error a step raised (it is logged, and the test goes on)
 and, at the end of each phase, whether the server's log has a crash (a backend killed by a
 signal, a PANIC) in it. One log.tsv row per table and phase (`compat`).
@@ -162,27 +163,28 @@ def top(c, t, q, where, index, recall):
         c.execute(f"SET proven.recall = {recall}")
     sql = f"SELECT id, embedding <=> %s::{typ} FROM {t} {where} ORDER BY embedding <=> %s::{typ} LIMIT 10"
     v = vec(typ, q)
-    if index:
-        plan = "\n".join(r[0] for r in c.execute("EXPLAIN " + sql, (v, v)).fetchall())
-        if f"{t}_proven" not in plan:
-            raise RuntimeError(f"the plan does not use {t}_proven: {plan[:200]}")
-    return c.execute(sql, (v, v)).fetchall()
+    used = None
+    if index:  # (a format 5 index whose cache file is lost is left out of plans until a worker makes it again)
+        used = f"{t}_proven" in "\n".join(r[0] for r in c.execute("EXPLAIN " + sql, (v, v)).fetchall())
+    return c.execute(sql, (v, v)).fetchall(), used
 
 
 def check(c, t):
-    bad, rec, n = 0, [], 0
+    """(searches whose exact answer differs, searches, mean recall at 0.95, searches planned without the index)"""
+    bad, rec, n, table = 0, [], 0, 0
     for qi in range(NQ):
         q = ds.queries[qi]
         for where in ("", "WHERE t = 3"):
-            truth = top(c, t, q, where, False, 1)
-            exact = top(c, t, q, where, True, 1)
-            near = top(c, t, q, where, True, 0.95)
+            truth, _ = top(c, t, q, where, False, 1)
+            exact, u1 = top(c, t, q, where, True, 1)
+            near, u2 = top(c, t, q, where, True, 0.95)
+            table += (not u1) + (not u2)
             n += 1
             if len(exact) != len(truth) or any(abs(a[1] - b[1]) > 1e-6 for a, b in zip(exact, truth)):
                 bad += 1
             ids = {r[0] for r in truth}
             rec.append(len(ids & {r[0] for r in near}) / max(1, len(ids)))
-    return bad, n, float(np.mean(rec))
+    return bad, n, float(np.mean(rec)), table
 
 
 def crashes(d, since):
@@ -205,9 +207,9 @@ def phase(name, side, d, tables, build_tables=(), insert=True, verify=False):
                 say(f"  {t}: built in {time.perf_counter() - t0:.1f} s")
         except Exception as e:
             err.append(f"build: {e}".splitlines()[0])
-        bad0 = rec0 = n0 = None
+        bad0 = rec0 = n0 = tp0 = None
         try:
-            bad0, n0, rec0 = check(c, t)  # before this phase writes anything
+            bad0, n0, rec0, tp0 = check(c, t)  # before this phase writes anything
         except Exception as e:
             err.append(f"check before: {e}".splitlines()[0])
         if insert:
@@ -216,9 +218,9 @@ def phase(name, side, d, tables, build_tables=(), insert=True, verify=False):
             except Exception as e:
                 err.append(f"insert/fold: {e}".splitlines()[0])
                 c = connect()
-        bad = rec = n = None
+        bad = rec = n = tp = None
         try:
-            bad, n, rec = check(c, t)
+            bad, n, rec, tp = check(c, t)
         except Exception as e:
             err.append(f"check after: {e}".splitlines()[0])
             c = connect()
@@ -231,14 +233,15 @@ def phase(name, side, d, tables, build_tables=(), insert=True, verify=False):
                 ver = "error"
                 err.append(f"proven_verify: {e}".splitlines()[0])
         rows = c.execute(f"SELECT count(*) FROM {t}").fetchone()[0]
-        say(f"  {t}: exact before {bad0}/{n0} differ, recall {rec0}; after {ADD} inserts and a fold {bad}/{n} differ, "
-            f"recall {rec}; rows {rows}; verify {ver or '-'}; errors {err or '-'}")
+        say(f"  {t}: exact before {bad0}/{n0} differ, recall {rec0}, planned without the index {tp0}; after {ADD} inserts and a fold "
+            f"{bad}/{n} differ, recall {rec}, without the index {tp}; rows {rows}; verify {ver or '-'}; errors {err or '-'}")
         if err or bad0 or bad:
             problems.append((name, t, bad0, bad, err))
         log("compat", f"{DS}/{ROWS // 1000}k", phase=name, library=lib, table=t, typ=TABLES[t][0], format=4 if t.endswith("4") else 5,
             built_by=OLD_NAME if t.startswith("a") else NEW_NAME, rows=rows,
             exact_differ_before=bad0 if bad0 is not None else "-", recall_before=f"{rec0:.4f}" if rec0 is not None else "-",
             exact_differ_after=bad if bad is not None else "-", recall_after=f"{rec:.4f}" if rec is not None else "-", nq=n or n0 or 0,
+            table_plans_before=tp0 if tp0 is not None else "-", table_plans_after=tp if tp is not None else "-",
             verify=ver or "-", errors=" | ".join(err) or "-")
     c.close()
     stop(side, d)
