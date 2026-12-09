@@ -60,6 +60,8 @@ def main():
     ap.add_argument("--settle", type=float, default=20)
     ap.add_argument("--after", type=float, default=240)
     ap.add_argument("--variant", choices=["preload", "nopreload", "codes_in_pages"], default="preload")
+    ap.add_argument("--rebuild-wait", default="0", help="proven.rebuild_wait on the standby (e.g. 30s): its queries wait for the cache, and leave the CPU to the rebuild")
+    ap.add_argument("--timeout", default="1s", help="the clients' statement_timeout")
     ap.add_argument("--probe", action="store_true", help="print the standby's backends (state, wait event, statement age) every 0.5 s after the REINDEX")
     a = ap.parse_args()
     ds = Dataset("cohere-1m")
@@ -91,6 +93,7 @@ def main():
         pg("pg_basebackup", "-h", "localhost", "-p", P[1], "-U", "bench", "-D", S[0], "-X", "stream", "-c", "fast", "-R")
         with open(S[0] / "postgresql.auto.conf", "a") as f:
             f.write(conf(S[1], a.variant != "nopreload"))
+            f.write(f"proven.rebuild_wait = '{a.rebuild_wait}'\n")
         own(S[0] / "postgresql.auto.conf")
         ops.start(S)
         # the standby's cache (a base backup carries the primary's file) and a warm table
@@ -111,7 +114,7 @@ def main():
         out = SPAWN.Queue()
         # clients run in processes until stop_at, which the main loop pulls in when it is done
         stop_at = SPAWN.Value("d", time.time() + a.settle + a.after + 600)
-        procs = [SPAWN.Process(target=client_until, args=(i, a.clients, a.rate, queries, stop_at, out)) for i in range(a.clients)]
+        procs = [SPAWN.Process(target=client_until, args=(i, a.clients, a.rate, queries, stop_at, out, a.timeout)) for i in range(a.clients)]
         for p in procs:
             p.start()
         time.sleep(a.settle)
@@ -188,7 +191,7 @@ def main():
     total_other = sum(k not in ("ok", "timeout") for _, _, k in after)
     slow = sum(1 for _, x, k in after if k == "ok" and x > 0.05)
     window = (max(bad) - min(bad) + 1) if bad else 0
-    log("standby_reindex", f"cohere-1m[:{n}]/halfvec", build=os.environ.get("RUN_LABEL", ops.PGROOT.name), variant=a.variant, rows=n, rate=a.rate, clients=a.clients,
+    log("standby_reindex", f"cohere-1m[:{n}]/halfvec", build=os.environ.get("RUN_LABEL", ops.PGROOT.name), variant=a.variant, rows=n, rate=a.rate, clients=a.clients, rebuild_wait=a.rebuild_wait, timeout=a.timeout,
         reindex_s=f"{events['reindex_end'] - t0:.1f}",
         replayed_s=f"{events['standby_replayed'] - t0:.1f}" if events["standby_replayed"] else "none",
         new_cache_s=f"{events['standby_new_cache'] - t0:.1f}" if events["standby_new_cache"] else "none",
@@ -198,11 +201,11 @@ def main():
         drop(node)
 
 
-def client_until(cid, nc, rate, queries, stop_at, out):
+def client_until(cid, nc, rate, queries, stop_at, out, timeout="1s"):
     """`client`, stopping at stop_at (a shared value the main process can pull in)."""
     rows = []
     with psycopg.connect(ci(S), autocommit=True) as c:
-        c.execute("SET statement_timeout = '1s'")
+        c.execute(f"SET statement_timeout = '{timeout}'")
         c.execute("SET proven.recall = 0.95")
         cur = c.cursor(binary=True)
         sql = f"SELECT id FROM {T} ORDER BY embedding <=> %s::halfvec LIMIT 10"
