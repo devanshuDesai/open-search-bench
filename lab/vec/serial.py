@@ -45,6 +45,38 @@ and new row) until it commits, as an application does. Then commits are transact
 serialization_failures the attempts that failed, retries_per_commit their ratio, and the times of
 a committed transaction run from its first attempt to its COMMIT.
 
+MODE=absent: each transaction is insert-if-absent. It takes the next item (a vector not in the
+table) from a shared queue that hands each item to DUP (2) clients in a row, as a queue that
+delivers a message at least once can; searches the item's tenant for it; and inserts it (with
+src, its number) only if no row is nearer than EPS (cosine distance 0.001), then commits. After the
+run: items offered, rows inserted, duplicates (rows past the first for an item), items with no
+row (missing), and for each duplicate whether the search, run alone now, finds a copy
+(dup_found_alone: if it does, the duplicate came from two transactions that ran together, not from
+a search that misses the item); and copy_found, the share of 200 inserted items whose search alone
+finds a copy. Commits then count each committed transaction, inserted or found.
+
+READ_SHARE=p: a share p of the transactions only search (no INSERT; not declared READ ONLY), then
+commit; logged apart (reads, read_failed_share). SEARCHES=n: each transaction runs n searches (n
+query vectors, one tenant) before its INSERT.
+
+Engines ivfflat (pgvector IVFFlat: lists max(10, ROWS / 1000), ivfflat.probes IVF_PROBES, 10) and
+vchordrq (VectorChord: lists max(16, ROWS / 500), vchordrq.probes VCHORD_PROBES, 20, epsilon 1.9;
+the cluster then preloads vchord) take no predicate locks of their own either, as HNSW.
+
+Engines hnsw_part and seq_part (with TENANTS): the table is partitioned by LIST (tenant), one
+partition per tenant, with an HNSW index on each partition (hnsw_part) or none (seq_part: a scan of
+the tenant's partition, exact). A search then locks one partition's index or table whole, so an
+insert conflicts only with searches of its tenant. Their lock count is the relation-level SIRead
+locks a search holds (lock_relations).
+
+RUNS=n: n runs of each engine, the levels in turn in reverse order (SERIALIZABLE first in runs 0,
+2, ...). FRESH=1: each run loads the table and builds the index anew, so each level starts on the
+same table. RETRY=1 waits before each new attempt a random time up to BACKOFF_MS * 2^(attempt - 1)
+(1 ms; at most BACKOFF_CAP_MS, 100 ms); BACKOFF_MS=0 retries at once. A transaction still
+retrying at the stop is counted (unfinished) with its age (unfinished_ms_max), as the p99 of
+committed transactions leaves it out. max_connections is max(40, CLIENTS + 10). The clients are
+threads of one Python process on the same CPUs as Postgres.
+
 Before each SERIALIZABLE run, what a search locks of the index: for LOCK_Q query vectors (other
 than the recall's), each in a SERIALIZABLE transaction of its own, the SIRead locks it holds on the
 index after the search (pg_locks). Logged: the index's lists (proven: its built rows / 64), the mean
@@ -83,11 +115,37 @@ LOCK_Q = int(os.environ.get("LOCK_Q", "50"))  # query vectors for the lock count
 TENANTS = int(os.environ.get("TENANTS", "0"))  # tenants (0: none; see the module's text)
 SKEW = float(os.environ.get("SKEW", "0"))  # Zipf exponent of the tenants' sizes and traffic (0: one size)
 RETRY = os.environ.get("RETRY", "0") == "1"
-WAL_MINIMAL = os.environ.get("WAL_MINIMAL", "0") == "1"  # wal_level = minimal (see the module's text)  # retry a transaction that fails with 40001 until it commits
+WAL_MINIMAL = os.environ.get("WAL_MINIMAL", "0") == "1"  # wal_level = minimal (see the module's text)
+MODE = os.environ.get("MODE", "plain")  # plain, or absent (insert-if-absent; see the module's text)
+ABSENT = MODE == "absent"
+DUP = int(os.environ.get("DUP", "2"))  # (absent) clients each item is handed to
+EPS = float(os.environ.get("EPS", "0.001"))  # (absent) a row nearer than this is a copy
+READ_SHARE = float(os.environ.get("READ_SHARE", "0"))  # share of transactions that only search
+SEARCHES = int(os.environ.get("SEARCHES", "1"))  # searches per transaction (plain)
+RUNS = int(os.environ.get("RUNS", "1"))
+FRESH = os.environ.get("FRESH", "0") == "1"  # load and build anew before each run
+BACKOFF_MS = float(os.environ.get("BACKOFF_MS", "1"))  # (RETRY) first wait's upper bound
+BACKOFF_CAP_MS = float(os.environ.get("BACKOFF_CAP_MS", "100"))
+IVF_PROBES = int(os.environ.get("IVF_PROBES", "10"))
+VCHORD_PROBES = int(os.environ.get("VCHORD_PROBES", "20"))
 WEIGHTS = (lambda w: w / w.sum())(1.0 / np.arange(1, TENANTS + 1) ** SKEW) if TENANTS else None
 CUM = list(np.cumsum(WEIGHTS)) if TENANTS else None
 QUERIES = 10_000  # query vectors: the last rows of Cohere 1M, never inserted
 SQL = "SELECT id FROM s WHERE tenant = %s::int ORDER BY embedding <=> %s LIMIT 10" if TENANTS else "SELECT id FROM s ORDER BY embedding <=> %s LIMIT 10"
+# (absent) the same search with each row's distance: parameters (q, tenant, q), or (q, q)
+SQL_D = ("SELECT id, embedding <=> %s FROM s WHERE tenant = %s::int ORDER BY embedding <=> %s LIMIT 10" if TENANTS
+         else "SELECT id, embedding <=> %s FROM s ORDER BY embedding <=> %s LIMIT 10")
+
+
+def near(cur, q, tenant):
+    """(absent) the distance of the nearest row the search gives, or None."""
+    rows = cur.execute(SQL_D, (q, tenant, q) if TENANTS else (q, q)).fetchall()
+    return min((r[1] for r in rows), default=None)
+
+
+def tenant_of(j):
+    """(absent) item j's tenant: drawn by the weights with seed j, or j mod TENANTS."""
+    return (random.Random(j).choices(range(TENANTS), cum_weights=CUM)[0] if SKEW else j % TENANTS) if TENANTS else 0
 
 
 def args(q, i):
@@ -113,22 +171,32 @@ def setup():
     W.pg("initdb", "-D", DIR, "-U", "bench")
     with open(DIR / "postgresql.conf", "a") as f:
         f.write(f"listen_addresses = 'localhost'\nport = {PORT}\nunix_socket_directories = ''\nshared_buffers = 1GB\n"
-                f"max_connections = 40\nmax_pred_locks_per_transaction = {PRED_LOCKS}\nmax_pred_locks_per_relation = {PRED_REL}\njit = off\nmax_parallel_workers_per_gather = 0\n"
-                "shared_preload_libraries = 'pg_proven'\n" + ("wal_level = minimal\nmax_wal_senders = 0\n" if WAL_MINIMAL else ""))
+                f"max_connections = {max(40, CLIENTS + 10)}\nmax_pred_locks_per_transaction = {PRED_LOCKS}\nmax_pred_locks_per_relation = {PRED_REL}\njit = off\nmax_parallel_workers_per_gather = 0\n"
+                f"shared_preload_libraries = 'pg_proven{", vchord" if "vchordrq" in ENGINES else ""}'\n" + ("wal_level = minimal\nmax_wal_senders = 0\n" if WAL_MINIMAL else ""))
     W.pg("pg_ctl", "-D", DIR, "-l", DIR / "log", "-w", "start")
     with psycopg.connect(f"host=localhost port={PORT} user=bench dbname=postgres", autocommit=True) as c:
         c.execute("CREATE EXTENSION IF NOT EXISTS vector")
         c.execute("CREATE EXTENSION IF NOT EXISTS pg_proven")
+        if "vchordrq" in ENGINES:
+            c.execute("CREATE EXTENSION IF NOT EXISTS vchord CASCADE")
 
 
-def load():
+def load(engine):
+    part = engine.endswith("_part")
+    assert TENANTS or not part, "partitions need TENANTS"
     with connect() as c:
         c.execute("DROP TABLE IF EXISTS s")
         row = np.dtype([("n", ">i2"), ("l1", ">i4"), ("id", ">i4"), ("lt", ">i4"), ("tenant", ">i4"), ("l2", ">i4"), ("dim", ">i2"), ("z", ">i2"), ("v", ">f2", ds.d)])
         tenants = (np.random.default_rng(7).choice(TENANTS, size=ROWS, p=WEIGHTS) if SKEW else np.arange(ROWS) % TENANTS) if TENANTS else np.zeros(ROWS, dtype=np.int64)
         # (the CREATE and the COPY in one transaction: under wal_level = minimal the COPY writes no WAL)
         with c.transaction():
-            c.execute(f"CREATE TABLE s (id int PRIMARY KEY, tenant int, embedding halfvec({ds.d}))")
+            cols = f"id int, tenant int, embedding halfvec({ds.d})" + (", src int" if ABSENT else "")
+            if part:
+                c.execute(f"CREATE TABLE s ({cols}, PRIMARY KEY (id, tenant)) PARTITION BY LIST (tenant)")
+                for t in range(TENANTS):
+                    c.execute(f"CREATE TABLE s_p{t} PARTITION OF s FOR VALUES IN ({t})")
+            else:
+                c.execute(f"CREATE TABLE s ({cols}, PRIMARY KEY (id))")
             with c.cursor().copy("COPY s (id, tenant, embedding) FROM STDIN WITH (FORMAT BINARY)") as copy:
                 copy.write(b"PGCOPY\n\xff\r\n\x00" + bytes(8))
                 for at in range(0, ROWS, 100_000):
@@ -148,7 +216,13 @@ def index(engine):
             c.execute(f"CREATE INDEX s_ix ON s USING proven (embedding halfvec_cosine_ops{', tenant' if TENANTS else ''})")
         elif engine == "btree":
             c.execute("CREATE INDEX s_ix ON s (tenant)")
-        elif engine == "hnsw":
+        elif engine == "ivfflat":
+            c.execute("SET maintenance_work_mem = '2GB'")
+            c.execute(f"CREATE INDEX s_ix ON s USING ivfflat (embedding halfvec_cosine_ops) WITH (lists = {max(10, ROWS // 1000)})")
+        elif engine == "vchordrq":
+            c.execute(f"CREATE INDEX s_ix ON s USING vchordrq (embedding halfvec_cosine_ops) WITH (options = $$\nresidual_quantization = true\n"
+                      f"[build.internal]\nlists = [{max(16, ROWS // 500)}]\nspherical_centroids = true\nbuild_threads = 4\n$$)")
+        elif engine in ("hnsw", "hnsw_part"):  # (on a partitioned table: an index on each partition)
             c.execute("SET maintenance_work_mem = '2GB'")
             c.execute("CREATE INDEX s_ix ON s USING hnsw (embedding halfvec_cosine_ops) WITH (m = 16, ef_construction = 64)")
         c.execute("CHECKPOINT")
@@ -167,55 +241,105 @@ class Pool:
             return self.next - 1
 
 
-def client(k, level, engine, pool, stop, out):
+class Items:
+    """(absent) the queue: item j (a vector of Cohere 1M not in the table) handed out DUP times in a row."""
+    def __init__(self, start):
+        self.start, self.n, self.lock = start, 0, threading.Lock()
+
+    def take(self):
+        with self.lock:
+            j = self.start + self.n // DUP
+            self.n += 1
+        if j >= ds.n - QUERIES:
+            raise RuntimeError("out of new vectors")
+        return j
+
+    def offered(self):
+        return -(-self.n // DUP)
+
+
+def job(rng, items):
+    """The next transaction: its kind (read: search only), query vectors, tenant and (absent) item."""
+    if ABSENT:
+        j = items.take()
+        return dict(read=False, qs=[HalfVector(ds.base[j])], tenant=tenant_of(j), src=j, nid=None, first=None, tries=0)
+    qs = [HalfVector(ds.base[ds.n - 1 - rng.randrange(QUERIES)]) for _ in range(SEARCHES)]
+    tenant = (rng.choices(range(TENANTS), cum_weights=CUM)[0] if SKEW else rng.randrange(TENANTS)) if TENANTS else 0
+    return dict(read=READ_SHARE > 0 and rng.random() < READ_SHARE, qs=qs, tenant=tenant, src=None, nid=None, first=None, tries=0)
+
+
+def client(k, level, engine, pool, items, stop, out):
     rng = random.Random(1000 * k + len(level))
     c = connect(autocommit=False)
     c.execute(f"SET default_transaction_isolation = '{level}'")
     settings(c, engine)
     c.commit()
-    done = fails = other = 0
-    times, steps, why = [], [], {}
-    again = None  # (with RETRY: the transaction to run again, and when its first attempt began)
+    o = dict(done=0, fails=0, other=0, reads=0, read_fails=0, inserted=0, found=0, times=[], steps=[], why={}, unfinished=[])
+    x = None  # the transaction to run (with RETRY, again after a 40001)
     while not stop.is_set():
-        if again:
-            q, tenant, nid, first = again
-        else:
-            q = HalfVector(ds.base[ds.n - 1 - rng.randrange(QUERIES)])
-            tenant = (rng.choices(range(TENANTS), cum_weights=CUM)[0] if SKEW else rng.randrange(TENANTS)) if TENANTS else 0
-            nid, first = None, None
+        x = x or job(rng, items)
         t0 = time.perf_counter()
         try:
             with c.cursor() as cur:
-                cur.execute(SQL, (tenant, q) if TENANTS else (q,))
-                cur.fetchall()
+                d = None
+                for q in x["qs"]:
+                    if ABSENT:
+                        d = near(cur, q, x["tenant"])
+                    else:
+                        cur.execute(SQL, (x["tenant"], q) if TENANTS else (q,))
+                        cur.fetchall()
                 t1 = time.perf_counter()
-                nid = pool.take() if nid is None else nid
-                cur.execute("INSERT INTO s VALUES (%s, %s, %s)", (nid, tenant, HalfVector(ds.base[nid])))
+                write = not x["read"] and not (ABSENT and d is not None and d < EPS)
+                if write:
+                    x["nid"] = pool.take() if x["nid"] is None else x["nid"]
+                    if ABSENT:
+                        cur.execute("INSERT INTO s (id, tenant, embedding, src) VALUES (%s, %s, %s, %s)", (x["nid"], x["tenant"], HalfVector(ds.base[x["src"]]), x["src"]))
+                    else:
+                        cur.execute("INSERT INTO s (id, tenant, embedding) VALUES (%s, %s, %s)", (x["nid"], x["tenant"], HalfVector(ds.base[x["nid"]])))
                 t2 = time.perf_counter()
             c.commit()
             t3 = time.perf_counter()
-            done += 1
-            times.append(t3 - (first or t0))
-            steps.append((t1 - t0, t2 - t1, t3 - t2))
-            again = None
+            if x["read"]:
+                o["reads"] += 1
+            else:
+                o["done"] += 1
+                o["inserted" if write else "found"] += 1
+                o["times"].append(t3 - (x["first"] or t0))
+                o["steps"].append((t1 - t0, t2 - t1, t3 - t2))
+            x = None
         except psycopg.errors.SerializationFailure:
             c.rollback()
-            fails += 1
-            again = (q, tenant, nid, first or t0) if RETRY else None
+            o["read_fails" if x["read"] else "fails"] += 1
+            if RETRY:
+                x["first"], x["tries"] = x["first"] or t0, x["tries"] + 1
+                if BACKOFF_MS:
+                    stop.wait(rng.uniform(0, min(BACKOFF_CAP_MS, BACKOFF_MS * 2 ** (x["tries"] - 1))) / 1e3)
+            else:
+                x = None
         except Exception as e:
             c.rollback()
-            other += 1
-            why[type(e).__name__] = why.get(type(e).__name__, 0) + 1
+            o["other"] += 1
+            o["why"][type(e).__name__] = o["why"].get(type(e).__name__, 0) + 1
+            x = None
+    if x and x["first"]:
+        o["unfinished"].append(time.perf_counter() - x["first"])
     c.close()
-    out[k] = (done, fails, other, times, why, steps)
+    out[k] = o
 
 
 def settings(c, engine):
     if engine == "proven":
         c.execute(f"SET proven.recall = {RECALL}")
-    elif engine == "hnsw":
-        c.execute(f"SET hnsw.ef_search = {EF}")
+    elif engine == "ivfflat":
+        c.execute(f"SET ivfflat.probes = {IVF_PROBES}")
         if TENANTS:
+            c.execute("SET ivfflat.iterative_scan = relaxed_order")
+    elif engine == "vchordrq":
+        c.execute(f"SET vchordrq.probes = '{VCHORD_PROBES}'")
+        c.execute("SET vchordrq.epsilon = 1.9")
+    elif engine in ("hnsw", "hnsw_part"):
+        c.execute(f"SET hnsw.ef_search = {EF}")
+        if TENANTS and engine == "hnsw":  # (a partition holds one tenant: no filter to iterate past)
             c.execute("SET hnsw.iterative_scan = relaxed_order")
 
 
@@ -235,9 +359,23 @@ def recall(engine):
 
 def locks(engine):
     """What a SERIALIZABLE search locks of the index s_ix (see the module's text); {} without one."""
-    if engine not in ("proven", "hnsw", "btree"):
+    if engine not in ("proven", "hnsw", "btree", "hnsw_part", "seq_part", "ivfflat", "vchordrq"):
         return {}
     qs = [HalfVector(ds.base[ds.n - 2 - i * (QUERIES // LOCK_Q)]) for i in range(LOCK_Q)]
+    if engine.endswith("_part"):  # (what a search holds of any relation: its partition, or that partition's index)
+        rels, pages, names = [], [], set()
+        with connect(autocommit=False) as c:
+            for i, q in enumerate(qs):
+                c.execute("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE")
+                settings(c, engine)
+                c.execute(SQL, args(q, i)).fetchall()
+                rows = c.execute("SELECT locktype, relation::regclass::text FROM pg_locks WHERE pid = pg_backend_pid() AND mode = 'SIReadLock'").fetchall()
+                c.rollback()
+                rels.append(sum(1 for t, _ in rows if t == "relation"))
+                pages.append(sum(1 for t, _ in rows if t == "page"))
+                names |= {"index" if n.endswith("_idx") else "partition" for t, n in rows if t == "relation"}
+        return dict(lists=0, lock_relations=f"{np.mean(rels):.2f}", lock_relation_kinds="+".join(sorted(names)) or "-", lock_pages=f"{np.mean(pages):.1f}",
+                    lock_whole=f"{np.mean([r > 0 for r in rels]):.2f}")
     with connect(autocommit=False) as c:
         lists = c.execute("SELECT greatest(1, built_rows / 64) FROM proven_index_info('s_ix'::regclass)").fetchone()[0] if engine == "proven" else 0
         c.rollback()
@@ -264,49 +402,73 @@ def locks(engine):
                 lock_pages=f"{np.mean(n_pages):.1f}", lock_whole=f"{np.mean(whole):.2f}", covered="-" if TENANTS else f"{np.mean(covered):.3f}")
 
 
-def run(engine, level):
+def dupes(engine, items):
+    """(absent) after a run: items offered, rows and duplicates, and whether the search alone finds a copy."""
+    lo, hi = items.start, items.start + items.offered()
+    with connect() as c:
+        settings(c, engine)
+        per = c.execute("SELECT src, count(*), min(tenant) FROM s WHERE src >= %s AND src < %s GROUP BY src", (lo, hi)).fetchall()
+        dup = [(j, n, t) for j, n, t in per if n > 1]
+        alone = sum(1 for j, _, t in dup if (lambda d: d is not None and d < EPS)(near(c, HalfVector(ds.base[j]), t)))
+        sample = random.Random(5).sample(per, min(200, len(per)))
+        copy = np.mean([(lambda d: d is not None and d < EPS)(near(c, HalfVector(ds.base[j]), t)) for j, _, t in sample]) if sample else float("nan")
+    return dict(items=hi - lo, rows_inserted=sum(n for _, n, _ in per), duplicates=sum(n - 1 for _, n, _ in dup), dup_items=len(dup),
+                dup_found_alone=alone, missing=(hi - lo) - len(per), copy_found=f"{copy:.3f}")
+
+
+def run(engine, level, r=0):
     pool, stop, out = Pool(), threading.Event(), {}
     with connect() as c:
-        plan = "\n".join(r[0] for r in c.execute("EXPLAIN " + SQL, args(HalfVector(ds.base[-1]), 0)).fetchall())
+        settings(c, engine)
+        plan = "\n".join(r_[0] for r_ in c.execute("EXPLAIN " + SQL, args(HalfVector(ds.base[-1]), 0)).fetchall())
         rows0, next_id = c.execute("SELECT count(*), coalesce(max(id), -1) + 1 FROM s").fetchone()
+        start = max(ROWS, c.execute("SELECT coalesce(max(src), -1) + 1 FROM s").fetchone()[0]) if ABSENT else 0
     pool.next = next_id  # (each run inserts new rows after the last run's)
+    items = Items(start)
     lk = locks(engine) if level == "serializable" else {}
-    ts = [threading.Thread(target=client, args=(k, level, engine, pool, stop, out)) for k in range(CLIENTS)]
+    ts = [threading.Thread(target=client, args=(k, level, engine, pool, items, stop, out)) for k in range(CLIENTS)]
     for t in ts:
         t.start()
     time.sleep(RUN_S)
     stop.set()
     for t in ts:
         t.join()
-    done = sum(o[0] for o in out.values())
-    fails = sum(o[1] for o in out.values())
-    other = sum(o[2] for o in out.values())
-    times = sorted(x for o in out.values() for x in o[3])
+    tot = lambda key: sum(o[key] for o in out.values())
+    done, fails, reads, read_fails = tot("done"), tot("fails"), tot("reads"), tot("read_fails")
+    times = sorted(x for o in out.values() for x in o["times"])
+    unfinished = [x for o in out.values() for x in o["unfinished"]]
     why = {}
     for o in out.values():
-        for kk, v in o[4].items():
+        for kk, v in o["why"].items():
             why[kk] = why.get(kk, 0) + v
-    steps = np.array([x for o in out.values() for x in o[5]]).reshape(-1, 3)
+    steps = np.array([x for o in out.values() for x in o["steps"]]).reshape(-1, 3)
     med = lambda j: f"{np.median(steps[:, j]) * 1e3:.2f}" if len(steps) else "nan"
     pct = lambda p: times[min(len(times) - 1, int(p * len(times)))] * 1e3 if times else float("nan")
+    ab = dupes(engine, items) if ABSENT else {}
     rec = recall(engine)
-    log("serial", W.DS, build=os.environ.get("RUN_LABEL", W.LABEL), engine=engine, level=level.replace(" ", "_"), clients=CLIENTS, run_s=RUN_S, rows=rows0, tenants=TENANTS, skew=SKEW, retry=int(RETRY),
-        retries_per_commit=f"{fails / max(1, done):.3f}" if RETRY else "-", pred_locks=PRED_LOCKS, pred_rel=PRED_REL,
-        knob=f"recall={RECALL}" if engine == "proven" else f"ef_search={EF}" if engine == "hnsw" else "-", recall10=f"{rec:.4f}",
+    log("serial", W.DS, build=os.environ.get("RUN_LABEL", W.LABEL), engine=engine, level=level.replace(" ", "_"), run=r, fresh=int(FRESH), mode=MODE, clients=CLIENTS, run_s=RUN_S, rows=rows0,
+        tenants=TENANTS, skew=SKEW, read_share=READ_SHARE, searches=SEARCHES, retry=int(RETRY), backoff_ms=BACKOFF_MS if RETRY else "-",
+        retries_per_commit=f"{fails / max(1, done):.3f}" if RETRY else "-", unfinished=len(unfinished), unfinished_ms_max=f"{max(unfinished) * 1e3:.0f}" if unfinished else "-",
+        pred_locks=PRED_LOCKS, pred_rel=PRED_REL,
+        knob=f"recall={RECALL}" if engine == "proven" else f"ef_search={EF}" if engine.startswith("hnsw") else f"probes={IVF_PROBES}" if engine == "ivfflat" else f"probes={VCHORD_PROBES}" if engine == "vchordrq" else "-", recall10=f"{rec:.4f}",
         plan="bitmap" if "Bitmap" in plan else "index" if "Index Scan" in plan else "seq", commits=done, commits_per_s=f"{done / RUN_S:.0f}", serialization_failures=fails,
-        failed_share=f"{fails / max(1, done + fails):.3f}", other_errors=other, other_kinds=";".join(f"{a}:{b}" for a, b in why.items()) or "-",
-        ms_p50=f"{pct(0.5):.2f}", ms_p99=f"{pct(0.99):.2f}", search_ms_p50=med(0), insert_ms_p50=med(1), commit_ms_p50=med(2), **lk)
+        failed_share=f"{fails / max(1, done + fails):.3f}", reads=reads, read_failed_share=f"{read_fails / max(1, reads + read_fails):.3f}" if READ_SHARE else "-",
+        inserted=tot("inserted"), found=tot("found"), other_errors=tot("other"), other_kinds=";".join(f"{a}:{b}" for a, b in why.items()) or "-",
+        ms_p50=f"{pct(0.5):.2f}", ms_p99=f"{pct(0.99):.2f}", search_ms_p50=med(0), insert_ms_p50=med(1), commit_ms_p50=med(2), **ab, **lk)
+    print(f"{engine} {level} run {r}: {done} commits, {fails} failed" + (f", {ab['duplicates']} duplicates" if ab else ""), flush=True)
 
 
 def main():
     setup()
     try:
         for engine in ENGINES:
-            load()
-            build_s = index(engine)
-            print(f"{engine}: index built in {build_s:.1f} s", flush=True)
-            for level in LEVELS:
-                run(engine, level)
+            for r in range(RUNS):
+                for i, level in enumerate(LEVELS if r % 2 == 0 else LEVELS[::-1]):
+                    if FRESH or (r == 0 and i == 0):
+                        load(engine)
+                        build_s = index(engine)
+                        print(f"{engine}: index built in {build_s:.1f} s", flush=True)
+                    run(engine, level, r)
     finally:
         W.pg("pg_ctl", "-D", DIR, "-m", "fast", "-w", "stop", check=False)
 
