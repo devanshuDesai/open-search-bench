@@ -5845,7 +5845,9 @@ counted last, so the copies of one vector count once; rows deleted together coun
 `tests/once.py` Z7 inserts a vector and rolls it back 12 times, then searches for it under
 SERIALIZABLE: the old build (54bc2c9) locked the whole index, the new one 9 pages. In both, two
 transactions that insert it if absent ended with one 40001 and one row. Z1 to Z7, H1, R3, R4, A7
-and F4 pass on 200fb4f.
+and F4 pass on 200fb4f. The full `tests/once.py` (67 tests) on 200fb4f: 95 checks passed; W2
+failed in that run because the disk was full ("No space left on device" while a build wrote its
+temporary file), and its 6 checks passed when it ran alone with 5.5 GB free.
 
 Set O reran proven as in set M on 200fb4f:
 
@@ -5868,4 +5870,3 @@ setting differ on this machine (24% between the lowest and the highest). That an
 - SP-GiST, BRIN, `contrib/bloom` and vchordg: they have the same window in the code, but no trial
   here. The fault is not reported to the Postgres, pgvector or VectorChord projects.
 - A rebuild (REINDEX, or pg_proven's automatic one) beside serializable writers.
-- The full `tests/once.py` on 200fb4f (running when this was written).
