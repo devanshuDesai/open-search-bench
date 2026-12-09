@@ -27,6 +27,10 @@ rows by a sequential scan of the table as it is then that the search, at the run
 
 RECALL sets proven.recall (0.95), EF sets HNSW's ef_search (40, as shipped).
 
+ENGINES may also name proven_pages: a proven index WITH (codes_in_pages = true), format 4, which
+keeps its codes in the pages too. Up to pg_proven 181abd9 its inserts had no built rows' bmax and
+checked ELSEWHERE with every row, so each conflicted with each search of some lists beside it.
+
 TENANTS=n (0: off): the table has a column tenant (id mod n), and each transaction picks a tenant
 at random, searches only its rows (WHERE tenant = t), and inserts its new row into it. proven's
 index then holds the column (a filter the index applies); HNSW's does not, and searches with
@@ -218,8 +222,9 @@ def load(engine):
 def index(engine):
     with connect() as c:
         t = time.perf_counter()
-        if engine == "proven":
-            c.execute(f"CREATE INDEX s_ix ON s USING proven (embedding halfvec_cosine_ops{', tenant' if TENANTS else ''})")
+        if engine in ("proven", "proven_pages"):
+            c.execute(f"CREATE INDEX s_ix ON s USING proven (embedding halfvec_cosine_ops{', tenant' if TENANTS else ''})"
+                      + (" WITH (codes_in_pages = true)" if engine == "proven_pages" else ""))
         elif engine == "btree":
             c.execute("CREATE INDEX s_ix ON s (tenant)")
         elif engine == "ivfflat":
@@ -338,7 +343,7 @@ def client(k, level, engine, pool, items, stop, out):
 
 
 def settings(c, engine):
-    if engine == "proven":
+    if engine.startswith("proven"):
         c.execute(f"SET proven.recall = {RECALL}")
     elif engine == "ivfflat":
         c.execute(f"SET ivfflat.probes = {IVF_PROBES}")
@@ -369,7 +374,7 @@ def recall(engine):
 
 def locks(engine):
     """What a SERIALIZABLE search locks of the index s_ix (see the module's text); {} without one."""
-    if engine not in ("proven", "hnsw", "btree", "hnsw_part", "seq_part", "ivfflat", "vchordrq"):
+    if engine not in ("proven", "proven_pages", "hnsw", "btree", "hnsw_part", "seq_part", "ivfflat", "vchordrq"):
         return {}
     qs = [HalfVector(ds.base[ds.n - 2 - i * (QUERIES // LOCK_Q)]) for i in range(LOCK_Q)]
     if engine.endswith("_part"):  # (what a search holds of any relation: its partition, or that partition's index)
@@ -387,7 +392,7 @@ def locks(engine):
         return dict(lists=0, lock_relations=f"{np.mean(rels):.2f}", lock_relation_kinds="+".join(sorted(names)) or "-", lock_pages=f"{np.mean(pages):.1f}",
                     lock_whole=f"{np.mean([r > 0 for r in rels]):.2f}")
     with connect(autocommit=False) as c:
-        lists = c.execute("SELECT greatest(1, built_rows / 64) FROM proven_index_info('s_ix'::regclass)").fetchone()[0] if engine == "proven" else 0
+        lists = c.execute("SELECT greatest(1, built_rows / 64) FROM proven_index_info('s_ix'::regclass)").fetchone()[0] if engine.startswith("proven") else 0
         c.rollback()
         per = -(-lists // max(1, int(lists ** 0.5 + 0.5))) if lists > 1024 else 0
         n_lists, n_groups, n_values, n_pages, whole, covered = [], [], [], [], [], []
@@ -479,7 +484,7 @@ def run(engine, level, r=0):
         tenants=TENANTS, skew=SKEW, read_share=READ_SHARE, searches=SEARCHES, retry=int(RETRY), backoff_ms=BACKOFF_MS if RETRY else "-",
         retries_per_commit=f"{fails / max(1, done):.3f}" if RETRY else "-", unfinished=len(unfinished), unfinished_ms_max=f"{max(unfinished) * 1e3:.0f}" if unfinished else "-",
         pred_locks=PRED_LOCKS, pred_rel=PRED_REL,
-        knob=f"recall={RECALL}" if engine == "proven" else f"ef_search={EF}" if engine.startswith("hnsw") else f"probes={IVF_PROBES}" if engine == "ivfflat" else f"probes={VCHORD_PROBES}" if engine == "vchordrq" else "-", recall10=f"{rec:.4f}",
+        knob=f"recall={RECALL}" if engine.startswith("proven") else f"ef_search={EF}" if engine.startswith("hnsw") else f"probes={IVF_PROBES}" if engine == "ivfflat" else f"probes={VCHORD_PROBES}" if engine == "vchordrq" else "-", recall10=f"{rec:.4f}",
         plan="bitmap" if "Bitmap" in plan else "index" if "Index Scan" in plan else "seq", commits=done, commits_per_s=f"{done / RUN_S:.0f}", serialization_failures=fails,
         failed_share=f"{fails / max(1, done + fails):.3f}", reads=reads, read_failed_share=f"{read_fails / max(1, reads + read_fails):.3f}" if READ_SHARE else "-",
         inserted=tot("inserted"), found=tot("found"), other_errors=tot("other"), other_kinds=";".join(f"{a}:{b}" for a, b in why.items()) or "-",
