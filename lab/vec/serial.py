@@ -20,8 +20,12 @@ transaction at a time:
   INSERT of one new row (the next unused vector), then COMMIT ("is there a near duplicate? if not,
   add it" is the shape that needs SERIALIZABLE).
 A transaction that fails with 40001 is rolled back and counted, not retried. Logged: commits,
-40001 failures and their share of attempts, other errors, and the median and p99 time of a
-committed transaction.
+40001 failures and their share of attempts, other errors, the median and p99 time of a committed
+transaction, and the median time of its three steps (search, INSERT, COMMIT). After each run, the
+recall of the search: for RECALL_Q query vectors (the same each run), the share of the 10 nearest
+rows by a sequential scan of the table as it is then that the search, at the run's settings, gives.
+
+RECALL sets proven.recall (0.95), EF sets HNSW's ef_search (40, as shipped).
 
 Usage: VECBENCH_PG=/root/vecbench/pg-fold python -I lab/vec/serial.py
 """
@@ -46,6 +50,9 @@ PRED_LOCKS = int(os.environ.get("PRED_LOCKS", "256"))  # max_pred_locks_per_tran
 PRED_REL = int(os.environ.get("PRED_REL", "-2"))  # max_pred_locks_per_relation (-2, Postgres's default: PRED_LOCKS / 2 - 1); a reload sets it
 ENGINES = os.environ.get("ENGINES", "proven,hnsw,none").split(",")
 LEVELS = os.environ.get("LEVELS", "serializable,read committed").split(",")
+RECALL = float(os.environ.get("RECALL", "0.95"))  # proven.recall
+EF = int(os.environ.get("EF", "40"))  # hnsw.ef_search
+RECALL_Q = int(os.environ.get("RECALL_Q", "200"))  # query vectors for the recall measure
 QUERIES = 10_000  # query vectors: the last rows of Cohere 1M, never inserted
 SQL = "SELECT id FROM s ORDER BY embedding <=> %s LIMIT 10"
 
@@ -119,11 +126,10 @@ def client(k, level, engine, pool, stop, out):
     rng = random.Random(1000 * k + len(level))
     c = connect(autocommit=False)
     c.execute(f"SET default_transaction_isolation = '{level}'")
-    if engine == "proven":
-        c.execute("SET proven.recall = 0.95")
+    settings(c, engine)
     c.commit()
     done = fails = other = 0
-    times, why = [], {}
+    times, steps, why = [], [], {}
     while not stop.is_set():
         q = HalfVector(ds.base[ds.n - 1 - rng.randrange(QUERIES)])
         t0 = time.perf_counter()
@@ -131,11 +137,15 @@ def client(k, level, engine, pool, stop, out):
             with c.cursor() as cur:
                 cur.execute(SQL, (q,))
                 cur.fetchall()
+                t1 = time.perf_counter()
                 nid = pool.take()
                 cur.execute("INSERT INTO s VALUES (%s, %s)", (nid, HalfVector(ds.base[nid])))
+                t2 = time.perf_counter()
             c.commit()
+            t3 = time.perf_counter()
             done += 1
-            times.append(time.perf_counter() - t0)
+            times.append(t3 - t0)
+            steps.append((t1 - t0, t2 - t1, t3 - t2))
         except psycopg.errors.SerializationFailure:
             c.rollback()
             fails += 1
@@ -144,7 +154,28 @@ def client(k, level, engine, pool, stop, out):
             other += 1
             why[type(e).__name__] = why.get(type(e).__name__, 0) + 1
     c.close()
-    out[k] = (done, fails, other, times, why)
+    out[k] = (done, fails, other, times, why, steps)
+
+
+def settings(c, engine):
+    if engine == "proven":
+        c.execute(f"SET proven.recall = {RECALL}")
+    elif engine == "hnsw":
+        c.execute(f"SET hnsw.ef_search = {EF}")
+
+
+def recall(engine):
+    """The search's recall of the 10 nearest rows, against a sequential scan of the table now."""
+    qs = [HalfVector(ds.base[ds.n - 1 - i * (QUERIES // RECALL_Q)]) for i in range(RECALL_Q)]
+    with connect() as c:
+        settings(c, engine)
+        got = [{r[0] for r in c.execute(SQL, (q,)).fetchall()} for q in qs]
+        c.execute("SET enable_indexscan = off")
+        c.execute("SET enable_bitmapscan = off")
+        plan = "\n".join(r[0] for r in c.execute("EXPLAIN " + SQL, (qs[0],)).fetchall())
+        assert "Index" not in plan, plan
+        true = [{r[0] for r in c.execute(SQL, (q,)).fetchall()} for q in qs]
+    return float(np.mean([len(g & t) / 10 for g, t in zip(got, true)]))
 
 
 def run(engine, level):
@@ -168,11 +199,15 @@ def run(engine, level):
     for o in out.values():
         for kk, v in o[4].items():
             why[kk] = why.get(kk, 0) + v
+    steps = np.array([x for o in out.values() for x in o[5]]).reshape(-1, 3)
+    med = lambda j: f"{np.median(steps[:, j]) * 1e3:.2f}" if len(steps) else "nan"
     pct = lambda p: times[min(len(times) - 1, int(p * len(times)))] * 1e3 if times else float("nan")
+    rec = recall(engine)
     log("serial", W.DS, build=W.LABEL, engine=engine, level=level.replace(" ", "_"), clients=CLIENTS, run_s=RUN_S, rows=rows0, pred_locks=PRED_LOCKS, pred_rel=PRED_REL,
+        knob=f"recall={RECALL}" if engine == "proven" else f"ef_search={EF}" if engine == "hnsw" else "-", recall10=f"{rec:.4f}",
         plan="index" if "Index Scan" in plan else "seq", commits=done, commits_per_s=f"{done / RUN_S:.0f}", serialization_failures=fails,
         failed_share=f"{fails / max(1, done + fails):.3f}", other_errors=other, other_kinds=";".join(f"{a}:{b}" for a, b in why.items()) or "-",
-        ms_p50=f"{pct(0.5):.2f}", ms_p99=f"{pct(0.99):.2f}")
+        ms_p50=f"{pct(0.5):.2f}", ms_p99=f"{pct(0.99):.2f}", search_ms_p50=med(0), insert_ms_p50=med(1), commit_ms_p50=med(2))
 
 
 def main():

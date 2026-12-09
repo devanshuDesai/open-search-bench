@@ -4945,7 +4945,8 @@ what one machine can test.
 and it needs a superuser, `shared_preload_libraries` for some features, background workers and
 files under the data directory. pg_proven is days old, most of its recent commits are on a draft
 branch, and no production user runs it. Every review so far, security included, was by our own
-sub-agents. The REPORT says all of this; this round adds nothing to change it.
+sub-agents. The REPORT says all of this; this round adds nothing to change it. (Corrected in
+P73: the REPORT did not say this until then.)
 
 **The overclaims (open-search-bench ba79ca9).** Each quote now carries its condition:
 - 64 and 256 connections: proven's rates there came from a run on its fixed build, not in turn
@@ -5323,3 +5324,84 @@ search at recall 0.95 reads more lists than 31 page locks allow, and pg_proven c
 setting itself; the README says to set `max_pred_locks_per_relation` to about 512. With many
 serializable clients at once, the shared pool needs `max_pred_locks_per_transaction` raised too
 (a restart). A filtered or exact search still locks the whole index, as HNSW's every search does.
+
+## P73. A faster rebuild of a lost cache, and red-team round 7 (2026-12-09)
+
+**The question.** A node with no cache of a format 5 index (a restore, a standby past a REINDEX,
+a lost disk) answers with exact sequential scans while a worker makes the cache from the table:
+about 3 minutes at 10M (P35, P36). Where does that time go, and how much of it can we cut?
+
+**The measurement.** A new 1M Cohere cluster (`halfvec(768)`, 4 cores, shared_buffers 4 GB); the
+cache file deleted with the server down, then `SELECT proven_rebuild(...)`. The rebuild's log line
+now gives the seconds of each phase. pg_proven 5a5da97 took 13.6 to 15.6 s with the table in the
+page cache (14.3 to 14.8 s with it dropped): 6 to 7 s reading the table and 6 to 7 s more waiting
+for the encoding, then about 1 s to finish and write. A profile (perf, 199 Hz, call graphs) showed
+the CPU idle 37% of the time:
+- The reading thread spent 2.1 s of its 6.5 s on page faults: each chunk read into a new 32 MiB
+  buffer, which the encoding thread then freed.
+- The encoding thread spent 3.5 s in serial code. Most of it was two sums of squares a row (in
+  `block` and in `Coder::add`): chains of f64 additions in a fixed order, which the compiler may
+  not vectorize. The other 3 threads were busy 40% of the time.
+- The f64 rotation (faer's GEMM, AVX-512) took about 14 core-seconds, near the CPU's peak.
+- With the table not in the page cache, the read went one 8 kB block at a time, at about 150
+  MB/s. The disk reads 358 MB/s in sequence with the kernel's read-ahead.
+
+**The changes.**
+- proven baa9a2c: `block` and the norms run rows on several threads, each row's arithmetic
+  unchanged; `Coder` keeps its buffers between calls; `block` does not zero a buffer it then
+  writes in full.
+- pg_proven: two chunk buffers, used in turn; the table is read through a read stream (Postgres
+  17 and later) over each chunk's blocks, so each block is pinned once for its rows and read
+  ahead; and the phase times in the log line.
+
+**The result.** 11.2 to 12.5 s with the table in the page cache, 11.7 to 12.4 s without: about
+20% less with it in memory, and 15% to 20% less without. Reading the table dropped to 4.2 to
+5.2 s, and from 10.0 to 5.2 s with the page cache dropped. The encoding now sets the time: about
+10 s at 1M on 4 cores, most of it the f64 rotation, which must give the build's bytes. Three
+encoding threads (12.8 and 11.4 s) and five (11.5 to 12.8 s) were no better than four.
+
+**Not done.**
+- 10M: the disk here (about 6 GB free) has no room for a second 10M index, so the 3 minutes at
+  10M were not measured again.
+- The rows' bytes are still copied into the cache file on one thread (about 1.5 s at 1M,
+  page faults included); splitting that across threads needs unsafe writes in the kernel.
+- A rebuild cannot be faster than the encoding without a cheaper rotation, which would change
+  the cache format. `codes_in_pages` remains the answer for standbys that serve many queries.
+
+**Checks.** The kernel's 85 tests pass on baa9a2c. once.py P5, P6 and R1 to R9 (19 checks) pass
+on the release build: R1, R2, R3, R7 and R7b find the build's bytes after the rebuild, and R5,
+R6 and R9 run the rebuild on a standby during a ctid reuse, a truncation and recovery conflicts.
+
+**Red-team round 7.** A sub-agent read the REPORT, the README and the code, as a competitor
+would, and ran nothing. It found these overclaims, now corrected:
+- SERIALIZABLE (REPORT row 96, README): the row set proven's best run (1,176 commits a second,
+  `max_pred_locks_per_relation = 511`) against HNSW from another run. The pair run one after the
+  other with the same settings is 1,008 against 232. The failure shares (8.9% against 67.9%) hold.
+  Both documents said each transaction inserts the vector it searched for. serial.py searches one
+  of the last 10,000 rows of the data and inserts another new row. The row now says that exact and
+  filtered searches lock the whole index (Z3: 43% to 45% retried), that HNSW ran at `ef_search`
+  40 and neither engine's recall was measured, that only 100,000 rows at recall 0.95 were tested
+  (at 1M, recall 0.99 reads more than 511 lists), that the shared pool needs a restart, and that
+  SERIALIZABLE committed more transactions than READ COMMITTED for a reason we have not found.
+- Row 71 ("gives up consistency") had an empty "falls short" cell, but every check in it is of
+  exact search. Approximate search missed committed rows behind invisible copies until P72, and
+  robust.py could not have found a missed row.
+- Row 79 ("crash safe") had an empty cell too: Postgres's checksums do not cover the cache file.
+- Rows 84 and 85 set HNSW on full vectors (19.5 GB, read from disk) against proven on `halfvec`.
+  On `halfvec` HNSW would be about 10 GB (our estimate; not built).
+- P70 said "The REPORT says all of this" of the facts that pg_proven is days old, unreleased,
+  reviewed only by our own agents, with no production user. The REPORT did not say it. Its
+  "Not done" list now does, with managed services (the control file says `superuser = true`),
+  runs longer than one hour, backup tools other than pg_basebackup, Postgres 16, hybrid and large
+  sparse search, and benchmarks against dedicated vector databases.
+- The README's first example said `proven.recall = 0.95` gives "about 95% of the true nearest".
+  That is a target for the top 10 on queries like the rows: at 10M a target of 0.93 found 0.900,
+  and at LIMIT 100 on OpenAI 500k a target of 0.95 found 0.90.
+
+Its ten objections, most damaging first: no managed cloud; maturity (each review round found a
+wrong answer or a privilege fault); replicas on sequential scans after a cache loss; disk and
+write amplification (each fold rewrites the cache); no scale past 10M and no real cluster; filter
+columns fixed at CREATE INDEX, no ranges on numeric columns in the index, no hybrid search;
+about 20 settings, `proven.tail` set by hand; backups and HA tested narrowly; memory (7.3 GB
+against PRISM's 2.4 GB at 10M); SERIALIZABLE and ingest (10,000 to 15,000 rows a second with 8
+clients). This entry acts on the third; the first two cannot be closed on this machine.
