@@ -5626,3 +5626,62 @@ cannot see. An exact search does not depend on such rows. The README says so.
   clients that retry, and 1,000,000 rows.
 - Ranges and array filters still lock the whole index.
 - A filter on a column the index does not hold: the table's own locks then decide.
+
+## P77. SERIALIZABLE: tenants of unequal size, retries, 32 clients, and 850,000 rows (2026-12-09)
+
+**The question.** P76 measured 100 tenants of one size, 8 clients, no retries, 300,000 rows. A
+buyer's own load differs: a few large tenants get most of the traffic, the application retries a
+transaction that fails, there are more clients, and there are more rows. Does proven's lead hold?
+
+**The runs.** `lab/vec/serial.py` as in P76 (pg_proven 4ce2ed3, `max_pred_locks_per_transaction =
+1024`, 60 s a run, proven at `proven.recall = 0.95`, HNSW at `ef_search` 40 with
+`relaxed_order`), with three new settings. `SKEW=1`: tenant t has weight 1 / (t + 1), for its rows
+(drawn with a fixed seed) and for the transactions alike; the largest tenant holds about 19% of
+the rows and gets 19% of the transactions, the smallest 0.2%. `RETRY=1`: a transaction that fails
+with 40001 runs again (the same query, tenant and new row) until it commits; commits/s then counts
+transactions finished, and the p99 runs from the first attempt to the COMMIT. `CLIENTS=32`, on
+this machine's 4 CPUs. And, with no tenants, 850,000 rows (13,281 lists) under `WAL_MINIMAL=1`
+(`wal_level = minimal`; the CREATE TABLE and its COPY in one transaction, so the load wrote no
+WAL): 1,000,000 rows with their WAL did not fit on the disk, and 850,000 leave 140,000 unused
+vectors for the inserts. The lowest free disk during the 850,000-row runs was 1.5 GB.
+
+| Case | Index | Recall@10 | SER commits/s | Failed (40001) | Retries a commit | Median search, ms | p99 ms | RC commits/s |
+|---|---|---|---|---|---|---|---|---|
+| 100 tenants, skew 1 | proven | 0.980 | 753 | 14.2% | | 4.01 | 22 | 925 |
+| | HNSW | 0.906 | 44 | 72.1% | | 7.81 | 59 | 152 |
+| | b-tree, exact | 1.000 | 44 | 63.2% | | 8.97 | 76 | 118 |
+| skew 1, retried | proven | 0.983 | 616 | 22.5% | 0.29 | 3.63 | 49 | |
+| | HNSW | 0.908 | 20 | 78.0% | 3.5 | 27.9 | 5,842 | |
+| | b-tree, exact | 1.000 | 19 | 69.3% | 2.3 | 26.3 | 8,789 | |
+| 100 tenants, 32 clients | proven | 0.972 | 510 | 8.7% | | 24.5 | 110 | 561 |
+| | HNSW | 0.935 | 7 | 94.7% | | 101 | 264 | 118 |
+| 850,000 rows, no tenants | proven, recall 0.95 | 0.973 | 911 | 1.0% | | 3.76 | 22 | 1,199 |
+| | proven, recall 0.99 | 0.994 | 472 | 20.5% | | 7.33 | 30 | |
+
+The median search and the p99 are of committed transactions. Under SERIALIZABLE a long search is
+more likely to meet a conflict, so for HNSW and the b-tree the committed transactions are the
+faster ones: HNSW's median search was 7.81 ms under SERIALIZABLE and 24.4 ms at READ COMMITTED
+(skew 1, no retries).
+
+**What we see.**
+- Skew makes transactions meet in the large tenants, and more must fail whatever the index:
+  proven's failed share went from 3.2% (P76) to 14.2%. It still committed 17 times as many
+  transactions a second as HNSW and the b-tree (753 against 44 each).
+- With retries, each of proven's finished transactions took 0.29 retries on average, and its p99
+  was 49 ms. HNSW took 3.5 retries a transaction and the b-tree 2.3, with p99s of 5.8 s and 8.8
+  s: 31 and 32 times fewer transactions finished a second than proven's 616.
+- With 32 clients on 4 CPUs every engine ran slower than with 8, at READ COMMITTED as well (proven
+  561 against 1,025; HNSW 118 against 130): the CPUs were full. Under SERIALIZABLE proven failed
+  8.7% (3.2% with 8 clients) and HNSW 94.7%; proven committed 73 times as many (510 against 7).
+- At 850,000 rows and recall 0.95 a search locked 256 lists, 1.9% of the index, and only 1.0% of
+  transactions failed, fewer than at 300,000 rows (about 5%, P75): the same 256 lists are a smaller
+  share of more lists. At 0.99 a search reads more lists than the limit of 511 leaves room for: it
+  locked 484.5 lists and 13 groups (498.5 locks), 14.6% of the index, and never the whole index.
+  472 commits a second and 20.5% failed, against 609 and 16.2% at 300,000 rows. The search took a
+  median 7.33 ms. HNSW was not run at 850,000 rows (its index did not fit on the disk beside the
+  table); each of its scans locks the whole index whatever the size.
+
+**Not done.**
+- HNSW at 850,000 rows; 1,000,000 rows (disk).
+- READ COMMITTED at recall 0.99 on 850,000 rows.
+- Retries without skew, and retries with 32 clients.
