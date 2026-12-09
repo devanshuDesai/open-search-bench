@@ -5967,3 +5967,101 @@ no tenants, 64 clients on 4 CPUs, proven against HNSW at `ef_search` 40.
 
 **Not done.**
 - SP-GiST, BRIN, `contrib/bloom` and vchordg (P78): not tested, not reported upstream.
+
+## P80. Red-team round 9: a fold that sealed damaged bytes, hidden rows past the widening cap, a format 4 index under SERIALIZABLE, and ten claims narrowed (2026-12-09)
+
+**The question.** Round 9 gave sub-agents the code and the reports, and asked for the strongest
+objections a buyer could still raise: claims the data does not hold, and faults argued from the
+code. We checked each one. Four were faults in pg_proven; ten were claims that said more than the
+data.
+
+**R1: a fold sealed damaged bytes under a new checksum (fixed, pg_proven 181abd9).** A backend maps
+a cache file once, and maps a file the server noted as sound without reading it (P71). A fold
+copies the mapped cache it folds from into the next fold's file and seals that file with a new
+checksum, and it did not check the source. So bytes damaged under the file system after the map
+went into the next file, and every later check passed them. once.py V3 shows it: a backend maps
+the cache (a search), 500 rows go in, 1 MiB in the middle of the 13 MB file is inverted (its
+modification time put back), and `proven_fold` runs in that backend. On 181abd9's parent the fold
+succeeded, the new file passed its checksum, and `proven_verify` found 41 of 100 exact answers
+wrong (2 of 40 queries differed in new backends). Now `write_fold` reads its source whole and
+checks the trailer's checksum first (`Mapped::sound`); a source that fails is removed and counted
+as damaged, and the fold fails with an error. V3: the fold refused, the file was removed, 0 of 40
+queries differed, the next fold folded the 500 rows, and `proven_verify` found the cache sound
+with 0 of 100 answers wrong. Cost: one more read of the cache a fold. The checksum reads 5.06 GB/s
+from memory here (1 GiB, best of 5), so about 1.4 s for Cohere 10M's 7.1 GB cache, against about
+30 s for the fold with the cache out of memory (P38); our estimate, not timed in a fold.
+
+**R2: hidden rows past the widening cap (fixed, 181abd9).** A search of some lists checks that the
+rows it keeps nearest are visible, and keeps one more row for each it cannot see (P72). It did so
+four times at most, to k * 100 rows. once.py H2 (f): a second transaction inserts 1,000 copies of
+the query and stays open, then a committed copy goes in; a search of 8 lists with LIMIT 1 missed
+the committed copy in 1 of 10 queries. The first search kept 16 of the 1,001 tied rows, and later
+searches drop rows whose bound is below a value already handed out. The search now widens until
+enough rows are visible, at last to every row of its lists and then of more lists. H2: (f) 0 of
+10 missed; (g) 1,000 rows near the query in an open transaction and (h) 1,000 near rows deleted
+under an older snapshot changed no LIMIT 10 answer at the defaults, before or after. H1 passes. A
+search with no hidden rows does the same work as before.
+
+**R3: no directory sync after a rename (changed, not testable here).** A cache file was synced
+before its rename, but not its directory after, so an OS crash could lose the name. Since 181abd9
+`TempFile::publish` and `name_cache` sync the directory, as Postgres's `durable_rename` does (best
+effort: a failure is logged). A lost name costs a fold forward or a rebuild from the table, not a
+wrong answer. No test here crashes the OS or cuts the power.
+
+**R4: a format 4 index under SERIALIZABLE (fixed, pg_proven 4cf1a30).** Under SERIALIZABLE an
+insert checks the lock of its row's list, and also the target for rows farther out when its row
+lies farther out than every built row (P75). A format 5 index takes that bound from its model. A
+format 4 index (`codes_in_pages`) keeps no model apart, so its inserts had no bound and checked the
+target for rows farther out for every row. Each search of some lists locks that target, so each
+insert conflicted with each search beside it. once.py Z9 (Z1 on a format 4 index): two writers far
+apart gave ['commit', '40001']. Now an insert into a format 4 index reads the bound from the
+header of the built segment in the pages (word 17), once per backend per build, if the header
+counts the build's rows. Z9: both writers commit; Z1 to Z8 pass. `lab/vec/serial.py` (300,000
+rows, 8 clients, 60 s, `proven.recall = 0.95`, a pool of 1024), the two builds in turn (new, old,
+new, old): 4cf1a30 committed 852 and 835 a second with 5.2% failed; 181abd9 267 and 287 with
+65.6% and 65.5% failed. Recall was 0.982 to 0.983, and each search held 257 page locks and no
+lock of the whole index. A format 5 index gave 833 and 4.9% (P75). At READ COMMITTED the builds
+ran in both orders: old first, 892 (old) and 783 (new); new first, 850 (new) and 784 (old). The
+second run of each pair was the slower, so the build makes no difference there beyond the spread
+between runs. The first run on 4cf1a30, not in turn, gave 193 a second with p99 620 ms under
+SERIALIZABLE (5.0% failed), and 732 at READ COMMITTED; every phase of both was slower, and a run of
+the old build minutes before gave 306 and 1,122. We did not find the cause. No run in turn
+repeated it, and log.tsv keeps it.
+
+**Ten claims narrowed** (REPORT a10aed6, pg_proven README 40648e7):
+- README opening: "did on every query tested" now says "on the current build with a sound cache
+  file", and names the earlier builds' wrong rows (`@>` filters, P53; a crash between a fold's two
+  writes; a damaged cache, P71 and this entry).
+- "Concurrency" (REPORT): the 64- and 256-connection figures mixed sessions. They now come from one
+  run of the three engines in turn (log.tsv rows 6152 to 6163): proven 7,474 and 6,577 queries/s,
+  HNSW 1,971 and 1,602, VectorChord 2,209 and 1,733 (recall 0.971, 0.968, 0.932); p99 at 256: 119,
+  590 and 526 ms.
+- "Crash safe": the tests stop Postgres (a kill, or `pg_ctl -m immediate` 20 s into writes) and
+  keep the OS page cache. An OS crash or a power loss was not tested.
+- "Damaged index": the verify interval bounds the window only since a fold stopped sealing damaged
+  bytes (R1). The tests damage the file through a second mapping, which changes its ctime; damage
+  below the file system that leaves the metadata as it was was not tested.
+- "Index too big": the 3-minute rebuild at 10M was measured with the CPU otherwise idle; under
+  query load at 300,000 rows it took 30 s against 3.5 s idle (P74); not measured under load at 10M.
+- "Disk fills": VectorChord at `probes` of every list and `epsilon` 4 differed in 5 of 20 queries
+  right after its build, before the disk filled: it is not exact at those settings.
+- The ampredlocks paragraph: the missed conflict was seen with HNSW, IVFFlat and vchordrq, and is
+  inferred from the code for SP-GiST, BRIN, bloom and vchordg.
+- "Room for many such searches": a pool of 1024 has room for one search at recall 0.95 a
+  transaction on one index (257 locks of 511); three need 2048 (P79).
+- "SERIALIZABLE": the HNSW run at 183 commits/s and 68.0% failed had Postgres's default pool of 64
+  (log.tsv 6199), and was not rerun at 1024 with that mix.
+
+**The suite.** `tests/once.py` on 181abd9: 98 checks passed and W2 failed, as the disk was full
+(ENOSPC while it wrote a build's temporary file); with a stopped cluster removed, W2 alone passed
+its 6 checks. On 4cf1a30, the whole suite at once: 71 tests, 103 checks, all passed, Z9 among them.
+
+**Not done.** No test crashes the OS or cuts the power, so R3 is untested. R1's cost at 10M is an
+estimate from the checksum's speed in memory, not a timed fold. Damage below the file system that
+leaves the file's metadata as it was is not tested; this host has loop devices, so it can be. The
+format 4 runs are at 300,000 rows only. From the round's list, these remain: serializable load
+with writes near the searched vector and with REINDEX CONCURRENTLY during the run; the 1M
+scorecard, robust.py and once.py on one pinned commit; five interleaved repeats; the bytes folds
+write in 30 minutes of steady writes at 800,000 rows; a standby's REINDEX at 500,000 rows under
+load; pg_upgrade and a downgrade across two commits. Not possible here: 10M under load (disk),
+Postgres 16 (this host has 18.7 only), a power loss, outside review.
