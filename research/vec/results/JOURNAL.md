@@ -5962,8 +5962,8 @@ no tenants, 64 clients on 4 CPUs, proven against HNSW at `ef_search` 40.
   minute, 94% of them from two transactions that ran together. proven locked one value a search
   (its tenant) and made none.
 - With 64 clients on 4 CPUs, proven committed about 4 times as many transactions a second as HNSW,
-  at a higher recall, with an eighth of the retries, and no duplicates. Its p99 (475 ms) is the
-  queue of 64 clients on 4 CPUs; HNSW's (3.6 s) is mostly retries.
+  at a higher recall, with an eighth of the retries, and no duplicates. 64 clients share 4 CPUs:
+  proven's p99 was 475 ms, HNSW's 3.6 s with 5 retries a commit.
 
 **Not done.**
 - SP-GiST, BRIN, `contrib/bloom` and vchordg (P78): not tested, not reported upstream.
