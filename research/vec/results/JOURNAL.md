@@ -5556,6 +5556,7 @@ the change.
 | Build | Index and setting | Recall@10 | SERIALIZABLE commits/s | Failed (40001) | Median search, ms | A search locks | READ COMMITTED commits/s | Median search, ms |
 |---|---|---|---|---|---|---|---|---|
 | f2a099e | proven, recall 0.95 | 0.976 | 911 | 3.1% | 3.73 | 1 value | 1,025 | 3.38 |
+| 4ce2ed3 | proven, recall 0.95 | 0.973 | 878 | 3.2% | 3.97 | 1 value, and rows farther out | | |
 | 248a4e0 | proven, recall 0.95 | 0.974 | 208 | 76.0% | 3.38 | the whole index | | |
 | f2a099e | HNSW, `ef_search` 40, relaxed_order | 0.938 | 22 | 84.2% | 32.2 | the whole index | 130 | 47.0 |
 | f2a099e | b-tree on `tenant`, sort (exact) | 1.000 | 122 | 78.0% | 7.77 | the table | 553 | 10.1 |
@@ -5585,12 +5586,40 @@ two tenants, each inserting into the other's: one fails; (g) the same for an ind
 which keeps its rows as vectors.
 
 **The result.** proven committed 4.4 times as many transactions as before the change (911 a
-second against 208), and the failed share went from 76.0% to 3.1%. Two transactions in one tenant
+second against 208; 878 on 4ce2ed3, below), and the failed share went from 76.0% to 3.1%. Two transactions in one tenant
 at once can each change what the other searched, so SERIALIZABLE must fail one of them, whatever
 the index; we did not count how many of the 3.1% were such pairs. HNSW committed 22 a second: each
 of its searches locks the whole index, and at 1 in 100 its search under the filter took a median
 32 ms. The exact b-tree plan locks the whole table. The value locks cost search time: a median of
 3.73 ms against 3.38 ms at READ COMMITTED (10%).
+
+**The review, and a fix** (pg_proven 4ce2ed3). A sub-agent read f2a099e and the kernel for missed
+conflicts and found one. A search of some lists (here, every search at recall 0.95) depends on
+rows of any value in two ways. The kernel ranks a list that holds no row past every other, so a
+row added to such a list moves it among the nearest and changes the share of lists read. And every
+bound uses the largest |row - mean| among the rows read, so a row farther out than every built row
+moves every bound. The list path locks for both (the empty lists in `lists_used`, and `ELSEWHERE`);
+f2a099e's value path did not. 4ce2ed3 locks them after the search reads: the lists with no row in
+the segment (a superset of the kernel's empty lists, read from `Segment::off`) and `ELSEWHERE`, with
+rows filed in between taken as read through the scan's mark, as the list path does. An exact search
+needs neither. once.py Z6 gained two cases. (h): two writers, each searching its own tenant over 8
+lists and inserting into it a row opposite the rows' mean direction, farther out than every built
+row. On f2a099e both committed; on 4ce2ed3 one fails. (i): the same with exact searches; both
+commit on each build. Z1 to Z6 pass on 4ce2ed3. Earlier, f2a099e passed 33 once.py checks (formats,
+P1 to P5, Q1, Q3, Q4, Q6, A1, A7, A9, W1, H1, Z1 to Z6) with none failed.
+
+The table's 4ce2ed3 row: each search held 2 locks, its value and `ELSEWHERE` (no list was empty).
+878 commits a second and 3.2% failed, against f2a099e's 911 and 3.1%: within the 14% we saw
+between two runs of the same settings (P75).
+
+**What the locks do not cover.** The kernel's largest |row - mean| and its test for an empty list
+count every row in the index, the segment's and those added, whether the search can see them or
+not. So a row of a transaction that had not committed when the search began, farther out than
+every other or alone in its list, can change what a search of some lists returns, and no conflict
+is recorded for it (a conflict out would order the search before the writer, but the search has
+counted the row). Locks cannot cover this: the search read it before the writer committed. The
+list path has the same property, and so does an HNSW search, which walks the graph through rows it
+cannot see. An exact search does not depend on such rows. The README says so.
 
 **Not done.**
 - Skewed tenants (a large tenant's transactions meet each other more often), more than 8 clients,
