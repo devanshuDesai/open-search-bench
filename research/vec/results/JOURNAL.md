@@ -5461,3 +5461,75 @@ scan would. The README now tells operators of standbys that serve many queries t
 - A limit on the number of table passes at once (so that a node under load serves some queries
   from the table and still leaves CPU to the rebuild) is not built.
 - The automatic REINDEX takes the same path on each standby; not measured on its own.
+
+## P75. SERIALIZABLE at 300,000 rows with recall measured, and the groups a search locks (2026-12-09)
+
+**The question.** P72 measured SERIALIZABLE on 100,000 rows at recall 0.95 and did not measure the
+recall of either engine. HNSW at its default `ef_search` finds fewer of the true neighbours, so a
+fair match needs a higher `ef_search`, and a buyer at recall 0.99 needs proven to read more lists.
+Does proven still fail fewer transactions at more rows, at a matched recall, and at 0.99?
+
+**The run.** `lab/vec/serial.py` as in P72 (8 clients for 60 s; each transaction the 10 nearest
+rows to one of the last 10,000 rows of Cohere 1M, an INSERT of another new row, and COMMIT; a
+failed transaction not retried), on 300,000 rows (4,687 lists), with two additions: recall@10
+after each run (200 queries against a sequential scan of the table as it then was), and, before
+each SERIALIZABLE run, what 50 searches lock, each in a transaction of its own (pg_locks): list
+locks, group locks, a lock of the whole index, and the share of the lists those cover. One
+install, pg_proven e031cca and then 248a4e0. "Pool" is `max_pred_locks_per_transaction`; Postgres
+lets a transaction hold half of it, less 1, page locks on one relation before it locks the whole
+relation.
+
+| Build | Index and setting | Pool | Recall@10 | SERIALIZABLE commits/s | Failed (40001) | Locks a search: lists, groups, whole index | Lists covered | READ COMMITTED commits/s |
+|---|---|---|---|---|---|---|---|---|
+| e031cca | proven, recall 0.95 | 64, per relation 511 | 0.983 | 865 | 5.1%, and 81 "out of shared memory" | | | 1,038 |
+| e031cca | HNSW, `ef_search` 40 | 64, per relation 511 | 0.912 | 183 | 68.0% | whole index | 100% | 490 |
+| e031cca | proven, recall 0.95 | 1,024 | 0.983 | 833 | 4.9% | 256, 0, none (10 s run) | 5.5% | 990 |
+| e031cca | proven, recall 0.99 | 1,024 | 0.994 | 357 | 58.3% | 0.7, 50.7, none (10 s run) | 74.7% | 881 |
+| e031cca | HNSW, `ef_search` 200 | 1,024 | 0.972 | 78 | 80.7% | whole index | 100% | 338 |
+| e031cca | proven, recall 0.95 | 64 (Postgres's default) | 0.982 | 304 | 61.7% | 0.1, 3.6, 86% of searches | 91.3% | |
+| 248a4e0 | proven, recall 0.99 | 1,024 | 0.995 | 609 | 16.2% | 461.6, 1.0, none | 10.9% | 911 |
+| 248a4e0 | proven, recall 0.99 | 2,048 | 0.995 | 585 | 15.9% | 512, 0, none | 10.9% | |
+| 248a4e0 | proven, recall 0.95 | 1,024 | 0.982 | 951 | 5.3% | 256, 0, none | 5.5% | |
+
+serial.py counted locks from the pool-64 run on. For e031cca at a pool of 1,024 the lock counts
+come from two runs of 10 s each (789 and 351 commits a second, 5.1% and 58.2% failed). The two
+runs of the same settings at recall 0.95 (833 and 951) differ by 14%: the noise between runs.
+
+**What went wrong at 0.99.** `proven.recall = 0.99` reads 512 lists on each search, and the limit
+leaves room for 510 (511, less the lock for rows farther out than the built rows). Past 1,024
+lists, lists near each other form about the square root of their count in groups (68 groups of
+about 69 here), and a search over the limit locked the group of every list it read: 50.7 groups,
+three quarters of the index. An insert into any covered list conflicts with the search, so most
+transactions failed.
+
+**The change** (pg_proven 248a4e0). `pages_to_lock` in serial.rs locks a group in place of its
+lists only for as few groups as bring the locks under the limit, choosing first the groups whose
+lock covers the fewest lists past those read for each lock it saves (the groups the search read
+most of). Where even every group's lock would pass the limit, Postgres locks the whole index, as
+before. once.py Z4 now checks the mix (a search of 48 lists under a limit of 40: 37 locks, of
+lists and of groups); Z1 to Z5 pass.
+
+**The result.** At recall 0.99 a search now locks one group and 462 lists, 10.9% of the index;
+609 commits a second and 16.2% failed, against 357 and 58.3%. A pool of 2,048, under which a
+search locks its 512 lists and no group, gave the same (585, 15.9%): with this change a pool of
+1,024 is enough. At a matched recall proven commits more and fails less: at 0.982 proven
+committed 833 to 951 a second with about 5% failed, against HNSW's 78 a second with 80.7% failed
+at 0.972. The locks cost search time: under SERIALIZABLE the median search took 3.4 to 3.9 ms at
+recall 0.95 (256 locks) and 5.6 ms at 0.99 (463), against 3.0 and 3.6 ms at READ COMMITTED.
+
+**The README's advice was wrong.** It said to set `max_pred_locks_per_relation` to about 512 (a
+reload). That alone, with the default pool, gave 81 "out of shared memory" errors in about 54,700
+transactions at 300,000 rows with 8 clients: the pool is shared, `max_pred_locks_per_transaction`
+times `max_connections` entries. The README now says to set `max_pred_locks_per_transaction` to
+1,024 (a restart). At the defaults proven still committed more than HNSW (304 a second against
+183), but 86% of its searches locked the whole index.
+
+**P72's puzzle.** At 100,000 rows proven committed more a second under SERIALIZABLE than under
+READ COMMITTED. At 300,000 rows READ COMMITTED was the higher in each pair (990 against 833, 911
+against 609), as expected. We did not look further.
+
+**Not done.**
+- 1,000,000 rows (15,625 lists): not measured (disk: the 300,000-row cluster took 2.2 GB, and 3.5
+  GB were free). There recall 0.99 reads more lists, and a search locks more groups.
+- More than 8 clients, searches under filters, and clients that retry.
+- The cost of the locks themselves (2 to 5 µs each here, from the medians above) is not reduced.
