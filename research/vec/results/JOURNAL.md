@@ -5157,3 +5157,53 @@ is faster than Faiss at every recall: 1.5 times at 0.945, about 2.5 times at 0.9
 0.998. The REPORT's round-2 line ("2 to 3 times faster across the range") came from the M4 and an
 unequal rule; on x86 by one rule, the kernel's lead depends on the tail, and at the setting
 pg_proven ships it holds at every recall measured.
+
+## P71. A damaged cache file: found by one backend, dropped by all; and a check on a schedule (2026-12-09)
+
+P70 left a gap that HNSW in Postgres does not have. A backend reads a cache file whole once, when
+it first maps it, and then trusts its map; a new backend maps a file this server noted sound
+without reading it. So bytes that change under the file system later (bad media, a fault below it,
+a write to the device) were searched until the next fold. In once.py V1, after 1 MiB of a 13 MB
+file was damaged, 41 to 43 of 100 exact queries were wrong in a backend that had mapped the file,
+until a REINDEX. Postgres, with data checksums on, checks a page each time it reads it into
+shared_buffers.
+
+**One backend's find reaches all (pg_proven 1508b4b).** A backend that finds a file damaged, by
+proven_verify's read of it whole or by its own read when it maps it, now forgets this server's
+note of the file and adds one to a count in shared memory (a segment of the DSM registry, so
+`shared_preload_libraries` is not needed). Every backend reads that count, one atomic read, before
+it uses a map it holds, and drops all its maps and deltas when it changed. Its next search maps
+each file again: a file the server noted sound without reading it, and the damaged one whole,
+which finds the damage, removes the file and has the cache made again from the table, as after a
+lost cache file (searches read the table meanwhile). proven_verify still makes and removes no
+file.
+
+once.py V1 now checks both ways in. Round 1: proven_verify finds the damage; the backend that had
+the file mapped then finds 0 of 100 exact queries differ (before: 41 to 43). Round 2: the new file
+is damaged the same way, and only a new backend's search finds it; the first backend's next check
+finds 0 of 100 differ again. V1 passes on the release build and on the build with assertions.
+check.sql passes on both with the library preloaded and on the release build without (exit 0, the
+20 expected errors); its damage cases drop maps 9 times, with no crash. The update from 0.2.0
+gives the catalog of a fresh install (89 objects). The full once.py passes on the release build: 57
+tests, 88 of 88 checks.
+
+**A check on a schedule (pg_proven 2dd95bb).** Damage is still found only by a read of the file
+whole. With `proven.preload` on, each database's check now reads every cache file whole once each
+`proven.verify_interval` (a day by default; 0 never), as proven_verify does, and counts a file that
+fails as damaged; the check's own map of it then removes it and starts its rebuild. Not at startup:
+a restart forgets which files the server found sound, so the first map of each reads it whole
+anyway.
+
+once.py V2 sets the interval to 2 s and runs no query after the damage. The first version found
+the damaged file in 2 s and removed it, but no rebuild started for 180 s: the check asks
+`cache_ready`, which trusted the node's note that it had the cache. A scan that finds no cache
+forgets that note and asks for the rebuild; the check now does the same (`rebuild::lost`). Then:
+found 2.0 s after the damage, made again 1 s later, and the backend that had the file mapped
+dropped its maps and found 0 of 40 exact queries differ. Set to 0 and reloaded, no check ran for
+8 s. V1, V2 and the preload tests S1, S2 and X2 pass on both builds.
+
+What is left: between the damage and the next read of the whole file, searches can return wrong
+rows. Postgres checks a heap or HNSW page each time it reads it from disk into shared_buffers; a
+cache page that the system evicts and reads again from damaged media is not checked until the next
+read of the whole file. The interval bounds that window, at the cost of reading each file whole
+once an interval (1 to 2 s for 7.1 GB in memory, and the disk reads of the pages that are not).
