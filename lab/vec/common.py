@@ -1,5 +1,5 @@
 """Shared by every vector-lab experiment: load a prepared dataset, score recall, log a result row."""
-import json, time
+import json, os, time
 from pathlib import Path
 
 import numpy as np
@@ -27,7 +27,10 @@ def recall(found, gt, k=10):
 
 
 def log(experiment, dataset, **fields):
-    """One row per measurement, appended: time, experiment, dataset, then key=value pairs."""
+    """One row per measurement, appended: time, experiment, dataset, then key=value pairs. With RUN_LABEL
+    set (the build measured, such as a pg_proven commit), a row with no build field gets build=RUN_LABEL."""
+    if os.environ.get("RUN_LABEL") and "build" not in fields:
+        fields = {**fields, "build": os.environ["RUN_LABEL"]}
     LOG.parent.mkdir(parents=True, exist_ok=True)
     row = [time.strftime("%Y-%m-%dT%H:%M:%S"), experiment, dataset] + [f"{k}={v}" for k, v in fields.items()]
     with LOG.open("a") as f:

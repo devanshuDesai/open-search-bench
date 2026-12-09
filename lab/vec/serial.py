@@ -65,6 +65,15 @@ from a search that missed a committed copy: the approximate search, not the isol
 copy_found, the share of 200 inserted items whose search alone finds a copy. Commits then count
 each committed transaction, inserted or found.
 
+MODE=near: as plain, but the new row lies near the transaction's own query (the query plus a
+random vector of NEAR_NOISE times its length, 0.1: a cosine distance of about 0.005), not an
+unrelated vector. The write then lands where the search read, in the lists that searches of
+nearby queries lock: plain mode's unrelated rows favour per-list locks.
+
+REINDEX_AT=s (0: off): s seconds into each run, a separate connection runs REINDEX INDEX
+CONCURRENTLY on the index while the clients go on (with the build's maintenance_work_mem). Logged: its time (reindex_s), whether it ended before
+the clients stopped (reindex_in_run; if not, the run waits for it), and any error (reindex_err).
+
 READ_SHARE=p: a share p of the transactions only search (no INSERT; not declared READ ONLY), then
 commit; logged apart (reads, read_failed_share). SEARCHES=n: each transaction runs n searches (n
 query vectors, one tenant) before its INSERT.
@@ -126,8 +135,11 @@ TENANTS = int(os.environ.get("TENANTS", "0"))  # tenants (0: none; see the modul
 SKEW = float(os.environ.get("SKEW", "0"))  # Zipf exponent of the tenants' sizes and traffic (0: one size)
 RETRY = os.environ.get("RETRY", "0") == "1"
 WAL_MINIMAL = os.environ.get("WAL_MINIMAL", "0") == "1"  # wal_level = minimal (see the module's text)
-MODE = os.environ.get("MODE", "plain")  # plain, or absent (insert-if-absent; see the module's text)
+MODE = os.environ.get("MODE", "plain")  # plain, near, or absent (insert-if-absent; see the module's text)
 ABSENT = MODE == "absent"
+NEAR = MODE == "near"
+NEAR_NOISE = float(os.environ.get("NEAR_NOISE", "0.1"))  # (near) the noise's length, as a share of the query's
+REINDEX_AT = float(os.environ.get("REINDEX_AT", "0"))  # seconds into a run for REINDEX CONCURRENTLY (0: none)
 DUP = int(os.environ.get("DUP", "2"))  # (absent) clients each item is handed to
 EPS = float(os.environ.get("EPS", "0.001"))  # (absent) a row nearer than this is a copy
 READ_SHARE = float(os.environ.get("READ_SHARE", "0"))  # share of transactions that only search
@@ -274,13 +286,15 @@ def job(rng, items):
     if ABSENT:
         j = items.take()
         return dict(read=False, qs=[HalfVector(ds.base[j])], tenant=tenant_of(j), src=j, nid=None, first=None, tries=0)
-    qs = [HalfVector(ds.base[ds.n - 1 - rng.randrange(QUERIES)]) for _ in range(SEARCHES)]
+    qi = [ds.n - 1 - rng.randrange(QUERIES) for _ in range(SEARCHES)]
+    qs = [HalfVector(ds.base[i]) for i in qi]
     tenant = (rng.choices(range(TENANTS), cum_weights=CUM)[0] if SKEW else rng.randrange(TENANTS)) if TENANTS else 0
-    return dict(read=READ_SHARE > 0 and rng.random() < READ_SHARE, qs=qs, tenant=tenant, src=None, nid=None, first=None, tries=0)
+    return dict(read=READ_SHARE > 0 and rng.random() < READ_SHARE, qs=qs, qv=ds.base[qi[0]], tenant=tenant, src=None, nid=None, first=None, tries=0)
 
 
 def client(k, level, engine, pool, items, stop, out):
     rng = random.Random(1000 * k + len(level))
+    nrng = np.random.default_rng(1000 * k + len(level))  # (near) the noise
     c = connect(autocommit=False)
     c.execute(f"SET default_transaction_isolation = '{level}'")
     settings(c, engine)
@@ -308,7 +322,11 @@ def client(k, level, engine, pool, items, stop, out):
                                     (x["nid"], x["tenant"], HalfVector(ds.base[x["src"]]), x["src"]))
                         x["xs"] = cur.fetchone()
                     else:
-                        cur.execute("INSERT INTO s (id, tenant, embedding) VALUES (%s, %s, %s)", (x["nid"], x["tenant"], HalfVector(ds.base[x["nid"]])))
+                        if NEAR and "v" not in x:  # (the same row on a retry)
+                            q = x["qv"].astype(np.float32)
+                            g = nrng.standard_normal(len(q)).astype(np.float32)
+                            x["v"] = HalfVector(q + NEAR_NOISE * np.linalg.norm(q) / np.linalg.norm(g) * g)
+                        cur.execute("INSERT INTO s (id, tenant, embedding) VALUES (%s, %s, %s)", (x["nid"], x["tenant"], x["v"] if NEAR else HalfVector(ds.base[x["nid"]])))
                 t2 = time.perf_counter()
             c.commit()
             t3 = time.perf_counter()
@@ -461,6 +479,22 @@ def run(engine, level, r=0):
     items = Items(start)
     lk = locks(engine) if level == "serializable" else {}
     ts = [threading.Thread(target=client, args=(k, level, engine, pool, items, stop, out)) for k in range(CLIENTS)]
+    rx = {}
+    if REINDEX_AT and engine not in ("none", "seq_part") and not engine.endswith("_part"):
+        def reindex():
+            if stop.wait(REINDEX_AT):
+                return
+            t0 = time.perf_counter()
+            try:
+                with connect() as c:
+                    if engine in ("ivfflat", "hnsw"):  # (as for its build: `index`)
+                        c.execute("SET maintenance_work_mem = '2GB'")
+                    c.execute("REINDEX INDEX CONCURRENTLY s_ix")
+                rx["s"] = time.perf_counter() - t0
+            except Exception as e:
+                rx["err"] = f"{type(e).__name__}: {str(e).splitlines()[0][:120]}"
+            rx["ended_in_run"] = not stop.is_set()
+        ts.append(threading.Thread(target=reindex))
     for t in ts:
         t.start()
     time.sleep(RUN_S)
@@ -488,7 +522,9 @@ def run(engine, level, r=0):
         plan="bitmap" if "Bitmap" in plan else "index" if "Index Scan" in plan else "seq", commits=done, commits_per_s=f"{done / RUN_S:.0f}", serialization_failures=fails,
         failed_share=f"{fails / max(1, done + fails):.3f}", reads=reads, read_failed_share=f"{read_fails / max(1, reads + read_fails):.3f}" if READ_SHARE else "-",
         inserted=tot("inserted"), found=tot("found"), other_errors=tot("other"), other_kinds=";".join(f"{a}:{b}" for a, b in why.items()) or "-",
-        ms_p50=f"{pct(0.5):.2f}", ms_p99=f"{pct(0.99):.2f}", search_ms_p50=med(0), insert_ms_p50=med(1), commit_ms_p50=med(2), **ab, **lk)
+        ms_p50=f"{pct(0.5):.2f}", ms_p99=f"{pct(0.99):.2f}", search_ms_p50=med(0), insert_ms_p50=med(1), commit_ms_p50=med(2), **ab, **lk,
+        **(dict(reindex_at=REINDEX_AT, reindex_s=f"{rx['s']:.1f}" if "s" in rx else "-", reindex_in_run=int(bool(rx.get("ended_in_run"))), reindex_err=rx.get("err", "-")) if REINDEX_AT else {}),
+        **(dict(near_noise=NEAR_NOISE) if NEAR else {}))
     print(f"{engine} {level} run {r}: {done} commits, {fails} failed" + (f", {ab['duplicates']} duplicates" if ab else ""), flush=True)
 
 
