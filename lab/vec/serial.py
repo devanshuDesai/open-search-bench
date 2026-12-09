@@ -50,10 +50,16 @@ table) from a shared queue that hands each item to DUP (2) clients in a row, as 
 delivers a message at least once can; searches the item's tenant for it; and inserts it (with
 src, its number) only if no row is nearer than EPS (cosine distance 0.001), then commits. After the
 run: items offered, rows inserted, duplicates (rows past the first for an item), items with no
-row (missing), and for each duplicate whether the search, run alone now, finds a copy
-(dup_found_alone: if it does, the duplicate came from two transactions that ran together, not from
-a search that misses the item); and copy_found, the share of 200 inserted items whose search alone
-finds a copy. Commits then count each committed transaction, inserted or found.
+row (missing); for each duplicate, whether the search, run alone after the run, finds a copy
+(dup_found_alone), and whether the two transactions that inserted it ran together: each INSERT
+returns its transaction's id and snapshot (pg_current_xact_id, pg_current_snapshot; under
+SERIALIZABLE the snapshot of the transaction's first statement, its search), and a duplicate is
+dup_concurrent if neither snapshot saw the other transaction commit. dup_ssi counts the duplicates
+that are both: no serial order of the two gives them, unless the search that missed the copy would
+miss it run alone too. (A duplicate whose second transaction's snapshot saw the first commit came
+from a search that missed a committed copy: the approximate search, not the isolation.) And
+copy_found, the share of 200 inserted items whose search alone finds a copy. Commits then count
+each committed transaction, inserted or found.
 
 READ_SHARE=p: a share p of the transactions only search (no INSERT; not declared READ ONLY), then
 commit; logged apart (reads, read_failed_share). SEARCHES=n: each transaction runs n searches (n
@@ -274,7 +280,7 @@ def client(k, level, engine, pool, items, stop, out):
     c.execute(f"SET default_transaction_isolation = '{level}'")
     settings(c, engine)
     c.commit()
-    o = dict(done=0, fails=0, other=0, reads=0, read_fails=0, inserted=0, found=0, times=[], steps=[], why={}, unfinished=[])
+    o = dict(done=0, fails=0, other=0, reads=0, read_fails=0, inserted=0, found=0, times=[], steps=[], why={}, unfinished=[], ins=[])
     x = None  # the transaction to run (with RETRY, again after a 40001)
     while not stop.is_set():
         x = x or job(rng, items)
@@ -293,7 +299,9 @@ def client(k, level, engine, pool, items, stop, out):
                 if write:
                     x["nid"] = pool.take() if x["nid"] is None else x["nid"]
                     if ABSENT:
-                        cur.execute("INSERT INTO s (id, tenant, embedding, src) VALUES (%s, %s, %s, %s)", (x["nid"], x["tenant"], HalfVector(ds.base[x["src"]]), x["src"]))
+                        cur.execute("INSERT INTO s (id, tenant, embedding, src) VALUES (%s, %s, %s, %s) RETURNING pg_current_xact_id()::text, pg_current_snapshot()::text",
+                                    (x["nid"], x["tenant"], HalfVector(ds.base[x["src"]]), x["src"]))
+                        x["xs"] = cur.fetchone()
                     else:
                         cur.execute("INSERT INTO s (id, tenant, embedding) VALUES (%s, %s, %s)", (x["nid"], x["tenant"], HalfVector(ds.base[x["nid"]])))
                 t2 = time.perf_counter()
@@ -304,6 +312,8 @@ def client(k, level, engine, pool, items, stop, out):
             else:
                 o["done"] += 1
                 o["inserted" if write else "found"] += 1
+                if write and ABSENT:
+                    o["ins"].append((x["src"], *x["xs"]))
                 o["times"].append(t3 - (x["first"] or t0))
                 o["steps"].append((t1 - t0, t2 - t1, t3 - t2))
             x = None
@@ -402,18 +412,37 @@ def locks(engine):
                 lock_pages=f"{np.mean(n_pages):.1f}", lock_whole=f"{np.mean(whole):.2f}", covered="-" if TENANTS else f"{np.mean(covered):.3f}")
 
 
-def dupes(engine, items):
-    """(absent) after a run: items offered, rows and duplicates, and whether the search alone finds a copy."""
+def visible(xid, snap):
+    """Whether a transaction id (text) is visible in a snapshot (pg_snapshot text, 'xmin:xmax:xip,...')."""
+    xmin, xmax, xip = snap.split(":")
+    return int(xid) < int(xmin) or (int(xid) < int(xmax) and xid not in xip.split(","))
+
+
+def concurrent(recs):
+    """Whether two of the (xid, snapshot) of an item's committed inserts ran together: neither saw the other commit."""
+    return any(not visible(a[0], b[1]) and not visible(b[0], a[1]) for i, a in enumerate(recs) for b in recs[i + 1:])
+
+
+def dupes(engine, items, ins=()):
+    """(absent) after a run: items offered, rows and duplicates, whether the search alone finds a copy, and
+    whether the inserting transactions ran together (`ins`: (src, xid, snapshot) of each committed insert)."""
     lo, hi = items.start, items.start + items.offered()
+    by = {}
+    for j, xid, snap in ins:
+        by.setdefault(j, []).append((xid, snap))
     with connect() as c:
         settings(c, engine)
         per = c.execute("SELECT src, count(*), min(tenant) FROM s WHERE src >= %s AND src < %s GROUP BY src", (lo, hi)).fetchall()
         dup = [(j, n, t) for j, n, t in per if n > 1]
-        alone = sum(1 for j, _, t in dup if (lambda d: d is not None and d < EPS)(near(c, HalfVector(ds.base[j]), t)))
+        found = {j: (lambda d: d is not None and d < EPS)(near(c, HalfVector(ds.base[j]), t)) for j, _, t in dup}
+        alone = sum(found.values())
+        conc = {j for j, n, _ in dup if len(by.get(j, ())) >= n and concurrent(by[j])}
+        unrecorded = sum(1 for j, n, _ in dup if len(by.get(j, ())) < n)
         sample = random.Random(5).sample(per, min(200, len(per)))
         copy = np.mean([(lambda d: d is not None and d < EPS)(near(c, HalfVector(ds.base[j]), t)) for j, _, t in sample]) if sample else float("nan")
     return dict(items=hi - lo, rows_inserted=sum(n for _, n, _ in per), duplicates=sum(n - 1 for _, n, _ in dup), dup_items=len(dup),
-                dup_found_alone=alone, missing=(hi - lo) - len(per), copy_found=f"{copy:.3f}")
+                dup_found_alone=alone, dup_concurrent=len(conc), dup_ssi=sum(1 for j in conc if found[j]), dup_unrecorded=unrecorded,
+                missing=(hi - lo) - len(per), copy_found=f"{copy:.3f}")
 
 
 def run(engine, level, r=0):
@@ -444,7 +473,7 @@ def run(engine, level, r=0):
     steps = np.array([x for o in out.values() for x in o["steps"]]).reshape(-1, 3)
     med = lambda j: f"{np.median(steps[:, j]) * 1e3:.2f}" if len(steps) else "nan"
     pct = lambda p: times[min(len(times) - 1, int(p * len(times)))] * 1e3 if times else float("nan")
-    ab = dupes(engine, items) if ABSENT else {}
+    ab = dupes(engine, items, [r_ for o in out.values() for r_ in o["ins"]]) if ABSENT else {}
     rec = recall(engine)
     log("serial", W.DS, build=os.environ.get("RUN_LABEL", W.LABEL), engine=engine, level=level.replace(" ", "_"), run=r, fresh=int(FRESH), mode=MODE, clients=CLIENTS, run_s=RUN_S, rows=rows0,
         tenants=TENANTS, skew=SKEW, read_share=READ_SHARE, searches=SEARCHES, retry=int(RETRY), backoff_ms=BACKOFF_MS if RETRY else "-",
