@@ -5870,3 +5870,72 @@ setting differ on this machine (24% between the lowest and the highest). That an
 - SP-GiST, BRIN, `contrib/bloom` and vchordg: they have the same window in the code, but no trial
   here. The fault is not reported to the Postgres, pgvector or VectorChord projects.
 - A rebuild (REINDEX, or pg_proven's automatic one) beside serializable writers.
+
+## P79. SERIALIZABLE: reads alone in the mix, several searches a transaction, and insert-if-absent at recall 0.99 with 32 clients (2026-12-09)
+
+**The question.** P78's "Not done" list named loads that round 8 asked for and that had run only
+on 20,000 rows: transactions that only search, transactions that search more than once, and
+insert-if-absent at recall 0.99 with more clients than CPUs. Set P runs them on 300,000 rows.
+
+**Setup.** `lab/vec/serial.py`, pg_proven 200fb4f, Postgres 18.7, 300,000 Cohere rows, 4 CPUs, 8
+clients (32 in P3) for 60 s, `max_pred_locks_per_transaction = 1024` (2048 in P4), a fresh table
+and index for each run, 2 runs. proven at `proven.recall = 0.95` (0.99 in P3), HNSW at
+`ef_search` 40 (200 in P3). Failed transactions were not retried, except in P3 (insert-if-absent,
+retried until commit). Rates are per second; "writes" are transactions with an INSERT.
+
+| Part | Index | Level | Writes/s | Writes failed | Reads/s | Reads failed | Recall@10 | p99 ms |
+|---|---|---|---|---|---|---|---|---|
+| P1: half the transactions only search | proven | SERIALIZABLE | 507, 515 | 2.9%, 2.7% | 513, 521 | 0.1%, 0.2% | 0.983 | 21.8, 21.0 |
+| | proven | READ COMMITTED | 470, 453 | | 466, 451 | | 0.983 | 21.5, 21.2 |
+| | HNSW | SERIALIZABLE | 177, 168 | 59.5%, 59.8% | 428, 406 | 0, 0 | 0.906 to 0.910 | 24.6, 26.6 |
+| | HNSW | READ COMMITTED | 392, 409 | | 388, 406 | | 0.907 to 0.914 | 30.5, 29.4 |
+| P2: three searches, then an insert | proven | SERIALIZABLE | 198, 251 | 49.6%, 50.0% | | | 0.981 to 0.984 | 42.6, 31.7 |
+| | proven | READ COMMITTED | 495, 595 | | | | 0.983 | 39.0, 28.4 |
+| | HNSW | SERIALIZABLE | 75, 76 | 82.1%, 82.2% | | | 0.909 to 0.914 | 32.2, 33.3 |
+| | HNSW | READ COMMITTED | 338, 343 | | | | 0.912 | 45.8, 43.2 |
+| P4: P2 with a pool of 2048 | proven | SERIALIZABLE | 321, 308 | 22.2%, 22.7% | | | 0.982 to 0.983 | 37.2, 39.0 |
+
+What we see in P1 and P2:
+- With half the transactions only searching, proven under SERIALIZABLE lost 2.7% to 2.9% of its
+  writes and 0.1% to 0.2% of its reads, and committed as many a second as at READ COMMITTED (more,
+  within the 24% that runs of one setting differ here: P78). HNSW, which locks the whole index for
+  each scan, lost 60% of its writes; none of its reads failed. Its reads were not slowed: under
+  SERIALIZABLE its writers failed early, and its reads committed as many a second as at READ
+  COMMITTED or more (428 and 406, against 388 and 406).
+- Three searches a transaction cost proven half its transactions at the README's setting (1024).
+  A search at recall 0.95 takes 257 page locks (256 lists and the lock for rows farther out than
+  every row), and a transaction may hold 511 on one index: the first search fits, the second fits
+  with a few group locks, and the third has no room even for groups. It then locks the whole index,
+  and pg_proven logs its WARNING (P78's 54bc2c9). Postgres can promote page locks only to a lock of
+  the whole relation, so a later search cannot give back the list locks of an earlier one. (The
+  lock counts that `serial.py` logs come from transactions of one search, so they show 256 lists
+  and no lock of the whole index in P2 as well.) HNSW lost 82%.
+- With a pool of 2048 (1,023 page locks on one index), no search locked the whole index and no
+  WARNING was logged: 321 and 308 a second with 22% failed, about 59% of READ COMMITTED's commits.
+  The rest of the failures are true conflicts: each transaction locks three searches' lists.
+- The pool costs shared memory: `postgres -C shared_memory_size` with 100 connections and 128 MB of
+  shared buffers gives 150 MB at 64, 183 at 1024, 217 at 2048 and 287 at 4096; about 34 MB for each
+  1024. The README now says to allow about two locks a list for every search of one index in a
+  transaction.
+
+**Insert-if-absent at recall 0.99 with 32 clients (P3).** As set O (P78; each vector handed to two
+clients in a row, retries until commit), with 32 clients on 4 CPUs and `RECALL=0.99`, `EF=200`:
+
+| Index | Recall@10 | Commits/s | Failed (40001) | Retries a commit | p99 ms | Retrying at the stop (longest) | Duplicates (anomalies) |
+|---|---|---|---|---|---|---|---|
+| proven | 0.9945 | 358, 339 | 41.0%, 40.9% | 0.70, 0.69 | 254, 272 | 11 (143 ms), 14 (180 ms) | 0, 0 |
+| HNSW | 0.973, 0.975 | 99, 94 | 81.7%, 82.0% | 4.46, 4.56 | 2,012, 2,354 | 30 (2,395 ms), 29 (1,432 ms) | 38, 38 (38, 37) |
+
+proven's searches each locked 462 lists and one group (10.9% of the lists), never the whole
+index. HNSW made duplicates here too: 38 in each run, all but one from two transactions that ran
+together (P78's fault in Postgres). With 32 clients the duplicates were fewer than with 8 (about
+1,000 a minute in set O) because HNSW committed less: most of its transactions failed and ran
+again, and a retried search finds the copy.
+
+**Not done.**
+- Insert-if-absent with skewed tenants, or with 64 clients.
+- A rebuild (REINDEX CONCURRENTLY, or pg_proven's automatic one) beside serializable writers.
+  Postgres moves an index's predicate locks to its table when it marks the old index dead
+  (`TransferPredicateLocksToHeapRelation` in `index_concurrently_set_dead`), and an insert files
+  rows in both indexes until then; not tested.
+- SP-GiST, BRIN, `contrib/bloom` and vchordg (P78): not tested, not reported upstream.
