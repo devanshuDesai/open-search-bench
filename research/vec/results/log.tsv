@@ -6510,3 +6510,4 @@ levels=128,128,256,256	clip=4	k=10	probe=316/316	recall=1.0000	identical=20/20	m
 2026-12-09T21:40:04	robust	cohere-100k	test=cache_killed	result=pass	build=pg-sb	killed=True	temporary_files=none	mismatched_after=0
 2026-12-09T21:42:14	robust	cohere-100k	test=replica	result=pass	build=pg-sb	before_mismatched=0	after_mismatched=0	after_second_fold_mismatched=0	failures=none	standby_cache_files=2
 2026-12-09T21:42:42	robust	cohere-100k	test=promote	result=pass	build=pg-sb	failures=none	mismatched=0	fold_result=1
+2026-12-09T21:56:42	robust	cohere-100k	test=dump_restore	result=pass	build=pg-sb	mismatched=0	restore_s=39.7
