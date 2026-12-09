@@ -5227,8 +5227,8 @@ SQLSTATE 40001, and 69% of HNSW's.
 - An insert checks the lock of its row's list, and `ELSEWHERE` when the row is farther out.
 - Postgres turns a transaction's page locks on one relation into a lock of the whole relation
   past `max_pred_locks_per_relation` (by default half of `max_pred_locks_per_transaction`, less 1:
-  31). Above 1,024 lists the build numbers lists near each other together, in about sqrt(lists)
-  groups. A search whose lists would pass the limit locks their groups instead, if fewer, and an
+  31). Above 1,024 lists the lists form about sqrt(lists) groups of consecutive list numbers
+  (corrected in P78: "lists near each other" said more than the code does). A search whose lists would pass the limit locks their groups instead, if fewer, and an
   insert checks both its list and its group.
 - A search learns which lists it reads only as it reads them, so it locks them after; it read the
   delta (rows filed since the last fold) before. A row filed in between was checked before the
@@ -5244,7 +5244,7 @@ Tests (`tests/once.py`, 20,000 Cohere rows):
 |---|---|---|
 | Z1 | 256 lists, a search of 8 | 9 page locks, no relation lock; writers far apart both commit (they share only `ELSEWHERE`); write skew: one fails; exact searches lock the index, and far-apart writers then fail one; after, 0 of 20 exact queries differ |
 | Z2 | a search paused between its read and its locks (test hook); 20 rows filed meanwhile into its lists | T1 fails with 40001, T2 commits; the same with the rows filed under a SAVEPOINT |
-| Z3 | insert-if-absent: 8 clients, 25 transactions each, a pool of 40 vectors | no duplicates; 6 retries (3%) with searches of 8 lists, 160 (44%) with exact searches; READ COMMITTED: 3 duplicates. On the assertion build: 11 (5%), 151 (43%) and 7 |
+| Z3 | insert-if-absent: 8 clients, 25 transactions each, a pool of 40 vectors | no duplicates in the 200 transactions; 6 retries (3%) with searches of 8 lists, 160 (44%) with exact searches; READ COMMITTED: 3 duplicates. On the assertion build: 11 (5%), 151 (43%) and 7 |
 | Z4 | 2,000 lists, `max_pred_locks_per_relation = 40` | 8 lists: 9 page locks; 48 lists: 16 (their groups), no relation lock; far apart: both commit; write skew between a group lock and a list lock: one fails |
 | Z5 | a check of filed rows cut short by 40001 in a function's EXCEPTION block | the transaction fails at COMMIT; the control (nothing fails) commits |
 
@@ -5493,11 +5493,13 @@ relation.
 
 serial.py counted locks from the pool-64 run on. For e031cca at a pool of 1,024 the lock counts
 come from two runs of 10 s each (789 and 351 commits a second, 5.1% and 58.2% failed). The two
-runs of the same settings at recall 0.95 (833 and 951) differ by 14%: the noise between runs.
+runs at recall 0.95 (833 and 951) differ by 14%. (Corrected in P78: they are not two runs of one
+build. 833 is e031cca and 951 is 248a4e0, one run each; the two builds search the same way at
+0.95, but the 14% is not a measure of the noise between runs of one build. P78 measures that.)
 
 **What went wrong at 0.99.** `proven.recall = 0.99` reads 512 lists on each search, and the limit
 leaves room for 510 (511, less the lock for rows farther out than the built rows). Past 1,024
-lists, lists near each other form about the square root of their count in groups (68 groups of
+lists, the lists form about the square root of their count in groups of consecutive list numbers (68 groups of
 about 69 here), and a search over the limit locked the group of every list it read: 50.7 groups,
 three quarters of the index. An insert into any covered list conflicts with the search, so most
 transactions failed.
@@ -5610,7 +5612,9 @@ P1 to P5, Q1, Q3, Q4, Q6, A1, A7, A9, W1, H1, Z1 to Z6) with none failed.
 
 The table's 4ce2ed3 row: each search held 2 locks, its value and `ELSEWHERE` (no list was empty).
 878 commits a second and 3.2% failed, against f2a099e's 911 and 3.1%: within the 14% we saw
-between two runs of the same settings (P75).
+between two runs at recall 0.95 in P75. (Corrected in P78: those were two builds, one run each.
+The READ COMMITTED figure in the table, 1,025, is f2a099e's run; 4ce2ed3 had no READ COMMITTED
+run.)
 
 **What the locks do not cover.** The kernel's largest |row - mean| and its test for an empty list
 count every row in the index, the segment's and those added, whether the search can see them or
@@ -5666,17 +5670,26 @@ faster ones: HNSW's median search was 7.81 ms under SERIALIZABLE and 24.4 ms at 
 **What we see.**
 - Skew makes transactions meet in the large tenants, and more must fail whatever the index:
   proven's failed share went from 3.2% (P76) to 14.2%. It still committed 17 times as many
-  transactions a second as HNSW and the b-tree (753 against 44 each).
+  transactions a second as HNSW and the b-tree (753 against 44 each). (Added in P78: that ratio
+  mixes the speed of each engine with the cost of its locks. The share of READ COMMITTED's
+  commits that SERIALIZABLE kept separates the two: proven 81%, HNSW 29%, the b-tree 37%.)
 - With retries, each of proven's finished transactions took 0.29 retries on average, and its p99
   was 49 ms. HNSW took 3.5 retries a transaction and the b-tree 2.3, with p99s of 5.8 s and 8.8
-  s: 31 and 32 times fewer transactions finished a second than proven's 616.
+  s: 31 and 32 times fewer transactions finished a second than proven's 616. (Added in P78: a
+  failed transaction ran again at once, with no wait, and the transactions still retrying at the
+  stop are not in the p99, so the p99s of HNSW and the b-tree are lower bounds.)
 - With 32 clients on 4 CPUs every engine ran slower than with 8, at READ COMMITTED as well (proven
   561 against 1,025; HNSW 118 against 130): the CPUs were full. Under SERIALIZABLE proven failed
   8.7% (3.2% with 8 clients) and HNSW 94.7%; proven committed 73 times as many (510 against 7).
+  (Added in P78: as a share of READ COMMITTED, proven kept 91% and HNSW 6%.)
 - At 850,000 rows and recall 0.95 a search locked 256 lists, 1.9% of the index, and only 1.0% of
   transactions failed, fewer than at 300,000 rows (about 5%, P75): the same 256 lists are a smaller
   share of more lists. At 0.99 a search reads more lists than the limit of 511 leaves room for: it
-  locked 484.5 lists and 13 groups (498.5 locks), 14.6% of the index, and never the whole index.
+  locked 484.5 lists and 13 groups (498.5 locks), about 14.6% of the index, and no search locked
+  the whole index (each transaction ran one search; corrected in P78, which also counts a
+  transaction's locks across its searches). These runs had `wal_level = minimal` and one run
+  each: READ COMMITTED committed 1,199 a second, against 990 on 300,000 rows, so they are not
+  directly comparable with P75.
   472 commits a second and 20.5% failed, against 609 and 16.2% at 300,000 rows. The search took a
   median 7.33 ms. HNSW was not run at 850,000 rows (its index did not fit on the disk beside the
   table); each of its scans locks the whole index whatever the size.
