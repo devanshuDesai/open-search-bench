@@ -6065,3 +6065,47 @@ scorecard, robust.py and once.py on one pinned commit; five interleaved repeats;
 write in 30 minutes of steady writes at 800,000 rows; a standby's REINDEX at 500,000 rows under
 load; pg_upgrade and a downgrade across two commits. Not possible here: 10M under load (disk),
 Postgres 16 (this host has 18.7 only), a power loss, outside review.
+
+## P81. SERIALIZABLE with writes beside the search, and a REINDEX CONCURRENTLY under the load (2026-12-09)
+
+**The question.** Round 9 (P80) said that `lab/vec/serial.py` favours per-list locks. Each
+transaction inserts a row unrelated to its search, so the row seldom lands in a list that another
+search read. It also said that no test ran a rebuild beside serializable writers.
+
+**Writes beside the search.** `MODE=near`: each transaction's new row is its own query plus a
+random vector a tenth of the query's length (a cosine distance of about 0.005). The row then lands
+where its own search read, and where searches for nearby queries read. 300,000 Cohere rows, 8
+clients, 60 s, a pool of 1024, pg_proven 4cf1a30, one run of each:
+
+| Index | Recall@10 | SERIALIZABLE: commits/s | Failed (40001) | READ COMMITTED: commits/s |
+|---|---|---|---|---|
+| proven, `proven.recall = 0.95` | 0.993 | 632 | 8.5% | 621 |
+| HNSW, `ef_search = 40` | 0.949, 0.972 | 194 | 69.4% | 547 |
+
+- proven's failed share rose from about 5% with unrelated rows (P75, P80) to 8.5%. Its commits a
+  second fell at both levels: to 632 under SERIALIZABLE (833 to 951 with unrelated rows) and to
+  621 at READ COMMITTED (990). So the fall is the cost of the rows, not of the locks. The rows
+  crowd the lists that the queries read: the median insert took 2.8 and 3.9 ms (1.5 to 1.8 ms with
+  unrelated rows), and the median search 4.8 and 5.2 ms (3.4 to 4.2).
+- HNSW failed as often as with unrelated rows (68.0%, P75): it locks the whole index for each
+  search either way. SERIALIZABLE kept 35% of its READ COMMITTED commits.
+- READ COMMITTED ran second, and the second run of a pair was the slower one in P80, so proven's
+  621 against 632 does not show that SERIALIZABLE costs nothing here.
+- Recall is measured after each run against a sequential scan of the table as it then is. The
+  recall's queries come from the same 10,000 query vectors as the transactions', so rows were
+  inserted near them; this raised proven's recall to 0.993 (0.982 with unrelated rows). HNSW's
+  recall after its two runs differed (0.949 and 0.972).
+
+**A REINDEX CONCURRENTLY under the load.** `REINDEX_AT=20`: 20 s into a 90-s run of plain mode, a
+separate connection runs `REINDEX INDEX CONCURRENTLY` on the index, with the
+`maintenance_work_mem` of the index's own build (2 GB for HNSW).
+- proven: 741 commits a second, 4.9% failed, no other error, p99 24 ms. The REINDEX took 41.4 s
+  (the build took 18 s with nothing else running) and ended within the run.
+- HNSW: 145 a second, 65.6% failed, no other error. The REINDEX took 189.5 s (98 s for the build)
+  and ended after the clients stopped. A first run without the memory setting took 444 s: a fault
+  of the harness, fixed; log.tsv keeps both rows.
+- That an insert-if-absent cannot make two rows across the swap is `tests/once.py` Z8 (P78).
+
+**Not done.** One run of each. pg_proven's automatic rebuild beside serializable writers (it runs
+the same REINDEX CONCURRENTLY from a worker). Writes beside the search with tenants, at recall
+0.99, or for VectorChord and IVFFlat.
