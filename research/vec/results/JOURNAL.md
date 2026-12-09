@@ -4807,7 +4807,7 @@ drift.py on 347dfe5, the side-B load set off two background rebuilds, and the bu
 missed 0.9 and 0.99 (0.8952 and 0.9846) until `proven_calibrate` ran again. Now an index can name
 its sample:
 
-    ALTER INDEX items_ix SET (calibrate_with = 'SELECT q FROM samples ORDER BY id', calibrate_k = 10);
+    ALTER INDEX items_ix SET (calibrate_with = 'SELECT q FROM public.samples ORDER BY id', calibrate_k = 10);
     SELECT * FROM proven_recalibrate('items_ix');
 
 `proven_recalibrate` runs the query and calls `proven_calibrate` on its vectors. Only the table's
@@ -4844,3 +4844,51 @@ calibration holds the target for the mix of queries in the sample. Phases 1 and 
 What is left: from a rebuild until its measure ends (about 17 s here), `proven.recall` reads the
 build's table. A `REINDEX` by hand, or a restore that builds the index, needs a call to
 `proven_recalibrate`. The sample is the user's to keep current.
+
+**A review of `calibrate_with`, and the fixes (pg_proven 56e6926).** A sub-agent reviewed 1dc1296
+before the PR update. It found these faults:
+
+- The query ran with the `search_path` `"$user", public`. Postgres puts the session's `pg_temp`
+  before that path for tables, so a temporary table could take the place of the sample table.
+  The owner check compared `current_user` only, so a role that may not act as the owner could
+  call `proven_recalibrate` from the owner's SECURITY DEFINER function, with its own temporary
+  tables in place.
+- The worker ran the query in an ordinary transaction. The query could write tables or change
+  the session, and nothing limited its time.
+- The worker held its rebuild slot while it measured, so no other index could be rebuilt then.
+- The option took any text. A second statement, or a closing parenthesis, changed the SQL that
+  `proven_recalibrate` builds around the query, and a trailing `--` comment hid the rest of it.
+- A REINDEX that stopped after it swapped the new index in left that index unmeasured. The
+  worker found the index again by its schema's name, not by the schema's OID and the table. Some
+  skips logged nothing.
+
+The fixes follow how Postgres runs index expressions in maintenance:
+
+- `proven_recalibrate` sets the `search_path` to `pg_catalog, pg_temp`, so the query must name
+  its tables with their schemas. It refuses a session whose user may not `SET ROLE` to the owner.
+  It reads at most 10,000 rows.
+- The option must parse as one `SELECT`, with no semicolon and no `INTO`. A newline ends the
+  query before the closing parenthesis, so a trailing comment does no harm.
+- The worker frees its slot, then measures in a read-only transaction and a security-restricted
+  operation. `proven.recalibrate_timeout` (30 minutes by default) stops it.
+- The worker looks the index up by name in the schema's OID, checks that it is still a valid
+  proven index of the same table, and logs each skip with its reason. A REINDEX that stopped
+  after its swap also gets the measure.
+- The worker reads the stored count in a second statement, after the measure.
+
+Tests on 56e6926: `check.sql` passes with and without the preload library (189 counts of
+queries that differ from a sequential scan, all 0; the 10 errors the script announces). New
+checks: an unqualified table name is not found; a second statement, a trailing semicolon, a
+`DELETE ... RETURNING`, a `SELECT ... INTO` and an unbalanced parenthesis are refused at `ALTER
+INDEX` and `CREATE INDEX`; 12,000 rows are refused; a trailing comment works; the owner's SECURITY
+DEFINER function, called by another role, is refused. once.py A1 to A11 pass. A10 now measures
+200 queries in 1.1 s. The new A11 gives three indexes queries that the worker must not run to
+the end. The measurement stopped for each: an INSERT ("cannot execute INSERT in a read-only
+transaction"), a change of role ("cannot set parameter "role" within security-restricted
+operation"), and a 10 s sleep stopped at the 6 s timeout. No row was inserted. Each index kept the
+build's table, and the log gave a warning. A second index was rebuilt while the first slept. The
+0.2.0 to 0.3.0 update still gives the catalog of a fresh 0.3.0 (87 objects).
+
+drift.py's run above used 1dc1296, with an unqualified table name. drift.py now names
+`public.drift_cal`. The fix changes the context that the query runs in, not what is measured,
+so the run was not repeated.

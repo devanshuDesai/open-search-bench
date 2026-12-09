@@ -1273,6 +1273,12 @@ step by hand, every target then held after the load: 0.9388, 0.9652 and 0.9946 a
 stored the same table, to the last digit. Side A's queries alone found 0.9481 at 0.95, as before.
 In this run the inserts took 24.5 s, and the folds, rebuilds and measures 97 s more in the
 background. From a rebuild until its measure ends, `proven.recall` reads the build's table.
+A review then found that the worker ran the sample query in an ordinary transaction, with no
+time limit, while it held its rebuild slot, and that the query's table names could resolve to the
+session's temporary tables. Since pg_proven 56e6926 the worker frees its slot first, then runs
+the query as Postgres runs index expressions in maintenance: read-only, in a security-restricted
+operation, and stopped after `proven.recalibrate_timeout`. The query must name its tables with
+their schemas (once.py A11; JOURNAL P68).
 
 ### Churn: rows deleted and replaced (`lab/vec/churn.py`, pg_proven f418b6c and 47583a6)
 
