@@ -10,8 +10,10 @@ does). Each engine starts warm: the table read into the page cache, the index in
 backend's memory is read from /proc/<pid>/smaps_rollup: Anonymous (its own heap and working
 memory: what each further connection costs) and its proportional shares (Pss: a page shared by n
 processes counts 1/n to each) of shared memory (shared_buffers) and of mapped files (proven's
-cache file), and the machine's MemAvailable. Private_Clean and Private_Dirty are not used: they
-also count shared pages that only one backend has touched yet.
+cache file), its page tables (VmPTE in /proc/<pid>/status: a backend that touches a large mapped
+file needs page-table entries for each page it touched, which smaps does not count), and the
+machine's MemAvailable. Private_Clean and Private_Dirty are not used: they also count shared pages
+that only one backend has touched yet.
 
 Then one connection runs the 1,000 queries and its anonymous memory is read again, idle: what a
 backend keeps between queries. Their recall of the true 10 is logged with it, so that each engine's
@@ -53,8 +55,12 @@ def mem_kb(pid):
         text = Path(f"/proc/{pid}/smaps_rollup").read_text()
     except OSError:
         return None
-    get = lambda f: int(m.group(1)) if (m := re.search(rf"^{f}:\s+(\d+) kB", text, re.M)) else 0
-    return dict(anon=get("Anonymous"), pss=get("Pss"), shmem=get("Pss_Shmem"), file=get("Pss_File"))
+    get = lambda f, t=text: int(m.group(1)) if (m := re.search(rf"^{f}:\s+(\d+) kB", t, re.M)) else 0
+    try:
+        pte = get("VmPTE", Path(f"/proc/{pid}/status").read_text())
+    except OSError:
+        pte = 0
+    return dict(anon=get("Anonymous"), pss=get("Pss"), shmem=get("Pss_Shmem"), file=get("Pss_File"), pte=pte)
 
 
 def available_kb():
@@ -70,7 +76,8 @@ def sample(stop, out):
             if ms:
                 anon = [m["anon"] for m in ms]
                 out.append((len(ms), max(anon), float(np.mean(anon)), sum(anon), sum(m["pss"] for m in ms),
-                            sum(m["shmem"] for m in ms), sum(m["file"] for m in ms), available_kb()))
+                            sum(m["shmem"] for m in ms), sum(m["file"] for m in ms), available_kb(),
+                            max(m["pte"] for m in ms), sum(m["pte"] for m in ms)))
             stop.wait(2)
 
 
@@ -135,7 +142,8 @@ def run(c, engine):
                 backend_anon_mb_max=f"{max(m[1] for m in full) / 1024:.1f}", backend_anon_mb_mean=f"{np.mean([m[2] for m in full]) / 1024:.1f}",
                 backends_anon_mb_sum=f"{max(m[3] for m in full) / 1024:.0f}", backends_pss_mb_sum=f"{max(m[4] for m in full) / 1024:.0f}",
                 backends_pss_shmem_mb_sum=f"{max(m[5] for m in full) / 1024:.0f}", backends_pss_file_mb_sum=f"{max(m[6] for m in full) / 1024:.0f}",
-                mem_available_mb_min=f"{min(m[7] for m in mem) / 1024:.0f}")
+                mem_available_mb_min=f"{min(m[7] for m in mem) / 1024:.0f}",
+                backend_pte_mb_max=f"{max(m[8] for m in full) / 1024:.1f}", backends_pte_mb_sum=f"{max(m[9] for m in full) / 1024:.0f}")
             print(engine, clients, "clients:", f"{tps:.0f} q/s", f"p99 {np.percentile(lat, 99):.1f} ms",
                   f"anon max {max(m[1] for m in full) / 1024:.1f} MB", flush=True)
         # one backend: its own (anonymous) memory before any query, and idle after 1,000

@@ -26,6 +26,12 @@ Engines, each through its own index alone (as skewfilters.py):
   index: python -I lab/vec/corrfilters.py index proven hnsw vchordrq support
   run:   python -I lab/vec/corrfilters.py run proven hnsw vchordrq prefilter [--nq 100]
   each:  python -I lab/vec/corrfilters.py each proven hnsw vchordrq prefilter   (build, run, drop: one index at a time)
+  --generic: the price limit becomes a parameter (price < $n) and each setting runs with
+         plan_cache_mode = force_generic_plan, as drivers that prepare statements (asyncpg; JDBC
+         after 5 runs) get: the plan then estimates the share of rows that pass without the limit.
+         Logged with ",generic" after the setting. --generic auto: the same prepared statements under
+         the default plan_cache_mode (auto), which makes a generic plan after five runs and keeps it
+         if it costs no more than the custom ones; logged with ",generic-auto".
 """
 import argparse, sys, time
 import numpy as np
@@ -166,7 +172,7 @@ def index(ds, engines):
                 log("corr_build", ds.name + "/halfvec", index=name, seconds=f"{time.perf_counter() - start:.1f}", index_mb=size >> 20)
 
 
-def run(ds, engines, nq, only):
+def run(ds, engines, nq, only, generic=None):
     m = model(ds)
     Q = ds.queries[:nq]
     gt = truth(ds, m, nq)
@@ -191,12 +197,20 @@ def run(ds, engines, nq, only):
                 for label, cond, which in FILTERS:
                     if only and only not in label:
                         continue
+                    lim = 10 if "price < 10" in cond else 1 if "price < 1" in cond else None
+                    if generic and lim is None:
+                        continue
+                    if generic:
+                        cond = cond.replace(f"price < {lim}", "price < %s::numeric")
                     sql = f"SELECT id FROM {T} WHERE {cond} ORDER BY embedding <=> %s::halfvec LIMIT 10"
-                    args = (lambda i: (int(m[which][i]), Q[i])) if which else (lambda i: (Q[i],))
+                    extra = (lim,) if generic else ()
+                    args = (lambda i: (int(m[which][i]), *extra, Q[i])) if which else (lambda i: (*extra, Q[i]))
                     for setting, sets in SETTINGS[e]:
                         with c.transaction(force_rollback=True):
                             for s in sets:
                                 c.execute(s.replace("SET ", "SET LOCAL ", 1))
+                            if generic == "force":
+                                c.execute("SET LOCAL plan_cache_mode = force_generic_plan")
                             plan = "\n".join((r[0].decode() if isinstance(r[0], bytes) else r[0]) for r in c.execute("EXPLAIN " + sql, args(0)).fetchall())
                             if not any(n in plan for n in READS[e]):
                                 raise SystemExit(f"{e} under {cond}: the plan reads none of {READS[e]}:\n{plan}")
@@ -224,7 +238,7 @@ def run(ds, engines, nq, only):
                                     break
                             passes.sort(key=np.median)
                             ms = passes[len(passes) // 2]
-                            log("corr_run", ds.name + "/halfvec", engine=e, setting=setting, filter=label,
+                            log("corr_run", ds.name + "/halfvec", engine=e, setting=setting + {None: "", "force": ",generic", "auto": ",generic-auto"}[generic], filter=label,
                                 rows_kept_median=int(np.median(gt[f"n:{label}"][:n])), rows_kept_min=int(gt[f"n:{label}"][:n].min()),
                                 recall=f"{recall(ids, gt[label][:n]):.4f}", ms_median=f"{np.median(ms):.3f}", ms_p95=f"{np.quantile(ms, .95):.3f}",
                                 short=sum(len(x) < 10 for x in ids), timeouts=timeouts, nq=n,
@@ -237,6 +251,7 @@ def main():
     ap.add_argument("engines", nargs="*")
     ap.add_argument("--nq", type=int, default=100)
     ap.add_argument("--only", default="")
+    ap.add_argument("--generic", nargs="?", const="force", choices=["force", "auto"])
     a = ap.parse_args()
     ds = Dataset("cohere-1m")
     if a.what == "load":
@@ -253,12 +268,12 @@ def main():
         for e in a.engines:
             if e != "prefilter":
                 index(ds, [e])
-            run(ds, [e], a.nq, a.only)
+            run(ds, [e], a.nq, a.only, a.generic)
             if e != "prefilter":
                 with psycopg.connect(DSN, autocommit=True) as c:
                     c.execute(f"DROP INDEX {T}_{e}")
     else:
-        run(ds, a.engines, a.nq, a.only)
+        run(ds, a.engines, a.nq, a.only, a.generic)
 
 
 if __name__ == "__main__":

@@ -1,0 +1,186 @@
+"""SERIALIZABLE: how often a transaction that searches, then writes, fails with a serialization
+failure (SQLSTATE 40001), when the search goes through proven, through HNSW, or through no vector
+index.
+
+The objection: proven takes no predicate locks of its own (its access method sets ampredlocks to
+false), so under SERIALIZABLE Postgres locks the whole index for each scan, and every insert into
+the table conflicts with every search that runs beside it. pgvector's HNSW does the same, and a
+sequential scan locks the whole table. This measures what that costs, and against what.
+
+One cluster (PORT, loopback only), a table of ROWS rows of Cohere 1M (halfvec, a b-tree primary
+key), and in turn: a proven index (searched at proven.recall = 0.95), an HNSW index (m 16,
+ef_construction 64, ef_search 40 as shipped), and no vector index (a sequential scan). For each,
+first at SERIALIZABLE, then at READ COMMITTED for scale: CLIENTS clients for RUN_S seconds, each a
+transaction at a time:
+  the 10 nearest rows to a query (a vector from the top of Cohere 1M, not in the table), then
+  INSERT of one new row (the next unused vector), then COMMIT ("is there a near duplicate? if not,
+  add it" is the shape that needs SERIALIZABLE).
+A transaction that fails with 40001 is rolled back and counted, not retried. Logged: commits,
+40001 failures and their share of attempts, other errors, and the median and p99 time of a
+committed transaction.
+
+Usage: VECBENCH_PG=/root/vecbench/pg-fold python -I lab/vec/serial.py
+"""
+import os, random, subprocess, sys, threading, time
+from pathlib import Path
+import numpy as np
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import writes as W
+from common import log
+from pgvector import HalfVector
+from pgvector.psycopg import register_vector
+import psycopg
+
+ds = W.Dataset(W.DS)
+ROOT = Path(os.environ.get("SERIAL_ROOT", "~/vecbench")).expanduser()
+DIR = ROOT / "serial"
+PORT = int(os.environ.get("SERIAL_PORT", "28960"))
+ROWS = int(os.environ.get("ROWS", "100000"))
+CLIENTS = int(os.environ.get("CLIENTS", "8"))
+RUN_S = float(os.environ.get("RUN_S", "60"))
+ENGINES = os.environ.get("ENGINES", "proven,hnsw,none").split(",")
+LEVELS = os.environ.get("LEVELS", "serializable,read committed").split(",")
+QUERIES = 10_000  # query vectors: the last rows of Cohere 1M, never inserted
+SQL = "SELECT id FROM s ORDER BY embedding <=> %s LIMIT 10"
+
+
+def connect(autocommit=True):
+    c = psycopg.connect(f"host=localhost port={PORT} user=bench dbname=postgres", autocommit=autocommit, prepare_threshold=None)
+    register_vector(c)
+    return c
+
+
+def setup():
+    if DIR.exists():
+        W.pg("pg_ctl", "-D", DIR, "-m", "immediate", "-w", "stop", check=False)
+        subprocess.run(["rm", "-rf", "--", str(DIR)], check=True)
+    import pwd
+    DIR.mkdir(mode=0o700)
+    if W.AS:
+        o = pwd.getpwnam("vecbench")
+        os.chown(DIR, o.pw_uid, o.pw_gid)
+    W.pg("initdb", "-D", DIR, "-U", "bench")
+    with open(DIR / "postgresql.conf", "a") as f:
+        f.write(f"listen_addresses = 'localhost'\nport = {PORT}\nunix_socket_directories = ''\nshared_buffers = 1GB\n"
+                "max_connections = 40\nmax_pred_locks_per_transaction = 256\njit = off\nmax_parallel_workers_per_gather = 0\n"
+                "shared_preload_libraries = 'pg_proven'\n")
+    W.pg("pg_ctl", "-D", DIR, "-l", DIR / "log", "-w", "start")
+    with psycopg.connect(f"host=localhost port={PORT} user=bench dbname=postgres", autocommit=True) as c:
+        c.execute("CREATE EXTENSION IF NOT EXISTS vector")
+        c.execute("CREATE EXTENSION IF NOT EXISTS pg_proven")
+
+
+def load():
+    with connect() as c:
+        c.execute("DROP TABLE IF EXISTS s")
+        c.execute(f"CREATE TABLE s (id int PRIMARY KEY, embedding halfvec({ds.d}))")
+        row = np.dtype([("n", ">i2"), ("l1", ">i4"), ("id", ">i4"), ("l2", ">i4"), ("dim", ">i2"), ("z", ">i2"), ("v", ">f2", ds.d)])
+        with c.cursor().copy("COPY s (id, embedding) FROM STDIN WITH (FORMAT BINARY)") as copy:
+            copy.write(b"PGCOPY\n\xff\r\n\x00" + bytes(8))
+            x = ds.base[:ROWS]
+            buf = np.empty(len(x), dtype=row)
+            buf["n"], buf["l1"], buf["id"], buf["l2"], buf["dim"], buf["z"], buf["v"] = 2, 4, np.arange(ROWS), 4 + 2 * ds.d, ds.d, 0, x
+            copy.write(buf.tobytes())
+            copy.write(b"\xff\xff")
+        c.execute("VACUUM ANALYZE s")
+
+
+def index(engine):
+    with connect() as c:
+        t = time.perf_counter()
+        if engine == "proven":
+            c.execute("CREATE INDEX s_ix ON s USING proven (embedding halfvec_cosine_ops)")
+        elif engine == "hnsw":
+            c.execute("SET maintenance_work_mem = '2GB'")
+            c.execute("CREATE INDEX s_ix ON s USING hnsw (embedding halfvec_cosine_ops) WITH (m = 16, ef_construction = 64)")
+        c.execute("CHECKPOINT")
+        return time.perf_counter() - t
+
+
+class Pool:
+    def __init__(self):
+        self.next, self.lock = ROWS, threading.Lock()
+
+    def take(self):
+        with self.lock:
+            self.next += 1
+            if self.next > ds.n - QUERIES:
+                raise RuntimeError("out of new vectors")
+            return self.next - 1
+
+
+def client(k, level, engine, pool, stop, out):
+    rng = random.Random(1000 * k + len(level))
+    c = connect(autocommit=False)
+    c.execute(f"SET default_transaction_isolation = '{level}'")
+    if engine == "proven":
+        c.execute("SET proven.recall = 0.95")
+    c.commit()
+    done = fails = other = 0
+    times, why = [], {}
+    while not stop.is_set():
+        q = HalfVector(ds.base[ds.n - 1 - rng.randrange(QUERIES)])
+        t0 = time.perf_counter()
+        try:
+            with c.cursor() as cur:
+                cur.execute(SQL, (q,))
+                cur.fetchall()
+                nid = pool.take()
+                cur.execute("INSERT INTO s VALUES (%s, %s)", (nid, HalfVector(ds.base[nid])))
+            c.commit()
+            done += 1
+            times.append(time.perf_counter() - t0)
+        except psycopg.errors.SerializationFailure:
+            c.rollback()
+            fails += 1
+        except Exception as e:
+            c.rollback()
+            other += 1
+            why[type(e).__name__] = why.get(type(e).__name__, 0) + 1
+    c.close()
+    out[k] = (done, fails, other, times, why)
+
+
+def run(engine, level):
+    pool, stop, out = Pool(), threading.Event(), {}
+    with connect() as c:
+        plan = "\n".join(r[0] for r in c.execute("EXPLAIN " + SQL, (HalfVector(ds.base[-1]),)).fetchall())
+        rows0, next_id = c.execute("SELECT count(*), coalesce(max(id), -1) + 1 FROM s").fetchone()
+    pool.next = next_id  # (each run inserts new rows after the last run's)
+    ts = [threading.Thread(target=client, args=(k, level, engine, pool, stop, out)) for k in range(CLIENTS)]
+    for t in ts:
+        t.start()
+    time.sleep(RUN_S)
+    stop.set()
+    for t in ts:
+        t.join()
+    done = sum(o[0] for o in out.values())
+    fails = sum(o[1] for o in out.values())
+    other = sum(o[2] for o in out.values())
+    times = sorted(x for o in out.values() for x in o[3])
+    why = {}
+    for o in out.values():
+        for kk, v in o[4].items():
+            why[kk] = why.get(kk, 0) + v
+    pct = lambda p: times[min(len(times) - 1, int(p * len(times)))] * 1e3 if times else float("nan")
+    log("serial", W.DS, build=W.LABEL, engine=engine, level=level.replace(" ", "_"), clients=CLIENTS, run_s=RUN_S, rows=rows0,
+        plan="index" if "Index Scan" in plan else "seq", commits=done, commits_per_s=f"{done / RUN_S:.0f}", serialization_failures=fails,
+        failed_share=f"{fails / max(1, done + fails):.3f}", other_errors=other, other_kinds=";".join(f"{a}:{b}" for a, b in why.items()) or "-",
+        ms_p50=f"{pct(0.5):.2f}", ms_p99=f"{pct(0.99):.2f}")
+
+
+def main():
+    setup()
+    try:
+        for engine in ENGINES:
+            load()
+            build_s = index(engine)
+            print(f"{engine}: index built in {build_s:.1f} s", flush=True)
+            for level in LEVELS:
+                run(engine, level)
+    finally:
+        W.pg("pg_ctl", "-D", DIR, "-m", "fast", "-w", "stop", check=False)
+
+
+if __name__ == "__main__":
+    main()
