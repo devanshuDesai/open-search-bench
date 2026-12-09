@@ -6235,3 +6235,81 @@ did not report it upstream.
 this disk). `inserts.py` on Cohere 1M (it copies the 1M table). A primary and a standby on
 different builds at once. A downgrade to the 0.2.0 library (the README says a format 5 index
 stops with an ERROR that says to REINDEX it). One run of compat.py at 50,000 rows.
+
+## P83. Damage below the file system: cache files and an HNSW index on a damaged device (2026-12-09)
+
+**The question.** REPORT row 99 said that damage below the file system had not been tested: bytes
+that change on the device while the file's times, size and inode stay as they were (bad media, a
+lost or misdirected write, a fault in a layer below). pg_proven checks a cache file whole when a
+server first maps it, then trusts any file with the same device, inode, size, times and checksum.
+Postgres checks each index page against its data checksum when the page is read into
+shared_buffers. What does each return when the device changes under it?
+
+**Method.** `lab/vec/below.py`, on pg-sb (Postgres 18.7, pg_proven 4cf1a30, data checksums on, as
+`initdb` makes them in 18). An ext4 file system on a loop device holds `proven.cache_dir` and a
+tablespace. Three tables of 50,000 rows of Cohere (768 dimensions, cosine): `p5` with a proven
+index (format 5), `p4` with one with `codes_in_pages = true` (format 4), and `h` with an HNSW index
+(m 16, ef_construction 64) in the tablespace. The test finds an index's file (the cache file
+`proven_check_cache` names, or the HNSW relation file), maps its middle 1 MiB to device blocks
+(`filefrag`), checks that the device holds the file's bytes there, and inverts them through
+`/dev/loop0`. The file's inode, size, mtime and ctime were the same before and after, each time.
+Each check runs 220 searches (20 dataset queries and 200 rows' own vectors, top 10) by the index
+and by a sequential scan in one snapshot, at `proven.recall = 1` or `hnsw.ef_search = 400`, and
+counts the searches whose answers differ, those that raised an error, and those not planned on the
+index.
+
+- **live** (proven only): the server runs; no backend maps the file (checked in `/proc/*/maps`);
+  the page cache is dropped, so the next read of the file gets the device's bytes (checked through
+  the file).
+- **restart**: the server is stopped, the device damaged, the file system mounted again, the
+  server started.
+
+| index | case | step | differ (of 220) | errors | not by index |
+|---|---|---|---|---|---|
+| p5 | - | before damage | 0 | 0 | 0 |
+| p4 | - | before damage | 0 | 0 | 0 |
+| HNSW | - | before damage | 6 | 0 | 0 |
+| p5 | live | after damage | **43** | 0 | 0 |
+| p5 | live | after `proven_verify` | 0 | 0 | 0 |
+| p4 | live | after damage | **43** | 0 | 0 |
+| p4 | live | after `proven_verify` | 0 | 0 | 0 |
+| p5 | restart | first searches | 0 | 0 | 0 |
+| p4 | restart | first searches | 0 | 0 | 0 |
+| HNSW | restart | first searches | 0 | **220** | 0 |
+
+- With the server running, both proven indexes returned wrong rows for 43 of 220 exact searches,
+  with no error and no log line. The server had noted each file as sound, its metadata did not
+  change, and the backends that mapped it again trusted it. This is the window REPORT row 99
+  names, now measured.
+- `proven_verify` found the damage in under 0.1 s (`cache file` false). The next search removed
+  the file and had the cache made again; the check after that gave 0 differences (one check of
+  about 60 s for p4, two for p5).
+- After a restart, a new server reads each file whole at its first map: the first search found the
+  damage, removed the file and had it made again from the table, and answered from the table
+  meanwhile. 0 of 220 differed, for both formats.
+- HNSW is approximate (6 of 220 differ before any damage, at ef_search 400). After the restart,
+  every one of its 220 searches failed: `invalid page in block 12508 of relation ...`. Data
+  checksums turned the damage into errors, not wrong rows; the index stays unusable until a
+  REINDEX. HNSW was not tested live: its pages stay in shared_buffers until evicted, and only then
+  are read and checked again.
+
+**A cheap fix that does not work.** A backend could check each unit of the cache (a list's sketch,
+a row's codes) at its first use and trust it until its process takes a page fault: a page evicted
+from the page cache is unmapped from every process, so its next use faults. On Cohere 1M (pg-fold),
+one warm backend's page faults per search, from `/proc/<pid>/stat`: at recall 0.95, all 300
+searches took minor faults (median 60, at most 115) and 1 a major fault; at recall 1, 291 of 300
+(median 6). A backend keeps mapping pages it had not touched before, so every search would check
+everything. And another process (a base backup's read, the kernel's read-ahead for another
+backend) can bring a page back from the device without a fault in this one. Linux fs-verity checks
+each page as it comes from the device, but needs the file system's support (this kernel has
+`CONFIG_FS_VERITY` unset), and a failed page reaches a mapped reader as SIGBUS.
+
+**Next.** A check of every unit a search reads, against checksums stored in the cache, at each
+read: what Postgres does for a page read into shared_buffers, and also for bytes read from memory.
+A sub-agent is measuring its cost in the kernel (proven, branch `read-checks` from the commit
+pg_proven pins) on Cohere 1M.
+
+**Not done.** HNSW with data checksums off (Postgres 17 and earlier make clusters without them
+unless `initdb -k`). VectorChord. Damage to the table's heap, which data checksums cover for every
+index alike.
+
