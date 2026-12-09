@@ -184,7 +184,7 @@ def main():
     total_other = sum(k not in ("ok", "timeout") for _, _, k in after)
     slow = sum(1 for _, x, k in after if k == "ok" and x > 0.05)
     window = (max(bad) - min(bad) + 1) if bad else 0
-    log("standby_reindex", f"cohere-1m[:{n}]/halfvec", variant=a.variant, rows=n, rate=a.rate, clients=a.clients,
+    log("standby_reindex", f"cohere-1m[:{n}]/halfvec", build=os.environ.get("RUN_LABEL", ops.PGROOT.name), variant=a.variant, rows=n, rate=a.rate, clients=a.clients,
         reindex_s=f"{events['reindex_end'] - t0:.1f}",
         replayed_s=f"{events['standby_replayed'] - t0:.1f}" if events["standby_replayed"] else "none",
         new_cache_s=f"{events['standby_new_cache'] - t0:.1f}" if events["standby_new_cache"] else "none",
