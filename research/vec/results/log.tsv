@@ -6527,3 +6527,6 @@ levels=128,128,256,256	clip=4	k=10	probe=316/316	recall=1.0000	identical=20/20	m
 2026-12-09T22:15:02	below	cohere-100k/50k	engine=proven	index=p5	case=restart	step=first searches	queries=220	differ=0	errors=0	not_by_index=0	first_error=-	metadata_same=True
 2026-12-09T22:15:58	below	cohere-100k/50k	engine=proven	index=p5	case=restart	step=recovered	queries=220	differ=0	errors=0	not_by_index=0	first_error=-	waited_s=56
 2026-12-09T22:16:54	below	cohere-100k/50k	engine=proven	index=p4	case=restart	step=first searches	queries=220	differ=0	errors=0	not_by_index=0	first_error=-	metadata_same=True
+2026-12-09T22:17:50	below	cohere-100k/50k	engine=proven	index=p4	case=restart	step=recovered	queries=220	differ=0	errors=0	not_by_index=0	first_error=-	waited_s=56
+2026-12-09T22:17:51	below	cohere-100k/50k	engine=hnsw	index=h	case=restart	step=first searches	queries=220	differ=0	errors=220	not_by_index=0	first_error=invalid page in block 12508 of relation "pg_tblspc/16909/PG_18_202506291/5/166945"	metadata_same=True
+2026-12-09T22:17:51	below_server	cohere-100k/50k	crash_lines=0	checksum_lines=440
