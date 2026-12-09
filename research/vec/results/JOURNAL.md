@@ -6109,3 +6109,94 @@ separate connection runs `REINDEX INDEX CONCURRENTLY` on the index, with the
 **Not done.** One run of each. pg_proven's automatic rebuild beside serializable writers (it runs
 the same REINDEX CONCURRENTLY from a worker). Writes beside the search with tenants, at recall
 0.99, or for VectorChord and IVFFlat.
+
+## P82. The pinned build 4cf1a30: the 1M scorecard, and upgrades and downgrades across builds (2026-12-09)
+
+**The question.** Round 9 (P80) said that the headline numbers come from builds older than the
+one under review, and that nothing shows an index surviving a change of build in either
+direction. This entry measures pg_proven 4cf1a30, the build P80 and P81 tested.
+
+**Cohere 1M, proven alone.** In pg-fold, its index rebuilt by 4cf1a30 (REINDEX, 184 s). The
+other engines' Cohere 1M indexes were dropped from this cluster earlier to make room on the disk.
+A new HNSW index on the `vector` column needs about 3 GB more than the 5.5 GB free can safely
+give: set T began that build by accident (`pgbench.py` builds a missing index) and was stopped
+before it wrote any row. The sweep matches the one of 2026-12-03 within run-to-run noise: recall
+is 0.0004 higher at each setting, and the medians move both ways (`proven.recall = 0.99`: 0.9948
+in 1.45 ms, against 0.9944 in 1.49 ms then).
+
+**8 clients, two builds in turn.** One 8-client measurement runs 300 queries a client, under a
+second, and the first gave 2,707 queries/s against the headline's 3,248. Set T3 installed
+4cf1a30 and 181abd9 (the last code before R4) in turn, ABBAAB, five runs at `probes = 1024` each
+time, on the same index:
+
+| Block | Build | Mean queries/s | Range |
+|---|---|---|---|
+| 1 | 4cf1a30 | 2,618 | 2,455 to 2,849 |
+| 2 | 181abd9 | 2,665 | 2,558 to 2,850 |
+| 3 | 181abd9 | 2,806 | 2,656 to 3,017 |
+| 4 | 4cf1a30 | 2,743 | 2,518 to 2,949 |
+| 5 | 4cf1a30 | 3,228 | 3,010 to 3,335 |
+| 6 | 181abd9 | 3,230 | 2,952 to 3,454 |
+
+- Over 15 runs each: 2,863 (4cf1a30) and 2,900 (181abd9), a difference of 1.3%. Within a pair
+  the two builds differ by 2% at most; from the first block to the last, both rose by 23%. The
+  machine's speed changed during the 4 minutes, and the build did not.
+- In the last two blocks both builds reach the headline (3,248). HNSW's 839 was not measured
+  again.
+- Each install also ran GloVe 1M at `proven.recall = 0.99` once: 4.49, 4.46, 4.30, 4.41, 3.87 and
+  3.77 ms in the order above. The builds are even, and the times fall with the machine's.
+
+**GloVe 1M, three engines in turn.** On `glove_1m_h` (`halfvec`), where all three indexes exist,
+the proven index rebuilt by 4cf1a30 (52 s), 500 queries:
+
+| Recall | proven | HNSW | VectorChord |
+|---|---|---|---|
+| ~0.87 | 0.8686 in 1.50 ms | 0.8690 in 10.2 ms | 0.8852 in 7.81 ms |
+| ~0.91 to 0.93 | 0.9136 in 1.86 ms | 0.9100 in 18.8 ms | 0.9278 in 11.9 ms |
+| ~0.95 to 0.96 | 0.9542 in 2.96 ms | not reached (0.9296 in 29.3 ms) | 0.9640 in 20.6 ms |
+| ~0.99 | 0.9882 in 5.34 ms | not reached | not reached |
+
+- Each engine was slower than on 2026-12-07 at the same settings: HNSW by 1.30 to 1.34 times,
+  VectorChord by 1.27 to 1.36, proven by 1.27 to 1.54. HNSW and VectorChord did not change, so
+  the machine was slower. proven's ratio to HNSW was 6.8 times at 0.87 (7.6 then) and 10.1 at
+  0.91 (9.8 then).
+- proven's 5.34 ms at 0.99 is its largest slowdown. In set T3 a few minutes later the same
+  setting took 3.77 to 4.49 ms on both builds.
+
+**Upgrades and downgrades across builds.** `lab/vec/compat.py` copies one Postgres 18 install
+twice and puts pg_proven b3a0f16 (2026-12-08) in one copy and 4cf1a30 in the other, 46 commits
+apart. One cluster then runs under each in turn:
+- P0, b3a0f16: indexes on a5 (`vector`, format 5) and a4 (`halfvec`, format 4,
+  `codes_in_pages = true`), filter column `t`.
+- P1, 4cf1a30 (a library swap): a5 and a4 read; indexes on b5 and b4 built.
+- P2, b3a0f16 again (a downgrade): all four read.
+- P3: `pg_upgrade --link` from P2's cluster to a new cluster under 4cf1a30.
+
+Each table starts with 50,000 rows of Cohere 1M and gets 3,000 more in each phase (100 a
+statement), then `proven_fold`. Before and after the inserts, 20 queries with and without
+`WHERE t = 3`: the index's top 10 at `proven.recall = 1` against a sequential scan's, by
+distance, and recall at 0.95.
+
+- In all 4 phases, every index's 40 exact searches matched the sequential scan, before and after
+  the inserts and fold: 0 differences in 28 checks of 40 (14 index-phases, before and after). No
+  server log had a crash. No index needed a REINDEX. Recall at 0.95 was 0.9625 to 0.9775
+  throughout.
+- `pg_upgrade` does not carry the cache files. A format 4 index makes its file from its pages at
+  its first search. A format 5 index makes it from the table in a background worker, and the
+  planner leaves the index out until then: 2 of the first 80 searches of a5 and of b5 were
+  planned without it, and their answers, from the table, were exact. A first run of the test
+  stopped at such a plan; the check now counts those plans and compares their answers.
+- `proven_verify` failed in P1 and P3: `function proven_check_cache(regclass) does not exist`. A
+  library swap does not change the catalog, and both builds say 0.3.0, so `ALTER EXTENSION
+  pg_proven UPDATE` has nothing to do. The real b3a0f16 catalog had neither function
+  (`proven_verify` came in 7e183f1, `proven_check_cache` in 2dd95bb, `proven_recalibrate` also
+  after b3a0f16). The test's old catalog is the 4cf1a30 SQL less the one C function that b3a0f16
+  lacks, so it has 4cf1a30's `proven_verify`, which calls the missing function. The true symptom
+  would be that `proven_verify` does not exist. Either way, functions added within one version
+  reach a database only by a new version with an update script. 0.3.0 is not released (`main` is
+  at 0.2.0), so a release of it fixes this; the README now says so.
+
+**Not done.** HNSW, VectorChord and PRISM on Cohere 1M with 4cf1a30 (their indexes are not on
+this disk). `inserts.py` on Cohere 1M (it copies the 1M table). A primary and a standby on
+different builds at once. A downgrade to the 0.2.0 library (the README says a format 5 index
+stops with an ERROR that says to REINDEX it). One run of compat.py at 50,000 rows.
