@@ -6,7 +6,8 @@ access method stores the new entry (src/backend/access/index/indexam.c: CheckFor
 then aminsert). A search that starts between the two neither sees the entry (so it records no conflict
 out) nor is seen by the check (so the INSERT records no conflict in). pgvector's HNSW and IVFFlat and
 VectorChord's vchordrq set ampredlocks to false. pg_proven takes its own predicate locks and checks
-them after it files the row, where any search finds it.
+them after it files the row: a search that locked before the check is found by it, and one that
+locks after it read the row or reads again the rows filed since it began (pg_proven tests/once.py Z2).
 
 Each trial, for one item (a vector of Cohere 1M not in the table):
   T1 and T2 SERIALIZABLE. T1 searches for the item (the 10 nearest rows): none is nearer than EPS.
@@ -16,10 +17,15 @@ Each trial, for one item (a vector of Cohere 1M not in the table):
       the primary key's, then Postgres's own for the index), at the next buffer read, inside the
       index's insert;
     proven: at its aminsert (before it files the row), or at the INSERT's third conflict check
-      (proven's own, after it filed the row).
+      (proven's own, after it filed the row);
+    control (hnsw, ivfflat, vchordrq): at the INSERT's second index_insert (the index's, after the
+      primary key's), BEFORE Postgres's check: then T2's lock is there when T1 checks, and one of
+      the two must fail with 40001. If it does, the window between the check and the store is the cause.
+  The first trial of each hold logs the backtrace where gdb held T1 (frames), so the hold point can be checked.
   T2 searches for the item; then, either while T1 is held or after T1 goes on, inserts it if it
   found no copy. T1 commits, then T2.
 Serializable: one of the two fails with 40001 (or T2 finds T1's copy), and the item has one row.
+The schedule is forced: a result shows what that schedule gives, not how often it happens under load.
 Logged per trial: what T2's search saw, each outcome, and the item's rows.
 
 Needs gdb and the right to trace the backends (root). Uses serial.py's cluster, table and indexes
@@ -43,11 +49,12 @@ assert Z.ABSENT, "MODE=absent (the table needs its src column)"
 TRIALS = int(os.environ.get("TRIALS", "3"))  # per hold point and order
 GENERIC = ("break CheckForSerializableConflictIn\nignore 1 2\nbreak ReadBufferExtended\ndisable 2\n"
            "commands 1\n  silent\n  enable 2\n  disable 1\n  continue\nend")
+CONTROL = ("before check", "break index_insert\nignore 1 1", 1)
 HOLDS = {  # engine: [(name, gdb breakpoints, number of the breakpoint that holds)]
-    "hnsw": [("hnswinsert", "break hnswinsert", 1), ("generic", GENERIC, 2)],
+    "hnsw": [("hnswinsert", "break hnswinsert", 1), ("generic", GENERIC, 2), CONTROL],
     "hnsw_part": [("hnswinsert", "break hnswinsert", 1)],
-    "ivfflat": [("generic", GENERIC, 2)],
-    "vchordrq": [("generic", GENERIC, 2)],
+    "ivfflat": [("generic", GENERIC, 2), CONTROL],
+    "vchordrq": [("generic", GENERIC, 2), CONTROL],
     "proven": [("aminsert", None, 1), ("own check", "break CheckForSerializableConflictIn\nignore 1 2", 1)],
 }
 
@@ -80,7 +87,7 @@ def trial(engine, breaks, hold_no, j, t2_while_held, d):
     assert d1 is None or d1 >= Z.EPS
     pid = c1.execute("SELECT pg_backend_pid()").fetchone()[0]
     (d / "cmd.gdb").write_text(f"set pagination off\nset breakpoint pending on\n{breaks}\ncommands {hold_no}\n"
-                               f"  shell touch {d}/HIT\n  shell while [ ! -f {d}/GO ]; do sleep 0.05; done\n"
+                               f"  bt 8\n  shell touch {d}/HIT\n  shell while [ ! -f {d}/GO ]; do sleep 0.05; done\n"
                                f"  delete\n  detach\n  quit\nend\nshell touch {d}/READY\ncontinue\n")
     g = subprocess.Popen(["gdb", "-q", "-batch", "-p", str(pid), "-x", str(d / "cmd.gdb")], stdout=open(d / "gdb.out", "w"), stderr=subprocess.STDOUT)
     try:
@@ -117,6 +124,8 @@ def trial(engine, breaks, hold_no, j, t2_while_held, d):
             g.terminate()
             g.wait()
     th.join()
+    frames = [m.group(1)[:70] for m in re.finditer(r"^#\d+\s+(?:0x[0-9a-f]+ in )?(\S+)", (d / "gdb.out").read_text(), re.M)]
+    out["frames"] = ">".join(frames[:8]) or "-"
     try:
         if "t2" not in out and not t2_while_held and not out["t2_saw"]:
             insert(c2, j, 2)
@@ -165,7 +174,7 @@ def main():
                         both = sum(r["t1"] == "commit" and r["t2"] == "commit" and r["rows"] > 1 for r in res)
                         log("ssi_hold", Z.W.DS, build=os.environ.get("RUN_LABEL", Z.W.LABEL), engine=engine, versions=versions, rows=Z.ROWS, tenants=Z.TENANTS, scan=scan.replace(" ", "_"),
                             hold=name.replace(" ", "_"), order=order.replace(" ", "_"), trials=len(res), t2_saw=sum(r["t2_saw"] for r in res),
-                            both_committed=both, outcomes=";".join(f"{r['t1']}/{r['t2']}/rows{r['rows']}" for r in res))
+                            both_committed=both, frames=res[0]["frames"], outcomes=";".join(f"{r['t1']}/{r['t2']}/rows{r['rows']}" for r in res))
     finally:
         Z.W.pg("pg_ctl", "-D", Z.DIR, "-m", "fast", "-w", "stop", check=False)
 
