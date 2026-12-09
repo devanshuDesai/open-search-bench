@@ -6460,3 +6460,5 @@ levels=128,128,256,256	clip=4	k=10	probe=316/316	recall=1.0000	identical=20/20	m
 2026-12-09T21:16:55	pg_clients	cohere-1m	engine=proven	setting=probes=1024	keep_one_in=1	k=10	clients=8	qps=3139	build=181abd9
 2026-12-09T21:17:04	pg_run	glove-1m/halfvec	engine=proven	setting=recall=0.99	keep_one_in=1	k=10	recall=0.9882	ms_median=3.771	ms_mean=4.253	ms_p95=6.970	qps=235	pass_medians=3.71/3.77/3.80	nq=500	build=181abd9
 2026-12-09T21:18:52	compat	cohere-1m/50k	phase=P0	library=b3a0f16	table=a5	typ=vector	format=5	built_by=b3a0f16	rows=53000	exact_differ_before=0	recall_before=0.9625	exact_differ_after=0	recall_after=0.9700	nq=40	verify=-	errors=-
+2026-12-09T21:19:03	compat	cohere-1m/50k	phase=P0	library=b3a0f16	table=a4	typ=halfvec	format=4	built_by=b3a0f16	rows=53000	exact_differ_before=0	recall_before=0.9775	exact_differ_after=0	recall_after=0.9775	nq=40	verify=-	errors=-
+2026-12-09T21:19:03	compat_server	cohere-1m/50k	phase=P0	library=b3a0f16	crash_lines=0	first=-
