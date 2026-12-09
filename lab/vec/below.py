@@ -100,9 +100,10 @@ def cleanup():
         IMG.unlink()
 
 
-def connect():
+def connect(register=True):
     c = psycopg.connect(f"host=localhost port={PORT} user=bench dbname=postgres", autocommit=True, prepare_threshold=None)
-    register_vector(c)
+    if register:
+        register_vector(c)
     return c
 
 
@@ -136,7 +137,7 @@ def setup():
                 f"shared_preload_libraries = 'pg_proven'\nproven.cache_dir = '{MNT / 'cache'}'\njit = off\n"
                 "max_parallel_workers_per_gather = 0\nmax_wal_size = 2GB\n")
     start()
-    with connect() as c:
+    with connect(register=False) as c:
         c.execute("CREATE EXTENSION vector")
         c.execute("CREATE EXTENSION pg_proven")
         c.execute(f"CREATE TABLESPACE below LOCATION '{MNT / 'ts'}'")
@@ -218,6 +219,7 @@ def meta(p):
 
 def damage(p):
     """Inverts DAMAGE_KB in the middle of file p through the loop device. Returns (offset, length)."""
+    sh("sync")  # the file's bytes on the device, so they can be compared with the file's
     out = sh("filefrag", "-v", "-b4096", p).stdout
     ext = [tuple(int(x) for x in m) for m in re.findall(r"^\s*\d+:\s+(\d+)\.\.\s*(\d+):\s+(\d+)\.\.\s*(\d+):", out, re.M)]
     size = p.stat().st_size
@@ -332,8 +334,8 @@ def main():
         sys.exit("run as root: the test attaches a loop device")
     if subprocess.run(["pgrep", "-f", "bin/postgres"], capture_output=True).returncode == 0:
         sys.exit("a Postgres server runs: stop it first")
-    sums = setup()
     try:
+        sums = setup()
         for t in ("p5", "p4", "h"):
             row(t, "none", "before damage", check(t), data_checksums=sums)
         for t in ("p5", "p4"):
