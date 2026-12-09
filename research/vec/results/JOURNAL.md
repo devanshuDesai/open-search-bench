@@ -5932,10 +5932,19 @@ together (P78's fault in Postgres). With 32 clients the duplicates were fewer th
 1,000 a minute in set O) because HNSW committed less: most of its transactions failed and ran
 again, and a retried search finds the copy.
 
+**A rebuild beside serializable writers (pg_proven e68bf6e: `tests/once.py` Z8).** During REINDEX
+CONCURRENTLY a search reads the index that is valid when it plans, and an insert files its row in
+both indexes until Postgres marks the old one dead; Postgres then moves the old index's predicate
+locks to the table (`TransferPredicateLocksToHeapRelation` in `index_concurrently_set_dead`,
+`src/backend/catalog/index.c`). Z8 makes the two indexes meet: T0 (REPEATABLE READ) holds a
+snapshot, so REINDEX waits after it has validated the new index ("waiting for old snapshots"). T1
+(SERIALIZABLE) searches for a vector not in the table there, on the old index (9 page locks). T0
+commits; REINDEX swaps the indexes and waits for T1 ("waiting for readers before marking dead").
+T2 searches for the vector on the new index (9 page locks), inserts it and commits; T1 inserts it.
+T1 failed with 40001, the vector had one row, and REINDEX finished with one index, in 4 runs of 4.
+pg_proven's automatic rebuild runs REINDEX CONCURRENTLY, so it takes the same path; it was not
+tested under load.
+
 **Not done.**
 - Insert-if-absent with skewed tenants, or with 64 clients.
-- A rebuild (REINDEX CONCURRENTLY, or pg_proven's automatic one) beside serializable writers.
-  Postgres moves an index's predicate locks to its table when it marks the old index dead
-  (`TransferPredicateLocksToHeapRelation` in `index_concurrently_set_dead`), and an insert files
-  rows in both indexes until then; not tested.
 - SP-GiST, BRIN, `contrib/bloom` and vchordg (P78): not tested, not reported upstream.
