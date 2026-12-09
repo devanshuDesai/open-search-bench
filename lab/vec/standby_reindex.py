@@ -156,6 +156,10 @@ def main():
         for node in (S, P):
             if node[0].exists() and running(node):
                 ops.stop(node, "fast")
+        # the standby's rebuild, as its log tells it (the phase times are in the line that ends it)
+        if (S[0] / "server.log").exists():
+            for line in [x.rstrip() for x in open(S[0] / "server.log", errors="replace") if "proven:" in x][-12:]:
+                print("standby log:", line, flush=True)
     # per second, from the REINDEX's start
     t0 = events["reindex_start"]
     rows.sort()
