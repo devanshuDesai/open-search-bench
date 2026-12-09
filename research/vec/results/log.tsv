@@ -6509,3 +6509,4 @@ levels=128,128,256,256	clip=4	k=10	probe=316/316	recall=1.0000	identical=20/20	m
 2026-12-09T21:40:04	robust	cohere-100k	test=cache_damaged	result=pass	build=pg-sb	damage=zeroed 64 KiB of 16917-0-16917-532494d4c85170ee-13.ef1630722370626f.seg (104 MiB)	mismatched=0	error=none	still_damaged=False
 2026-12-09T21:40:04	robust	cohere-100k	test=cache_killed	result=pass	build=pg-sb	killed=True	temporary_files=none	mismatched_after=0
 2026-12-09T21:42:14	robust	cohere-100k	test=replica	result=pass	build=pg-sb	before_mismatched=0	after_mismatched=0	after_second_fold_mismatched=0	failures=none	standby_cache_files=2
+2026-12-09T21:42:42	robust	cohere-100k	test=promote	result=pass	build=pg-sb	failures=none	mismatched=0	fold_result=1
