@@ -33,6 +33,14 @@ index then holds the column (a filter the index applies); HNSW's does not, and s
 hnsw.iterative_scan = relaxed_order (pgvector 0.8: without it a filter of 1 row in n leaves short
 results); engine "btree" is a b-tree on tenant and no vector index (the planner then sorts the
 tenant's rows by distance: exact). The recall and lock queries use tenant i mod n for query i.
+SKEW=s (0: off, tenants of one size): tenant t has weight 1 / (t + 1)^s, and both the rows' tenants
+(drawn with a fixed seed) and each transaction's tenant follow the weights, so large tenants get
+the most traffic (s = 1, 100 tenants: tenant 0 holds about 19% of the rows and the transactions).
+
+RETRY=1: a transaction that fails with 40001 is rolled back and run again (the same query, tenant
+and new row) until it commits, as an application does. Then commits are transactions finished,
+serialization_failures the attempts that failed, retries_per_commit their ratio, and the times of
+a committed transaction run from its first attempt to its COMMIT.
 
 Before each SERIALIZABLE run, what a search locks of the index: for LOCK_Q query vectors (other
 than the recall's), each in a SERIALIZABLE transaction of its own, the SIRead locks it holds on the
@@ -70,6 +78,10 @@ EF = int(os.environ.get("EF", "40"))  # hnsw.ef_search
 RECALL_Q = int(os.environ.get("RECALL_Q", "200"))  # query vectors for the recall measure
 LOCK_Q = int(os.environ.get("LOCK_Q", "50"))  # query vectors for the lock count
 TENANTS = int(os.environ.get("TENANTS", "0"))  # tenants (0: none; see the module's text)
+SKEW = float(os.environ.get("SKEW", "0"))  # Zipf exponent of the tenants' sizes and traffic (0: one size)
+RETRY = os.environ.get("RETRY", "0") == "1"  # retry a transaction that fails with 40001 until it commits
+WEIGHTS = (lambda w: w / w.sum())(1.0 / np.arange(1, TENANTS + 1) ** SKEW) if TENANTS else None
+CUM = list(np.cumsum(WEIGHTS)) if TENANTS else None
 QUERIES = 10_000  # query vectors: the last rows of Cohere 1M, never inserted
 SQL = "SELECT id FROM s WHERE tenant = %s::int ORDER BY embedding <=> %s LIMIT 10" if TENANTS else "SELECT id FROM s ORDER BY embedding <=> %s LIMIT 10"
 
@@ -115,7 +127,7 @@ def load():
             x = ds.base[:ROWS]
             buf = np.empty(len(x), dtype=row)
             buf["n"], buf["l1"], buf["id"], buf["lt"], buf["l2"], buf["dim"], buf["z"], buf["v"] = 3, 4, np.arange(ROWS), 4, 4 + 2 * ds.d, ds.d, 0, x
-            buf["tenant"] = np.arange(ROWS) % TENANTS if TENANTS else 0
+            buf["tenant"] = (np.random.default_rng(7).choice(TENANTS, size=ROWS, p=WEIGHTS) if SKEW else np.arange(ROWS) % TENANTS) if TENANTS else 0
             copy.write(buf.tobytes())
             copy.write(b"\xff\xff")
         c.execute("VACUUM ANALYZE s")
@@ -155,26 +167,33 @@ def client(k, level, engine, pool, stop, out):
     c.commit()
     done = fails = other = 0
     times, steps, why = [], [], {}
+    again = None  # (with RETRY: the transaction to run again, and when its first attempt began)
     while not stop.is_set():
-        q = HalfVector(ds.base[ds.n - 1 - rng.randrange(QUERIES)])
-        tenant = rng.randrange(TENANTS) if TENANTS else 0
+        if again:
+            q, tenant, nid, first = again
+        else:
+            q = HalfVector(ds.base[ds.n - 1 - rng.randrange(QUERIES)])
+            tenant = (rng.choices(range(TENANTS), cum_weights=CUM)[0] if SKEW else rng.randrange(TENANTS)) if TENANTS else 0
+            nid, first = None, None
         t0 = time.perf_counter()
         try:
             with c.cursor() as cur:
                 cur.execute(SQL, (tenant, q) if TENANTS else (q,))
                 cur.fetchall()
                 t1 = time.perf_counter()
-                nid = pool.take()
+                nid = pool.take() if nid is None else nid
                 cur.execute("INSERT INTO s VALUES (%s, %s, %s)", (nid, tenant, HalfVector(ds.base[nid])))
                 t2 = time.perf_counter()
             c.commit()
             t3 = time.perf_counter()
             done += 1
-            times.append(t3 - t0)
+            times.append(t3 - (first or t0))
             steps.append((t1 - t0, t2 - t1, t3 - t2))
+            again = None
         except psycopg.errors.SerializationFailure:
             c.rollback()
             fails += 1
+            again = (q, tenant, nid, first or t0) if RETRY else None
         except Exception as e:
             c.rollback()
             other += 1
@@ -263,7 +282,8 @@ def run(engine, level):
     med = lambda j: f"{np.median(steps[:, j]) * 1e3:.2f}" if len(steps) else "nan"
     pct = lambda p: times[min(len(times) - 1, int(p * len(times)))] * 1e3 if times else float("nan")
     rec = recall(engine)
-    log("serial", W.DS, build=os.environ.get("RUN_LABEL", W.LABEL), engine=engine, level=level.replace(" ", "_"), clients=CLIENTS, run_s=RUN_S, rows=rows0, tenants=TENANTS, pred_locks=PRED_LOCKS, pred_rel=PRED_REL,
+    log("serial", W.DS, build=os.environ.get("RUN_LABEL", W.LABEL), engine=engine, level=level.replace(" ", "_"), clients=CLIENTS, run_s=RUN_S, rows=rows0, tenants=TENANTS, skew=SKEW, retry=int(RETRY),
+        retries_per_commit=f"{fails / max(1, done):.3f}" if RETRY else "-", pred_locks=PRED_LOCKS, pred_rel=PRED_REL,
         knob=f"recall={RECALL}" if engine == "proven" else f"ef_search={EF}" if engine == "hnsw" else "-", recall10=f"{rec:.4f}",
         plan="bitmap" if "Bitmap" in plan else "index" if "Index Scan" in plan else "seq", commits=done, commits_per_s=f"{done / RUN_S:.0f}", serialization_failures=fails,
         failed_share=f"{fails / max(1, done + fails):.3f}", other_errors=other, other_kinds=";".join(f"{a}:{b}" for a, b in why.items()) or "-",
