@@ -4892,3 +4892,44 @@ build's table, and the log gave a warning. A second index was rebuilt while the 
 drift.py's run above used 1dc1296, with an unqualified table name. drift.py now names
 `public.drift_cal`. The fix changes the context that the query runs in, not what is measured,
 so the run was not repeated.
+
+## P69. An hour of writes with a hot standby (2026-12-09)
+
+The objection: short tests miss what goes wrong after hours of folds, vacuums, rebuilds and
+replay. A cache can drift from the table, a standby can fall behind or answer wrongly, files can
+pile up, and memory can grow. `lab/vec/soak.py` (written in an earlier round) tests this. It had
+never run to its end: three faults stopped it before its first check (b1d699b). Its setup
+connection registered the vector type before `CREATE EXTENSION`; the servers' user could not make
+the standby's directory; and `pg_lsn - pg_lsn` is numeric, which has no `>>`. A 90 s run on
+50,000 rows passed after the fixes.
+
+**The run (pg_proven 56e6926, 200,000 rows of Cohere 1M, one hour).** A primary and a streaming
+standby on this machine, each with 1 GB of shared buffers, pg_proven preloaded, `proven.preload`
+on, `proven.replaced_cache_keep = 0`, autovacuum on with a 10 s naptime, `wal_keep_size` 512 MB
+and `max_wal_size` 1 GB. Two writers changed about 310 rows a second (insert 50, delete 50 at
+random, re-embed 25, a transaction at a time). One reader on each node searched at
+`proven.recall` 0.95 with no pause. A checker ran every minute.
+
+| | Primary | Standby |
+|---|---|---|
+| Checks of 10 exact queries against a sequential scan | 58, 0 differ | 58, 0 differ |
+| Final check | 0 of 100 differ | 0 of 100 differ |
+| Rows at the end | 384,820 | 384,820 |
+| Queries by the reader | 3,592,368 | 3,484,594 |
+| Median query time, first and last minute | 0.63, 1.10 ms | 0.63, 1.09 ms |
+| p99, first and last minute | 1.62, 3.56 ms | 1.74, 3.11 ms |
+| Recall at 0.95: 10-query checks (mean, lowest); final 100 | 0.963, 0.92; 0.983 | 0.956, 0.89; 0.975 |
+| Largest backend memory, first, highest, last | 16, 38, 38 MB | 16, 55, 20 MB |
+| Cache files at each check | 1 | 1 |
+| ERRORs in the server log; client errors | 0; 0 | 0; 0 |
+
+The standby's replay lag was 0 at every check. Autovacuum vacuumed the table 7 times. At 1,937 s
+the worker rebuilt the index: it held 495,389 rows counted since the build, 218,196 of them
+removed by vacuum, more than the build's 200,000. REINDEX CONCURRENTLY took 20.8 s, and the
+index's pages went from 150 MB to 10 MB. No check before or after it found a difference, and the
+standby served the new index without a restart. No invalid index was left.
+
+What it does not show: days of writes, a crash during the run, or a failover (once.py and the
+multi-machine tests cover those). The query time grew with the table (1.9 times the rows; the
+index's pages grew to 150 MB before the rebuild). The primary's largest backend grew to 38 MB and
+held there for the last 16 minutes; a longer run would show whether that is a ceiling.
