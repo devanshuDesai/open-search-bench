@@ -54,9 +54,10 @@ SQL = "SELECT id, embedding <=> %s AS d FROM s ORDER BY embedding <=> %s LIMIT 1
 NODES = {"primary": (PDIR, PORT), "standby": (SDIR, PORT + 1)}
 
 
-def connect(node, autocommit=True):
+def connect(node, autocommit=True, vector=True):
     c = psycopg.connect(f"host=localhost port={NODES[node][1]} user=bench dbname=postgres", autocommit=autocommit, prepare_threshold=None)
-    register_vector(c)
+    if vector:  # (setup's connection comes before CREATE EXTENSION, and copies raw bytes)
+        register_vector(c)
     return c
 
 
@@ -65,9 +66,12 @@ def setup():
         if d.exists():
             W.pg("pg_ctl", "-D", d, "-m", "immediate", "-w", "stop", check=False)
             subprocess.run(["rm", "-rf", "--", str(d)], check=True)
-    PDIR.mkdir(mode=0o700)
-    if W.AS:
-        os.chown(PDIR, 996, 995)
+    import pwd
+    owner = pwd.getpwnam("vecbench") if W.AS else None
+    for d in (PDIR, SDIR):  # (both made here: the servers' user cannot create a directory under ROOT)
+        d.mkdir(mode=0o700)
+        if owner:
+            os.chown(d, owner.pw_uid, owner.pw_gid)
     W.pg("initdb", "-D", PDIR, "-U", "bench", "--data-checksums")
     with open(PDIR / "postgresql.conf", "a") as f:
         f.write(f"listen_addresses = 'localhost'\nport = {PORT}\nunix_socket_directories = ''\nshared_buffers = {SB}\n"
@@ -78,7 +82,7 @@ def setup():
     with open(PDIR / "pg_hba.conf", "a") as f:
         f.write("host replication bench 127.0.0.1/32 trust\n")
     W.pg("pg_ctl", "-D", PDIR, "-l", PDIR / "log", "-w", "start")
-    with connect("primary") as c:
+    with connect("primary", vector=False) as c:
         c.execute("CREATE EXTENSION IF NOT EXISTS vector")
         c.execute("CREATE EXTENSION IF NOT EXISTS pg_proven")
         c.execute(f"CREATE TABLE s (id int PRIMARY KEY, embedding halfvec({ds.d}))")
@@ -237,7 +241,7 @@ def main():
                            index_mb=c.execute("SELECT pg_relation_size('s_ix') >> 20").fetchone()[0],
                            table_mb=c.execute("SELECT pg_table_size('s') >> 20").fetchone()[0])
             with connect("standby") as c:
-                row["lag_mb"] = c.execute("SELECT (%s::pg_lsn - pg_last_wal_replay_lsn()) >> 20", (lsn,)).fetchone()[0]
+                row["lag_mb"] = c.execute("SELECT greatest(0, round((%s::pg_lsn - pg_last_wal_replay_lsn()) / 1048576, 1))", (lsn,)).fetchone()[0]
             changed = sum(counts)
             row["changed_per_s"] = f"{(changed - last_changed) / CHECK_S:.0f}"
             last_changed = changed
