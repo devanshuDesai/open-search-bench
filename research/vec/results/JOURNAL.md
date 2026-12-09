@@ -5945,6 +5945,25 @@ T1 failed with 40001, the vector had one row, and REINDEX finished with one inde
 pg_proven's automatic rebuild runs REINDEX CONCURRENTLY, so it takes the same path; it was not
 tested under load.
 
+**Insert-if-absent with skewed tenants, and with 64 clients (set Q, pg_proven e68bf6e).** As set O,
+recall 0.95, retries until commit, 2 runs. Q1: 100 tenants of unequal size (weight 1 / (t + 1), as
+P77), 8 clients, proven with the tenant in the index against HNSW with one partition a tenant. Q2:
+no tenants, 64 clients on 4 CPUs, proven against HNSW at `ef_search` 40.
+
+| Set | Index | Recall@10 | Commits/s | Failed (40001) | Retries a commit | p99 ms | Retrying at the stop (longest) | Duplicates (anomalies) |
+|---|---|---|---|---|---|---|---|---|
+| Q1 | proven, `tenant` in the index | 0.980 | 568, 683 | 33.3%, 33.8% | 0.50, 0.51 | 37.5, 34.0 | 3 (37 ms), 2 (23 ms) | 0, 0 |
+| | HNSW, a partition a tenant | 0.993 | 595, 573 | 32.7%, 32.5% | 0.49, 0.48 | 34.8, 35.6 | 3 (19 ms), 4 (25 ms) | 2,125, 2,077 (1,991, 1,956) |
+| Q2 | proven | 0.982 | 349, 352 | 38.6%, 39.1% | 0.63, 0.64 | 475, 474 | 31 (473 ms), 31 (373 ms) | 0, 0 |
+| | HNSW | 0.911, 0.907 | 88, 90 | 83.4%, 83.3% | 5.04, 5.00 | 3,622, 3,719 | 54 (4,894 ms), 58 (3,151 ms) | 11, 9 (11, 6) |
+
+- With skewed tenants, HNSW on partitions committed as many transactions a second as proven, at a
+  higher recall (0.993 against 0.980: a small graph a tenant), and made about 2,100 duplicates a
+  minute, 94% of them from two transactions that ran together. proven locked one value a search
+  (its tenant) and made none.
+- With 64 clients on 4 CPUs, proven committed about 4 times as many transactions a second as HNSW,
+  at a higher recall, with an eighth of the retries, and no duplicates. Its p99 (475 ms) is the
+  queue of 64 clients on 4 CPUs; HNSW's (3.6 s) is mostly retries.
+
 **Not done.**
-- Insert-if-absent with skewed tenants, or with 64 clients.
 - SP-GiST, BRIN, `contrib/bloom` and vchordg (P78): not tested, not reported upstream.
