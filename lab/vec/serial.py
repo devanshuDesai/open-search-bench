@@ -37,6 +37,9 @@ SKEW=s (0: off, tenants of one size): tenant t has weight 1 / (t + 1)^s, and bot
 (drawn with a fixed seed) and each transaction's tenant follow the weights, so large tenants get
 the most traffic (s = 1, 100 tenants: tenant 0 holds about 19% of the rows and the transactions).
 
+WAL_MINIMAL=1: wal_level = minimal, so the load (a CREATE TABLE and its COPY in one transaction)
+writes no WAL: for a large ROWS on a small disk. No standby can follow such a cluster.
+
 RETRY=1: a transaction that fails with 40001 is rolled back and run again (the same query, tenant
 and new row) until it commits, as an application does. Then commits are transactions finished,
 serialization_failures the attempts that failed, retries_per_commit their ratio, and the times of
@@ -79,7 +82,8 @@ RECALL_Q = int(os.environ.get("RECALL_Q", "200"))  # query vectors for the recal
 LOCK_Q = int(os.environ.get("LOCK_Q", "50"))  # query vectors for the lock count
 TENANTS = int(os.environ.get("TENANTS", "0"))  # tenants (0: none; see the module's text)
 SKEW = float(os.environ.get("SKEW", "0"))  # Zipf exponent of the tenants' sizes and traffic (0: one size)
-RETRY = os.environ.get("RETRY", "0") == "1"  # retry a transaction that fails with 40001 until it commits
+RETRY = os.environ.get("RETRY", "0") == "1"
+WAL_MINIMAL = os.environ.get("WAL_MINIMAL", "0") == "1"  # wal_level = minimal (see the module's text)  # retry a transaction that fails with 40001 until it commits
 WEIGHTS = (lambda w: w / w.sum())(1.0 / np.arange(1, TENANTS + 1) ** SKEW) if TENANTS else None
 CUM = list(np.cumsum(WEIGHTS)) if TENANTS else None
 QUERIES = 10_000  # query vectors: the last rows of Cohere 1M, never inserted
@@ -110,7 +114,7 @@ def setup():
     with open(DIR / "postgresql.conf", "a") as f:
         f.write(f"listen_addresses = 'localhost'\nport = {PORT}\nunix_socket_directories = ''\nshared_buffers = 1GB\n"
                 f"max_connections = 40\nmax_pred_locks_per_transaction = {PRED_LOCKS}\nmax_pred_locks_per_relation = {PRED_REL}\njit = off\nmax_parallel_workers_per_gather = 0\n"
-                "shared_preload_libraries = 'pg_proven'\n")
+                "shared_preload_libraries = 'pg_proven'\n" + ("wal_level = minimal\nmax_wal_senders = 0\n" if WAL_MINIMAL else ""))
     W.pg("pg_ctl", "-D", DIR, "-l", DIR / "log", "-w", "start")
     with psycopg.connect(f"host=localhost port={PORT} user=bench dbname=postgres", autocommit=True) as c:
         c.execute("CREATE EXTENSION IF NOT EXISTS vector")
@@ -120,16 +124,20 @@ def setup():
 def load():
     with connect() as c:
         c.execute("DROP TABLE IF EXISTS s")
-        c.execute(f"CREATE TABLE s (id int PRIMARY KEY, tenant int, embedding halfvec({ds.d}))")
         row = np.dtype([("n", ">i2"), ("l1", ">i4"), ("id", ">i4"), ("lt", ">i4"), ("tenant", ">i4"), ("l2", ">i4"), ("dim", ">i2"), ("z", ">i2"), ("v", ">f2", ds.d)])
-        with c.cursor().copy("COPY s (id, tenant, embedding) FROM STDIN WITH (FORMAT BINARY)") as copy:
-            copy.write(b"PGCOPY\n\xff\r\n\x00" + bytes(8))
-            x = ds.base[:ROWS]
-            buf = np.empty(len(x), dtype=row)
-            buf["n"], buf["l1"], buf["id"], buf["lt"], buf["l2"], buf["dim"], buf["z"], buf["v"] = 3, 4, np.arange(ROWS), 4, 4 + 2 * ds.d, ds.d, 0, x
-            buf["tenant"] = (np.random.default_rng(7).choice(TENANTS, size=ROWS, p=WEIGHTS) if SKEW else np.arange(ROWS) % TENANTS) if TENANTS else 0
-            copy.write(buf.tobytes())
-            copy.write(b"\xff\xff")
+        tenants = (np.random.default_rng(7).choice(TENANTS, size=ROWS, p=WEIGHTS) if SKEW else np.arange(ROWS) % TENANTS) if TENANTS else np.zeros(ROWS, dtype=np.int64)
+        # (the CREATE and the COPY in one transaction: under wal_level = minimal the COPY writes no WAL)
+        with c.transaction():
+            c.execute(f"CREATE TABLE s (id int PRIMARY KEY, tenant int, embedding halfvec({ds.d}))")
+            with c.cursor().copy("COPY s (id, tenant, embedding) FROM STDIN WITH (FORMAT BINARY)") as copy:
+                copy.write(b"PGCOPY\n\xff\r\n\x00" + bytes(8))
+                for at in range(0, ROWS, 100_000):
+                    x = ds.base[at:min(ROWS, at + 100_000)]
+                    buf = np.empty(len(x), dtype=row)
+                    buf["n"], buf["l1"], buf["id"], buf["lt"], buf["l2"], buf["dim"], buf["z"], buf["v"] = 3, 4, np.arange(at, at + len(x)), 4, 4 + 2 * ds.d, ds.d, 0, x
+                    buf["tenant"] = tenants[at:at + len(x)]
+                    copy.write(buf.tobytes())
+                copy.write(b"\xff\xff")
         c.execute("VACUUM ANALYZE s")
 
 
