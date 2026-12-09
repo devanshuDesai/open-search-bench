@@ -5207,3 +5207,119 @@ rows. Postgres checks a heap or HNSW page each time it reads it from disk into s
 cache page that the system evicts and reads again from damaged media is not checked until the next
 read of the whole file. The interval bounds that window, at the cost of reading each file whole
 once an interval (1 to 2 s for 7.1 GB in memory, and the disk reads of the pages that are not).
+
+## P72. SERIALIZABLE with locks per list, and rows a search cannot see (2026-12-09)
+
+REPORT's objection row "It fails under SERIALIZABLE" stood on P70: proven, as pgvector's HNSW, took
+no predicate locks of its own (`ampredlocks` false), so Postgres locked the whole index for each
+scan, and each insert conflicted with each serializable search beside it. In `lab/vec/serial.py`
+(100,000 Cohere rows, 8 clients for 60 s, each transaction the 10 nearest rows to a new vector,
+an INSERT of it and COMMIT, a failure not retried), 69% of proven's transactions failed with
+SQLSTATE 40001, and 69% of HNSW's.
+
+**Locks per list (pg_proven 5a5da97).** proven now takes its own locks (`src/serial.rs`):
+
+- A search of some lists, with an ORDER BY and no filter the index holds, locks the lists its
+  answer depends on (`Scratch::lists_used` in the kernel: those it read, and those it passed over
+  because they held no row) as "pages" of the index, and one target more, `ELSEWHERE`, for rows
+  farther from the mean than the built rows (`Model::bmax`).
+- An insert checks the lock of its row's list, and `ELSEWHERE` when the row is farther out.
+- Postgres turns a transaction's page locks on one relation into a lock of the whole relation
+  past `max_pred_locks_per_relation` (by default half of `max_pred_locks_per_transaction`, less 1:
+  31). Above 1,024 lists the build numbers lists near each other together, in about sqrt(lists)
+  groups. A search whose lists would pass the limit locks their groups instead, if fewer, and an
+  insert checks both its list and its group.
+- A search learns which lists it reads only as it reads them, so it locks them after; it read the
+  delta (rows filed since the last fold) before. A row filed in between was checked before the
+  lock was there, so the scan takes each row filed since its read, in what it locked, as a row it
+  read and could not see (a conflict out with the row's inserting transaction, mapped to its top
+  transaction).
+- Every other scan locks the whole index, as Postgres would: an exact search, one under a filter
+  the index holds, one with no ORDER BY, and one on a node with no cache.
+
+Tests (`tests/once.py`, 20,000 Cohere rows):
+
+| test | what | result |
+|---|---|---|
+| Z1 | 256 lists, a search of 8 | 9 page locks, no relation lock; writers far apart both commit (they share only `ELSEWHERE`); write skew: one fails; exact searches lock the index, and far-apart writers then fail one; after, 0 of 20 exact queries differ |
+| Z2 | a search paused between its read and its locks (test hook); 20 rows filed meanwhile into its lists | T1 fails with 40001, T2 commits; the same with the rows filed under a SAVEPOINT |
+| Z3 | insert-if-absent: 8 clients, 25 transactions each, a pool of 40 vectors | no duplicates; 6 retries (3%) with searches of 8 lists, 160 (44%) with exact searches; READ COMMITTED: 3 duplicates. On the assertion build: 11 (5%), 151 (43%) and 7 |
+| Z4 | 2,000 lists, `max_pred_locks_per_relation = 40` | 8 lists: 9 page locks; 48 lists: 16 (their groups), no relation lock; far apart: both commit; write skew between a group lock and a list lock: one fails |
+| Z5 | a check of filed rows cut short by 40001 in a function's EXCEPTION block | the transaction fails at COMMIT; the control (nothing fails) commits |
+
+Each mutation fails a test: no conflict out for rows filed in the window (Z2: both commit); a
+subtransaction's xid not mapped to its top transaction (Z2's SAVEPOINT case: both commit); no
+check at commit after a cut-short check (Z5: T1 commits).
+
+**serial.py, first runs.** With locks per group above 1,024 lists (the first version), proven
+committed 414 transactions a second at `PRED_LOCKS = 256` and 48.9% failed; HNSW 209 and 67.6%.
+A diagnosis (`whyfail.py`, 20 s, the same load) found 57% failed, no search held a relation lock,
+and most failures were "Canceled on identification as a pivot, during write" (5,853 of 8,039).
+Groups were the cause: 100,000 rows have more than 1,024 lists, and at `proven.recall = 0.95` a
+search reads more than 127 of them, so it locked groups, about 60% of the index. Now a search locks
+its lists, and groups only when the lists would pass the limit.
+
+**serial.py now** (pg_proven 5a5da97, 100,000 rows, 8 clients, 60 s each; Postgres's own default
+for `max_pred_locks_per_transaction` is 64):
+
+| engine | level | max_pred_locks_per_transaction | per relation | commits/s | failed | p50 ms | p99 ms |
+|---|---|---|---|---|---|---|---|
+| proven | SERIALIZABLE | 64 | 511 | 1,176 | 8.9% | 5.06 | 16.16 |
+| proven | SERIALIZABLE | 1,024 | (511) | 1,008 | 8.9% | 5.79 | 19.78 |
+| proven | SERIALIZABLE | 256 | (127) | 462 | 49.3% | 7.66 | 17.77 |
+| proven | SERIALIZABLE | 64 | (31) | 511 | 50.7% | 6.59 | 17.28 |
+| HNSW | SERIALIZABLE | 1,024 | (511) | 232 | 67.9% | 8.38 | 20.91 |
+| proven | READ COMMITTED | — | — | 842 | — | 8.87 | 18.61 |
+| HNSW | READ COMMITTED | — | — | 622 | — | 12.07 | 25.93 |
+
+(Brackets: the default the first column gives.) So the setting that counts is
+`max_pred_locks_per_relation`, which a reload sets: with it at 511, proven's searches lock lists,
+and 1 transaction in 11 fails, against 2 in 3 for HNSW, which locks the whole index whatever the
+setting. No other errors: the shared pool (64 times `max_connections`, 40) held 8 clients' locks.
+proven's SERIALIZABLE runs committed more a second than its READ COMMITTED run; I have not found
+why. proven at READ COMMITTED gave 783 to 884 a second over three runs (P70 and this round), so
+the spread between runs is large.
+
+**Rows a search cannot see (pg_proven 5a5da97).** A search of some lists drops rows without proof.
+If some of the rows it keeps nearest are not visible to the query (rolled back, not yet committed,
+deleted or updated and not yet vacuumed), a row it dropped against them can be the nearest visible
+one, and the search then closes past it. In once.py H1 (20,000 rows, a search of 8 lists, LIMIT 1,
+20 query vectors a case), a vector's committed row was missed past a copy rolled back (4 of 20),
+past its own old version under an older snapshot (4), on a standby past a copy rolled back (6),
+and past a copy not yet committed (6). A search of some lists now checks that the rows it keeps
+nearest are visible (the visibility map first, then the table, as the executor will), and if some
+are not, keeps one more row for each and checks again (four times at most). Now none is missed in
+any case, nor past 12 copies rolled back. On 100,000 rows at `proven.recall = 0.95` and LIMIT 10,
+three runs could not tell the cost: 259 to 274 µs a query, against 265 to 268 before.
+
+**The review.** A sub-agent reviewed the two changes and found six things:
+
+1. The search widened by the visible rows it lacked, not by the rows it could not see. Changed.
+   No test tells the two apart: the kernel returns every row whose lower bound is within the
+   closing bound, so exact copies come back together. H1 with 12 copies passes with both rules.
+2. The check costs a table lookup for each row it checks. Kept: the cost above is within noise.
+3. A cache made by an earlier 0.3.0 development build may hold a smaller `bmax` than the rows
+   folded since; an insert would then skip `ELSEWHERE`. 0.3.0 is not released; after an upgrade
+   from a development build, REINDEX.
+4. An error between filing rows and checking them, caught by a savepoint or an EXCEPTION block,
+   left rows of the outer statement in the index unchecked, and Postgres keeps no record of a
+   conflict that it reported with an error. Such a transaction now fails at COMMIT (Z5).
+5. For an index of sets, the check counted members, not rows. It now counts each row once, at its
+   nearest member.
+6. A scan raised 40001 when the index was rebuilt during it, even in a transaction that needs no
+   check (READ ONLY DEFERRABLE). It now asks Postgres first
+   (`CheckForSerializableConflictOutNeeded`). No test reaches this path: a rebuild under an open
+   scan waits for the scan's lock.
+
+**Checks.** H1 and Z1 to Z5 pass on the release build and on Postgres 18.7 built with
+`--enable-cassert --enable-debug`. check.sql passes on both builds, with and without
+`shared_preload_libraries` (exit 0, the 20 expected errors). The full once.py passes on the release
+build: 64 tests, 95 of 95 checks. The kernel's 85 tests pass on proven 5949bc0 (1 ignored), with
+`tests/lists_used.rs`: rows added to lists a search did not name, no farther out than the
+segment's rows, change nothing it returns, bit for bit.
+
+What is left: at the Postgres defaults, half of serial.py's transactions still fail, because a
+search at recall 0.95 reads more lists than 31 page locks allow, and pg_proven cannot raise the
+setting itself; the README says to set `max_pred_locks_per_relation` to about 512. With many
+serializable clients at once, the shared pool needs `max_pred_locks_per_transaction` raised too
+(a restart). A filtered or exact search still locks the whole index, as HNSW's every search does.

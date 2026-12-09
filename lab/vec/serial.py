@@ -2,10 +2,14 @@
 failure (SQLSTATE 40001), when the search goes through proven, through HNSW, or through no vector
 index.
 
-The objection: proven takes no predicate locks of its own (its access method sets ampredlocks to
-false), so under SERIALIZABLE Postgres locks the whole index for each scan, and every insert into
-the table conflicts with every search that runs beside it. pgvector's HNSW does the same, and a
-sequential scan locks the whole table. This measures what that costs, and against what.
+The objection: an index that takes no predicate locks of its own (its access method sets
+ampredlocks to false, as pgvector's HNSW and IVFFlat) has Postgres lock the whole index for each
+scan under SERIALIZABLE, so every insert into the table conflicts with every search that runs
+beside it; a sequential scan locks the whole table. pg_proven (0.3.0) locks the lists a search
+read, or their groups (see its README), and checks an insert against the lock of its row's list.
+Postgres turns a transaction's page locks on one relation into one lock of the relation past
+max_pred_locks_per_relation (by default PRED_LOCKS / 2 - 1), so PRED_LOCKS sets how many lists a
+search can lock. This measures what each costs, and against what.
 
 One cluster (PORT, loopback only), a table of ROWS rows of Cohere 1M (halfvec, a b-tree primary
 key), and in turn: a proven index (searched at proven.recall = 0.95), an HNSW index (m 16,
@@ -38,6 +42,8 @@ PORT = int(os.environ.get("SERIAL_PORT", "28960"))
 ROWS = int(os.environ.get("ROWS", "100000"))
 CLIENTS = int(os.environ.get("CLIENTS", "8"))
 RUN_S = float(os.environ.get("RUN_S", "60"))
+PRED_LOCKS = int(os.environ.get("PRED_LOCKS", "256"))  # max_pred_locks_per_transaction; a relation's page locks past half of it become one relation lock
+PRED_REL = int(os.environ.get("PRED_REL", "-2"))  # max_pred_locks_per_relation (-2, Postgres's default: PRED_LOCKS / 2 - 1); a reload sets it
 ENGINES = os.environ.get("ENGINES", "proven,hnsw,none").split(",")
 LEVELS = os.environ.get("LEVELS", "serializable,read committed").split(",")
 QUERIES = 10_000  # query vectors: the last rows of Cohere 1M, never inserted
@@ -62,7 +68,7 @@ def setup():
     W.pg("initdb", "-D", DIR, "-U", "bench")
     with open(DIR / "postgresql.conf", "a") as f:
         f.write(f"listen_addresses = 'localhost'\nport = {PORT}\nunix_socket_directories = ''\nshared_buffers = 1GB\n"
-                "max_connections = 40\nmax_pred_locks_per_transaction = 256\njit = off\nmax_parallel_workers_per_gather = 0\n"
+                f"max_connections = 40\nmax_pred_locks_per_transaction = {PRED_LOCKS}\nmax_pred_locks_per_relation = {PRED_REL}\njit = off\nmax_parallel_workers_per_gather = 0\n"
                 "shared_preload_libraries = 'pg_proven'\n")
     W.pg("pg_ctl", "-D", DIR, "-l", DIR / "log", "-w", "start")
     with psycopg.connect(f"host=localhost port={PORT} user=bench dbname=postgres", autocommit=True) as c:
@@ -163,7 +169,7 @@ def run(engine, level):
         for kk, v in o[4].items():
             why[kk] = why.get(kk, 0) + v
     pct = lambda p: times[min(len(times) - 1, int(p * len(times)))] * 1e3 if times else float("nan")
-    log("serial", W.DS, build=W.LABEL, engine=engine, level=level.replace(" ", "_"), clients=CLIENTS, run_s=RUN_S, rows=rows0,
+    log("serial", W.DS, build=W.LABEL, engine=engine, level=level.replace(" ", "_"), clients=CLIENTS, run_s=RUN_S, rows=rows0, pred_locks=PRED_LOCKS, pred_rel=PRED_REL,
         plan="index" if "Index Scan" in plan else "seq", commits=done, commits_per_s=f"{done / RUN_S:.0f}", serialization_failures=fails,
         failed_share=f"{fails / max(1, done + fails):.3f}", other_errors=other, other_kinds=";".join(f"{a}:{b}" for a, b in why.items()) or "-",
         ms_p50=f"{pct(0.5):.2f}", ms_p99=f"{pct(0.99):.2f}")
