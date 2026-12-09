@@ -206,7 +206,12 @@ def index_file(t):
     if len(rows) != 1 or not rows[0][2]:
         raise RuntimeError(f"{t}_ix: proven_check_cache gave {rows}")
     p = Path(rows[0][0])
-    p = (p if p.is_absolute() else MNT / "cache" / p).resolve()
+    if not p.is_absolute():  # a bare name: the file is under cache_dir/<system id>/<database oid>/
+        found = [f for f in (MNT / "cache").rglob(p.name) if f.is_file()]
+        if len(found) != 1:
+            raise RuntimeError(f"{t}_ix: {len(found)} files named {p.name} under {MNT / 'cache'}")
+        p = found[0]
+    p = p.resolve()
     if MNT not in p.parents or p.stat().st_size != rows[0][1]:
         raise RuntimeError(f"{t}_ix: cache file {p} is not on the loop device or its size differs")
     return p
