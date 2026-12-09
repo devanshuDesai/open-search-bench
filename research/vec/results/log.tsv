@@ -6512,3 +6512,4 @@ levels=128,128,256,256	clip=4	k=10	probe=316/316	recall=1.0000	identical=20/20	m
 2026-12-09T21:42:42	robust	cohere-100k	test=promote	result=pass	build=pg-sb	failures=none	mismatched=0	fold_result=1
 2026-12-09T21:56:42	robust	cohere-100k	test=dump_restore	result=pass	build=pg-sb	mismatched=0	restore_s=39.7
 2026-12-09T21:57:55	robust	cohere-100k	test=partition	result=pass	build=pg-sb	partitions=4	mismatched=0	merge_append=True
+2026-12-09T21:58:05	robust	cohere-100k	test=files	result=pass	build=pg-sb	tablespace_cache_files=1->1	mismatched=0	dropped_index_files=0	dropped_database_dir=removed
