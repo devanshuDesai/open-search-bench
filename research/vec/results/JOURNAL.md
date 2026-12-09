@@ -5533,3 +5533,67 @@ against 609), as expected. We did not look further.
   GB were free). There recall 0.99 reads more lists, and a search locks more groups.
 - More than 8 clients, searches under filters, and clients that retry.
 - The cost of the locks themselves (2 to 5 µs each here, from the medians above) is not reduced.
+
+## P76. SERIALIZABLE in 100 tenants: a search under = or IN locks its values (2026-12-09)
+
+**The question.** Many buyers keep all tenants in one table and run each search under `WHERE
+tenant = t`. Under SERIALIZABLE, pg_proven locked the whole index for every search under a filter
+the index holds (P75). Then an insert into any tenant conflicts with each search in every other
+tenant, as with HNSW.
+
+**The run.** `lab/vec/serial.py` with `TENANTS=100`: 300,000 rows of Cohere 1M and a column
+`tenant`, the row's id mod 100 (100 tenants of 3,000 rows). 8 clients for 60 s. Each transaction
+picks a tenant t at random, searches the 10 nearest rows under `WHERE tenant = t`, inserts a new
+row into tenant t, and commits. A failed transaction is not retried. Recall@10 is measured after
+each run against a sequential scan under the same filter. `max_pred_locks_per_transaction =
+1024`. proven: `CREATE INDEX ... USING proven (embedding halfvec_cosine_ops, tenant)`,
+`proven.recall = 0.95`. HNSW: one index on the vectors, `ef_search = 40`, `hnsw.iterative_scan =
+relaxed_order` (without it, a filter of 1 in 100 returns fewer than 10 rows). "b-tree": a b-tree
+on `tenant` and no vector index; the planner reads the tenant's 3,000 rows with a bitmap scan and
+sorts them by distance (exact). One install: pg_proven f2a099e, and 248a4e0 for the row before
+the change.
+
+| Build | Index and setting | Recall@10 | SERIALIZABLE commits/s | Failed (40001) | Median search, ms | A search locks | READ COMMITTED commits/s | Median search, ms |
+|---|---|---|---|---|---|---|---|---|
+| f2a099e | proven, recall 0.95 | 0.976 | 911 | 3.1% | 3.73 | 1 value | 1,025 | 3.38 |
+| 248a4e0 | proven, recall 0.95 | 0.974 | 208 | 76.0% | 3.38 | the whole index | | |
+| f2a099e | HNSW, `ef_search` 40, relaxed_order | 0.938 | 22 | 84.2% | 32.2 | the whole index | 130 | 47.0 |
+| f2a099e | b-tree on `tenant`, sort (exact) | 1.000 | 122 | 78.0% | 7.77 | the table | 553 | 10.1 |
+
+"A search locks" is from pg_locks for 50 searches, each in a transaction of its own. The b-tree's
+own index took 3.4 page locks a search; the bitmap heap scan locks each of the tenant's 3,000 rows,
+which lie on about as many pages, and past 511 pages Postgres locks the whole table.
+
+**The change** (pg_proven f2a099e). Under SERIALIZABLE, a search with an ORDER BY under `=`, `IN`
+or `= ANY` on a filter column the index holds (an integer, date, timestamp, boolean, uuid or text
+column) locks one target for each value, before it reads, and no lists. A target is a page number
+from 2^31 on, from a hash of the column and the value (2^30 numbers; pg_locks shows them as int4
+from -2^31 to -2^30). An insert, when it files its row, checks the target of each filter value its
+row holds, with its list's target and the whole index as before. Under keys on two columns, a
+search locks the values of the key with fewer. A search under a range, an array column, `IS NULL`,
+or an `IN` of more values than the limit (511 at a pool of 1,024) locks the whole index, as
+before.
+
+Why this misses no conflict: each row a search under `tenant = t` can return has tenant t, so a
+row of another tenant cannot change its answer. A row of tenant t filed after the search took its
+lock finds the lock when the insert checks it. A row filed before is in the index when the search
+reads it, and the search reads it under its snapshot as any other row. Two values that share a
+target give an extra conflict, never a missed one. once.py Z6 (new): (a) `cat = 3` takes one value
+lock and nothing else; (b) `cat IN (3, 4)` takes two; (c) `cat < 5` locks the whole index; (d)
+writers in their own tenants both commit; (e) two in one tenant: one fails; (f) write skew across
+two tenants, each inserting into the other's: one fails; (g) the same for an index created empty,
+which keeps its rows as vectors.
+
+**The result.** proven committed 4.4 times as many transactions as before the change (911 a
+second against 208), and the failed share went from 76.0% to 3.1%. Two transactions in one tenant
+at once can each change what the other searched, so SERIALIZABLE must fail one of them, whatever
+the index; we did not count how many of the 3.1% were such pairs. HNSW committed 22 a second: each
+of its searches locks the whole index, and at 1 in 100 its search under the filter took a median
+32 ms. The exact b-tree plan locks the whole table. The value locks cost search time: a median of
+3.73 ms against 3.38 ms at READ COMMITTED (10%).
+
+**Not done.**
+- Skewed tenants (a large tenant's transactions meet each other more often), more than 8 clients,
+  clients that retry, and 1,000,000 rows.
+- Ranges and array filters still lock the whole index.
+- A filter on a column the index does not hold: the table's own locks then decide.
