@@ -5698,3 +5698,173 @@ faster ones: HNSW's median search was 7.81 ms under SERIALIZABLE and 24.4 ms at 
 - HNSW at 850,000 rows; 1,000,000 rows (disk).
 - READ COMMITTED at recall 0.99 on 850,000 rows.
 - Retries without skew, and retries with 32 clients.
+
+## P78. SERIALIZABLE, red-team round 8: a conflict that HNSW, IVFFlat and VectorChord miss, insert-if-absent under load, and dead copies that widened proven's search (2026-12-09)
+
+**The question.** A sub-agent read P75 to P77, `lab/vec/serial.py`, pg_proven's `serial.rs` and
+the README as a buyer's engineer would (round 8). Its objections: (1) a search counted its page
+locks alone, but Postgres counts them per transaction, so a transaction of several searches can
+pass the limit and lock the whole index, unseen; (2) P75's two results at recall 0.95 (833 and
+951) were two builds, not two runs, so they do not measure the noise between runs; (3) the ratio
+of proven's commits to HNSW's mixes the engine's speed with the cost of its locks; (4) the retry
+p99s leave out the transactions still retrying at the stop; (5) the load had one search and one
+insert a transaction, no reads alone, and no insert-if-absent, the case SERIALIZABLE exists for.
+This entry answers them, and reports a fault in Postgres that the insert-if-absent load found. A
+second sub-agent then reviewed that fault against the sources of Postgres 18.7, pgvector and
+VectorChord. It found the mechanism right, and no other path that records the missing conflict.
+It asked for four changes: a control hold, a check of each hold point, a count of the load's
+duplicates that tells transactions that ran together from searches that missed, and naming the
+fault as Postgres's, not the indexes'. All four are done below.
+
+**Corrections (pg_proven 54bc2c9; README 3eeb606, e0cb4c6, 1e1f1ce).** A transaction now counts its page locks on
+an index across all its scans (a set per transaction in `serial.rs`): a search that would pass
+the limit locks its groups, or the whole index, as one search alone did. When a search must lock
+the whole index, pg_proven writes one WARNING a transaction, which names the index and
+`max_pred_locks_per_transaction`. `tests/once.py` Z4 (e) and (f) test both. P75 to P77 are
+amended in place: the two results are two builds, the share of READ COMMITTED's commits that
+SERIALIZABLE kept is added beside each ratio, and the retry p99s are lower bounds.
+
+**Indexes with no predicate locks of their own miss a conflict.** An index access method that
+sets `ampredlocks` to false (pgvector's HNSW and IVFFlat, VectorChord's vchordrq) gets its
+serializable checks from Postgres: each scan locks the whole index (`PredicateLockRelation`, at
+`index_beginscan`), and each insert checks for such locks in `index_insert`
+(`src/backend/access/index/indexam.c`). The check runs BEFORE `aminsert` stores the new entry. A
+search that starts after the check and before the entry is stored neither sees the entry (so it
+records no conflict out) nor is seen by the check (so the insert records no conflict in). Two
+insert-if-absent transactions can then both find the vector absent, both insert it, and both
+commit: a result no serial order gives.
+
+`lab/vec/ssi_hold.py` makes the window wide with gdb. T1 and T2 are SERIALIZABLE. T1 searches for
+a vector not in the table (the 10 nearest rows), then inserts it; gdb holds T1's backend inside
+its INSERT. T2 searches for the vector and inserts it if absent, either while T1 is held or after
+T1 goes on; then T1 commits, then T2. The hold points: for HNSW, at `hnswinsert`; for HNSW,
+IVFFlat and VectorChord, at the first buffer read after the INSERT's third conflict check (the
+heap's, the primary key's, then Postgres's own for the index), inside the index's insert; and,
+as a control, at the index's `index_insert` before Postgres's check. For proven, at its
+`aminsert` (before it files the row) and at its own check (after it filed the row). gdb logs the
+backtrace of the first trial of each hold, so each hold point is checked: for example
+`ReadBufferExtended > HnswGetMetaPageInfo > HnswInsertTupleOnDisk > hnswinsert`, and
+`CheckForSerializableConflictIn > ... > pg_proven::am::file`. 20,000 rows of Cohere 1M, no filter,
+an index scan in each plan (checked with EXPLAIN; IVFFlat at 1 probe so that the planner uses it
+on a small table); Postgres 18.7, pgvector 0.8.7, VectorChord 0768657 (extversion 0.0.0, a
+development build); pg_proven 200fb4f.
+
+| Index | Where T1 is held | Trials | T2 saw T1's row | Both committed (2 rows) |
+|---|---|---|---|---|
+| HNSW | `hnswinsert` | 6 | 0 | 6 |
+| HNSW | inside the index's insert | 6 | 0 | 6 |
+| IVFFlat | inside the index's insert | 6 | 0 | 6 |
+| VectorChord | inside the index's insert | 6 | 0 | 6 |
+| HNSW, IVFFlat, VectorChord | control: before Postgres's check | 18 | 0 | 0 |
+| proven | its `aminsert`, before it files the row | 6 | 0 | 0 |
+| proven | its own check, after it filed the row | 6 | 0 | 0 |
+
+(Each row: half the trials with T2's insert while T1 is held, half after T1 goes on. The same
+results came on pg_proven 54bc2c9 without the control.) Held after Postgres's check, both
+transactions committed and the vector had two rows in all 24 trials. Held before it, one failed
+with 40001 in all 18: the window between the check and the store is the cause. On proven, one
+failed in all 12. The schedule is forced: these trials show that the fault exists, not how often
+it occurs; the next section measures that.
+
+The fault is in Postgres. Each index method that sets `ampredlocks` to false has it, in Postgres
+itself too: SP-GiST, BRIN and `contrib/bloom` (not tested here), and VectorChord's graph index
+vchordg (not tested). pg_proven takes its own predicate locks and checks them after it files the
+row. A search that took its locks before that check is found by it. A search that takes its
+locks after it either read the row, or reads again the rows filed since it began and records a
+conflict with each one in a list it locked (`tests/once.py` Z2). The fix for the others is small:
+Postgres could check again after the index's insert returns, or such an index could repeat the
+check at the end of its insert (`CheckForSerializableConflictIn(index, NULL,
+InvalidBlockNumber)`, for HNSW after the new element is linked into the graph). Neither needs
+locks of the index's own. We have not reported it to the Postgres or pgvector projects.
+
+**Insert-if-absent under load (sets M and N).** `lab/vec/serial.py MODE=absent` (pg_proven
+54bc2c9, 300,000 rows, 8 clients, 60 s, `max_pred_locks_per_transaction = 1024`, `RETRY=1`, a
+fresh table each run, 2 runs). A shared queue hands each new vector to two clients in a row, as a
+queue that delivers a message at least once does. Each client searches the vector's tenant for
+it and inserts it if no row is nearer than a cosine distance of 0.001, then commits. After each
+run: duplicates (rows past the first for a vector), and for each duplicate whether a search run
+alone finds a copy. In set N, each INSERT also returned its transaction's id and snapshot, and a
+duplicate counts as a serialization anomaly when neither of the two transactions' snapshots saw
+the other commit and a search alone finds the copy (`dup_ssi`). (Under SERIALIZABLE the snapshot is
+the transaction's, taken at its search; at READ COMMITTED it is the INSERT's own, so the split
+there is only a lower bound.) Set M was run before that field existed; its duplicates are counted
+by the search alone only. Each index at the setting of P75 to P77: proven at `proven.recall =
+0.95`, HNSW at `ef_search` 40 (with a filter, `relaxed_order`), IVFFlat at 10 probes, VectorChord
+at 20 probes.
+
+| Set | Index | Recall@10 | SER commits/s | SER duplicates (anomalies) | Retries a commit | RC commits/s | RC duplicates |
+|---|---|---|---|---|---|---|---|
+| M, no tenants | proven | 0.982 | 586, 597 | 0, 0 | 0.47, 0.49 | 852, 784 | 23,647, 21,676 |
+| | HNSW | 0.908 | 333, 371 | 959, 1,039 | 1.22, 1.22 | 621, 632 | 18,209, 18,508 |
+| | IVFFlat | 0.904 | 184, 179 | 0, 1 | 1.20, 1.26 | 421, 383 | 12,451, 11,384 |
+| | VectorChord | 0.914 | 449, 425 | 34, 31 | 1.15, 1.12 | 1,032, 894 | 28,763, 24,865 |
+| O, no tenants (pg_proven 200fb4f) | HNSW | 0.906 | 369, 372 | 1,027, 947 (994, 905) | 1.20, 1.21 | | |
+| | IVFFlat | 0.904 | 162, 159 | 0, 0 | 1.25, 1.35 | | |
+| | VectorChord | 0.911 | 430, 447 | 38, 37 (38, 37) | 1.15, 1.16 | | |
+| N, 100 tenants | proven, `tenant` in the index | 0.971 | 653, 654 | 0, 0 | 0.47, 0.47 | 869, 761 | 24,131, 21,205 |
+| | HNSW, a partition a tenant | 0.980 | 679, 628 | 2,845, 2,816 (2,701, 2,668) | 0.43, 0.43 | 631, 644 | 18,424, 18,835 |
+| | exact scan, a partition a tenant | 1.000 | 548, 551 | 0, 0 | 0.48, 0.48 | 713, 689 | 19,999, 19,357 |
+| | HNSW, `tenant` filter | 0.937 | 42, 41 | 9, 14 (7, 13) | 1.87, 1.89 | 130, 133 | 3,892, 3,983 |
+
+(Set O ran HNSW, IVFFlat and VectorChord again under SERIALIZABLE only, to count their anomalies;
+its proven runs are in the next section. IVFFlat's commits fell from 184 and 179 to 162 and 159
+between sets M and O with nothing changed for it: noise of 10% to 15% between runs.)
+
+What we see:
+- At READ COMMITTED every index made duplicates: 92% to 99.8% of the vectors got two rows, as
+  expected, since nothing stops two transactions from both finding a vector absent.
+- Under SERIALIZABLE, proven and the exact scan made none in 8 runs. HNSW made duplicates in every
+  run: about 1,000 a minute on one table (8% of the rows it inserted), and about 2,800 a minute
+  on partitions (12%). In sets N and O, 95% of HNSW's duplicates came from two transactions whose
+  snapshots did not see each other and which both committed; the rest came from a search that
+  missed a copy committed before it began. VectorChord made 31 to 38 a minute, all of them from
+  transactions that ran together; IVFFlat 1 in 4 runs. Their window is a list choice and a page
+  write; HNSW's is a walk of the graph. No serial order of the transactions gives these rows.
+- HNSW on partitions committed as many transactions a second as proven under SERIALIZABLE (679 and
+  628, against 653 and 654). Its speed comes with the duplicates. Under SERIALIZABLE, the second
+  of two transactions that meet fails, runs again and finds the copy, and a find costs less than
+  an insert, so for HNSW on partitions SERIALIZABLE committed more a second than READ COMMITTED.
+- VectorChord committed more transactions a second than proven at READ COMMITTED (1,032 and 894,
+  against 852 and 784), at lower recall (0.914 against 0.982). Under SERIALIZABLE proven committed
+  more (586 and 597, against 449 and 425).
+- In set M, 7 and 5 of proven's transactions were still retrying when the run stopped, one for
+  24 s. The next section finds why.
+
+**Dead copies widened proven's search (pg_proven 200fb4f).** A transaction that fails with
+40001 and runs again leaves a dead copy of its vector in the index for each failed attempt: the
+copies of one vector lie at one bound, in one list. When the executor finds that a row it was
+handed is dead to every transaction (`kill_prior_tuple`), pg_proven counts it; a search whose rows
+were mostly dead (3 or more, and more than half) searched again with four times the lists, then
+every list. This is for rows deleted together, whose live neighbours lie in other lists. But a
+search for a vector with dead copies met 3 copies at once, widened, met 3 more, and widened
+again, until it read every list: under SERIALIZABLE it then locked the whole index, met more
+conflicts, failed, and left one more copy. In set M, 7 and 5 transactions were still retrying at
+the stop, one for 24 s. Now a dead row counts only if its bound differs from that of the dead row
+counted last, so the copies of one vector count once; rows deleted together count as before.
+`tests/once.py` Z7 inserts a vector and rolls it back 12 times, then searches for it under
+SERIALIZABLE: the old build (54bc2c9) locked the whole index, the new one 9 pages. In both, two
+transactions that insert it if absent ended with one 40001 and one row. Z1 to Z7, H1, R3, R4, A7
+and F4 pass on 200fb4f.
+
+Set O reran proven as in set M on 200fb4f:
+
+| Build | SER commits/s | Failed (40001) | Retrying at the stop (longest) | p99 ms | RC commits/s |
+|---|---|---|---|---|---|
+| 54bc2c9 | 586, 597 | 32.0%, 32.7% | 7 (24,393 ms), 5 (13,730 ms) | 34.0, 33.8 | 852, 784 |
+| 200fb4f | 610, 647 | 32.6%, 32.7% | 3 (10 ms), 4 (46 ms) | 34.8, 33.7 | 1,033, 835 |
+
+No transaction waited more than 46 ms at the stop. About a third of attempts still fail: each
+vector goes to two clients in a row, and when the two run together one of them must fail; it then
+runs again and finds the copy. The fix does not touch READ COMMITTED (no transaction aborts there,
+so there are no dead copies): its four runs, 784 to 1,033 a second, show how much runs of one
+setting differ on this machine (24% between the lowest and the highest). That answers objection
+(2): differences of less than about a quarter between single runs here are not evidence.
+
+**Not done.**
+- Reads alone in the mix, and several searches a transaction, under load (`serial.py READ_SHARE`
+  and `SEARCHES` exist; only 20,000-row trials have run).
+- Insert-if-absent at recall 0.99, with 32 or 64 clients, or with skewed tenants.
+- SP-GiST, BRIN, `contrib/bloom` and vchordg: they have the same window in the code, but no trial
+  here. The fault is not reported to the Postgres, pgvector or VectorChord projects.
+- A rebuild (REINDEX, or pg_proven's automatic one) beside serializable writers.
+- The full `tests/once.py` on 200fb4f (running when this was written).
