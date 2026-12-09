@@ -27,6 +27,13 @@ rows by a sequential scan of the table as it is then that the search, at the run
 
 RECALL sets proven.recall (0.95), EF sets HNSW's ef_search (40, as shipped).
 
+TENANTS=n (0: off): the table has a column tenant (id mod n), and each transaction picks a tenant
+at random, searches only its rows (WHERE tenant = t), and inserts its new row into it. proven's
+index then holds the column (a filter the index applies); HNSW's does not, and searches with
+hnsw.iterative_scan = relaxed_order (pgvector 0.8: without it a filter of 1 row in n leaves short
+results); engine "btree" is a b-tree on tenant and no vector index (the planner then sorts the
+tenant's rows by distance: exact). The recall and lock queries use tenant i mod n for query i.
+
 Before each SERIALIZABLE run, what a search locks of the index: for LOCK_Q query vectors (other
 than the recall's), each in a SERIALIZABLE transaction of its own, the SIRead locks it holds on the
 index after the search (pg_locks). Logged: the index's lists (proven: its built rows / 64), the mean
@@ -62,8 +69,14 @@ RECALL = float(os.environ.get("RECALL", "0.95"))  # proven.recall
 EF = int(os.environ.get("EF", "40"))  # hnsw.ef_search
 RECALL_Q = int(os.environ.get("RECALL_Q", "200"))  # query vectors for the recall measure
 LOCK_Q = int(os.environ.get("LOCK_Q", "50"))  # query vectors for the lock count
+TENANTS = int(os.environ.get("TENANTS", "0"))  # tenants (0: none; see the module's text)
 QUERIES = 10_000  # query vectors: the last rows of Cohere 1M, never inserted
-SQL = "SELECT id FROM s ORDER BY embedding <=> %s LIMIT 10"
+SQL = "SELECT id FROM s WHERE tenant = %s::int ORDER BY embedding <=> %s LIMIT 10" if TENANTS else "SELECT id FROM s ORDER BY embedding <=> %s LIMIT 10"
+
+
+def args(q, i):
+    """The query's parameters: (tenant i mod TENANTS, q), or (q,)."""
+    return (i % TENANTS, q) if TENANTS else (q,)
 
 
 def connect(autocommit=True):
@@ -95,13 +108,14 @@ def setup():
 def load():
     with connect() as c:
         c.execute("DROP TABLE IF EXISTS s")
-        c.execute(f"CREATE TABLE s (id int PRIMARY KEY, embedding halfvec({ds.d}))")
-        row = np.dtype([("n", ">i2"), ("l1", ">i4"), ("id", ">i4"), ("l2", ">i4"), ("dim", ">i2"), ("z", ">i2"), ("v", ">f2", ds.d)])
-        with c.cursor().copy("COPY s (id, embedding) FROM STDIN WITH (FORMAT BINARY)") as copy:
+        c.execute(f"CREATE TABLE s (id int PRIMARY KEY, tenant int, embedding halfvec({ds.d}))")
+        row = np.dtype([("n", ">i2"), ("l1", ">i4"), ("id", ">i4"), ("lt", ">i4"), ("tenant", ">i4"), ("l2", ">i4"), ("dim", ">i2"), ("z", ">i2"), ("v", ">f2", ds.d)])
+        with c.cursor().copy("COPY s (id, tenant, embedding) FROM STDIN WITH (FORMAT BINARY)") as copy:
             copy.write(b"PGCOPY\n\xff\r\n\x00" + bytes(8))
             x = ds.base[:ROWS]
             buf = np.empty(len(x), dtype=row)
-            buf["n"], buf["l1"], buf["id"], buf["l2"], buf["dim"], buf["z"], buf["v"] = 2, 4, np.arange(ROWS), 4 + 2 * ds.d, ds.d, 0, x
+            buf["n"], buf["l1"], buf["id"], buf["lt"], buf["l2"], buf["dim"], buf["z"], buf["v"] = 3, 4, np.arange(ROWS), 4, 4 + 2 * ds.d, ds.d, 0, x
+            buf["tenant"] = np.arange(ROWS) % TENANTS if TENANTS else 0
             copy.write(buf.tobytes())
             copy.write(b"\xff\xff")
         c.execute("VACUUM ANALYZE s")
@@ -111,7 +125,9 @@ def index(engine):
     with connect() as c:
         t = time.perf_counter()
         if engine == "proven":
-            c.execute("CREATE INDEX s_ix ON s USING proven (embedding halfvec_cosine_ops)")
+            c.execute(f"CREATE INDEX s_ix ON s USING proven (embedding halfvec_cosine_ops{', tenant' if TENANTS else ''})")
+        elif engine == "btree":
+            c.execute("CREATE INDEX s_ix ON s (tenant)")
         elif engine == "hnsw":
             c.execute("SET maintenance_work_mem = '2GB'")
             c.execute("CREATE INDEX s_ix ON s USING hnsw (embedding halfvec_cosine_ops) WITH (m = 16, ef_construction = 64)")
@@ -141,14 +157,15 @@ def client(k, level, engine, pool, stop, out):
     times, steps, why = [], [], {}
     while not stop.is_set():
         q = HalfVector(ds.base[ds.n - 1 - rng.randrange(QUERIES)])
+        tenant = rng.randrange(TENANTS) if TENANTS else 0
         t0 = time.perf_counter()
         try:
             with c.cursor() as cur:
-                cur.execute(SQL, (q,))
+                cur.execute(SQL, (tenant, q) if TENANTS else (q,))
                 cur.fetchall()
                 t1 = time.perf_counter()
                 nid = pool.take()
-                cur.execute("INSERT INTO s VALUES (%s, %s)", (nid, HalfVector(ds.base[nid])))
+                cur.execute("INSERT INTO s VALUES (%s, %s, %s)", (nid, tenant, HalfVector(ds.base[nid])))
                 t2 = time.perf_counter()
             c.commit()
             t3 = time.perf_counter()
@@ -171,6 +188,8 @@ def settings(c, engine):
         c.execute(f"SET proven.recall = {RECALL}")
     elif engine == "hnsw":
         c.execute(f"SET hnsw.ef_search = {EF}")
+        if TENANTS:
+            c.execute("SET hnsw.iterative_scan = relaxed_order")
 
 
 def recall(engine):
@@ -178,48 +197,50 @@ def recall(engine):
     qs = [HalfVector(ds.base[ds.n - 1 - i * (QUERIES // RECALL_Q)]) for i in range(RECALL_Q)]
     with connect() as c:
         settings(c, engine)
-        got = [{r[0] for r in c.execute(SQL, (q,)).fetchall()} for q in qs]
+        got = [{r[0] for r in c.execute(SQL, args(q, i)).fetchall()} for i, q in enumerate(qs)]
         c.execute("SET enable_indexscan = off")
         c.execute("SET enable_bitmapscan = off")
-        plan = "\n".join(r[0] for r in c.execute("EXPLAIN " + SQL, (qs[0],)).fetchall())
+        plan = "\n".join(r[0] for r in c.execute("EXPLAIN " + SQL, args(qs[0], 0)).fetchall())
         assert "Index" not in plan, plan
-        true = [{r[0] for r in c.execute(SQL, (q,)).fetchall()} for q in qs]
+        true = [{r[0] for r in c.execute(SQL, args(q, i)).fetchall()} for i, q in enumerate(qs)]
     return float(np.mean([len(g & t) / 10 for g, t in zip(got, true)]))
 
 
 def locks(engine):
     """What a SERIALIZABLE search locks of the index s_ix (see the module's text); {} without one."""
-    if engine not in ("proven", "hnsw"):
+    if engine not in ("proven", "hnsw", "btree"):
         return {}
     qs = [HalfVector(ds.base[ds.n - 2 - i * (QUERIES // LOCK_Q)]) for i in range(LOCK_Q)]
     with connect(autocommit=False) as c:
         lists = c.execute("SELECT greatest(1, built_rows / 64) FROM proven_index_info('s_ix'::regclass)").fetchone()[0] if engine == "proven" else 0
         c.rollback()
         per = -(-lists // max(1, int(lists ** 0.5 + 0.5))) if lists > 1024 else 0
-        n_lists, n_groups, whole, covered = [], [], [], []
-        for q in qs:
+        n_lists, n_groups, n_values, n_pages, whole, covered = [], [], [], [], [], []
+        for i, q in enumerate(qs):
             c.execute("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE")
             settings(c, engine)
-            c.execute(SQL, (q,)).fetchall()
+            c.execute(SQL, args(q, i)).fetchall()
             rows = c.execute("SELECT locktype, page FROM pg_locks WHERE pid = pg_backend_pid() AND mode = 'SIReadLock' AND relation = 's_ix'::regclass").fetchall()
             c.rollback()
             pages = [int(pg) for t, pg in rows if t == "page"]
             ls = {pg for pg in pages if 0 <= pg < lists}
-            gs = {pg - lists for pg in pages if pg >= lists}
+            gs = {pg - lists for pg in pages if lists and pg >= lists}
+            n_values.append(sum(1 for pg in pages if -(2 ** 31) <= pg < -(2 ** 30)))  # (proven's filter-value targets)
+            n_pages.append(len(pages))
             rel = any(t == "relation" for t, _ in rows)
             n_lists.append(len(ls))
             n_groups.append(len(gs))
             whole.append(rel)
             cover = ls | {l for g in gs for l in range(g * per, min(lists, (g + 1) * per))}
             covered.append(1.0 if rel or not lists else len(cover) / lists)
-    return dict(lists=lists, lock_lists=f"{np.mean(n_lists):.1f}", lock_groups=f"{np.mean(n_groups):.1f}", lock_whole=f"{np.mean(whole):.2f}",
-                covered=f"{np.mean(covered):.3f}")
+    return dict(lists=lists, lock_lists=f"{np.mean(n_lists):.1f}", lock_groups=f"{np.mean(n_groups):.1f}", lock_values=f"{np.mean(n_values):.1f}",
+                lock_pages=f"{np.mean(n_pages):.1f}", lock_whole=f"{np.mean(whole):.2f}", covered="-" if TENANTS else f"{np.mean(covered):.3f}")
 
 
 def run(engine, level):
     pool, stop, out = Pool(), threading.Event(), {}
     with connect() as c:
-        plan = "\n".join(r[0] for r in c.execute("EXPLAIN " + SQL, (HalfVector(ds.base[-1]),)).fetchall())
+        plan = "\n".join(r[0] for r in c.execute("EXPLAIN " + SQL, args(HalfVector(ds.base[-1]), 0)).fetchall())
         rows0, next_id = c.execute("SELECT count(*), coalesce(max(id), -1) + 1 FROM s").fetchone()
     pool.next = next_id  # (each run inserts new rows after the last run's)
     lk = locks(engine) if level == "serializable" else {}
@@ -242,9 +263,9 @@ def run(engine, level):
     med = lambda j: f"{np.median(steps[:, j]) * 1e3:.2f}" if len(steps) else "nan"
     pct = lambda p: times[min(len(times) - 1, int(p * len(times)))] * 1e3 if times else float("nan")
     rec = recall(engine)
-    log("serial", W.DS, build=os.environ.get("RUN_LABEL", W.LABEL), engine=engine, level=level.replace(" ", "_"), clients=CLIENTS, run_s=RUN_S, rows=rows0, pred_locks=PRED_LOCKS, pred_rel=PRED_REL,
+    log("serial", W.DS, build=os.environ.get("RUN_LABEL", W.LABEL), engine=engine, level=level.replace(" ", "_"), clients=CLIENTS, run_s=RUN_S, rows=rows0, tenants=TENANTS, pred_locks=PRED_LOCKS, pred_rel=PRED_REL,
         knob=f"recall={RECALL}" if engine == "proven" else f"ef_search={EF}" if engine == "hnsw" else "-", recall10=f"{rec:.4f}",
-        plan="index" if "Index Scan" in plan else "seq", commits=done, commits_per_s=f"{done / RUN_S:.0f}", serialization_failures=fails,
+        plan="bitmap" if "Bitmap" in plan else "index" if "Index Scan" in plan else "seq", commits=done, commits_per_s=f"{done / RUN_S:.0f}", serialization_failures=fails,
         failed_share=f"{fails / max(1, done + fails):.3f}", other_errors=other, other_kinds=";".join(f"{a}:{b}" for a, b in why.items()) or "-",
         ms_p50=f"{pct(0.5):.2f}", ms_p99=f"{pct(0.99):.2f}", search_ms_p50=med(0), insert_ms_p50=med(1), commit_ms_p50=med(2), **lk)
 
