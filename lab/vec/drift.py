@@ -191,7 +191,7 @@ def run(engine, on_b, gt_a, gt_all):
             c.execute("DROP TABLE IF EXISTS drift_cal")
             c.execute(f"CREATE TABLE drift_cal (i int, q halfvec({ds.d}))")
             c.cursor().executemany("INSERT INTO drift_cal VALUES (%s, %s)", [(i, HalfVector(v)) for i, v in enumerate(ds.queries[NQ:2 * NQ])])
-            c.execute("ALTER INDEX g_ix SET (calibrate_with = 'SELECT q FROM drift_cal ORDER BY i')")
+            c.execute("ALTER INDEX g_ix SET (calibrate_with = 'SELECT q FROM public.drift_cal ORDER BY i')")
         cpu0, t = busy_cpu_s(), time.perf_counter()
         for s in range(FROM, W.BASE, G.CHUNK):
             c.execute("INSERT INTO g SELECT b.* FROM base b JOIN drift_rank d USING (id) WHERE d.r >= %s AND d.r < %s ORDER BY d.r",
