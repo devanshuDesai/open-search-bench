@@ -6526,3 +6526,4 @@ levels=128,128,256,256	clip=4	k=10	probe=316/316	recall=1.0000	identical=20/20	m
 2026-12-09T22:14:05	below	cohere-100k/50k	engine=proven	index=p4	case=live	step=after proven_verify	queries=220	differ=0	errors=0	not_by_index=0	first_error=-	waited_s=62	verify=cache_file:false;exact_answers:null
 2026-12-09T22:15:02	below	cohere-100k/50k	engine=proven	index=p5	case=restart	step=first searches	queries=220	differ=0	errors=0	not_by_index=0	first_error=-	metadata_same=True
 2026-12-09T22:15:58	below	cohere-100k/50k	engine=proven	index=p5	case=restart	step=recovered	queries=220	differ=0	errors=0	not_by_index=0	first_error=-	waited_s=56
+2026-12-09T22:16:54	below	cohere-100k/50k	engine=proven	index=p4	case=restart	step=first searches	queries=220	differ=0	errors=0	not_by_index=0	first_error=-	metadata_same=True
