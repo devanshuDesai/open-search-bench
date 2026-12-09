@@ -4733,3 +4733,114 @@ attempts failed with that ERROR; on the fix, 0 of 5, answers equal a sequential 
 cache file is left. `check.sql` passes with and without preload, and once.py passes all 82 tests (W2
 failed once for want of disk while 3.3 GB of old check clusters were on it, and passed alone once
 they were removed).
+
+## P68. A calibration tested on 1,000 splits, a margin for skewed samples, and one kept through rebuilds (2026-12-08)
+
+The objection: "a recall target calibrated on one sample held on one held-out set. How often does
+it miss on another? And the background rebuild throws the calibration away, so the target is a
+guess again after every rebuild."
+
+**How often a calibrated table misses (`lab/vec/calsplits.py`).** drift.py's three phases on Cohere
+800k (side A only; side B loaded into side A's index; rebuilt on both sides), with its 1,000
+queries as one pool. For each query, the script measures the share of its true 10 nearest found at
+each list count of the build's table, searched as `proven_calibrate` and `proven.recall` search.
+The rest is arithmetic, done as pg_proven does it: for each of 1,000 random splits, the sample
+gives the table `proven_calibrate` stores, `proven.recall` picks the first count that reaches the
+target, and the held-out queries give the mean share found at that count. A miss is a held-out
+mean below the target. The margin is meant to make a miss rare (about 2.5% of samples). Even a
+bound exactly on the target misses at some rate by sampling alone, since the held-out set is a
+sample too: 0.029, 0.037 and 0.079 for samples of 100, 200 and 500 of the 1,000. A check runs
+`proven_calibrate` itself on one split and sweeps `proven.recall`: the stored table matched the
+arithmetic to 3.5e-08, and the counts found matched at all three targets, in the first run and
+the third. (The second ran on a cluster whose extension still had the function body of 347dfe5,
+and differed by up to 6.6e-04: the skew term.)
+
+Phase 2 studies an index that keeps its side-A lists, so `proven.reindex_growth` is 0 for it:
+since pg_proven 347dfe5 the default rebuilds the index twice while side B loads.
+
+Miss rates with the margin of pg_proven 347dfe5 (mean less two standard errors, or the Wilson
+bound if lower), at targets 0.9 / 0.95 / 0.99:
+
+| Sample | Side A only | Side B loaded | Rebuilt |
+|---|---|---|---|
+| 100 | 0.000 / 0.000 / 0.001 | **0.043** / 0.004 / 0.012 | **0.032** / 0.005 / 0.000 |
+| 200 | 0.000 / 0.000 / 0.004 | 0.013 / 0.001 / 0.009 | 0.022 / 0.001 / 0.000 |
+| 500 | 0.000 / 0.000 / 0.001 | 0.003 / 0.000 / 0.000 | 0.001 / 0.000 / 0.000 |
+
+At 100 queries the bound missed 0.9 more often than a bound on the target would (0.043 and 0.032
+against 0.029). The reason is skew: at the count that just reaches 0.9, most queries find 9 or 10
+of 10 and a few find far fewer. A sample of 100 that holds few of those few has both a high mean
+and a small standard error, so its bound sits too high; two standard errors assume a symmetric
+spread.
+The plain mean, the first version, missed 0.9 in 37% to 51% of splits once side B was in the
+index (both runs). After the rebuild the build's table missed 0.9 in 57% to 79% of them and 0.99
+in 99.5% to 100%.
+
+**The fix (pg_proven 71b3ea6).** The margin grows with the skew of the sample to the low side, as
+a Cornish-Fisher correction does: `2 + 1.5 max(0, -g) / sqrt(n)` standard errors, where `g` is the
+sample's skewness. For a symmetric sample this is two standard errors as before. With fewer than
+100 queries `proven_calibrate` raises a NOTICE that the margin can fall short of 97.5% confidence.
+The second run (each run builds its indexes again):
+
+| Sample | Side A only | Side B loaded | Rebuilt |
+|---|---|---|---|
+| 50 | 0.000 / 0.000 / 0.004 | 0.028 / 0.017 / 0.011 | 0.037 / 0.017 / 0.003 |
+| 100 | 0.000 / 0.000 / 0.008 | 0.015 / 0.003 / 0.003 | 0.021 / 0.002 / 0.002 |
+| 200 | 0.000 / 0.000 / 0.004 | 0.013 / 0.003 / 0.008 | 0.007 / 0.002 / 0.000 |
+| 500 | 0.000 / 0.000 / 0.000 | 0.001 / 0.000 / 0.001 | 0.001 / 0.000 / 0.000 |
+
+A third run, on the cluster with the extension made again, gave the same rates at every point.
+From 100 queries up, every rate is at or below 2.5% and below the rate of a bound on the target.
+At 50 queries, 0.9 missed in 3.7% of splits after the rebuild: that is what the NOTICE is for.
+The median count chosen was the same in both runs at every point but one: after the rebuild, 100
+queries at 0.95 chose 512 lists against 256 (median found 0.9851 against 0.9678).
+
+A sample from one part of the space does not hold for another. A table from side A's queries,
+applied to side B's, found 0.9014, 0.9562 and 0.9828 at 0.9, 0.95 and 0.99: the last target
+missed. A table of 500 queries measured before the side-B load, kept through it,
+never missed, but it searched 1,024 lists (the median) at every target, where a new sample chose
+128 to 1,024.
+
+**Keeping the calibration through rebuilds (pg_proven 1dc1296).** A rebuild, by hand or by the
+worker, makes new lists, and the stored table no longer describes them, so REINDEX clears it. In
+drift.py on 347dfe5, the side-B load set off two background rebuilds, and the build's table then
+missed 0.9 and 0.99 (0.8952 and 0.9846) until `proven_calibrate` ran again. Now an index can name
+its sample:
+
+    ALTER INDEX items_ix SET (calibrate_with = 'SELECT q FROM samples ORDER BY id', calibrate_k = 10);
+    SELECT * FROM proven_recalibrate('items_ix');
+
+`proven_recalibrate` runs the query and calls `proven_calibrate` on its vectors. Only the table's
+owner may call it, since it runs SQL stored on the index as its caller. The options are
+reloptions, so REINDEX CONCURRENTLY and pg_dump keep them. After the worker rebuilds an index that
+has `calibrate_with`, it connects as the table's owner and measures the table again, after it has
+released its locks. Tests: `check.sql` (refused without the option, for a non-owner superuser and
+for the maintainer role; equal to `proven_calibrate` on the same rows; cleared by REINDEX and
+measured again; `calibrate_k`; kept by REINDEX CONCURRENTLY), once.py A10 (a worker rebuild after
+10,000 rows are re-embedded: the new index measured again on 200 queries in 1.4 s, as the owner,
+with no warning), and the upgrade from 0.2.0 (catalog equal to a fresh 0.3.0, 87 objects).
+
+**End to end (drift.py, pg_proven 1dc1296, `CALIBRATE_WITH=1`).** Before the side-B load,
+drift.py puts its 500 timing queries in a table and sets `calibrate_with = 'SELECT q FROM
+drift_cal ORDER BY i'` on the index. The load then ran as in the 347dfe5 run: the worker rebuilt
+the index at 593,235 rows (in 36.4 s) and at 800,000 (35.3 s), and after each rebuild it measured
+the table again on the 500 queries (17.6 and 16.2 s). The inserts took 24.5 s, and the folds,
+rebuilds and measures 96.6 s more (131 CPU seconds in all). The sweep after the load read the
+worker's table, with no step by hand:
+
+| `proven.recall` | Build's table (347dfe5 run) | Worker's table (1dc1296) | Side A / side B |
+|---|---|---|---|
+| 0.9 | 0.8952 | 0.9388, 0.62 ms | 0.9104 / 0.9696 |
+| 0.95 | 0.9652 | 0.9652, 0.60 ms | 0.9481 / 0.9838 |
+| 0.99 | 0.9846 | 0.9946, 1.00 ms | 0.9919 / 0.9975 |
+
+(median ms for side A's queries.) drift.py then calibrated by hand on the same 500 queries: the
+table it stored equalled the worker's at every count (largest difference 0). The recall table is
+a function of the index and the sample, so this is the check that the worker measured the index
+it left, with the sample it was given. Side A's queries alone missed 0.95 (0.9481), as in P58:
+calibration holds the target for the mix of queries in the sample. Phases 1 and 3 matched the
+347dfe5 run to the last digit of recall.
+
+What is left: from a rebuild until its measure ends (about 17 s here), `proven.recall` reads the
+build's table. A `REINDEX` by hand, or a restore that builds the index, needs a call to
+`proven_recalibrate`. The sample is the user's to keep current.
