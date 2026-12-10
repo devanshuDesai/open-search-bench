@@ -6543,3 +6543,21 @@ levels=128,128,256,256	clip=4	k=10	probe=316/316	recall=1.0000	identical=20/20	m
 2026-12-10T01:22:50	below	cohere-100k/50k	engine=proven	index=p4	case=restart	step=recovered	queries=220	differ=0	errors=0	not_by_index=0	first_error=-	waited_s=56	build=read-checks-snap
 2026-12-10T01:22:51	below	cohere-100k/50k	engine=hnsw	index=h	case=restart	step=first searches	queries=220	differ=0	errors=220	not_by_index=0	first_error=invalid page in block 12623 of relation "pg_tblspc/16909/PG_18_202506291/5/166945"	metadata_same=True	build=read-checks-snap
 2026-12-10T01:22:51	below_server	cohere-100k/50k	crash_lines=0	checksum_lines=440	build=read-checks-snap
+2026-12-10T02:59:32	mixed	cohere-1m	step=A1	table=c5	standby=4cf1a30	rows=20000	searches=20	differ=0	without_index=0	errors=20	error=proven: not a proven segment, or one from another format version (pg_proven/5/36917-0-36917-2e82537343ab9c9d-0.seg)	build=mixed-rc
+2026-12-10T02:59:33	mixed	cohere-1m	step=A1	table=n5	standby=4cf1a30	rows=20000	searches=20	differ=0	without_index=0	errors=0	error=	build=mixed-rc
+2026-12-10T02:59:33	mixed	cohere-1m	step=A1	table=c4	standby=4cf1a30	rows=20000	searches=20	differ=0	without_index=0	errors=20	error=proven: not a proven segment, or one from another format version (pg_proven/5/56935-0-56935-eaaa8c266752e2ac-0.seg)	build=mixed-rc
+2026-12-10T02:59:33	mixed	cohere-1m	step=A1	table=n4	standby=4cf1a30	rows=20000	searches=20	differ=0	without_index=0	errors=0	error=	build=mixed-rc
+2026-12-10T02:59:37	mixed	cohere-1m	step=A2	table=c5	standby=4cf1a30	rows=20000	searches=20	differ=0	without_index=0	errors=20	error=proven: not a proven segment, or one from another format version (pg_proven/5/36917-0-36917-2e82537343ab9c9d-0.seg)	build=mixed-rc
+2026-12-10T02:59:38	mixed	cohere-1m	step=A2	table=n5	standby=4cf1a30	rows=20000	searches=20	differ=0	without_index=0	errors=0	error=	build=mixed-rc
+2026-12-10T02:59:39	mixed	cohere-1m	step=A2	table=c4	standby=4cf1a30	rows=20000	searches=20	differ=0	without_index=0	errors=20	error=proven: not a proven segment, or one from another format version (pg_proven/5/pgsql_tmp56935-0-56935-eaaa8c266752e2ac-1.c78a886acf26bee0.seg.builttmp.15277)	build=mixed-rc
+2026-12-10T02:59:40	mixed	cohere-1m	step=A2	table=n4	standby=4cf1a30	rows=20000	searches=20	differ=0	without_index=0	errors=0	error=	build=mixed-rc
+2026-12-10T02:59:46	mixed	cohere-1m	step=A3	table=c5	standby=read-checks-snap	rows=20000	searches=20	differ=0	without_index=0	errors=0	error=	build=mixed-rc
+2026-12-10T02:59:47	mixed	cohere-1m	step=A3	table=n5	standby=read-checks-snap	rows=20000	searches=20	differ=0	without_index=0	errors=0	error=	build=mixed-rc
+2026-12-10T02:59:48	mixed	cohere-1m	step=A3	table=c4	standby=read-checks-snap	rows=20000	searches=20	differ=0	without_index=0	errors=0	error=	build=mixed-rc
+2026-12-10T02:59:48	mixed	cohere-1m	step=A3	table=n4	standby=read-checks-snap	rows=20000	searches=20	differ=0	without_index=0	errors=0	error=	build=mixed-rc
+2026-12-10T03:04:44	mixed	cohere-1m	step=B1	table=o5	standby=read-checks-snap	rows=20000	searches=20	differ=0	without_index=0	errors=0	error=	build=mixed-rc
+2026-12-10T03:04:45	mixed	cohere-1m	step=B1	table=o4	standby=read-checks-snap	rows=20000	searches=20	differ=0	without_index=0	errors=0	error=	build=mixed-rc
+2026-12-10T03:04:51	mixed	cohere-1m	step=B2	table=o5	standby=read-checks-snap	rows=20000	searches=20	differ=0	without_index=0	errors=0	error=	build=mixed-rc
+2026-12-10T03:04:51	mixed	cohere-1m	step=B2	table=o4	standby=read-checks-snap	rows=20000	searches=20	differ=0	without_index=0	errors=0	error=	build=mixed-rc
+2026-12-10T03:05:01	mixed	cohere-1m	step=B3	table=o5	standby=read-checks-snap	rows=20000	searches=20	differ=0	without_index=0	errors=0	error=	build=mixed-rc
+2026-12-10T03:05:01	mixed	cohere-1m	step=B3	table=o4	standby=read-checks-snap	rows=20000	searches=20	differ=0	without_index=0	errors=0	error=	build=mixed-rc
