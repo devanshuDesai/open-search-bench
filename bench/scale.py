@@ -7,8 +7,8 @@ Two halves:
   `two_field`, `sparse_t`) from synthetic-500000 at 100,000 docs, plus `covered (id, price, body)`
   (index-only output) and `posts` / `authors` with a foreign key (the join's LIMIT hint). The
   judged files leave every switch at its default, off (ruling R3: what the switches' presence
-  costs); each `-on` file sets the four `bitbm25.enable_*` switches first (head only: a base
-  without them refuses the setting), recorded for D6.
+  costs); each `-on` file sets the four `bitbm25.enable_*` switches first, each
+  `-enable_<switch>` file that switch alone (head only), recorded for D6.
 - The per-wave gate's (`bench/wave.py --modules bench.scale`): `WAVE_WORKLOADS` (covered-only
   output and the foreign-key join's top 10 over the gate's corpus), `COLD_WORKLOADS` (a restart,
   then `bitbm25.prewarm` of the clean index before the cold queries), `PG_SEARCH` (pg_search's
@@ -31,6 +31,8 @@ from .qs_det import N, PLAN_REPS, REPS, _con, _copy, _lit, _queries
 
 SWITCHES = ("enable_read_stream", "enable_index_only", "enable_join_limit_hint", "enable_pending_reuse")
 ON = "".join(f"SET bitbm25.{s} = on;\n" for s in SWITCHES)
+# each file's copies: as is (the switches off), `-on` (all four), `-<switch>` (that one alone)
+VARIANTS = (("", ""), ("-on", ON), *((f"-{s}", f"SET bitbm25.{s} = on;\n") for s in SWITCHES))
 AUTHORS = 10_000
 TOP = "ORDER BY bitbm25.score(ctid) DESC LIMIT 10"
 COVERED = f"SELECT id, price FROM {{t}} WHERE body ==> %s {TOP}"
@@ -112,12 +114,12 @@ def det_sql(dirname: str) -> None:
     d.mkdir(parents=True, exist_ok=True)
     for name, stmts in {**judged(), **reported()}.items():
         plans = [f"EXPLAIN (COSTS OFF) {s}" for s in stmts]
-        for suffix, first in (("", ""), ("-on", ON)):
+        for suffix, first in VARIANTS:
             (d / f"{name}{suffix}.sql").write_text(first + "\n".join(stmts * REPS) + "\n")
             (d / f"{name}{suffix}.open.sql").write_text(first + stmts[0] + "\n")
             (d / f"plan-{name}{suffix}.sql").write_text(first + "\n".join(plans * PLAN_REPS) + "\n")
             (d / f"plan-{name}{suffix}.open.sql").write_text(first + plans[0] + "\n")
-    for suffix, first in (("", ""), ("-on", ON)):
+    for suffix, first in VARIANTS:
         (d / f"build{suffix}.sql").write_text(first + "REINDEX INDEX docs_bb_idx;\n")
         (d / f"build{suffix}.open.sql").write_text(first + "SELECT 1;\n")
 
