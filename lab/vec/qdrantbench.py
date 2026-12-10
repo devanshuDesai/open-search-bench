@@ -71,15 +71,41 @@ def load(ds, name, quant, segments=0):
         q.upload_collection(name, vectors=np.asarray(ds.base[lo:hi]), ids=ids,
                             payload=[{"m100": i % 100, "m10": i % 10} for i in ids], batch_size=batch, wait=False)
     loaded = time.perf_counter() - start
+    quiet = None
     while True:
         info = q.get_collection(name)
-        if info.status == m.CollectionStatus.GREEN and (info.indexed_vectors_count or 0) >= ds.n and info.points_count == ds.n:
+        done = (info.indexed_vectors_count or 0) >= ds.n and info.points_count == ds.n
+        if done and info.status == m.CollectionStatus.GREEN:
             break
+        # Qdrant keeps an optimization's error in the collection's status (red) after a retry has
+        # succeeded: then ready means every point indexed and no optimization running for 60 s.
+        if done and info.status == m.CollectionStatus.RED and not optimizing(name):
+            quiet = quiet or time.perf_counter()
+            if time.perf_counter() - quiet >= 60:
+                break
+        else:
+            quiet = None
         time.sleep(2)
-    indexed = time.perf_counter() - start
+    indexed = (quiet or time.perf_counter()) - start
     info = q.get_collection(name)
     log("qdrant_load", ds.name, collection=name, version=version(), quant=quant or "none", segments_asked=segments or "auto", points=info.points_count,
-        indexed_vectors=info.indexed_vectors_count, segments=info.segments_count, load_s=f"{loaded:.1f}", ready_s=f"{indexed:.1f}")
+        indexed_vectors=info.indexed_vectors_count, segments=info.segments_count, load_s=f"{loaded:.1f}", ready_s=f"{indexed:.1f}",
+        status=str(info.status.value), optimizer=str(info.optimizer_status).replace("\t", " ")[:200])
+
+
+def optimizing(name):
+    """Whether an optimization of the collection is running, from Qdrant's own telemetry endpoint (local;
+    the server runs with --disable-telemetry, which stops only the reports it would send out)."""
+    import urllib.request, json
+    with urllib.request.urlopen(f"http://{HOST}:6333/telemetry?details_level=4", timeout=30) as r:
+        t = json.load(r)["result"]
+    for c in t["collections"]["collections"]:
+        if c.get("id") == name:
+            for sh in c.get("shards", []):
+                for e in ((sh.get("local") or {}).get("optimizations") or {}).get("log", []):
+                    if e.get("status") == "optimizing":
+                        return True
+    return False
 
 
 def request(name, v, ef=None, exact=False, oversampling=None, keep=0, acorn=False):
