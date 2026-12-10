@@ -11,7 +11,13 @@ that is rolled back, as pgbench.py does); the row logged is the middle pass. Wit
 the same settings then run from C connections at once (the other index marked invalid for the
 run, as pgbench.py does: a throwaway benchmark database only). Recall is against exact truth.
 
-  python -I lab/vec/readcost.py cohere-1m [--rounds 3] [--nq 200] [--clients 8]
+  python -I lab/vec/readcost.py cohere-1m [--rounds 3] [--nq 200] [--clients 8] [--pair rc0,rc1]
+
+--pair names the two indexes by their suffix: rc0 and rc1 are built if they are missing; `proven`
+is pgbench.py's own index, <table>_proven, which must exist. A pair of two caches in different
+layouts (a REINDEX by a newer build writes the newer layout; an index it has not rebuilt keeps
+the older one) measures what the layout costs. While an index runs, every other index on the
+table that is not a b-tree is dropped in a transaction that is rolled back.
 
 Both indexes stay after the run (about 0.6 GB of cache each on Cohere 1M); drop them by hand.
 """
@@ -52,8 +58,9 @@ def build(c, ds, kind):
 
 
 def magic(c, name):
-    """The first 8 bytes of the index's cache file, which name its layout (PROVEN06: no read checks, PROVEN07:
-    read checks); read from the data directory, so this runs on the server's machine."""
+    """The first 8 bytes of the index's cache file, which name its layout (PROVEN06 and PROVEN08: no read checks;
+    PROVEN07 and PROVEN09: read checks; 08 and 09 keep each row's first level a second time, in sections of its
+    own); read from the data directory, so this runs on the server's machine."""
     data = c.execute("SELECT current_setting('data_directory')").fetchone()[0]
     db, oid = c.execute("SELECT (SELECT oid FROM pg_database WHERE datname = current_database()), %s::regclass::oid", (name,)).fetchone()
     files = sorted(Path(data if isinstance(data, str) else data.decode(), "pg_proven", str(db)).glob(f"{oid}-*"))
@@ -63,10 +70,19 @@ def magic(c, name):
         return f.read(8).decode(errors="replace")
 
 
-def one_client(c, ds, own, other, Q, gt, rnd):
+def others(c, ds, own):
+    """The table's indexes other than `own` that are not b-trees: those a search could be planned on."""
+    return [r[0] for r in c.execute(
+        "SELECT i.indexrelid::regclass::text FROM pg_index i JOIN pg_class x ON x.oid = i.indexrelid "
+        "JOIN pg_am a ON a.oid = x.relam WHERE i.indrelid = %s::regclass AND a.amname <> 'btree' AND x.relname <> %s",
+        (pgbench.table(ds), own)).fetchall()]
+
+
+def one_client(c, ds, own, Q, gt, rnd):
     sql = f"SELECT id FROM {pgbench.table(ds)} ORDER BY embedding <=> %s LIMIT 10"
     with c.transaction(force_rollback=True):
-        c.execute(f"DROP INDEX {other}")
+        for other in others(c, ds, own):
+            c.execute(f"DROP INDEX {other}")
         c.execute(f"SELECT proven_prewarm('{own}'::regclass)")
         c.execute("SET LOCAL enable_seqscan = off")
         for label, settings in SETTINGS:
@@ -105,21 +121,25 @@ def main():
     ap.add_argument("--rounds", type=int, default=3)
     ap.add_argument("--nq", type=int, default=200)
     ap.add_argument("--clients", type=int, default=0)
+    ap.add_argument("--pair", default="rc0,rc1")
     a = ap.parse_args()
+    pair = a.pair.split(",")
+    assert len(pair) == 2 and all(k in KINDS or k == "proven" for k in pair), a.pair
     ds = Dataset(a.dataset)
     if ds.meta.get("metric", "cos") != "cos":
         sys.exit("readcost.py runs the cosine datasets")
     Q, gt = ds.queries[:a.nq], ds.gt
     with psycopg.connect(pgbench.DSN, autocommit=True) as c:
         register_vector(c)
-        names = {k: build(c, ds, k) for k in KINDS}
+        names = {k: f"{pgbench.table(ds)}_proven" if k == "proven" else build(c, ds, k) for k in pair}
         for k, name in names.items():
             c.execute(f"SELECT proven_prewarm('{name}'::regclass)")  # (the cache file is made if it is missing)
             log("readcost_cache", ds.name, index=k, magic=magic(c, name))
         for rnd in range(1, a.rounds + 1):
-            order = ["rc0", "rc1", "rc1", "rc0"] if rnd % 2 else ["rc1", "rc0", "rc0", "rc1"]
+            a_, b_ = pair
+            order = [a_, b_, b_, a_] if rnd % 2 else [b_, a_, a_, b_]
             for k in order:
-                one_client(c, ds, names[k], names["rc1" if k == "rc0" else "rc0"], Q, gt, rnd)
+                one_client(c, ds, names[k], Q, gt, rnd)
             if a.clients > 1:
                 for k in order[:2]:
                     many_clients(c, ds, names[k], Q, a.clients, rnd)
