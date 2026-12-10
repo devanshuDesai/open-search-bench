@@ -91,7 +91,8 @@ def client(wire, ready, go, out):
     The requests arrive serialized (protobuf classes do not pickle) and are parsed before the clock."""
     from qdrant_client import grpc as g
     reqs = [g.QueryPoints.FromString(b) for b in wire]
-    stub = connect().grpc_points
+    qc = connect()  # held: the client closes its channel when it is collected
+    stub = qc.grpc_points
     for r in reqs[:10]:
         stub.Query(r)
     ready.release()
@@ -112,7 +113,7 @@ def throughput(reqs, clients):
     for _ in procs:
         ready.acquire()
     go.set()
-    spans = [out.get() for _ in procs]
+    spans = [out.get(timeout=3600) for _ in procs]  # a client that failed must not hang the run
     for p in procs:
         p.join()
     return clients * len(reqs) / (max(e for _, e in spans) - min(s for s, _ in spans))
