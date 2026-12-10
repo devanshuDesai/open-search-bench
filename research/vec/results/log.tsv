@@ -7359,3 +7359,28 @@ levels=128,128,256,256	clip=4	k=10	probe=316/316	recall=1.0000	identical=20/20	m
 2026-12-10T17:54:55	compat	cohere-1m/50k	phase=P3	library=163ecbd	table=b5	typ=vector	format=5	built_by=163ecbd	rows=59000	exact_differ_before=0	recall_before=0.9625	exact_differ_after=0	recall_after=0.9625	nq=40	table_plans_before=2	table_plans_after=0	verify=cache file=True;exact answers=True	errors=-
 2026-12-10T17:55:01	compat	cohere-1m/50k	phase=P3	library=163ecbd	table=b4	typ=halfvec	format=4	built_by=163ecbd	rows=59000	exact_differ_before=0	recall_before=0.9850	exact_differ_after=0	recall_after=0.9850	nq=40	table_plans_before=0	table_plans_after=0	verify=cache file=True;exact answers=True	errors=-
 2026-12-10T17:55:01	compat_server	cohere-1m/50k	phase=P3	library=163ecbd	crash_lines=0	first=-
+2026-12-10T17:55:16	readcost_cache	cohere-1m	index=rc0	magic=PROVEN08
+2026-12-10T17:55:16	readcost_cache	cohere-1m	index=proven	magic=PROVEN09
+2026-12-10T17:55:18	readcost_filt	cohere-1m	index=rc0	run=0	setting=1in100_recall0.95	recall=0.9793	ms_median=1.476	ms_mean=1.488	ms_p95=1.793	nq=1000
+2026-12-10T17:55:19	readcost_filt	cohere-1m	index=proven	run=1	setting=1in100_recall0.95	recall=0.9793	ms_median=1.620	ms_mean=1.597	ms_p95=1.876	nq=1000
+2026-12-10T17:55:21	readcost_filt	cohere-1m	index=proven	run=2	setting=1in100_recall0.95	recall=0.9793	ms_median=1.641	ms_mean=1.675	ms_p95=2.210	nq=1000
+2026-12-10T17:55:23	readcost_filt	cohere-1m	index=rc0	run=3	setting=1in100_recall0.95	recall=0.9793	ms_median=1.863	ms_mean=1.851	ms_p95=2.174	nq=1000
+2026-12-10T17:55:25	readcost_filt	cohere-1m	index=rc0	run=4	setting=1in100_recall0.95	recall=0.9793	ms_median=1.379	ms_mean=1.436	ms_p95=1.994	nq=1000
+2026-12-10T17:55:27	readcost_filt	cohere-1m	index=proven	run=5	setting=1in100_recall0.95	recall=0.9793	ms_median=1.578	ms_mean=1.562	ms_p95=1.808	nq=1000
+2026-12-10T17:55:28	readcost_filt	cohere-1m	index=proven	run=6	setting=1in100_recall0.95	recall=0.9793	ms_median=1.592	ms_mean=1.569	ms_p95=1.800	nq=1000
+2026-12-10T17:55:30	readcost_filt	cohere-1m	index=rc0	run=7	setting=1in100_recall0.95	recall=0.9793	ms_median=1.791	ms_mean=1.769	ms_p95=2.072	nq=1000
+2026-12-10T17:55:32	readcost_filt	cohere-1m	index=rc0	run=8	setting=1in100_recall0.95	recall=0.9793	ms_median=1.797	ms_mean=1.783	ms_p95=2.068	nq=1000
+2026-12-10T17:55:34	readcost_filt	cohere-1m	index=proven	run=9	setting=1in100_recall0.95	recall=0.9793	ms_median=1.947	ms_mean=1.912	ms_p95=2.234	nq=1000
+2026-12-10T17:55:36	readcost_filt	cohere-1m	index=proven	run=10	setting=1in100_recall0.95	recall=0.9793	ms_median=1.614	ms_mean=1.617	ms_p95=2.070	nq=1000
+2026-12-10T17:55:38	readcost_filt	cohere-1m	index=rc0	run=11	setting=1in100_recall0.95	recall=0.9793	ms_median=1.297	ms_mean=1.292	ms_p95=1.490	nq=1000
+2026-12-10T17:55:39	readcost_filt	cohere-1m	index=rc0	run=0	setting=1in10_recall0.95	recall=0.9729	ms_median=1.213	ms_mean=1.238	ms_p95=1.596	nq=1000
+2026-12-10T17:55:41	readcost_filt	cohere-1m	index=proven	run=1	setting=1in10_recall0.95	recall=0.9729	ms_median=1.325	ms_mean=1.387	ms_p95=1.912	nq=1000
+2026-12-10T17:55:42	readcost_filt	cohere-1m	index=proven	run=2	setting=1in10_recall0.95	recall=0.9729	ms_median=1.379	ms_mean=1.442	ms_p95=1.999	nq=1000
+2026-12-10T17:55:44	readcost_filt	cohere-1m	index=rc0	run=3	setting=1in10_recall0.95	recall=0.9729	ms_median=1.325	ms_mean=1.368	ms_p95=1.805	nq=1000
+2026-12-10T17:55:45	readcost_filt	cohere-1m	index=rc0	run=4	setting=1in10_recall0.95	recall=0.9729	ms_median=1.264	ms_mean=1.300	ms_p95=1.710	nq=1000
+2026-12-10T17:55:47	readcost_filt	cohere-1m	index=proven	run=5	setting=1in10_recall0.95	recall=0.9729	ms_median=1.366	ms_mean=1.436	ms_p95=2.014	nq=1000
+2026-12-10T17:55:48	readcost_filt	cohere-1m	index=proven	run=6	setting=1in10_recall0.95	recall=0.9729	ms_median=1.408	ms_mean=1.481	ms_p95=2.101	nq=1000
+2026-12-10T17:55:50	readcost_filt	cohere-1m	index=rc0	run=7	setting=1in10_recall0.95	recall=0.9729	ms_median=1.218	ms_mean=1.254	ms_p95=1.665	nq=1000
+2026-12-10T17:55:51	readcost_filt	cohere-1m	index=rc0	run=8	setting=1in10_recall0.95	recall=0.9729	ms_median=1.324	ms_mean=1.375	ms_p95=1.798	nq=1000
+2026-12-10T17:55:53	readcost_filt	cohere-1m	index=proven	run=9	setting=1in10_recall0.95	recall=0.9729	ms_median=1.415	ms_mean=1.484	ms_p95=2.057	nq=1000
+2026-12-10T17:55:55	readcost_filt	cohere-1m	index=proven	run=10	setting=1in10_recall0.95	recall=0.9729	ms_median=1.521	ms_mean=1.558	ms_p95=2.220	nq=1000
