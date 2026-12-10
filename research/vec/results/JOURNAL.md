@@ -6592,3 +6592,90 @@ and at 1 in 100 about 9 in 10 compute them again; yet the two cost the same.
 slowdown since 2026-12-03, which the read checks did not cause (P85). HNSW with data checksums off
 (Postgres 17 and earlier make clusters without them unless `initdb -k`). VectorChord. Damage to
 the table's heap, which data checksums cover for every index alike.
+
+## P85. Exact search on Cohere 1M doubled in time on 2026-12-06: the row-record layout (2026-12-10)
+
+**The question.** P84 measured read checks against an exact search of 41.8 ms on Cohere 1M. The
+scorecard gives 15.4 ms (2026-12-03), and 13.0 ms on build 2b958f4 the same evening. Read checks
+do not explain this: the 41.8 ms index has none. What made exact search slower, and when?
+
+**The times in Postgres.** Each row is `pgbench.py`'s exact search (`probes = 0`, LIMIT 10) on
+Cohere 1M in `log.tsv`, one client, the median of three passes:
+
+| date | build | queries | median |
+|---|---|---|---|
+| 2026-12-03 13:46 | scorecard | 500 | 15.4 ms |
+| 2026-12-03 22:57 | 2b958f4 | 200 | 13.0 ms |
+| 2026-12-07 12:21 | | 200 | 32.7 ms |
+| 2026-12-09 21:02 | 4cf1a30 (P82) | 500 | 32.9 ms |
+| 2026-12-10 11:36 | 97e4fb5, read checks off (P84) | 200 | 39.7 to 42.0 ms |
+| 2026-12-10 11:36 | 97e4fb5, read checks on (P84) | 200 | 45.2 to 47.6 ms |
+
+P82 said that the sweep on 4cf1a30 "matches the one of 2026-12-03 within run-to-run noise". That
+is true of the approximate settings, whose medians on 2026-12-03 alone differ by up to 47%
+between two sweeps (`proven.recall = 0.99`: 1.49 ms at 11:41, 1.02 ms at 13:46). It is not true
+of the exact search: 32.9 ms against 15.4 ms, 2.1 times. P82 did not mention that row. We should
+have seen it.
+
+**The kernel alone.** `provenlab` searches Cohere 1M in one process, with no Postgres. Exact search
+(no list limit, `--tail 1`), 200 queries, the median of 3 passes, on each kernel we kept:
+
+| kernel | date | layout | median |
+|---|---|---|---|
+| lab of 2026-12-03 | 2026-12-03 | sections | 11.5 ms |
+| 195e2d5 | 2026-12-06 16:18 | sections | 14.3 ms |
+| a5c93ca | 2026-12-09 | records | 30.8 ms |
+| a5c93ca, `--records 0` | 2026-12-09 | sections | 10.7 ms |
+| a5c93ca, `--records 1` | 2026-12-09 | records | 26.9 ms |
+
+Each search reads the same rows (1,000,000 at the first level; 39,666 go on to later levels). The
+build option alone moves the time 2.5 times.
+
+**The cause.** Kernel commit aef3d3e (2026-12-06 20:28) stores each row's codes for every level
+side by side, in one record (608 bytes a row, 633 with read checks), where rows have sketches.
+Before it, each level had its own section, and the first level of consecutive rows lay end to end.
+The record helps a search under memory pressure: a row's later levels come in one page read
+(P40). But an exact search sweeps the first level of every row. In records, each row's first
+level (about 144 bytes) lies inside its 608-byte record, so the sweep moves cache lines it does
+not use. A `perf` profile
+puts 77% of the exact search's time in `scan::first_level` with sections, and 89% with records.
+
+aef3d3e's message, and P40, say that the times in memory are the same. Both measured 40 to 320
+lists. A search of few lists reads few rows, and their first levels are a small part of its time.
+
+**When the layout matters.** We built Cohere 1M once in each layout with kernel a5c93ca, saved
+both, and searched them in turn (ABBA, two rounds, 200 queries, the median of 3 passes). The
+ranges are of the 4 runs a side; recall was the same in each pair, and so were the rows found
+(`identical`):
+
+| search | sections | records | records / sections (medians) |
+|---|---|---|---|
+| tail 0.5, 64 lists | 0.22 to 0.43 ms | 0.21 to 0.32 ms | 0.94 |
+| tail 0.5, 256 lists | 0.27 to 0.44 ms | 0.28 to 0.42 ms | 0.96 |
+| tail 0.5, 1024 lists | 0.47 to 0.56 ms | 0.45 to 0.57 ms | 0.99 |
+| tail 0.5, 4096 lists | 1.18 to 1.28 ms | 1.39 to 1.54 ms | 1.16 |
+| tail 0.5, exact | 11.6 to 16.0 ms | 25.2 to 28.5 ms | 2.11 |
+| tail 1, 256 lists | 0.69 to 0.94 ms | 1.01 to 1.14 ms | 1.49 |
+| tail 1, 1024 lists | 1.68 to 2.24 ms | 2.66 to 2.86 ms | 1.43 |
+| tail 1, exact | 11.3 to 13.1 ms | 25.6 to 27.2 ms | 2.13 |
+
+At pg_proven's tail (0.5) and up to 1024 lists, which covers the scorecard's approximate rows, the
+two layouts give the same times. Records cost more as a search reads more rows at the first
+level: 16% at 4096 lists, and 2.1 times for an exact search. At tail 1 they cost 43% to 49%
+already at 256 lists.
+
+**A prefetch does not fix it.** We had the first-level sweep in records ask for the row 16 ahead
+(kernel 6a8c8c5, `first_level_with`). Exact search in records took 28.4 to 31.9 ms against 30.5 to
+37.4 ms without it, within the runs' range; in sections, 14.3 to 16.8 ms against 17.4 to 17.8 ms.
+The sweep in records is limited by memory bandwidth, not by waiting for each line. We did not keep
+the change.
+
+**What else it touches.** Any search that sweeps many rows' first levels: exact search, and
+searches of many lists at a high tail. Times measured before 2026-12-06 for such searches (the
+REPORT scorecard's exact row; the 10M exact search, last measured on the morning of 2026-12-06)
+describe the sections layout, not the current build. Searches under memory pressure gain from records (P40).
+
+**Next.** A layout with each row's first level in its own section, as before aef3d3e, and its
+later levels in records, as since: the sweep then reads the first level end to end, and a row
+read past its sketch still costs one page for its later levels. The read checks must stay where
+rows lie in records, and the answers must not change.
