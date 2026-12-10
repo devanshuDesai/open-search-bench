@@ -6313,3 +6313,282 @@ pg_proven pins) on Cohere 1M.
 unless `initdb -k`). VectorChord. Damage to the table's heap, which data checksums cover for every
 index alike.
 
+## P84. Read checks: each unit a search reads is checked as it is read (2026-12-10)
+
+**The question.** P83 found that damage below the file system, while the server runs, gave wrong
+rows with no error: 43 of 220 exact searches, for both formats. Postgres checks an index page
+each time the page comes into shared_buffers. Can pg_proven check what each search reads, at
+each read, and at what cost?
+
+**What is checked.** The kernel (proven, PR branch, now at 6a8c8c5) stores a checksum for each
+unit of the cache, in a new layout, PROVEN07:
+- each row's codes at each level, and the copies of rows;
+- each list's sketch blocks and its offsets;
+- the centres, the model (mean, steps, basis), and the ids.
+
+A unit's sum h is Σ m_p·s_p mod 2^64 over its 32-bit words. Here s_p = lo + 45·hi, from the
+word's signed 16-bit halves (what `vpdpwssd` and `vpmaddwd` compute), and the m_p are distinct
+primes between 2^30 and 2^31. A group of units read together (a list's rows at one level, its
+sketch blocks, the centres) is checked by A = Σ h_u and B = Σ u·h_u, where u is the unit's place.
+The scan kernels add the sums from the registers their loads filled, with 32-bit accumulators for
+32 units at a time, and check them before what they read decides anything. Sketch blocks are
+summed right after their sweep, while still in the CPU cache. A list's offsets are checked once
+a search.
+
+What the sums catch:
+- every 1- and 2-bit error in a group;
+- 1 to 4 flips within one word;
+- the same or opposite flips at one place of two rows;
+- two rows swapped, unless the rows differ only in words whose lanes are equal (then the swap
+  is always missed).
+
+Random damage over two or more words is missed about 1 time in 2^43 or less. A word replaced by
+random bits keeps its lane about 1 time in 2^21.5. For comparison, a Postgres page checksum has 16
+bits. CRCs were the first design: they cost 29% to 64% at 64 to 256 lists and 116% exact, so the
+sums replaced them.
+
+**What pg_proven does on damage** (commits d20a984, 6c2544f, 461b776, 9ed966d):
+- An ordered search, a `==>` query and a filter-only bitmap scan that read damaged bytes write a
+  WARNING ("proven: a search of the index's cache read damaged bytes (...): the query reads the
+  table instead, and the cache is made again"), remove the file, and answer from the table under
+  the scan's snapshot.
+- A filter-only scan (filter quals and no `==>` query) reads every row's id. It checks the whole
+  ids section first.
+- An insert into a format 4 index encodes with a copy of the model, checked after the copy.
+- A build checks the cache it has just written.
+- `WITH (read_checks = false)` builds the earlier layout, PROVEN06, with no per-read checks and no
+  per-read cost. Earlier builds can read it. The cache is still checked whole when a server maps
+  it, and by `proven_verify`. Folds keep the build's choice.
+
+**Reviews found one defect in the kernel and one in the column checks.** A sub-agent reviewed
+the kernel change for memory safety, overflow, false alarms, missed damage and the proofs:
+- Overflow: the largest 32-bit sum is about 2^29.6, below 2^31, safe up to 52 units a chunk.
+- False alarms: 222 fuzzed searches on each of 7 shapes gave answers bit for bit the same as the
+  CRC build's, with no damage reported.
+- Missed damage: 2,800 one-bit flips, 0 wrong answers.
+- **The defect:** the cheaper sums changed what kind 2 means and kept its number. A cache from the
+  earlier development build still loaded; every search of good bytes reported damage, and
+  `reseal` wrote past one section into the next. The kernel now writes kind 3, refuses kinds 1
+  and 2 with an error that says to REINDEX, and checks that each check section fits its room
+  before it writes any. Kinds 1 and 2 were never released.
+- A second review, of the column checks, found that the first fix for the old layout (an ERROR
+  that says to REINDEX) also fired on INSERT and VACUUM, and made a format 5 node without a cache
+  read the whole table again every few minutes; that a zeroed range covering a column and its
+  sums passed; and that damaged column bytes in the pages made a loop of remakes. All three were
+  fixed (pg_proven 81f7ac3) and are tested by V9 to V11.
+
+**Tests.** The full once.py suite on pg_proven 81f7ac3 (proven 8b0b3f7): 109 of 110 tests pass.
+W2 failed because the disk filled: its part (e) made two tables of 200,000 rows while the ten
+tables of its earlier parts were still there, with 3.5 GB free. pg_proven b7f9d90 drops those
+tables before part (e). W2 then passed 6 of 6, with 2.7 GB free at the lowest. The first checks of
+this entry ran on 9ed966d, 19 of 19: V1 to V8, R1, formats, F1, F4 and Z9.
+- V4 to V6: damage in a mapped cache, then searches (formats 5 and 4), a format 4 insert, and
+  `==>` queries, from the backend that mapped the file before the damage. Each warns, removes the
+  file and answers right.
+- V7: the magic after a build and a fold, for read_checks off, on and the default.
+- V8: 512 ids each get one bit flipped, so each still names a row a page away. For formats 5 and
+  4, a filter-only count warns and is right. The control, `read_checks = false`, counts 1,956 of
+  2,000 rows with no warning; a new backend counts 2,000.
+
+Kernel tests on 6a8c8c5: lib 32, exact 23 (1 ignored), four 7, lists_used 1, model 6, review 8,
+review_four 22; all pass. On the final build (pg_proven 97e4fb5 on proven 6a8c8c5), 30 targeted
+once.py tests pass: V1 to V11, the formats, R1, F1, F4, Z6, Z9, Q2, P6 and both X3 tests.
+
+**The cost.** On Cohere 1M (768 dimensions, cosine), pg-fold (4 cores, 15 GB), on the final
+build: pg_proven 97e4fb5 on proven 6a8c8c5.
+
+In the kernel alone, alternated in one process, the checks add 13% to 15% to a search with no
+filter: about 0.04 ms at 64 lists and 5.8 ms exact.
+
+In Postgres, `lab/vec/readcost.py` builds the same index twice, `cohere_1m_proven_rc0` with
+`read_checks = false` and `_rc1` with the default, and runs 3 rounds in ABBA and BAAB order. One
+client, 6 runs a setting, plans checked:
+
+| setting | read_checks off | on | change: median of runs (mean) | recall (both) |
+|---|---|---|---|---|
+| exact | 41.76 ms | 48.37 ms | +15.8% (+15.1%) | 1.0 |
+| 64 lists | 1.019 ms | 1.005 ms | −1.4% (+1.7%) | 0.904 |
+| 256 lists | 1.149 ms | 1.169 ms | +1.7% (+4.1%) | 0.9715 |
+| recall 0.95 | 1.163 ms | 1.172 ms | +0.8% (−0.9%) | 0.9715 |
+
+`lab/vec/readcost_alt.py` alternates the two indexes 10 times each: 64 lists 0.952 → 0.992 ms
+(+4.2%), recall 0.95 1.130 → 1.208 ms (+6.9%). So an approximate search with no filter pays about
+0.02 to 0.08 ms for its checks, as in the kernel alone: 2% to 7% of a 1-ms search, less than runs
+differ by. An exact search pays about 6.5 ms, 15%.
+
+The exact search itself, 41.8 ms without checks, took 13.0 to 15.4 ms on 2026-12-03. The read
+checks do not cause that: rc0 has none. A layout the kernel adopted on 2026-12-06 does (P85).
+
+The first measurement, on the build before (pg_proven 32c62a3, proven 8b0b3f7), gave +9.3%
+exact, +22% at 64 lists, +10.7% at 256 lists and +14.7% at recall 0.95. The kernel's checks
+without a filter did not change between the two builds, and 22% of 0.89 ms is 0.20 ms, four times
+the kernel's own cost. So we take that +22% as variation between runs; the table above replaces
+it. At 8 clients on 4 cores, on the build before, the throughput was 3% to 23% lower with checks,
+but the build without checks alone ranged from 2,813 to 3,608 queries a second between runs, so
+those numbers are noise-bound.
+
+A check of these numbers went wrong first, and the error is worth stating. `lab/vec/readcost_alt.py`
+first alternated the two indexes 20 times at 64 lists and at recall 0.95, and found no cost
+(+0.3% to +0.4%). A `perf` profile of the same runs found the same functions in the same shares.
+But the table also holds `cohere_1m_proven`, pgbench.py's index without read checks, and neither
+script checked its plans: the planner read that index in both arms. Its cache also went missing
+during those runs, for a reason found below. readcost_alt.py now drops the third index in each run
+and stops unless the plan reads the index under test.
+
+The cache is 4.1% larger (633 MB against 608 MB). The index in pages is 35 MB for both. Build
+times on the final build: 89.1 s for rc0 (built first) and 72.0 s for rc1.
+
+**A bug the cost runs found: a rolled-back DROP lost the index's cache.** During the runs, the
+cache of `_rc1` was made again from the table three times, and `cohere_1m_proven`'s file was
+removed, with no warning. Each script began a transaction, dropped the other index, searched, and
+rolled back. A backend's first map of a cache sweeps the caches of indexes that are gone, and the
+sweep took the transaction's own uncommitted DROP as the index gone: the catalog lookup sees the
+DROP, and the lock check after it succeeds, because the transaction holds the lock. So it removed
+the file; after the rollback, the index had no cache. A format 5 index then served sequential
+scans until a background worker made its cache again from the table (19 to 59 s at 1M rows
+here). The answers stayed right. A migration that drops or reindexes an index and then rolls back
+hits this, as does a TRUNCATE in a transaction that rolls back. pg_proven 33ab5c0 keeps a file
+whose index the backend holds in ACCESS EXCLUSIVE mode (what DROP INDEX, REINDEX, TRUNCATE and SET
+TABLESPACE take), except while the transaction commits. once.py X3: before the fix, each of the
+three statements lost the file, caused 2 rebuilds and sequential scans; after it, the file stays,
+no rebuild follows, every search takes the index, and a committed DROP still removes the file.
+
+**Upgrades.** An earlier build that reads a PROVEN07 cache stops each search with an ERROR ("not a
+proven segment, or one from another format version"). It does not crash and gives no wrong rows
+(mixed.py). So upgrade standbys before the primary, or build with `read_checks = false` until all
+servers run this build.
+
+**Damage below the file system, again.** `lab/vec/below.py` as in P83, on pg-sb with pg_proven
+97e4fb5, data checksums on; 1 MiB inverted on the device in the middle of each file, with the
+file's inode, size and times unchanged. Searches that differ from a sequential scan in the same
+snapshot, of 220:
+
+| index | case | step | differ | errors | not by index | P83, before read checks |
+|---|---|---|---|---|---|---|
+| p5 | - | before damage | 0 | 0 | 0 | 0 |
+| p4 | - | before damage | 0 | 0 | 0 | 0 |
+| HNSW | - | before damage | 6 | 0 | 0 | 6 |
+| p5 | live | after damage | **0** | 0 | 1 | **43** |
+| p5 | live | after `proven_verify` | 0 | 0 | 0 | 0 |
+| p4 | live | after damage | **0** | 0 | 0 | **43** |
+| p4 | live | after `proven_verify` | 0 | 0 | 0 | 0 |
+| p5 | restart | first searches | 0 | 0 | 1 | 0 |
+| p4 | restart | first searches | 0 | 0 | 0 | 0 |
+| HNSW | restart | first searches | 0 | 220 | 0 | 0 differ, 220 errors |
+
+- With the server running, the first search that read the damaged bytes of each index found
+  them: "row 26222 at level 0 does not match its checksum". It wrote the WARNING, removed the
+  file and answered from the table. The server log has these two warnings and no others from
+  proven. For p5, one search was then planned without the index while its cache was made again.
+- `proven_verify` then found the file sound: it was the one made again.
+- After a restart, as in P83, a server's first map read each file whole and found the damage.
+- HNSW failed all 220 searches after the restart (`invalid page in block 12562`), as in P83.
+- The server log has no crash lines.
+
+**Filter columns.** The cache also holds each filter column's values (8 bytes a row) and NULL
+bits, after the segment. The kernel's sums did not cover them. A damaged value can only drop a
+matching row, never add one: the executor checks each returned row against the query's filter.
+But a dropped row is a wrong answer. A second sub-agent added checks for them (pg_proven
+1798ec6 and 32c62a3):
+- A PROVEN07 cache ends its columns with two 128-byte sums for each column: one of its values
+  and one of its NULL bits. Each sum adds eight 32-bit lanes exactly, plus a Fletcher sum of
+  those (mod 2^64) over each 32 bytes. Each lane starts from an odd seed made from the column, the
+  section and the row count, so zeroed data with its zeroed sums does not pass. It catches every
+  1- and 2-bit error, any change confined to two 32-bit words, and two values swapped. A PROVEN06
+  cache keeps its layout byte for byte.
+- Every pass that reads a column from the map adds what it reads to the sum in the same pass,
+  and checks it before it uses the result: the filter bits (AVX2 and plain), the count of
+  matching rows for several quals, and an array column's signatures. A fold checks each column
+  whole before and after it copies the values. Bits a backend has already computed and keeps
+  in its own memory are not checked again.
+- On a mismatch the scan warns, removes the file and reads the table, as for other damage.
+- Builds 798c198 to 9ed966d (never released) wrote PROVEN07 caches with no column sums, in their
+  files and in their pages. The metapage tells those builds apart (their built bytes end with the
+  columns), and this build reads their columns without checks, as in a PROVEN06 cache; the kernel
+  still checks the rest. A REINDEX gives them sums.
+- The column bytes in the index's pages (from which a cache is made again) are checked against
+  the build's sums before the cache is used. On a mismatch, a scan or insert of a format 4 index
+  gets an ERROR that says the pages are damaged and to REINDEX; VACUUM still runs.
+
+once.py V9 damages the `cat` column under a mapped cache: 398 values changed from 3 to 2, or
+4,096 NULL bits set. For formats 5 and 4, a bitmap scan, ordered searches and `==>` queries
+from the backend that mapped the file all gave right answers, warned and removed the file. The
+control (`read_checks = false`) counted 1,602 of 2,000 rows, and 16 of 20 ordered searches and
+8 of 12 `==>` queries differed, with no warning. A zeroed case (a column's values, NULL bits and
+sums all zeroed) is caught too; its control counted 0 rows and 20 of 20 searches differed. V10
+reads an index of the old layout right after inserts, a fold, deletes with VACUUM and a lost
+cache, with no warning. V11 damages the sums the build writes: the first scan warns and answers
+right; then format 4 gets the damaged-pages ERROR, format 5 answers from the table, and VACUUM
+runs; after a REINDEX both answer by the index.
+
+In a standalone test of the same code on one column of 1M rows, the sum added 0.11 ms (20%) to
+an AVX2 pass with the column in the CPU cache and 0.33 ms (30%) with it out. A backend keeps the
+bits of its 8 latest sets of quals, so a query whose filter repeats one of them pays nothing.
+
+**Under filters.** In the kernel alone the checks first cost more under a filter. A `perf` profile
+of the 1-in-10 case in Postgres, on the build before (2,000 queries a side), put the extra time in
+three places: the kernel's checks outside its fused scans (`check::hard3`, a CRC of each list's
+offsets, with `dir_unit`, `unit2go` and `read_rows`: about 0.25 ms a query), the fused scans
+themselves (about 0.28 ms), and the column sums in pg_proven's filter pass (about 0.11 ms). A
+sub-agent cut the kernel's part (proven 6a8c8c5):
+- A search under a filter that reads no sketch block checks no list's offsets one by one. The
+  offsets section is covered whole by one CRC, checked once a search.
+- CRC-32C folds 4 lanes at a time with VPCLMULQDQ for 256 bytes or more.
+- A list's copies' offsets are read and checked only when the list has copies.
+- An exact search under a filter ranks every centre with the summing kernel when at least 1
+  list in 4 holds a kept row.
+- The basis is checked 16 rows at a time and rotated while those rows are still in the CPU
+  cache.
+
+| kernel alone, filter and setting | before | after |
+|---|---|---|
+| 1 in 10, recall 0.95 | +17.2% | +6.8% |
+| 1 in 10, exact | +31.8% | +21.3% |
+| 1 in 100, recall 0.95 | +17.8% | +7.8% |
+| 1 in 100, exact | +37.3% | +13.8% |
+
+A review of the five commits found no defect. The CRC folding is tested against a plain CRC at
+many lengths, offsets and paths. A new test damages the offsets under a filter and checks that
+the search reports it.
+
+In Postgres, `lab/vec/readcost_filt.py` runs the same two indexes, with filter columns
+`(id % 100)` and `(id % 10)`, and a filter value drawn at random for each query. Plans checked;
+ABBA × 5; 1,000 queries a run (200 for exact). We ran it twice, once with rc0 first in each
+block and once with rc1 first (`--first rc1`). Medians of the 20 runs of each index:
+
+| filter, setting | read_checks off | on | change (rc1 first; rc0 first) | recall (both) |
+|---|---|---|---|---|
+| 1 in 100, recall 0.95 | 2.389 ms | 2.673 ms | +11.9% (+13.0%; +11.3%) | 0.9793 |
+| 1 in 10, recall 0.95 | 2.387 ms | 2.655 ms | +11.2% (+10.9%; +11.8%) | 0.9729 |
+| 1 in 100, exact | 3.588 ms | 4.421 ms | +23.2% (+21.3%; +23.5%) | 1.0 |
+
+The change for each run of the script is of its means, without the rc0-first run's first block
+(see below). On the build before, the same script gave +16.5% and +19.8%, +16.6% and +15.7%, and
++27.9% and +33.7%. So the checks under a filter now cost about 0.27 ms an approximate search and
+0.83 ms an exact one. The kernel alone pays about 0.05 ms and 0.21 ms of that.
+
+The rest, about 0.2 ms an approximate search and 0.6 ms an exact one, is spent in Postgres, and
+we have not yet placed it. The column sums are not most of it. A backend keeps the filter bits of
+its 8 latest sets of quals, so at 1 in 10 about 8 queries in 10 reuse their bits and sum nothing,
+and at 1 in 100 about 9 in 10 compute them again; yet the two cost the same.
+
+**Two runs did not count.**
+- The first run on the final build ran while a background worker made the cache of the table's
+  third index, `cohere_1m_proven`, again from the table. That took 656 s, of which 644 s reading
+  the table; on an idle server it took 31.0 s and 17.6 s. Each timed run holds an ACCESS
+  EXCLUSIVE lock on the table (from the DROP INDEX it rolls back), and the rebuild reads the table
+  in about 92 short transactions, so it could read only between runs. It ended right after the
+  last run. We infer this from the times; we did not trace the locks. A rebuild under such a lock
+  waits, as any reader of the table does; this is a cost of the benchmark's method, not of the
+  product. The run's 108 rows in log.tsv are labeled VOID, and are not used.
+- In the next run (rc0 first in each block), the first run of each case, an rc0 run, took 12.6,
+  10.0 and 8.8 ms, against 2.2 to 2.6 ms (3.3 to 3.9 ms exact) for rc0's later runs. No
+  autovacuum ran then, and the server log is empty for those minutes. On a fresh server, six
+  first runs took 2.1 to 2.8 ms (`blk0.py`). So we ran the script again with rc1 first, and give
+  each run's change without the block of that slow run. The medians in the table use all 20 runs
+  of each index; one slow run does not move a median.
+
+**Not done.** Where the rest of the checks' cost under a filter goes in Postgres. Exact search's
+slowdown since 2026-12-03, which the read checks did not cause (P85). HNSW with data checksums off
+(Postgres 17 and earlier make clusters without them unless `initdb -k`). VectorChord. Damage to
+the table's heap, which data checksums cover for every index alike.
