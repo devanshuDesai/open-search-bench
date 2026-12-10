@@ -7471,3 +7471,5 @@ levels=128,128,256,256	clip=4	k=10	probe=316/316	recall=1.0000	identical=20/20	m
 2026-12-10T19:22:51	qdrant_run	cohere-1m	collection=cohere_1m_int8	version=1.20.3	setting=hnsw_ef=256,acorn	keep_one_in=100	k=10	recall=0.9018	ms_median=16.151	ms_mean=17.414	ms_p95=22.690	srv_ms_median=15.619	pass_medians=15.98/16.15/16.71	nq=500
 2026-12-10T19:23:26	qdrant_clients	cohere-1m	collection=cohere_1m_int8	version=1.20.3	setting=hnsw_ef=256,acorn	keep_one_in=100	clients=8	qps=122
 2026-12-10T19:23:30	qdrant_run	cohere-1m	collection=cohere_1m_int8	version=1.20.3	setting=exact	keep_one_in=100	k=10	recall=0.9998	ms_median=2.003	ms_mean=2.065	ms_p95=2.623	srv_ms_median=1.281	pass_medians=1.96/2.00/2.02	nq=500
+2026-12-10T19:40:03	qdrant_load	cohere-1m	collection=cohere_1m	version=1.20.3	quant=none	points=1000000	indexed_vectors=1000000	segments=4	load_s=33.3	ready_s=826.1
+2026-12-10T19:40:07	qdrant_run	cohere-1m	collection=cohere_1m	version=1.20.3	setting=hnsw_ef=16	keep_one_in=1	k=10	recall=0.8860	ms_median=1.352	ms_mean=1.367	ms_p95=1.644	srv_ms_median=0.692	pass_medians=1.32/1.35/1.43	nq=500
