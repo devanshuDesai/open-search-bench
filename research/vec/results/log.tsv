@@ -7542,3 +7542,7 @@ levels=128,128,256,256	clip=4	k=10	probe=316/316	recall=1.0000	identical=20/20	m
 2026-12-10T19:49:28	pg_clients	cohere-1m	engine=proven	setting=probes=4096	keep_one_in=100	k=10	clients=8	qps=2880	cli_cpu_ms=0.087	busy_cores=3.98	srv_cpu_ms=1.215	build=163ecbd
 2026-12-10T19:56:02	qdrant_load	cohere-1m	collection=cohere_1m_int8	version=1.20.3	quant=int8	points=1000000	indexed_vectors=1000000	segments=4	load_s=33.6	ready_s=391.9
 2026-12-10T19:56:05	qdrant_run	cohere-1m	collection=cohere_1m_int8	version=1.20.3	setting=hnsw_ef=16	keep_one_in=1	k=10	recall=0.8266	ms_median=1.143	ms_mean=1.148	ms_p95=1.293	srv_ms_median=0.468	pass_medians=1.14/1.14/1.17	nq=500
+2026-12-10T19:56:09	qdrant_clients	cohere-1m	collection=cohere_1m_int8	version=1.20.3	setting=hnsw_ef=16	keep_one_in=1	clients=8	qps=2815	cli_cpu_ms=0.381	busy_cores=3.51	srv_cpu_ms=0.765
+2026-12-10T19:56:12	qdrant_run	cohere-1m	collection=cohere_1m_int8	version=1.20.3	setting=hnsw_ef=32	keep_one_in=1	k=10	recall=0.8716	ms_median=1.029	ms_mean=1.123	ms_p95=1.445	srv_ms_median=0.482	pass_medians=0.99/1.03/1.09	nq=500
+2026-12-10T19:56:15	qdrant_clients	cohere-1m	collection=cohere_1m_int8	version=1.20.3	setting=hnsw_ef=32	keep_one_in=1	clients=8	qps=2897	cli_cpu_ms=0.303	busy_cores=3.49	srv_cpu_ms=0.833
+2026-12-10T19:56:18	qdrant_run	cohere-1m	collection=cohere_1m_int8	version=1.20.3	setting=hnsw_ef=64	keep_one_in=1	k=10	recall=0.8970	ms_median=1.064	ms_mean=1.110	ms_p95=1.395	srv_ms_median=0.595	pass_medians=1.06/1.06/1.09	nq=500
