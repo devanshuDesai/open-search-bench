@@ -7192,3 +7192,13 @@ levels=128,128,256,256	clip=4	k=10	probe=316/316	recall=1.0000	identical=20/20	m
 2026-12-10T17:41:46	pg_run	cohere-1m	engine=proven	setting=recall=0.95	keep_one_in=1	k=10	recall=0.9696	ms_median=0.739	ms_mean=0.821	ms_p95=1.233	qps=1218	pass_medians=0.72/0.74/0.74	nq=500	build=163ecbd
 2026-12-10T17:41:48	pg_run	cohere-1m	engine=proven	setting=recall=0.99	keep_one_in=1	k=10	recall=0.9948	ms_median=0.921	ms_mean=0.980	ms_p95=1.375	qps=1021	pass_medians=0.91/0.92/0.96	nq=500	build=163ecbd
 2026-12-10T17:42:05	readcost_cache	cohere-1m	index=rc1	magic=PROVEN07
+2026-12-10T17:42:05	readcost_cache	cohere-1m	index=proven	magic=PROVEN09
+2026-12-10T17:42:05	readcost_cache	cohere-1m	index=rc0	magic=PROVEN08
+2026-12-10T17:42:05	readcost_cache	cohere-1m	index=proven	magic=PROVEN09
+2026-12-10T17:42:22	readcost_cache	cohere-1m	index=rc1	magic=PROVEN07
+2026-12-10T17:42:22	readcost_cache	cohere-1m	index=proven	magic=PROVEN09
+2026-12-10T17:42:45	readcost_cache	cohere-1m	index=rc1	magic=PROVEN07
+2026-12-10T17:42:45	readcost_cache	cohere-1m	index=proven	magic=PROVEN09
+2026-12-10T17:42:46	readcost_run	cohere-1m	index=rc1	round=1	setting=recall=0.95	recall=0.9715	ms_median=0.689	ms_mean=0.744	ms_p95=1.031	pass_medians=0.684/0.689/0.702	nq=200
+2026-12-10T17:42:47	readcost_run	cohere-1m	index=rc1	round=1	setting=probes=64	recall=0.9040	ms_median=0.571	ms_mean=0.589	ms_p95=0.781	pass_medians=0.530/0.571/0.613	nq=200
+2026-12-10T17:42:47	readcost_run	cohere-1m	index=rc1	round=1	setting=probes=256	recall=0.9715	ms_median=0.694	ms_mean=0.743	ms_p95=1.021	pass_medians=0.675/0.694/0.695	nq=200

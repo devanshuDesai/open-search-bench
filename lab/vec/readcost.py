@@ -72,10 +72,12 @@ def magic(c, name):
 
 def others(c, ds, own):
     """The table's indexes other than `own` that are not b-trees: those a search could be planned on."""
-    return [r[0] for r in c.execute(
+    names = c.execute(
         "SELECT i.indexrelid::regclass::text FROM pg_index i JOIN pg_class x ON x.oid = i.indexrelid "
         "JOIN pg_am a ON a.oid = x.relam WHERE i.indrelid = %s::regclass AND a.amname <> 'btree' AND x.relname <> %s",
-        (pgbench.table(ds), own)).fetchall()]
+        (pgbench.table(ds), own)).fetchall()
+    # The benchmark database is SQL_ASCII, so names arrive as bytes (as in pgbench.indexes).
+    return [r[0].decode() if isinstance(r[0], (bytes, bytearray, memoryview)) else r[0] for r in names]
 
 
 def one_client(c, ds, own, Q, gt, rnd):
