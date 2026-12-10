@@ -6679,3 +6679,155 @@ describe the sections layout, not the current build. Searches under memory press
 later levels in records, as since: the sweep then reads the first level end to end, and a row
 read past its sketch still costs one page for its later levels. The read checks must stay where
 rows lie in records, and the answers must not change.
+
+## P86. The first level twice: exact search back to 15 ms, with read checks (2026-12-10)
+
+**The change.** P85 found that row records (kernel aef3d3e) made exact search 2.1 times slower:
+the sweep of every row's first level read it from inside 608-byte records. A sub-agent changed
+the kernel's layout (kernel 762872f). Each row keeps every level in its record, as since
+aef3d3e. Each row's first level (its codes and its numbers) is also stored a second time, the
+rows side by side, in two sections of its own. A sweep of whole lists reads that copy: an exact
+search, one that proves, `within`, and a list read before there is a bar. A row read past its
+sketch reads its record, so it still costs one page under memory pressure. The answers are the
+same, bit for bit. One checksum covers both copies of a row's first level. The format is
+`PROVEN08`, or `PROVEN09` with read checks. This build reads `PROVEN06` and `PROVEN07` caches as
+they are, and a fold, a REINDEX or a cache made again writes the new layout.
+
+An earlier attempt (dc7e467) kept the first level only in its own sections and the later levels
+in records. Exact search gained, but at pg_proven's tail (0.5) a search under memory pressure
+read 57% to 68% more pages, so we did not keep it.
+
+**A review found a gap in the read checks.** A second sub-agent reviewed 762872f. A sweep read
+and checked each row's first level in its own sections, but then bounded a row that went past
+every level (`bounds`, `spread`, `touch_row`, `first_of`) with the record's copy, which no check
+had covered. A damaged byte there could change a row's bounds or drop the row, with no damage
+reported. Kernel 593f720 bounds such a row with the copy its batch read and checked. A new test
+damages the record's first level of the query's own row (codes, error, half norm, and rho on one
+level) on segments of several levels and of one: 42 sweep cases failed on 762872f, and none
+fail on 593f720. A search that reads the record (a sparse filter) reports that damage. The
+review found no other fault in the build, fold, remake, reseal, offsets or bounds. The kernel's
+tests: 103 passed, 0 failed, 1 ignored.
+
+**The kernel alone.** In one process (no Postgres), Cohere 1M, 15,627 lists, read checks on,
+PROVEN09 against PROVEN07 searched in turn, median round of 16: an exact search takes 0.42 of
+the time on 762872f and 0.45 to 0.52 on 593f720 (the two were the same in runs side by side);
+at a tail of 1, 256 and 1,024 lists take 0.83 to 0.86 and 0.70 to 0.76 of the time; at a tail
+of 0.5, 64 to 4,096 lists take 0.98 to 1.01. The rows found are identical. Not all in memory
+(1,000 lists, 256-bit sketches, 40 to 320 lists), a search at a tail of 0.5 reads the same
+4 KiB pages of row data as with PROVEN07, and one at a tail of 1 reads 0.53 to 0.86 times as
+many. A build took 30.1 s against 32.1 s, a fold 0.41 s against 0.39 s.
+
+**The cost in bytes.** 144 bytes a row. On Cohere 1M, `cohere_1m_proven_rc0` (two filter
+columns, no read checks) went from 624,286,920 bytes (PROVEN06) to 768,286,984 (PROVEN08), and
+`cohere_1m_proven` (four filter columns) from 640,536,920 (PROVEN06) to 809,538,328 (PROVEN09:
+144 bytes a row for the copy and 25 for the read checks). Without filter columns a row takes
+752 bytes (777 with read checks), against 608 (633) before.
+
+**In Postgres.** pg_proven 163ecbd, built on kernel 593f720, on pg-fold (Cohere 1M, `vector`,
+cosine, 15,627 lists, 4 cores). REINDEX took 137 s for `cohere_1m_proven`, the first to read
+the table after the server started, and 48 s for `cohere_1m_proven_rc0`; we did not find out
+why the first took 2.9 times as long. The 1M build has taken 65 to 150 s before.
+
+`pgbench.py`'s sweep, 500 queries, one client, the median of three passes (median / p95):
+
+| setting | 2026-12-03 scorecard | 4cf1a30 (P82, records) | 163ecbd (PROVEN09) |
+|---|---|---|---|
+| exact | 15.4 / 21.7 ms | 32.9 / 44.8 ms | 15.8 / 29.2 ms |
+| 64 lists | 0.799 / 1.06 ms | 0.732 / 1.05 ms | 0.750 / 0.95 ms |
+| 256 lists | 0.898 / 1.28 ms | 0.934 / 1.41 ms | 0.870 / 1.24 ms |
+| 1,024 lists | 1.181 / 1.73 ms | 1.240 / 1.94 ms | 1.048 / 1.58 ms |
+| `proven.recall = 0.95` | 0.730 / 1.08 ms | 0.859 / 1.39 ms | 0.739 / 1.23 ms |
+| `proven.recall = 0.99` | 1.017 / 1.58 ms | 1.450 / 2.33 ms | 0.921 / 1.38 ms |
+
+Recall at each setting is that of 4cf1a30 (0.9074, 0.9696, 0.9948, 0.9696, 0.9948). The 2026-12-03
+index had no read checks; this one has them. The exact search's p95 is 29.2 ms against 21.7 ms
+on 2026-12-03; we have not looked into why.
+
+Searched in turn (`readcost.py --pair`, ABBA, three rounds, 200 queries, the median of three
+passes; ranges of the 6 runs a side). The same model in each pair, and the same recall at each
+setting:
+
+| search | PROVEN07 (`_rc1`, 97e4fb5) | PROVEN09 (`cohere_1m_proven`) | ratio of medians |
+|---|---|---|---|
+| exact | 27.6 to 36.9 ms (29.6) | 13.2 to 18.0 ms (15.3) | 0.52 |
+| 64 lists, 0.904 | 0.524 to 0.719 ms (0.560) | 0.498 to 0.637 ms (0.508) | 0.91 |
+| 256 lists, 0.9715 | 0.574 to 0.825 ms (0.653) | 0.589 to 0.691 ms (0.597) | 0.91 |
+| `proven.recall = 0.95`, 0.9715 | 0.621 to 0.849 ms (0.664) | 0.611 to 0.732 ms (0.643) | 0.97 |
+
+Read checks in the new layout, in turn the same way (PROVEN08 against PROVEN09):
+
+| search | PROVEN08 (`_rc0`) | PROVEN09 | ratio of medians |
+|---|---|---|---|
+| exact | 12.9 to 16.4 ms (14.6) | 12.8 to 16.4 ms (14.5) | 0.99 |
+| 64 lists | 0.475 to 0.708 ms (0.623) | 0.520 to 0.747 ms (0.571) | 0.92 |
+| 256 lists | 0.614 to 0.771 ms (0.692) | 0.582 to 0.853 ms (0.618) | 0.89 |
+| `proven.recall = 0.95` | 0.554 to 0.810 ms (0.703) | 0.619 to 0.878 ms (0.706) | 1.00 |
+
+In P84 (PROVEN06 against PROVEN07) read checks made an exact search 15% slower. In the new
+layout the exact search reads the first level from its dense copy, and these runs show no cost.
+The approximate searches' ranges overlap in both tables.
+
+Under a filter on a column the index holds (`readcost_filt.py --pair`, three blocks, the median
+of 6 runs a side):
+
+| search | PROVEN07 | PROVEN09 |
+|---|---|---|
+| 1 row in 100, exact | 2.49 to 3.24 ms (2.59) | 2.49 to 2.72 ms (2.56) |
+| 1 in 100, `proven.recall = 0.95` (0.9793) | 1.60 to 2.62 ms (1.67) | 1.59 to 1.99 ms (1.60) |
+| 1 in 10, `proven.recall = 0.95` (0.9729) | 1.27 to 1.97 ms (1.62) | 1.29 to 1.74 ms (1.52) |
+
+Read checks under a filter, in turn the same way (PROVEN08 against PROVEN09, the session after):
+
+| search | PROVEN08 (`_rc0`) | PROVEN09 | ratio of medians |
+|---|---|---|---|
+| 1 in 100, exact | 2.01 to 2.57 ms (2.56) | 2.78 to 3.16 ms (2.92) | 1.14 |
+| 1 in 100, `proven.recall = 0.95` | 1.30 to 1.86 ms (1.63) | 1.58 to 1.95 ms (1.62) | 0.99 |
+| 1 in 10, `proven.recall = 0.95` | 1.15 to 1.33 ms (1.24) | 1.33 to 1.52 ms (1.39) | 1.12 |
+
+So under a filter read checks still cost up to 14% (0.15 to 0.37 ms), as in P84 (11% to 23%).
+The same PROVEN09 index's exact search took 2.56 ms in the session before and 2.92 ms in this
+one: between sessions the times move by as much as the cost. The PROVEN08 index holds two
+filter columns, the PROVEN09 one four; a search reads only the column it filters on.
+
+The first run of the paired part failed on a fault in `readcost.py`'s new `--pair`: in the
+benchmark database (SQL_ASCII) index names arrive as bytes, and `DROP INDEX b'...'` failed. The
+fix (eebdc47) decodes them; the tables above are from the run after it.
+
+**Tests on the new layout.**
+- once.py, the whole suite on 1607f70 (kernel 762872f): 111 of 112 passed. W2 failed for lack
+  of disk ("could not extend file"); after we freed 400 MB, W2 alone passed (6 of 6). V7, V9 and
+  V10 check the new magic numbers.
+- once.py Q7, V1 to V11 and R6 on 163ecbd (kernel 593f720): 13 of 13 passed.
+- check.sql with check_damage.sql, on a fresh cluster with `proven.preload`: passed (exit 0,
+  162 s), with damage passes on PROVEN09 segments whose last level has 4 and 8 bits. To get there
+  we raised one limit: check.sql required a cache with 4-bit levels to be under 0.95 of the 8-bit
+  one's size; with the first level twice the ratio is 0.9504 (on that test's table, 4-bit levels
+  save about 16 bytes a row), and the limit is now 0.96 (45f65ca). psql stops at the first error,
+  so check_damage.sql had not run since read checks became the default.
+- below.py (P83) on 163ecbd: 1 MiB of a cache file damaged on the device under a running server,
+  and before a restart: formats 5 and 4 gave 0 of 220 searches wrong rows in each case, and
+  HNSW's 220 searches stopped with a page checksum error. No crash.
+
+**Upgrade and downgrade.** `compat.py` (P82), old 97e4fb5 (kernel 6a8c8c5) against new 163ecbd,
+50,000 Cohere rows a table, formats 5 and 4 (`vector` and `halfvec`), 40 searches a check. We
+added a phase, P2r: REINDEX under the old build after a downgrade.
+- P0, old: a5 and a4 built; 0 of 40 differ from a sequential scan, before and after 3,000 inserts
+  and a fold.
+- P1, new (a binary upgrade): a5 and a4 read as they were; b5 and b4 built by the new build; 0 of
+  40 differ, before and after inserts and a fold; `proven_verify` passes.
+- P2, old again (a downgrade): every search and every insert, on all four tables, stopped with
+  the ERROR "not a proven segment, or one from another format version". a5 and a4 too: P1's
+  fold had written their caches in the new layout. The tables took no rows. No crash and no
+  wrong rows.
+- P2r, old: REINDEX of each index (2.5 to 2.6 s at 53,000 to 56,000 rows); then 0 of 40 differ,
+  before and after inserts and a fold.
+- P3, `pg_upgrade --link` to the new build: exit 0; 0 of 40 differ, before and after inserts and
+  a fold; `proven_verify` passes.
+No phase had a crash line in the server's log. So after a downgrade, the table takes no inserts
+until each proven index on it is made again by REINDEX.
+
+**What changes for users.** Exact search on Cohere 1M is back to its time before records, with
+read checks on. Approximate searches are no slower. A cache takes 144 bytes a row more (777
+against 633 with read checks). Earlier builds cannot read the new layout, so standbys must be
+upgraded before the primary, and going back to an earlier build needs a REINDEX of each proven
+index under it.
