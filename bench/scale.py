@@ -9,10 +9,16 @@ Two halves:
   judged files leave every switch at its default, off (ruling R3: what the switches' presence
   costs); each `-on` file sets the four `bitbm25.enable_*` switches first, each
   `-enable_<switch>` file that switch alone (head only), recorded for D6.
+- Part B's (Task B6): `det-setup` also copies the clean table into `docs_eight`, its index built
+  into 8 segments (`target_segment_count`, where the build has it): the `eight-*` files run
+  today's top 10 and count there, reported against `docs_bb` on the same side (what 8 segments
+  cost today's serial queries).
 - The per-wave gate's (`bench/wave.py --modules bench.scale`): `WAVE_WORKLOADS` (covered-only
-  output and the foreign-key join's top 10 over the gate's corpus), `COLD_WORKLOADS` (a restart,
-  then `bitbm25.prewarm` of the clean index before the cold queries), `PG_SEARCH` (pg_search's
-  counterparts).
+  output and the foreign-key join's top 10 over the gate's corpus; Part B's top 10 and count over
+  `sc_big`, the corpus repeated to 5,000,000 rows and indexed into 8 segments, with 4 workers and
+  serially, and over `sc_eight`, the corpus indexed into 8 segments), `COLD_WORKLOADS` (a restart,
+  then `bitbm25.prewarm` of the clean index before the cold queries), `BUILD_WORKLOADS` (Part B's
+  `CREATE INDEX` over the corpus with 1, 2 and 4 workers), `PG_SEARCH` (pg_search's counterparts).
 
 Usage (from the repo root):
     uv run python -m bench.scale det-setup DSN
@@ -78,6 +84,15 @@ def det_setup(dsn: str) -> None:
     _copy(c, "sparse_t", "id, body, sparse", ((i, d, d if i in sparse else None) for i, d in enumerate(docs)))
     c.execute(f"CREATE INDEX sparse_t_idx ON sparse_t USING bitbm25 (body, sparse) {ws}")
     _scale_tables(c, docs)
+    # Part B's: the clean table indexed into 8 segments (a build without the option has no copy)
+    c.execute("CREATE TABLE docs_eight AS SELECT * FROM docs_bb")
+    try:
+        with c.transaction():
+            c.execute("SET LOCAL maintenance_work_mem = '256MB'")
+            c.execute("CREATE INDEX docs_eight_idx ON docs_eight USING bitbm25 (body) WITH (tokenizer = 'whitespace', target_segment_count = 8)")
+    except Exception as e:  # noqa: BLE001 (a baseline before the option: reported, not set up)
+        print(f"docs_eight: no index ({str(e).splitlines()[0]})")
+        c.execute("DROP TABLE docs_eight")
     c.execute("VACUUM ANALYZE")
     c.execute("CHECKPOINT")
 
@@ -101,12 +116,18 @@ def judged() -> dict:
 
 def reported() -> dict:
     """{name: [statement]}: covered-only output (all-visible) and the foreign-key join's top 10,
-    run with the switches off and (their `-on` files) on."""
+    run with the switches off and (their `-on` files) on; Part B's `eight-*`: today's top 10 and
+    count of OR and AND on `docs_eight` (8 segments), against `docs_bb`'s `*-clean`."""
     ors = [" OR ".join(t) for t in _queries("or")]
-    return {
+    out = {
         "covered-only": [COVERED.format(t="covered") % _lit(t) + ";" for t in ors],
         "join-top10": [JOIN.format(p="posts", a="authors") % _lit(t) + ";" for t in ors],
     }
+    for kind, join in (("or", " OR "), ("and", " ")):
+        texts = [join.join(t) for t in _queries(kind)]
+        out[f"eight-top10-{kind}"] = [f"SELECT id FROM docs_eight WHERE body ==> {_lit(t)} {TOP};" for t in texts]
+        out[f"eight-count-{kind}"] = [f"SELECT count(*) FROM docs_eight WHERE body ==> {_lit(t)};" for t in texts]
+    return out
 
 
 def det_sql(dirname: str) -> None:
@@ -151,10 +172,30 @@ def check(dsn: str, dirname: str, which: str = "all") -> None:
 
 
 # The per-wave gate's: over the gate's corpus (`sc_covered`, `sc_posts`, `sc_authors`), each `%s`
-# the dataset's OR query; the switches as the server's defaults set them.
+# the dataset's OR query; the switches as the server's defaults set them. Part B's: `sc_big` (the
+# corpus repeated to 5,000,000 rows, 8 segments) with 4 workers and with none, `sc_eight` (the
+# corpus, 8 segments) as the server plans it; a workload's leading `SET` lines run once on its
+# connection.
+BIG = 5_000_000
+FOUR = "SET max_parallel_workers_per_gather = 4;\nSET bitbm25.max_parallel_workers = 4;\n"
+SERIAL = "SET max_parallel_workers_per_gather = 0;\n"
+TOP10 = f"SELECT id FROM {{t}} WHERE body ==> %s {TOP}"
+COUNT = "SELECT count(*) FROM {t} WHERE body ==> %s"
 WAVE_WORKLOADS = [
     ("scale-covered-only", COVERED.format(t="sc_covered")),
     ("scale-join-top10", JOIN.format(p="sc_posts", a="sc_authors")),
+    ("scale-5m-top10-4w", FOUR + TOP10.format(t="sc_big")),
+    ("scale-5m-top10-serial", SERIAL + TOP10.format(t="sc_big")),
+    ("scale-5m-count-4w", FOUR + COUNT.format(t="sc_big")),
+    ("scale-5m-count-serial", SERIAL + COUNT.format(t="sc_big")),
+    ("scale-eight-top10", TOP10.format(t="sc_eight")),
+    ("scale-eight-count", COUNT.format(t="sc_eight")),
+]
+
+# Part B's builds over the corpus (`sc_build`, `parallel_workers = 4`): 1, 2 and 4 workers
+BUILD_WORKLOADS = [
+    (f"scale-build-{w}w", f"SET max_parallel_maintenance_workers = {w};\nCREATE INDEX sc_build_idx ON sc_build USING bitbm25 (body) WITH (tokenizer = 'whitespace')")
+    for w in (1, 2, 4)
 ]
 
 # after the restart, before the cold queries
@@ -164,16 +205,30 @@ COLD_WORKLOADS = [("cold_prewarm", "SELECT bitbm25.prewarm('docs_bb_idx')")]
 PG_SEARCH = {
     "scale-covered-only": "SELECT id, price FROM {t} WHERE body @@@ %s ORDER BY pdb.score(id) DESC LIMIT 10",
     "scale-join-top10": "SELECT p.id, a.name FROM {p} p JOIN {a} a ON a.id = p.author_id WHERE p.body @@@ %s ORDER BY pdb.score(p.id) DESC LIMIT 10",
+    "scale-5m-top10-4w": "SET max_parallel_workers_per_gather = 4;\nSELECT id FROM {t} WHERE body @@@ %s ORDER BY pdb.score(id) DESC LIMIT 10",
+    "scale-5m-count-4w": "SET max_parallel_workers_per_gather = 4;\nSELECT count(*) FROM {t} WHERE body @@@ %s",
+    "scale-build-4w": "SET max_parallel_maintenance_workers = 4;\nCREATE INDEX {t}_idx ON {t} USING bm25 (id, body) WITH (key_field = 'id')",
 }
 
 
 def WAVE_SETUP(con, docs, side: str) -> None:
-    """`sc_covered`, `sc_posts` and `sc_authors` over the gate's corpus, once."""
-    if con.execute("SELECT to_regclass('sc_posts_idx') IS NOT NULL").fetchone()[0]:
-        return
+    """`sc_covered`, `sc_posts` and `sc_authors` over the gate's corpus; Part B's `sc_build`,
+    `sc_eight` and `sc_big`; each once."""
     con.execute("CREATE EXTENSION IF NOT EXISTS pg_bitbm25")
-    con.execute("DROP TABLE IF EXISTS sc_covered, sc_posts, sc_authors")
-    _scale_tables(con, docs, "sc_")
+    if not con.execute("SELECT to_regclass('sc_posts_idx') IS NOT NULL").fetchone()[0]:
+        con.execute("DROP TABLE IF EXISTS sc_covered, sc_posts, sc_authors")
+        _scale_tables(con, docs, "sc_")
+    if not con.execute("SELECT to_regclass('sc_big_idx') IS NOT NULL").fetchone()[0]:
+        con.execute("DROP TABLE IF EXISTS sc_build, sc_eight, sc_big")
+        con.execute("CREATE TABLE sc_build (id bigint NOT NULL, body text NOT NULL) WITH (parallel_workers = 4)")
+        _copy(con, "sc_build", "id, body", enumerate(docs))
+        n = len(docs)
+        con.execute("CREATE TABLE sc_eight AS SELECT * FROM sc_build")
+        con.execute("CREATE TABLE sc_big (id bigint NOT NULL, body text NOT NULL)")
+        con.execute(f"INSERT INTO sc_big SELECT r * {n} + id, body FROM generate_series(0, {(BIG - 1) // n}) r, sc_build WHERE r * {n} + id < {BIG}")
+        for t in ("sc_eight", "sc_big"):
+            con.execute(f"CREATE INDEX {t}_idx ON {t} USING bitbm25 (body) WITH (tokenizer = 'whitespace', target_segment_count = 8)")
+        con.execute("VACUUM ANALYZE sc_build, sc_eight, sc_big")
     con.execute("CHECKPOINT")
 
 

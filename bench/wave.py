@@ -351,13 +351,19 @@ def _p99(lat: list[float]) -> float:
 
 def _sql_timed(sql: str, texts: list[str], min_s: float):
     """A SQL workload on one connection: an untimed pass, then passes until `min_s` of query time.
-    Each `%s` in the SQL is the query."""
+    Each `%s` in the SQL is the query; its leading `SET ...;` lines run once, untimed, first."""
     import psycopg
 
     from .engines import postgres
 
+    sets = []
+    while sql.startswith("SET "):
+        first, sql = sql.split(";\n", 1)
+        sets.append(first)
     n = sql.count("%s")
     with psycopg.connect(postgres.DSN, autocommit=True) as c:
+        for s in sets:
+            c.execute(s)
         for t in texts:
             c.execute(sql, [t] * n).fetchall()
         lat = []
