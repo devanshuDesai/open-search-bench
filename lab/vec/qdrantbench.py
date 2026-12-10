@@ -86,8 +86,11 @@ def request(name, v, ef=None, exact=False, oversampling=None, keep=0, acorn=Fals
                          limit=10, params=params, with_payload=g.WithPayloadSelector(enable=False), **({"filter": flt} if flt else {}))
 
 
-def client(reqs, ready, go, out):
-    """One channel of a throughput run, in its own process: the requests once, timed from `go`."""
+def client(wire, ready, go, out):
+    """One channel of a throughput run, in its own process: the requests once, timed from `go`.
+    The requests arrive serialized (protobuf classes do not pickle) and are parsed before the clock."""
+    from qdrant_client import grpc as g
+    reqs = [g.QueryPoints.FromString(b) for b in wire]
     stub = connect().grpc_points
     for r in reqs[:10]:
         stub.Query(r)
@@ -102,7 +105,8 @@ def client(reqs, ready, go, out):
 def throughput(reqs, clients):
     ctx = multiprocessing.get_context("spawn")
     ready, go, out = ctx.Semaphore(0), ctx.Event(), ctx.Queue()
-    procs = [ctx.Process(target=client, args=(reqs, ready, go, out)) for _ in range(clients)]
+    wire = [r.SerializeToString() for r in reqs]
+    procs = [ctx.Process(target=client, args=(wire, ready, go, out)) for _ in range(clients)]
     for p in procs:
         p.start()
     for _ in procs:
