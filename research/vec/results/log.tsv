@@ -7432,3 +7432,5 @@ levels=128,128,256,256	clip=4	k=10	probe=316/316	recall=1.0000	identical=20/20	m
 2026-12-10T19:09:07	pg_clients	cohere-1m	engine=proven	setting=probes=1024	keep_one_in=100	k=10	clients=8	qps=3650	build=163ecbd
 2026-12-10T19:09:10	pg_clients	cohere-1m	engine=proven	setting=probes=2048	keep_one_in=100	k=10	clients=8	qps=3398	build=163ecbd
 2026-12-10T19:09:13	pg_clients	cohere-1m	engine=proven	setting=probes=4096	keep_one_in=100	k=10	clients=8	qps=2565	build=163ecbd
+2026-12-10T19:15:59	qdrant_load	cohere-1m	collection=cohere_1m_int8	version=1.20.3	quant=int8	points=1000000	indexed_vectors=1000000	segments=4	load_s=34.4	ready_s=404.8
+2026-12-10T19:16:02	qdrant_run	cohere-1m	collection=cohere_1m_int8	version=1.20.3	setting=hnsw_ef=16	keep_one_in=1	k=10	recall=0.8296	ms_median=0.711	ms_mean=0.724	ms_p95=0.835	srv_ms_median=0.313	pass_medians=0.71/0.71/0.80	nq=500
