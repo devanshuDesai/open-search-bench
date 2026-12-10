@@ -7136,3 +7136,12 @@ levels=128,128,256,256	clip=4	k=10	probe=316/316	recall=1.0000	identical=20/20	m
 2026-12-10T11:50:14	readcost_filt	cohere-1m	index=rc0	run=17	setting=1in100_exact	recall=1.0000	ms_median=3.396	ms_mean=3.586	ms_p95=5.018	nq=200	build=pg_proven-97e4fb5-rc1first
 2026-12-10T11:50:15	readcost_filt	cohere-1m	index=rc0	run=18	setting=1in100_exact	recall=1.0000	ms_median=3.478	ms_mean=3.611	ms_p95=4.720	nq=200	build=pg_proven-97e4fb5-rc1first
 2026-12-10T11:50:17	readcost_filt	cohere-1m	index=rc1	run=19	setting=1in100_exact	recall=1.0000	ms_median=4.718	ms_mean=4.838	ms_p95=6.127	nq=200	build=pg_proven-97e4fb5-rc1first
+2026-12-10T11:53:01	below	cohere-100k/50k	engine=proven	index=p5	case=none	step=before damage	queries=220	differ=0	errors=0	not_by_index=0	first_error=-	data_checksums=on	build=pg_proven-97e4fb5
+2026-12-10T11:54:02	below	cohere-100k/50k	engine=proven	index=p4	case=none	step=before damage	queries=220	differ=0	errors=0	not_by_index=0	first_error=-	data_checksums=on	build=pg_proven-97e4fb5
+2026-12-10T11:55:05	below	cohere-100k/50k	engine=hnsw	index=h	case=none	step=before damage	queries=220	differ=6	errors=0	not_by_index=0	first_error=-	data_checksums=on	build=pg_proven-97e4fb5
+2026-12-10T11:56:00	below	cohere-100k/50k	engine=proven	index=p5	case=live	step=after damage	queries=220	differ=0	errors=0	not_by_index=1	first_error=-	visible=True	metadata_same=True	mapped_by=0	build=pg_proven-97e4fb5
+2026-12-10T11:57:23	below	cohere-100k/50k	engine=proven	index=p5	case=live	step=after proven_verify	queries=220	differ=0	errors=0	not_by_index=0	first_error=-	waited_s=51	verify=cache_file:true;exact_answers:true	build=pg_proven-97e4fb5
+2026-12-10T11:58:14	below	cohere-100k/50k	engine=proven	index=p4	case=live	step=after damage	queries=220	differ=0	errors=0	not_by_index=0	first_error=-	visible=True	metadata_same=True	mapped_by=0	build=pg_proven-97e4fb5
+2026-12-10T11:59:35	below	cohere-100k/50k	engine=proven	index=p4	case=live	step=after proven_verify	queries=220	differ=0	errors=0	not_by_index=0	first_error=-	waited_s=49	verify=cache_file:true;exact_answers:true	build=pg_proven-97e4fb5
+2026-12-10T12:00:25	below	cohere-100k/50k	engine=proven	index=p5	case=restart	step=first searches	queries=220	differ=0	errors=0	not_by_index=1	first_error=-	metadata_same=True	build=pg_proven-97e4fb5
+2026-12-10T12:01:12	below	cohere-100k/50k	engine=proven	index=p5	case=restart	step=recovered	queries=220	differ=0	errors=0	not_by_index=0	first_error=-	waited_s=47	build=pg_proven-97e4fb5
