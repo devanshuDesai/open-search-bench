@@ -7437,3 +7437,35 @@ levels=128,128,256,256	clip=4	k=10	probe=316/316	recall=1.0000	identical=20/20	m
 2026-12-10T19:18:46	qdrant_run	cohere-1m	collection=cohere_1m_int8	version=1.20.3	setting=hnsw_ef=16	keep_one_in=100	k=10	recall=0.8764	ms_median=1.072	ms_mean=1.093	ms_p95=1.232	srv_ms_median=0.536	pass_medians=0.94/1.07/1.10	nq=500
 2026-12-10T19:18:49	qdrant_clients	cohere-1m	collection=cohere_1m_int8	version=1.20.3	setting=hnsw_ef=16	keep_one_in=100	clients=8	qps=2655
 2026-12-10T19:18:51	qdrant_run	cohere-1m	collection=cohere_1m_int8	version=1.20.3	setting=hnsw_ef=32	keep_one_in=100	k=10	recall=0.8926	ms_median=0.916	ms_mean=0.969	ms_p95=1.277	srv_ms_median=0.457	pass_medians=0.89/0.92/0.92	nq=500
+2026-12-10T19:18:55	qdrant_clients	cohere-1m	collection=cohere_1m_int8	version=1.20.3	setting=hnsw_ef=32	keep_one_in=100	clients=8	qps=2624
+2026-12-10T19:18:57	qdrant_run	cohere-1m	collection=cohere_1m_int8	version=1.20.3	setting=hnsw_ef=64	keep_one_in=100	k=10	recall=0.8986	ms_median=1.095	ms_mean=1.105	ms_p95=1.366	srv_ms_median=0.598	pass_medians=1.06/1.09/1.20	nq=500
+2026-12-10T19:19:02	qdrant_clients	cohere-1m	collection=cohere_1m_int8	version=1.20.3	setting=hnsw_ef=64	keep_one_in=100	clients=8	qps=1968
+2026-12-10T19:19:05	qdrant_run	cohere-1m	collection=cohere_1m_int8	version=1.20.3	setting=hnsw_ef=128	keep_one_in=100	k=10	recall=0.9016	ms_median=1.574	ms_mean=1.598	ms_p95=1.901	srv_ms_median=0.893	pass_medians=1.53/1.57/1.68	nq=500
+2026-12-10T19:19:10	qdrant_clients	cohere-1m	collection=cohere_1m_int8	version=1.20.3	setting=hnsw_ef=128	keep_one_in=100	clients=8	qps=1723
+2026-12-10T19:19:14	qdrant_run	cohere-1m	collection=cohere_1m_int8	version=1.20.3	setting=hnsw_ef=256	keep_one_in=100	k=10	recall=0.9018	ms_median=1.845	ms_mean=1.922	ms_p95=2.450	srv_ms_median=1.224	pass_medians=1.66/1.84/1.87	nq=500
+2026-12-10T19:19:18	qdrant_clients	cohere-1m	collection=cohere_1m_int8	version=1.20.3	setting=hnsw_ef=256	keep_one_in=100	clients=8	qps=1594
+2026-12-10T19:19:23	qdrant_run	cohere-1m	collection=cohere_1m_int8	version=1.20.3	setting=hnsw_ef=512	keep_one_in=100	k=10	recall=0.9018	ms_median=1.929	ms_mean=1.987	ms_p95=2.483	srv_ms_median=1.423	pass_medians=1.92/1.93/2.58	nq=500
+2026-12-10T19:19:29	qdrant_clients	cohere-1m	collection=cohere_1m_int8	version=1.20.3	setting=hnsw_ef=512	keep_one_in=100	clients=8	qps=1081
+2026-12-10T19:19:35	qdrant_run	cohere-1m	collection=cohere_1m_int8	version=1.20.3	setting=hnsw_ef=1024	keep_one_in=100	k=10	recall=0.9018	ms_median=3.354	ms_mean=3.295	ms_p95=3.764	srv_ms_median=2.779	pass_medians=3.17/3.35/3.41	nq=500
+2026-12-10T19:19:44	qdrant_clients	cohere-1m	collection=cohere_1m_int8	version=1.20.3	setting=hnsw_ef=1024	keep_one_in=100	clients=8	qps=649
+2026-12-10T19:19:47	qdrant_run	cohere-1m	collection=cohere_1m_int8	version=1.20.3	setting=hnsw_ef=64,oversampling=1.0	keep_one_in=100	k=10	recall=0.9940	ms_median=1.251	ms_mean=1.283	ms_p95=1.578	srv_ms_median=0.628	pass_medians=1.22/1.25/1.29	nq=500
+2026-12-10T19:19:51	qdrant_clients	cohere-1m	collection=cohere_1m_int8	version=1.20.3	setting=hnsw_ef=64,oversampling=1.0	keep_one_in=100	clients=8	qps=2323
+2026-12-10T19:19:53	qdrant_run	cohere-1m	collection=cohere_1m_int8	version=1.20.3	setting=hnsw_ef=64,oversampling=2.0	keep_one_in=100	k=10	recall=0.9948	ms_median=1.110	ms_mean=1.105	ms_p95=1.289	srv_ms_median=0.607	pass_medians=1.07/1.11/1.17	nq=500
+2026-12-10T19:19:57	qdrant_clients	cohere-1m	collection=cohere_1m_int8	version=1.20.3	setting=hnsw_ef=64,oversampling=2.0	keep_one_in=100	clients=8	qps=2162
+2026-12-10T19:20:00	qdrant_run	cohere-1m	collection=cohere_1m_int8	version=1.20.3	setting=hnsw_ef=128,oversampling=1.0	keep_one_in=100	k=10	recall=0.9984	ms_median=1.527	ms_mean=1.541	ms_p95=1.777	srv_ms_median=0.901	pass_medians=1.45/1.53/1.55	nq=500
+2026-12-10T19:20:05	qdrant_clients	cohere-1m	collection=cohere_1m_int8	version=1.20.3	setting=hnsw_ef=128,oversampling=1.0	keep_one_in=100	clients=8	qps=1656
+2026-12-10T19:20:08	qdrant_run	cohere-1m	collection=cohere_1m_int8	version=1.20.3	setting=hnsw_ef=128,oversampling=2.0	keep_one_in=100	k=10	recall=0.9992	ms_median=1.575	ms_mean=1.591	ms_p95=1.789	srv_ms_median=0.907	pass_medians=1.54/1.58/1.58	nq=500
+2026-12-10T19:20:13	qdrant_clients	cohere-1m	collection=cohere_1m_int8	version=1.20.3	setting=hnsw_ef=128,oversampling=2.0	keep_one_in=100	clients=8	qps=1792
+2026-12-10T19:20:17	qdrant_run	cohere-1m	collection=cohere_1m_int8	version=1.20.3	setting=hnsw_ef=256,oversampling=1.0	keep_one_in=100	k=10	recall=0.9990	ms_median=1.978	ms_mean=1.984	ms_p95=2.449	srv_ms_median=1.314	pass_medians=1.50/1.98/2.02	nq=500
+2026-12-10T19:20:21	qdrant_clients	cohere-1m	collection=cohere_1m_int8	version=1.20.3	setting=hnsw_ef=256,oversampling=1.0	keep_one_in=100	clients=8	qps=1514
+2026-12-10T19:20:25	qdrant_run	cohere-1m	collection=cohere_1m_int8	version=1.20.3	setting=hnsw_ef=256,oversampling=2.0	keep_one_in=100	k=10	recall=0.9998	ms_median=1.960	ms_mean=1.984	ms_p95=2.403	srv_ms_median=1.290	pass_medians=1.82/1.96/2.07	nq=500
+2026-12-10T19:20:31	qdrant_clients	cohere-1m	collection=cohere_1m_int8	version=1.20.3	setting=hnsw_ef=256,oversampling=2.0	keep_one_in=100	clients=8	qps=1318
+2026-12-10T19:20:35	qdrant_run	cohere-1m	collection=cohere_1m_int8	version=1.20.3	setting=hnsw_ef=512,oversampling=1.0	keep_one_in=100	k=10	recall=0.9990	ms_median=2.342	ms_mean=2.304	ms_p95=2.745	srv_ms_median=1.780	pass_medians=2.33/2.34/2.44	nq=500
+2026-12-10T19:20:42	qdrant_clients	cohere-1m	collection=cohere_1m_int8	version=1.20.3	setting=hnsw_ef=512,oversampling=1.0	keep_one_in=100	clients=8	qps=1060
+2026-12-10T19:20:47	qdrant_run	cohere-1m	collection=cohere_1m_int8	version=1.20.3	setting=hnsw_ef=512,oversampling=2.0	keep_one_in=100	k=10	recall=0.9998	ms_median=2.521	ms_mean=2.501	ms_p95=2.849	srv_ms_median=1.868	pass_medians=2.45/2.52/2.53	nq=500
+2026-12-10T19:20:53	qdrant_clients	cohere-1m	collection=cohere_1m_int8	version=1.20.3	setting=hnsw_ef=512,oversampling=2.0	keep_one_in=100	clients=8	qps=997
+2026-12-10T19:21:08	qdrant_run	cohere-1m	collection=cohere_1m_int8	version=1.20.3	setting=hnsw_ef=64,acorn	keep_one_in=100	k=10	recall=0.9018	ms_median=8.298	ms_mean=7.953	ms_p95=9.729	srv_ms_median=7.684	pass_medians=6.52/8.30/8.67	nq=500
+2026-12-10T19:21:25	qdrant_clients	cohere-1m	collection=cohere_1m_int8	version=1.20.3	setting=hnsw_ef=64,acorn	keep_one_in=100	clients=8	qps=276
+2026-12-10T19:21:51	qdrant_run	cohere-1m	collection=cohere_1m_int8	version=1.20.3	setting=hnsw_ef=128,acorn	keep_one_in=100	k=10	recall=0.9018	ms_median=13.262	ms_mean=12.696	ms_p95=14.910	srv_ms_median=12.652	pass_medians=11.76/13.26/13.99	nq=500
+2026-12-10T19:22:16	qdrant_clients	cohere-1m	collection=cohere_1m_int8	version=1.20.3	setting=hnsw_ef=128,acorn	keep_one_in=100	clients=8	qps=180
+2026-12-10T19:22:51	qdrant_run	cohere-1m	collection=cohere_1m_int8	version=1.20.3	setting=hnsw_ef=256,acorn	keep_one_in=100	k=10	recall=0.9018	ms_median=16.151	ms_mean=17.414	ms_p95=22.690	srv_ms_median=15.619	pass_medians=15.98/16.15/16.71	nq=500
