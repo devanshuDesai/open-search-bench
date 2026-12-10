@@ -1,0 +1,178 @@
+"""Qdrant on the same rows and queries as pgbench.py: load time, latency and recall, throughput, filters.
+
+Qdrant runs as its own server (lab/vec/qdrant.sh starts the release binary on loopback, with
+telemetry off). This script reaches it over gRPC through the official client's stub (qdrant-client):
+each request message is built before the clock starts, and only the call is timed, so the client
+adds as little as it can. pgbench.py times each query through psycopg in the same way (a prepared
+statement, binary results); both include the round trip on loopback. Qdrant also reports the time
+it spent on each query (`time` in its reply), logged as srv_ms_median.
+
+  python -I lab/vec/qdrantbench.py load cohere-1m [--collection C] [--quant int8]
+  python -I lab/vec/qdrantbench.py run cohere-1m [--collection C] [--nq 500] [--clients 8] [--keep 100]
+
+load: a collection with cosine distance and Qdrant's defaults for the graph (m 16, ef_construct 100)
+and for the optimizer; with --quant int8, scalar quantization (quantile 0.99, kept in memory), the
+setting Qdrant's documentation gives for speed. Each point has the payload m100 = id % 100 and
+m10 = id % 10, both indexed as integers before any point is loaded, so the graph is built with
+them (Qdrant's filterable HNSW). Logged: the seconds to load every point, and to the collection's
+status green with every vector indexed.
+
+run: for each setting, the query set once untimed and three timed passes; the row logged is the
+middle pass, as pgbench.py logs. Settings: hnsw_ef 16 to 1024; with quantization, rescoring at
+oversampling 1 and 2; and exact (Qdrant's scan of every vector: 20 queries, one pass, as
+pgbench.py times its sequential scan). With --keep N, the filter m{N} = 7 (or 3: pgbench.residue),
+scored against the exact nearest of the rows that pass (pgbench.filtered_truth), also with ACORN.
+With --clients C, each approximate setting runs again from C processes at once, each with its own
+channel (queries a second; pgbench.throughput's rule).
+"""
+import argparse, multiprocessing, sys, time
+
+import numpy as np
+
+sys.path.insert(0, __file__.rsplit("/", 1)[0])
+import pgbench
+from common import Dataset, log, recall
+
+HOST, GRPC = "127.0.0.1", 6334
+EFS = [16, 32, 64, 128, 256, 512, 1024]
+
+
+def connect():
+    from qdrant_client import QdrantClient
+    return QdrantClient(host=HOST, grpc_port=GRPC, prefer_grpc=True, timeout=3600)
+
+
+def version():
+    import urllib.request, json
+    with urllib.request.urlopen(f"http://{HOST}:6333/", timeout=10) as r:
+        return json.load(r).get("version", "?")
+
+
+def load(ds, name, quant):
+    from qdrant_client import models as m
+    q = connect()
+    if q.collection_exists(name):
+        sys.exit(f"collection {name} exists; delete it first")
+    qc = m.ScalarQuantization(scalar=m.ScalarQuantizationConfig(type=m.ScalarType.INT8, quantile=0.99, always_ram=True)) if quant else None
+    q.create_collection(name, vectors_config=m.VectorParams(size=ds.d, distance=m.Distance.COSINE), quantization_config=qc)
+    for f in ("m100", "m10"):
+        q.create_payload_index(name, f, field_schema=m.PayloadSchemaType.INTEGER, wait=True)
+    start = time.perf_counter()
+    batch = 1000
+    for lo in range(0, ds.n, batch):
+        hi = min(lo + batch, ds.n)
+        ids = list(range(lo, hi))
+        q.upload_collection(name, vectors=np.asarray(ds.base[lo:hi]), ids=ids,
+                            payload=[{"m100": i % 100, "m10": i % 10} for i in ids], batch_size=batch, wait=False)
+    loaded = time.perf_counter() - start
+    while True:
+        info = q.get_collection(name)
+        if info.status == m.CollectionStatus.GREEN and (info.indexed_vectors_count or 0) >= ds.n and info.points_count == ds.n:
+            break
+        time.sleep(2)
+    indexed = time.perf_counter() - start
+    info = q.get_collection(name)
+    log("qdrant_load", ds.name, collection=name, version=version(), quant=quant or "none", points=info.points_count,
+        indexed_vectors=info.indexed_vectors_count, segments=info.segments_count, load_s=f"{loaded:.1f}", ready_s=f"{indexed:.1f}")
+
+
+def request(name, v, ef=None, exact=False, oversampling=None, keep=0, acorn=False):
+    from qdrant_client import grpc as g
+    quant = g.QuantizationSearchParams(rescore=True, oversampling=oversampling) if oversampling else None
+    params = g.SearchParams(exact=exact, **({"hnsw_ef": ef} if ef else {}), **({"quantization": quant} if quant else {}),
+                            **({"acorn": g.AcornSearchParams(enable=True)} if acorn else {}))
+    flt = g.Filter(must=[g.Condition(field=g.FieldCondition(key=f"m{keep}", match=g.Match(integer=pgbench.residue(keep))))]) if keep else None
+    return g.QueryPoints(collection_name=name, query=g.Query(nearest=g.VectorInput(dense=g.DenseVector(data=v.tolist()))),
+                         limit=10, params=params, with_payload=g.WithPayloadSelector(enable=False), **({"filter": flt} if flt else {}))
+
+
+def client(reqs, ready, go, out):
+    """One channel of a throughput run, in its own process: the requests once, timed from `go`."""
+    stub = connect().grpc_points
+    for r in reqs[:10]:
+        stub.Query(r)
+    ready.release()
+    go.wait()
+    start = time.perf_counter()
+    for r in reqs:
+        stub.Query(r)
+    out.put((start, time.perf_counter()))
+
+
+def throughput(reqs, clients):
+    ctx = multiprocessing.get_context("spawn")
+    ready, go, out = ctx.Semaphore(0), ctx.Event(), ctx.Queue()
+    procs = [ctx.Process(target=client, args=(reqs, ready, go, out)) for _ in range(clients)]
+    for p in procs:
+        p.start()
+    for _ in procs:
+        ready.acquire()
+    go.set()
+    spans = [out.get() for _ in procs]
+    for p in procs:
+        p.join()
+    return clients * len(reqs) / (max(e for _, e in spans) - min(s for s, _ in spans))
+
+
+def run(ds, name, nq, clients, keep):
+    q = connect()
+    info = q.get_collection(name)
+    quant = info.config.quantization_config is not None
+    stub = q.grpc_points
+    Q = ds.queries[:nq]
+    gt = pgbench.filtered_truth(ds, Q, keep, 10) if keep else ds.gt
+    settings = [(f"hnsw_ef={ef}", dict(ef=ef)) for ef in EFS]
+    if quant:
+        settings += [(f"hnsw_ef={ef},oversampling={o}", dict(ef=ef, oversampling=o)) for ef in (64, 128, 256, 512) for o in (1.0, 2.0)]
+    if keep:
+        settings += [(f"hnsw_ef={ef},acorn", dict(ef=ef, acorn=True)) for ef in (64, 128, 256)]
+    settings += [("exact", dict(exact=True))]
+    ver = version()
+    for label, kw in settings:
+        slow = kw.get("exact") and not keep
+        n = min(nq, 20) if slow else nq
+        reqs = [request(name, Q[i], keep=keep, **kw) for i in range(n)]
+        passes = []
+        for timed in ([True] if slow else [False, True, True, True]):
+            ids, ms, srv = [], np.empty(n), np.empty(n)
+            for i, r in enumerate(reqs):
+                t = time.perf_counter()
+                resp = stub.Query(r)
+                ms[i] = (time.perf_counter() - t) * 1e3
+                srv[i] = resp.time * 1e3
+                ids.append([p.id.num for p in resp.result])
+            if timed:
+                passes.append((ms, srv))
+        passes.sort(key=lambda p: np.median(p[0]))
+        ms, srv = passes[len(passes) // 2]
+        log("qdrant_run", ds.name, collection=name, version=ver, setting=label, keep_one_in=keep or 1, k=10,
+            recall=f"{recall(ids, gt[:n], 10):.4f}", ms_median=f"{np.median(ms):.3f}", ms_mean=f"{ms.mean():.3f}",
+            ms_p95=f"{np.quantile(ms, .95):.3f}", srv_ms_median=f"{np.median(srv):.3f}",
+            pass_medians="/".join(f"{np.median(p[0]):.2f}" for p in passes), nq=n)
+        if clients > 1 and not kw.get("exact"):
+            qps = throughput(reqs, clients)
+            log("qdrant_clients", ds.name, collection=name, version=ver, setting=label, keep_one_in=keep or 1, clients=clients, qps=f"{qps:.0f}")
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("what", choices=["load", "run"])
+    ap.add_argument("dataset")
+    ap.add_argument("--collection")
+    ap.add_argument("--quant", choices=["int8"])
+    ap.add_argument("--nq", type=int, default=500)
+    ap.add_argument("--clients", type=int, default=0)
+    ap.add_argument("--keep", type=int, default=0)
+    a = ap.parse_args()
+    ds = Dataset(a.dataset)
+    if ds.meta.get("metric", "cos") != "cos":
+        sys.exit("qdrantbench.py runs the cosine datasets")
+    name = a.collection or ds.name.replace("-", "_") + ("_int8" if a.quant else "")
+    if a.what == "load":
+        load(ds, name, a.quant)
+    else:
+        run(ds, name, a.nq, a.clients, a.keep)
+
+
+if __name__ == "__main__":
+    main()
