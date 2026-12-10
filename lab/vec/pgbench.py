@@ -199,8 +199,40 @@ def planned(c, sql, q, own):
         raise SystemExit(f"the plan does not read {own}:\n{plan}")
 
 
+TICK = 1 / __import__("os").sysconf("SC_CLK_TCK")
+LAST_CPU = {}  # the CPU time of the last throughput run (cpu_fields)
+
+
+def proc_cpu(pid):
+    """Seconds of CPU a process has used, every thread, user and system (/proc/PID/stat)."""
+    with open(f"/proc/{pid}/stat") as f:
+        fields = f.read().rsplit(")", 1)[1].split()
+    return (int(fields[11]) + int(fields[12])) * TICK
+
+
+def busy():
+    """Seconds of CPU the machine has used, all cores (/proc/stat: user, nice, system, irq, softirq, steal)."""
+    with open("/proc/stat") as f:
+        t = [int(x) for x in f.readline().split()[1:9]]
+    return (t[0] + t[1] + t[2] + t[5] + t[6] + t[7]) * TICK
+
+
+def cpu_fields():
+    """The CPU columns of a throughput row: the server's and the clients' CPU per query, and how many of
+    the machine's cores were busy. The server's CPU is what a deployment pays for; the clients run on
+    the same machine and take their share of the cores."""
+    d = LAST_CPU
+    if not d:
+        return {}
+    out = {"cli_cpu_ms": f"{d['client'] / d['queries'] * 1e3:.3f}", "busy_cores": f"{d['busy'] / d['wall']:.2f}"}
+    if d.get("server") is not None:
+        out["srv_cpu_ms"] = f"{d['server'] / d['queries'] * 1e3:.3f}"
+    return out
+
+
 def client(sql, settings, Q, ready, go, out, own=None):
-    """One connection of a throughput run, in its own process: the query set once, timed from `go`."""
+    """One connection of a throughput run, in its own process: the query set once, timed from `go`.
+    Also put: this process's CPU time and its backend's over the timed queries."""
     with psycopg.connect(DSN, autocommit=True) as c:
         register_vector(c)
         for s in settings:
@@ -211,12 +243,15 @@ def client(sql, settings, Q, ready, go, out, own=None):
         cur = c.cursor(binary=True)
         for q in Q[:10]:
             cur.execute(sql, (q,), prepare=True).fetchall()
+        backend = c.info.backend_pid
         ready.release()
         go.wait()
+        s0, c0 = proc_cpu(backend), time.process_time()
         start = time.perf_counter()
         for q in Q:
             cur.execute(sql, (q,), prepare=True).fetchall()
-        out.put((start, time.perf_counter()))
+        end = time.perf_counter()
+        out.put((start, end, time.process_time() - c0, proc_cpu(backend) - s0))
 
 
 def throughput(c, ds, own, sql, settings, Q, clients):
@@ -237,13 +272,18 @@ def throughput(c, ds, own, sql, settings, Q, clients):
             p.start()
         for _ in procs:
             ready.acquire()
+        b0 = busy()
         go.set()
         spans = [out.get() for _ in procs]
+        b1 = busy()
         for p in procs:
             p.join()
     finally:
         c.execute(flip, (True, others))
-    return clients * len(Q) / (max(e for _, e in spans) - min(s for s, _ in spans))
+    wall = max(s[1] for s in spans) - min(s[0] for s in spans)
+    LAST_CPU.clear()
+    LAST_CPU.update(queries=clients * len(Q), wall=wall, busy=b1 - b0, client=sum(s[2] for s in spans), server=sum(s[3] for s in spans))
+    return clients * len(Q) / wall
 
 
 def run(ds, engines, nq, keep=0, k=10, clients=1):
@@ -304,7 +344,8 @@ def run(ds, engines, nq, keep=0, k=10, clients=1):
                             pass_medians="/".join(f"{np.median(p):.2f}" for p in passes), nq=n)
                         many.append((label, settings))
             for label, settings in many if clients > 1 and e != "seqscan" else []:
-                log("pg_clients", logged(ds), engine=e, setting=label, keep_one_in=keep or 1, k=k, clients=clients, qps=f"{throughput(c, ds, index_name(ds, e, keep), sql, settings, Q, clients):.0f}")
+                qps = throughput(c, ds, index_name(ds, e, keep), sql, settings, Q, clients)
+                log("pg_clients", logged(ds), engine=e, setting=label, keep_one_in=keep or 1, k=k, clients=clients, qps=f"{qps:.0f}", **cpu_fields())
 
 
 def main():

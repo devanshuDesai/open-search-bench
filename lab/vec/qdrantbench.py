@@ -23,9 +23,11 @@ oversampling 1 and 2; and exact (Qdrant's scan of every vector: 20 queries, one 
 pgbench.py times its sequential scan). With --keep N, the filter m{N} = 7 (or 3: pgbench.residue),
 scored against the exact nearest of the rows that pass (pgbench.filtered_truth), also with ACORN.
 With --clients C, each approximate setting runs again from C processes at once, each with its own
-channel (queries a second; pgbench.throughput's rule).
+channel (queries a second; pgbench.throughput's rule). The row also gives the CPU per query of the
+Qdrant process (srv_cpu_ms, all its threads) and of the clients (cli_cpu_ms), and the busy cores, as
+pgbench.py gives for each Postgres backend: a cost that does not depend on the client library.
 """
-import argparse, multiprocessing, sys, time
+import argparse, multiprocessing, os, sys, time
 
 import numpy as np
 
@@ -97,10 +99,12 @@ def client(wire, ready, go, out):
         stub.Query(r)
     ready.release()
     go.wait()
+    c0 = time.process_time()
     start = time.perf_counter()
     for r in reqs:
         stub.Query(r)
-    out.put((start, time.perf_counter()))
+    end = time.perf_counter()
+    out.put((start, end, time.process_time() - c0))
 
 
 def throughput(reqs, clients):
@@ -112,11 +116,27 @@ def throughput(reqs, clients):
         p.start()
     for _ in procs:
         ready.acquire()
+    pid = server_pid()
+    b0, s0 = pgbench.busy(), pgbench.proc_cpu(pid) if pid else None
     go.set()
     spans = [out.get(timeout=3600) for _ in procs]  # a client that failed must not hang the run
+    b1, s1 = pgbench.busy(), pgbench.proc_cpu(pid) if pid else None
     for p in procs:
         p.join()
-    return clients * len(reqs) / (max(e for _, e in spans) - min(s for s, _ in spans))
+    wall = max(s[1] for s in spans) - min(s[0] for s in spans)
+    pgbench.LAST_CPU.clear()
+    pgbench.LAST_CPU.update(queries=clients * len(reqs), wall=wall, busy=b1 - b0, client=sum(s[2] for s in spans),
+                            server=s1 - s0 if pid else None)
+    return clients * len(reqs) / wall
+
+
+def server_pid():
+    """The Qdrant process's id, from the file lab/vec/qdrant.sh writes ($QDRANT_STORAGE.pid), or None."""
+    try:
+        with open(os.environ["QDRANT_STORAGE"] + ".pid") as f:
+            return int(f.read().split()[0])
+    except (KeyError, OSError, ValueError, IndexError):
+        return None
 
 
 def run(ds, name, nq, clients, keep):
@@ -156,7 +176,8 @@ def run(ds, name, nq, clients, keep):
             pass_medians="/".join(f"{np.median(p[0]):.2f}" for p in passes), nq=n)
         if clients > 1 and not kw.get("exact"):
             qps = throughput(reqs, clients)
-            log("qdrant_clients", ds.name, collection=name, version=ver, setting=label, keep_one_in=keep or 1, clients=clients, qps=f"{qps:.0f}")
+            log("qdrant_clients", ds.name, collection=name, version=ver, setting=label, keep_one_in=keep or 1, clients=clients, qps=f"{qps:.0f}",
+                **pgbench.cpu_fields())
 
 
 def main():
