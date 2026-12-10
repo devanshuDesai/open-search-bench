@@ -6831,3 +6831,155 @@ read checks on. Approximate searches are no slower. A cache takes 144 bytes a ro
 against 633 with read checks). Earlier builds cannot read the new layout, so standbys must be
 upgraded before the primary, and going back to an earlier build needs a REINDEX of each proven
 index under it.
+
+## P87. Against Qdrant 1.20.3 on Cohere 1M (2026-12-10)
+
+**The question.** Until now every comparison was with other Postgres indexes, and the report
+listed "any benchmark against a dedicated vector database" as not done. A team that runs a
+vector database will ask how proven compares with theirs. We chose Qdrant: it is written in
+Rust, holds filters in its graph, and is widely used. We ran its latest release on the same
+machine, rows and queries as proven.
+
+**Setup.**
+
+- Qdrant v1.20.3, built from its release tag (commit 0e7061a7) with its release profile (fat
+  LTO, one codegen unit) and the `stacktrace` feature, by Rust 1.100.1 (its image uses
+  1.100.0). The proxy here does not serve GitHub release files, Docker Hub refused us for its
+  rate limit, and quay.io is not allowed, so we could not use Qdrant's own binary. Its image
+  links with mold; we linked with lld, with `--allow-shlib-undefined` for libunwind-ptrace,
+  whose undefined symbols the loader resolves. Both builds are for generic x86-64: Qdrant's
+  Dockerfile sets no target CPU by default, and proven picks its kernels at run time.
+- The server listens on loopback with telemetry off. Its storage is on tmpfs (`/dev/shm`),
+  since the disk had about 4 GB free; Qdrant keeps vectors in memory by default in any case.
+- Collections: cosine; Qdrant's defaults for the graph (m 16, ef_construct 100) and for the
+  optimizer. The payload `m100 = id % 100` and `m10 = id % 10` is indexed as integers before
+  any point is loaded, so the graph holds the filter (Qdrant's filterable HNSW). Points go in
+  1,000 at a time. "int8" adds scalar quantization (quantile 0.99, `always_ram`), the setting
+  Qdrant's documentation gives for speed, searched with rescoring at oversampling 1 and 2.
+- Segments: by default Qdrant chose 4 segments on 4 cores, its setting for low latency, and
+  searches them in parallel. Its documentation gives `default_segment_number: 2` with a large
+  `max_segment_size` for throughput; with that, the optimizer merged every point into one
+  indexed segment (plus an empty one for new points). We ran both.
+- proven: pg_proven 163ecbd (kernel 593f720), the P86 index `cohere_1m_proven` (PROVEN09, read
+  checks on, filter columns `id % 10000`, `id % 1000`, `id % 100`, `id % 10`), on pg-fold
+  (Postgres 18.7, `shared_buffers` 4 GB), prewarmed with `proven_prewarm`. Qdrant was stopped
+  while Postgres ran, and Postgres while Qdrant ran.
+- The same 500 queries, LIMIT 10, recall against the exact top 10 (under the filter, of the rows
+  that pass). One client: the query set once untimed, then three timed passes; the middle pass
+  is logged. Qdrant is called through gRPC with each request message built before the clock
+  starts (`qdrantbench.py`); proven through psycopg with a prepared statement and binary results
+  (`pgbench.py`). Both times include the loopback round trip. Qdrant also reports its own time
+  for each query, given below as "in server".
+- Throughput: 8 client processes on the same 4 cores, each running the 500 queries once. The
+  Python gRPC client costs 0.24 to 0.74 ms of CPU a query, psycopg 0.08 to 0.12 ms, so queries
+  a second favour proven. We therefore also give each server's CPU a query, from /proc: each
+  Postgres backend, and every thread of the Qdrant process. That cost does not depend on the
+  client.
+- Runs: qdrantbench.py 9c205db for the default segments, ceca2d7 for one segment, and pgbench.py
+  9c205db, all in the evening of 2026-12-10. An earlier run, before the CPU columns, gave the
+  same latencies within 7%.
+
+**Without a filter** (Qdrant's rows nearest in recall to proven's):
+
+| engine, setting | recall | median, 1 client | in server | queries/s, 8 clients | server CPU a query |
+|---|---|---|---|---|---|
+| proven, 128 lists | 0.9450 | 0.80 ms | | 4,868 | 0.63 ms |
+| proven, `proven.recall = 0.95` | 0.9696 | 0.81 ms | | 4,122 | 0.76 ms |
+| proven, 512 lists | 0.9860 | 0.97 ms | | 3,869 | 0.84 ms |
+| proven, `proven.recall = 0.99` | 0.9948 | 0.97 ms | | 3,542 | 0.96 ms |
+| proven, exact | 1.0 | 15.9 ms | | 265 | 14.4 ms |
+| Qdrant float32, 4 segments, ef 64 | 0.9756 | 2.03 ms | 1.41 ms | 1,201 | 2.90 ms |
+| Qdrant float32, 4 segments, ef 128 | 0.9898 | 3.03 ms | 2.48 ms | 632 | 5.72 ms |
+| Qdrant float32, 4 segments, ef 256 | 0.9952 | 5.41 ms | 4.70 ms | 298 | 12.5 ms |
+| Qdrant float32, 4 segments, exact | 1.0 | 115 ms | 114 ms | | |
+| Qdrant int8, 4 segments, ef 64, oversampling 1 | 0.9712 | 1.12 ms | 0.62 ms | 2,288 | 1.26 ms |
+| Qdrant int8, 4 segments, ef 128, oversampling 2 | 0.9878 | 1.63 ms | 1.06 ms | 1,273 | 2.60 ms |
+| Qdrant int8, 4 segments, ef 256, oversampling 1 | 0.9958 | 2.83 ms | 2.12 ms | 787 | 4.47 ms |
+| Qdrant int8, 1 segment, ef 16 | 0.8212 | 0.74 ms | 0.33 ms | 5,456 | 0.33 ms |
+| Qdrant int8, 1 segment, ef 64, oversampling 2 | 0.9594 | 1.20 ms | 0.68 ms | 3,035 | 0.76 ms |
+| Qdrant int8, 1 segment, ef 128, oversampling 2 | 0.9814 | 1.91 ms | 1.29 ms | 2,250 | 1.17 ms |
+| Qdrant int8, 1 segment, ef 256, oversampling 2 | 0.9898 | 2.16 ms | 1.68 ms | 1,551 | 1.98 ms |
+| Qdrant int8, 1 segment, ef 512, oversampling 2 | 0.9956 | 4.46 ms | 3.81 ms | 1,095 | 2.98 ms |
+| Qdrant int8, 1 segment, exact | 1.0 | 316 ms | 315 ms | | |
+| Qdrant float32, 1 segment, ef 64 | 0.9630 | 2.17 ms | 1.52 ms | 2,209 | 1.23 ms |
+| Qdrant float32, 1 segment, ef 128 | 0.9796 | 2.71 ms | 2.19 ms | 1,337 | 2.33 ms |
+| Qdrant float32, 1 segment, ef 256 | 0.9930 | 4.69 ms | 4.14 ms | 866 | 3.83 ms |
+| Qdrant float32, 1 segment, exact | 1.0 | 266 ms | 265 ms | | |
+
+**With the filter `id % 100 = 7`** (one row in 100 passes):
+
+| engine, setting | recall | median, 1 client | in server | queries/s, 8 clients | server CPU a query |
+|---|---|---|---|---|---|
+| proven, 2,048 lists | 0.9748 | 1.31 ms | | 3,846 | 0.88 ms |
+| proven, 4,096 lists | 0.9946 | 1.68 ms | | 2,880 | 1.22 ms |
+| proven, exact | 1.0 | 2.18 ms | | 1,925 | 1.86 ms |
+| Qdrant float32, 4 segments, ef 32 | 0.9852 | 1.25 ms | 0.78 ms | 2,050 | 1.37 ms |
+| Qdrant float32, 4 segments, ef 64 | 0.9952 | 1.93 ms | 1.20 ms | 1,386 | 2.21 ms |
+| Qdrant float32, 4 segments, exact | 0.9998 | 1.90 ms | 1.22 ms | | |
+| Qdrant int8, 4 segments, ef 64, oversampling 2 | 0.9962 | 1.00 ms | 0.54 ms | 2,191 | 1.22 ms |
+| Qdrant int8, 4 segments, exact | 0.9998 | 1.63 ms | 1.14 ms | | |
+| Qdrant int8, 1 segment, ef 64, oversampling 2 | 0.9808 | 1.34 ms | 0.73 ms | 3,548 | 0.58 ms |
+| Qdrant int8, 1 segment, ef 128, oversampling 2 | 0.9926 | 1.02 ms | 0.63 ms | 3,143 | 0.75 ms |
+| Qdrant int8, 1 segment, ef 256, oversampling 2 | 0.9974 | 1.73 ms | 1.22 ms | 2,049 | 1.30 ms |
+| Qdrant int8, 1 segment, exact | 0.9998 | 2.38 ms | 1.90 ms | | |
+| Qdrant float32, 1 segment, ef 64 | 0.9724 | 1.52 ms | 0.88 ms | 3,551 | 0.69 ms |
+| Qdrant float32, 1 segment, ef 128 | 0.9900 | 1.40 ms | 0.90 ms | 1,985 | 1.40 ms |
+| Qdrant float32, 1 segment, exact | 0.9998 | 3.45 ms | 2.85 ms | | |
+
+**Load and memory.**
+
+| | load, s | ready (every point indexed), s | resident memory after load | after the runs | storage |
+|---|---|---|---|---|---|
+| Qdrant float32, 4 segments | 32.9, 33.3 | 842, 826 | 3.7, 3.6 GB | 3.4, 6.3 GB | 3.4 GB |
+| Qdrant int8, 4 segments | 34.4, 33.6 | 405, 392 | 6.6, 4.5 GB | 4.1, 7.0 GB | 5.2, 4.2 GB |
+| Qdrant int8, 1 segment | 37.0 | 632 | 5.6 GB | 7.0 GB | 4.1 GB |
+| Qdrant float32, 1 segment | 35.0 | 1,419 | 4.0 GB | 6.3 GB | 3.4 GB |
+
+proven's build of the same index took 48 to 137 s in P86 (REINDEX; 62 s in "A full disk and a
+memory limit"), 3 to 30 times less than Qdrant's time to index. Its cache file is 810 MB, mapped
+and shared by every backend, and its pages 53 MB; the table is 4.2 GB, read through Postgres's
+4 GB of shared buffers and the page cache. Qdrant's resident memory varies by up to 2.9 GB between runs of the same
+collection, so we do not compare memory more closely than this: both need a few GB at 1M rows.
+
+**What this shows.**
+
+- Without a filter, from about 0.98 recall up, proven costs less CPU a query than every Qdrant
+  setting we ran: 1.4 times less than Qdrant's best (int8 in one segment) near 0.98 (0.84 against
+  1.17 ms), 2 times less near 0.99, 3.1 times less near 0.995 (0.96 against 2.98 ms), and 13 times
+  less than Qdrant's defaults with float32 near 0.995. With 8 clients it serves 1.7 to 12 times
+  Qdrant's queries a second there. Its one-client median is lower at every recall above 0.95.
+- Near 0.96 the two cost about the same CPU (0.70 to 0.76 ms). Below 0.9, Qdrant int8 in one
+  segment costs less: 0.33 ms at 0.821 against proven's 0.56 ms at 0.862.
+- Exact search: proven 15.9 ms, Qdrant 104 to 316 ms (its exact scan reads every vector; in one
+  segment it uses one core).
+- With the filter, Qdrant wins. Tuned for throughput, it reaches 0.9926 at 0.75 ms of CPU and
+  1.02 ms for one client; proven needs 1.22 ms of CPU and 1.68 ms for 0.9946. Near 0.973, float32
+  in one segment costs 0.69 ms against proven's 0.88 ms. With its default
+  segments Qdrant costs the same CPU as proven (1.22 ms at 0.996), but answers a lone query
+  faster (1.00 against 1.68 ms), since it searches its 4 segments at once. Its exact search under
+  the filter (1.63 ms with 4 segments) is also faster than proven's (2.18 ms). Qdrant's graph
+  holds the filter, so a search under it visits mostly rows that pass; proven reads lists that
+  hold few such rows (4,096 of 15,627 lists for 0.995 here). We are working on this (next entry).
+- Qdrant's ACORN option, meant for filters its graph does not hold, cost 5.7 to 36 ms of CPU a
+  query here. With float32 it found more than the plain search at the same ef (0.9958 against
+  0.9724 at ef 64, in one segment); with int8 its recall stopped at 0.90 to 0.91, as without
+  rescoring.
+- With int8 in one segment, oversampling 1 gave the recall of a search without rescoring (0.8954
+  at ef 64, as with no quantization option); with 4 segments it rescored (0.9712). We did not
+  find out why; the table above uses oversampling 2 for one segment.
+- Indexing: Qdrant took 6.5 to 24 minutes to index 1M points on 4 cores (one segment took
+  longest), proven 48 to 150 s to build.
+
+**What this does not show.** One machine with 4 cores, one data set, 1M rows, LIMIT 10. Qdrant's
+own builders did not tune it; we used its documented settings for speed and for throughput, and
+not, for example, a larger `m` or binary quantization. Qdrant's distributed mode (shards and
+replicas across machines), its on-disk vectors, and its updates under load were not measured.
+Nor were the things Postgres gives and Qdrant does not (transactions, joins, SQL filters on any
+column); those are in the earlier entries.
+
+**Faults in our own harness.** The 8-client runs failed twice before they worked: protobuf
+request classes do not pickle (0eb5657), and a client process that dropped its Qdrant client
+object closed its own channel (b1425ac). With one segment, the load waited for ever: Qdrant's
+merge first found too little free space while the last indexing step still held its files,
+merged 5 s later, and kept the first error in the collection's status (red). Ready now means
+every point indexed and no optimization running for 60 s (ceca2d7).
