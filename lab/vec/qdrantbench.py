@@ -7,7 +7,7 @@ adds as little as it can. pgbench.py times each query through psycopg in the sam
 statement, binary results); both include the round trip on loopback. Qdrant also reports the time
 it spent on each query (`time` in its reply), logged as srv_ms_median.
 
-  python -I lab/vec/qdrantbench.py load cohere-1m [--collection C] [--quant int8]
+  python -I lab/vec/qdrantbench.py load cohere-1m [--collection C] [--quant int8] [--segments N]
   python -I lab/vec/qdrantbench.py run cohere-1m [--collection C] [--nq 500] [--clients 8] [--keep 100]
 
 load: a collection with cosine distance and Qdrant's defaults for the graph (m 16, ef_construct 100)
@@ -15,7 +15,9 @@ and for the optimizer; with --quant int8, scalar quantization (quantile 0.99, ke
 setting Qdrant's documentation gives for speed. Each point has the payload m100 = id % 100 and
 m10 = id % 10, both indexed as integers before any point is loaded, so the graph is built with
 them (Qdrant's filterable HNSW). Logged: the seconds to load every point, and to the collection's
-status green with every vector indexed.
+status green with every vector indexed. By default Qdrant chooses the number of segments from the
+cores (4 here), its setting for low latency; --segments 2 sets default_segment_number 2 and
+max_segment_size 5,000,000 KB, the setting its documentation gives for throughput.
 
 run: for each setting, the query set once untimed and three timed passes; the row logged is the
 middle pass, as pgbench.py logs. Settings: hnsw_ef 16 to 1024; with quantization, rescoring at
@@ -50,13 +52,15 @@ def version():
         return json.load(r).get("version", "?")
 
 
-def load(ds, name, quant):
+def load(ds, name, quant, segments=0):
     from qdrant_client import models as m
     q = connect()
     if q.collection_exists(name):
         sys.exit(f"collection {name} exists; delete it first")
     qc = m.ScalarQuantization(scalar=m.ScalarQuantizationConfig(type=m.ScalarType.INT8, quantile=0.99, always_ram=True)) if quant else None
-    q.create_collection(name, vectors_config=m.VectorParams(size=ds.d, distance=m.Distance.COSINE), quantization_config=qc)
+    oc = m.OptimizersConfigDiff(default_segment_number=segments, max_segment_size=5_000_000) if segments else None
+    q.create_collection(name, vectors_config=m.VectorParams(size=ds.d, distance=m.Distance.COSINE), quantization_config=qc,
+                        optimizers_config=oc)
     for f in ("m100", "m10"):
         q.create_payload_index(name, f, field_schema=m.PayloadSchemaType.INTEGER, wait=True)
     start = time.perf_counter()
@@ -74,7 +78,7 @@ def load(ds, name, quant):
         time.sleep(2)
     indexed = time.perf_counter() - start
     info = q.get_collection(name)
-    log("qdrant_load", ds.name, collection=name, version=version(), quant=quant or "none", points=info.points_count,
+    log("qdrant_load", ds.name, collection=name, version=version(), quant=quant or "none", segments_asked=segments or "auto", points=info.points_count,
         indexed_vectors=info.indexed_vectors_count, segments=info.segments_count, load_s=f"{loaded:.1f}", ready_s=f"{indexed:.1f}")
 
 
@@ -189,13 +193,14 @@ def main():
     ap.add_argument("--nq", type=int, default=500)
     ap.add_argument("--clients", type=int, default=0)
     ap.add_argument("--keep", type=int, default=0)
+    ap.add_argument("--segments", type=int, default=0)
     a = ap.parse_args()
     ds = Dataset(a.dataset)
     if ds.meta.get("metric", "cos") != "cos":
         sys.exit("qdrantbench.py runs the cosine datasets")
     name = a.collection or ds.name.replace("-", "_") + ("_int8" if a.quant else "")
     if a.what == "load":
-        load(ds, name, a.quant)
+        load(ds, name, a.quant, a.segments)
     else:
         run(ds, name, a.nq, a.clients, a.keep)
 
