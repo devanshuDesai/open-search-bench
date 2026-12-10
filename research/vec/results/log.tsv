@@ -6962,3 +6962,122 @@ levels=128,128,256,256	clip=4	k=10	probe=316/316	recall=1.0000	identical=20/20	m
 2026-12-10T11:30:22	readcost_alt	cohere-1m	index=rc1	run=17	setting=recall=0.95	ms_median=1.165	ms_mean=1.247	nq=1000	plan=checked	build=pg_proven-97e4fb5
 2026-12-10T11:30:23	readcost_alt	cohere-1m	index=rc1	run=18	setting=recall=0.95	ms_median=1.164	ms_mean=1.228	nq=1000	plan=checked	build=pg_proven-97e4fb5
 2026-12-10T11:30:25	readcost_alt	cohere-1m	index=rc0	run=19	setting=recall=0.95	ms_median=1.053	ms_mean=1.113	nq=1000	plan=checked	build=pg_proven-97e4fb5
+2026-12-10T11:32:46	readcost_cache	cohere-1m	index=rc0	magic=PROVEN06	build=pg_proven-97e4fb5
+2026-12-10T11:32:46	readcost_cache	cohere-1m	index=rc1	magic=PROVEN07	build=pg_proven-97e4fb5
+2026-12-10T11:33:01	readcost_filt	cohere-1m	index=rc0	run=0	setting=1in100_recall0.95	recall=0.9793	ms_median=12.738	ms_mean=12.576	ms_p95=20.914	nq=1000	build=pg_proven-97e4fb5
+2026-12-10T11:33:04	readcost_filt	cohere-1m	index=rc1	run=1	setting=1in100_recall0.95	recall=0.9793	ms_median=2.527	ms_mean=2.674	ms_p95=4.123	nq=1000	build=pg_proven-97e4fb5
+2026-12-10T11:33:07	readcost_filt	cohere-1m	index=rc1	run=2	setting=1in100_recall0.95	recall=0.9793	ms_median=2.713	ms_mean=2.873	ms_p95=4.165	nq=1000	build=pg_proven-97e4fb5
+2026-12-10T11:33:10	readcost_filt	cohere-1m	index=rc0	run=3	setting=1in100_recall0.95	recall=0.9793	ms_median=2.443	ms_mean=2.549	ms_p95=3.592	nq=1000	build=pg_proven-97e4fb5
+2026-12-10T11:33:13	readcost_filt	cohere-1m	index=rc0	run=4	setting=1in100_recall0.95	recall=0.9793	ms_median=2.344	ms_mean=2.398	ms_p95=3.081	nq=1000	build=pg_proven-97e4fb5
+2026-12-10T11:33:16	readcost_filt	cohere-1m	index=rc1	run=5	setting=1in100_recall0.95	recall=0.9793	ms_median=2.748	ms_mean=2.827	ms_p95=3.582	nq=1000	build=pg_proven-97e4fb5
+2026-12-10T11:33:19	readcost_filt	cohere-1m	index=rc1	run=6	setting=1in100_recall0.95	recall=0.9793	ms_median=2.484	ms_mean=2.574	ms_p95=3.421	nq=1000	build=pg_proven-97e4fb5
+2026-12-10T11:33:21	readcost_filt	cohere-1m	index=rc0	run=7	setting=1in100_recall0.95	recall=0.9793	ms_median=2.267	ms_mean=2.328	ms_p95=3.043	nq=1000	build=pg_proven-97e4fb5
+2026-12-10T11:33:24	readcost_filt	cohere-1m	index=rc0	run=8	setting=1in100_recall0.95	recall=0.9793	ms_median=2.170	ms_mean=2.209	ms_p95=2.900	nq=1000	build=pg_proven-97e4fb5
+2026-12-10T11:33:27	readcost_filt	cohere-1m	index=rc1	run=9	setting=1in100_recall0.95	recall=0.9793	ms_median=2.506	ms_mean=2.538	ms_p95=3.246	nq=1000	build=pg_proven-97e4fb5
+2026-12-10T11:33:30	readcost_filt	cohere-1m	index=rc1	run=10	setting=1in100_recall0.95	recall=0.9793	ms_median=2.510	ms_mean=2.533	ms_p95=3.182	nq=1000	build=pg_proven-97e4fb5
+2026-12-10T11:33:32	readcost_filt	cohere-1m	index=rc0	run=11	setting=1in100_recall0.95	recall=0.9793	ms_median=2.455	ms_mean=2.485	ms_p95=3.166	nq=1000	build=pg_proven-97e4fb5
+2026-12-10T11:33:35	readcost_filt	cohere-1m	index=rc0	run=12	setting=1in100_recall0.95	recall=0.9793	ms_median=2.345	ms_mean=2.442	ms_p95=3.049	nq=1000	build=pg_proven-97e4fb5
+2026-12-10T11:33:38	readcost_filt	cohere-1m	index=rc1	run=13	setting=1in100_recall0.95	recall=0.9793	ms_median=2.516	ms_mean=2.554	ms_p95=3.335	nq=1000	build=pg_proven-97e4fb5
+2026-12-10T11:33:41	readcost_filt	cohere-1m	index=rc1	run=14	setting=1in100_recall0.95	recall=0.9793	ms_median=2.574	ms_mean=2.636	ms_p95=3.469	nq=1000	build=pg_proven-97e4fb5
+2026-12-10T11:33:44	readcost_filt	cohere-1m	index=rc0	run=15	setting=1in100_recall0.95	recall=0.9793	ms_median=2.282	ms_mean=2.345	ms_p95=2.970	nq=1000	build=pg_proven-97e4fb5
+2026-12-10T11:33:46	readcost_filt	cohere-1m	index=rc0	run=16	setting=1in100_recall0.95	recall=0.9793	ms_median=2.415	ms_mean=2.427	ms_p95=3.082	nq=1000	build=pg_proven-97e4fb5
+2026-12-10T11:33:49	readcost_filt	cohere-1m	index=rc1	run=17	setting=1in100_recall0.95	recall=0.9793	ms_median=2.627	ms_mean=2.696	ms_p95=3.556	nq=1000	build=pg_proven-97e4fb5
+2026-12-10T11:33:52	readcost_filt	cohere-1m	index=rc1	run=18	setting=1in100_recall0.95	recall=0.9793	ms_median=2.517	ms_mean=2.573	ms_p95=3.393	nq=1000	build=pg_proven-97e4fb5
+2026-12-10T11:33:55	readcost_filt	cohere-1m	index=rc0	run=19	setting=1in100_recall0.95	recall=0.9793	ms_median=2.163	ms_mean=2.229	ms_p95=2.879	nq=1000	build=pg_proven-97e4fb5
+2026-12-10T11:34:06	readcost_filt	cohere-1m	index=rc0	run=0	setting=1in10_recall0.95	recall=0.9729	ms_median=9.958	ms_mean=9.999	ms_p95=16.503	nq=1000	build=pg_proven-97e4fb5
+2026-12-10T11:34:09	readcost_filt	cohere-1m	index=rc1	run=1	setting=1in10_recall0.95	recall=0.9729	ms_median=2.461	ms_mean=2.720	ms_p95=4.311	nq=1000	build=pg_proven-97e4fb5
+2026-12-10T11:34:12	readcost_filt	cohere-1m	index=rc1	run=2	setting=1in10_recall0.95	recall=0.9729	ms_median=2.447	ms_mean=2.672	ms_p95=4.185	nq=1000	build=pg_proven-97e4fb5
+2026-12-10T11:34:14	readcost_filt	cohere-1m	index=rc0	run=3	setting=1in10_recall0.95	recall=0.9729	ms_median=2.233	ms_mean=2.395	ms_p95=3.549	nq=1000	build=pg_proven-97e4fb5
+2026-12-10T11:34:17	readcost_filt	cohere-1m	index=rc0	run=4	setting=1in10_recall0.95	recall=0.9729	ms_median=2.153	ms_mean=2.332	ms_p95=3.414	nq=1000	build=pg_proven-97e4fb5
+2026-12-10T11:34:20	readcost_filt	cohere-1m	index=rc1	run=5	setting=1in10_recall0.95	recall=0.9729	ms_median=2.420	ms_mean=2.659	ms_p95=4.173	nq=1000	build=pg_proven-97e4fb5
+2026-12-10T11:34:23	readcost_filt	cohere-1m	index=rc1	run=6	setting=1in10_recall0.95	recall=0.9729	ms_median=2.310	ms_mean=2.579	ms_p95=3.950	nq=1000	build=pg_proven-97e4fb5
+2026-12-10T11:34:25	readcost_filt	cohere-1m	index=rc0	run=7	setting=1in10_recall0.95	recall=0.9729	ms_median=2.320	ms_mean=2.427	ms_p95=3.551	nq=1000	build=pg_proven-97e4fb5
+2026-12-10T11:34:28	readcost_filt	cohere-1m	index=rc0	run=8	setting=1in10_recall0.95	recall=0.9729	ms_median=2.271	ms_mean=2.443	ms_p95=3.798	nq=1000	build=pg_proven-97e4fb5
+2026-12-10T11:34:31	readcost_filt	cohere-1m	index=rc1	run=9	setting=1in10_recall0.95	recall=0.9729	ms_median=2.603	ms_mean=2.805	ms_p95=4.388	nq=1000	build=pg_proven-97e4fb5
+2026-12-10T11:34:34	readcost_filt	cohere-1m	index=rc1	run=10	setting=1in10_recall0.95	recall=0.9729	ms_median=2.370	ms_mean=2.664	ms_p95=4.155	nq=1000	build=pg_proven-97e4fb5
+2026-12-10T11:34:37	readcost_filt	cohere-1m	index=rc0	run=11	setting=1in10_recall0.95	recall=0.9729	ms_median=2.196	ms_mean=2.373	ms_p95=3.468	nq=1000	build=pg_proven-97e4fb5
+2026-12-10T11:34:39	readcost_filt	cohere-1m	index=rc0	run=12	setting=1in10_recall0.95	recall=0.9729	ms_median=2.157	ms_mean=2.298	ms_p95=3.303	nq=1000	build=pg_proven-97e4fb5
+2026-12-10T11:34:42	readcost_filt	cohere-1m	index=rc1	run=13	setting=1in10_recall0.95	recall=0.9729	ms_median=2.376	ms_mean=2.612	ms_p95=4.024	nq=1000	build=pg_proven-97e4fb5
+2026-12-10T11:34:45	readcost_filt	cohere-1m	index=rc1	run=14	setting=1in10_recall0.95	recall=0.9729	ms_median=2.410	ms_mean=2.663	ms_p95=4.296	nq=1000	build=pg_proven-97e4fb5
+2026-12-10T11:34:48	readcost_filt	cohere-1m	index=rc0	run=15	setting=1in10_recall0.95	recall=0.9729	ms_median=2.095	ms_mean=2.261	ms_p95=3.273	nq=1000	build=pg_proven-97e4fb5
+2026-12-10T11:34:50	readcost_filt	cohere-1m	index=rc0	run=16	setting=1in10_recall0.95	recall=0.9729	ms_median=2.215	ms_mean=2.379	ms_p95=3.473	nq=1000	build=pg_proven-97e4fb5
+2026-12-10T11:34:53	readcost_filt	cohere-1m	index=rc1	run=17	setting=1in10_recall0.95	recall=0.9729	ms_median=2.364	ms_mean=2.590	ms_p95=4.001	nq=1000	build=pg_proven-97e4fb5
+2026-12-10T11:34:56	readcost_filt	cohere-1m	index=rc1	run=18	setting=1in10_recall0.95	recall=0.9729	ms_median=2.271	ms_mean=2.539	ms_p95=3.912	nq=1000	build=pg_proven-97e4fb5
+2026-12-10T11:34:59	readcost_filt	cohere-1m	index=rc0	run=19	setting=1in10_recall0.95	recall=0.9729	ms_median=2.297	ms_mean=2.418	ms_p95=3.481	nq=1000	build=pg_proven-97e4fb5
+2026-12-10T11:35:02	readcost_filt	cohere-1m	index=rc0	run=0	setting=1in100_exact	recall=1.0000	ms_median=6.250	ms_mean=8.825	ms_p95=19.438	nq=200	build=pg_proven-97e4fb5
+2026-12-10T11:35:03	readcost_filt	cohere-1m	index=rc1	run=1	setting=1in100_exact	recall=1.0000	ms_median=4.213	ms_mean=4.266	ms_p95=4.998	nq=200	build=pg_proven-97e4fb5
+2026-12-10T11:35:04	readcost_filt	cohere-1m	index=rc1	run=2	setting=1in100_exact	recall=1.0000	ms_median=4.087	ms_mean=4.254	ms_p95=5.694	nq=200	build=pg_proven-97e4fb5
+2026-12-10T11:35:05	readcost_filt	cohere-1m	index=rc0	run=3	setting=1in100_exact	recall=1.0000	ms_median=3.228	ms_mean=3.332	ms_p95=3.986	nq=200	build=pg_proven-97e4fb5
+2026-12-10T11:35:07	readcost_filt	cohere-1m	index=rc0	run=4	setting=1in100_exact	recall=1.0000	ms_median=3.516	ms_mean=3.647	ms_p95=4.807	nq=200	build=pg_proven-97e4fb5
+2026-12-10T11:35:08	readcost_filt	cohere-1m	index=rc1	run=5	setting=1in100_exact	recall=1.0000	ms_median=4.721	ms_mean=4.768	ms_p95=5.980	nq=200	build=pg_proven-97e4fb5
+2026-12-10T11:35:09	readcost_filt	cohere-1m	index=rc1	run=6	setting=1in100_exact	recall=1.0000	ms_median=4.551	ms_mean=4.670	ms_p95=5.737	nq=200	build=pg_proven-97e4fb5
+2026-12-10T11:35:10	readcost_filt	cohere-1m	index=rc0	run=7	setting=1in100_exact	recall=1.0000	ms_median=3.449	ms_mean=3.580	ms_p95=4.374	nq=200	build=pg_proven-97e4fb5
+2026-12-10T11:35:12	readcost_filt	cohere-1m	index=rc0	run=8	setting=1in100_exact	recall=1.0000	ms_median=3.465	ms_mean=3.493	ms_p95=4.209	nq=200	build=pg_proven-97e4fb5
+2026-12-10T11:35:13	readcost_filt	cohere-1m	index=rc1	run=9	setting=1in100_exact	recall=1.0000	ms_median=3.996	ms_mean=4.043	ms_p95=4.811	nq=200	build=pg_proven-97e4fb5
+2026-12-10T11:35:14	readcost_filt	cohere-1m	index=rc1	run=10	setting=1in100_exact	recall=1.0000	ms_median=4.492	ms_mean=4.504	ms_p95=5.506	nq=200	build=pg_proven-97e4fb5
+2026-12-10T11:35:15	readcost_filt	cohere-1m	index=rc0	run=11	setting=1in100_exact	recall=1.0000	ms_median=3.419	ms_mean=3.524	ms_p95=4.347	nq=200	build=pg_proven-97e4fb5
+2026-12-10T11:35:16	readcost_filt	cohere-1m	index=rc0	run=12	setting=1in100_exact	recall=1.0000	ms_median=3.458	ms_mean=3.590	ms_p95=4.661	nq=200	build=pg_proven-97e4fb5
+2026-12-10T11:35:18	readcost_filt	cohere-1m	index=rc1	run=13	setting=1in100_exact	recall=1.0000	ms_median=3.914	ms_mean=4.025	ms_p95=5.003	nq=200	build=pg_proven-97e4fb5
+2026-12-10T11:35:19	readcost_filt	cohere-1m	index=rc1	run=14	setting=1in100_exact	recall=1.0000	ms_median=3.978	ms_mean=4.030	ms_p95=4.995	nq=200	build=pg_proven-97e4fb5
+2026-12-10T11:35:20	readcost_filt	cohere-1m	index=rc0	run=15	setting=1in100_exact	recall=1.0000	ms_median=3.233	ms_mean=3.376	ms_p95=4.545	nq=200	build=pg_proven-97e4fb5
+2026-12-10T11:35:21	readcost_filt	cohere-1m	index=rc0	run=16	setting=1in100_exact	recall=1.0000	ms_median=3.261	ms_mean=3.465	ms_p95=4.182	nq=200	build=pg_proven-97e4fb5
+2026-12-10T11:35:22	readcost_filt	cohere-1m	index=rc1	run=17	setting=1in100_exact	recall=1.0000	ms_median=4.277	ms_mean=4.369	ms_p95=5.475	nq=200	build=pg_proven-97e4fb5
+2026-12-10T11:35:24	readcost_filt	cohere-1m	index=rc1	run=18	setting=1in100_exact	recall=1.0000	ms_median=4.633	ms_mean=4.771	ms_p95=5.840	nq=200	build=pg_proven-97e4fb5
+2026-12-10T11:35:25	readcost_filt	cohere-1m	index=rc0	run=19	setting=1in100_exact	recall=1.0000	ms_median=3.823	ms_mean=3.852	ms_p95=5.254	nq=200	build=pg_proven-97e4fb5
+2026-12-10T11:35:25	readcost_cache	cohere-1m	index=rc0	magic=PROVEN06	build=pg_proven-97e4fb5
+2026-12-10T11:35:25	readcost_cache	cohere-1m	index=rc1	magic=PROVEN07	build=pg_proven-97e4fb5
+2026-12-10T11:35:28	readcost_run	cohere-1m	index=rc0	round=1	setting=recall=0.95	recall=0.9715	ms_median=1.121	ms_mean=1.174	ms_p95=1.724	pass_medians=0.952/1.121/1.138	nq=200	build=pg_proven-97e4fb5
+2026-12-10T11:35:29	readcost_run	cohere-1m	index=rc0	round=1	setting=probes=64	recall=0.9040	ms_median=1.027	ms_mean=1.051	ms_p95=1.403	pass_medians=1.009/1.027/1.061	nq=200	build=pg_proven-97e4fb5
+2026-12-10T11:35:30	readcost_run	cohere-1m	index=rc0	round=1	setting=probes=256	recall=0.9715	ms_median=1.100	ms_mean=1.148	ms_p95=1.607	pass_medians=1.052/1.100/1.304	nq=200	build=pg_proven-97e4fb5
+2026-12-10T11:36:04	readcost_run	cohere-1m	index=rc0	round=1	setting=exact	recall=1.0000	ms_median=40.120	ms_mean=41.681	ms_p95=53.444	pass_medians=39.768/40.120/40.963	nq=200	build=pg_proven-97e4fb5
+2026-12-10T11:36:05	readcost_run	cohere-1m	index=rc1	round=1	setting=recall=0.95	recall=0.9715	ms_median=1.124	ms_mean=1.183	ms_p95=1.709	pass_medians=1.041/1.124/1.232	nq=200	build=pg_proven-97e4fb5
+2026-12-10T11:36:06	readcost_run	cohere-1m	index=rc1	round=1	setting=probes=64	recall=0.9040	ms_median=0.986	ms_mean=1.004	ms_p95=1.295	pass_medians=0.951/0.986/1.000	nq=200	build=pg_proven-97e4fb5
+2026-12-10T11:36:07	readcost_run	cohere-1m	index=rc1	round=1	setting=probes=256	recall=0.9715	ms_median=1.108	ms_mean=1.169	ms_p95=1.663	pass_medians=1.039/1.108/1.207	nq=200	build=pg_proven-97e4fb5
+2026-12-10T11:36:46	readcost_run	cohere-1m	index=rc1	round=1	setting=exact	recall=1.0000	ms_median=47.356	ms_mean=49.377	ms_p95=62.917	pass_medians=46.354/47.356/48.280	nq=200	build=pg_proven-97e4fb5
+2026-12-10T11:36:47	readcost_run	cohere-1m	index=rc1	round=1	setting=recall=0.95	recall=0.9715	ms_median=1.061	ms_mean=1.148	ms_p95=1.687	pass_medians=1.046/1.061/1.181	nq=200	build=pg_proven-97e4fb5
+2026-12-10T11:36:48	readcost_run	cohere-1m	index=rc1	round=1	setting=probes=64	recall=0.9040	ms_median=0.968	ms_mean=1.006	ms_p95=1.316	pass_medians=0.961/0.968/0.978	nq=200	build=pg_proven-97e4fb5
+2026-12-10T11:36:49	readcost_run	cohere-1m	index=rc1	round=1	setting=probes=256	recall=0.9715	ms_median=1.153	ms_mean=1.212	ms_p95=1.722	pass_medians=1.092/1.153/1.256	nq=200	build=pg_proven-97e4fb5
+2026-12-10T11:37:28	readcost_run	cohere-1m	index=rc1	round=1	setting=exact	recall=1.0000	ms_median=46.564	ms_mean=48.427	ms_p95=61.143	pass_medians=45.936/46.564/47.273	nq=200	build=pg_proven-97e4fb5
+2026-12-10T11:37:29	readcost_run	cohere-1m	index=rc0	round=1	setting=recall=0.95	recall=0.9715	ms_median=1.080	ms_mean=1.144	ms_p95=1.490	pass_medians=1.016/1.080/1.089	nq=200	build=pg_proven-97e4fb5
+2026-12-10T11:37:29	readcost_run	cohere-1m	index=rc0	round=1	setting=probes=64	recall=0.9040	ms_median=0.965	ms_mean=0.971	ms_p95=1.246	pass_medians=0.839/0.965/0.978	nq=200	build=pg_proven-97e4fb5
+2026-12-10T11:37:30	readcost_run	cohere-1m	index=rc0	round=1	setting=probes=256	recall=0.9715	ms_median=1.073	ms_mean=1.151	ms_p95=1.578	pass_medians=1.031/1.073/1.096	nq=200	build=pg_proven-97e4fb5
+2026-12-10T11:38:04	readcost_run	cohere-1m	index=rc0	round=1	setting=exact	recall=1.0000	ms_median=40.582	ms_mean=41.835	ms_p95=51.590	pass_medians=40.278/40.582/40.770	nq=200	build=pg_proven-97e4fb5
+2026-12-10T11:38:05	readcost_run	cohere-1m	index=rc1	round=2	setting=recall=0.95	recall=0.9715	ms_median=1.234	ms_mean=1.279	ms_p95=1.867	pass_medians=1.227/1.234/1.326	nq=200	build=pg_proven-97e4fb5
+2026-12-10T11:38:06	readcost_run	cohere-1m	index=rc1	round=2	setting=probes=64	recall=0.9040	ms_median=1.103	ms_mean=1.145	ms_p95=1.465	pass_medians=1.060/1.103/1.171	nq=200	build=pg_proven-97e4fb5
+2026-12-10T11:38:07	readcost_run	cohere-1m	index=rc1	round=2	setting=probes=256	recall=0.9715	ms_median=1.292	ms_mean=1.378	ms_p95=2.004	pass_medians=1.241/1.292/1.363	nq=200	build=pg_proven-97e4fb5
+2026-12-10T11:38:45	readcost_run	cohere-1m	index=rc1	round=2	setting=exact	recall=1.0000	ms_median=46.085	ms_mean=47.322	ms_p95=58.537	pass_medians=45.303/46.085/46.926	nq=200	build=pg_proven-97e4fb5
+2026-12-10T11:38:46	readcost_run	cohere-1m	index=rc0	round=2	setting=recall=0.95	recall=0.9715	ms_median=1.058	ms_mean=1.153	ms_p95=1.811	pass_medians=0.945/1.058/1.171	nq=200	build=pg_proven-97e4fb5
+2026-12-10T11:38:47	readcost_run	cohere-1m	index=rc0	round=2	setting=probes=64	recall=0.9040	ms_median=0.860	ms_mean=0.894	ms_p95=1.258	pass_medians=0.835/0.860/0.876	nq=200	build=pg_proven-97e4fb5
+2026-12-10T11:38:48	readcost_run	cohere-1m	index=rc0	round=2	setting=probes=256	recall=0.9715	ms_median=1.108	ms_mean=1.168	ms_p95=1.711	pass_medians=1.095/1.108/1.215	nq=200	build=pg_proven-97e4fb5
+2026-12-10T11:39:22	readcost_run	cohere-1m	index=rc0	round=2	setting=exact	recall=1.0000	ms_median=41.968	ms_mean=43.260	ms_p95=51.653	pass_medians=40.629/41.968/42.858	nq=200	build=pg_proven-97e4fb5
+2026-12-10T11:39:23	readcost_run	cohere-1m	index=rc0	round=2	setting=recall=0.95	recall=0.9715	ms_median=1.114	ms_mean=1.152	ms_p95=1.639	pass_medians=1.068/1.114/1.213	nq=200	build=pg_proven-97e4fb5
+2026-12-10T11:39:24	readcost_run	cohere-1m	index=rc0	round=2	setting=probes=64	recall=0.9040	ms_median=1.003	ms_mean=1.037	ms_p95=1.493	pass_medians=0.912/1.003/1.005	nq=200	build=pg_proven-97e4fb5
+2026-12-10T11:39:24	readcost_run	cohere-1m	index=rc0	round=2	setting=probes=256	recall=0.9715	ms_median=1.039	ms_mean=1.096	ms_p95=1.558	pass_medians=1.015/1.039/1.050	nq=200	build=pg_proven-97e4fb5
+2026-12-10T11:39:58	readcost_run	cohere-1m	index=rc0	round=2	setting=exact	recall=1.0000	ms_median=40.386	ms_mean=41.612	ms_p95=51.381	pass_medians=40.006/40.386/41.126	nq=200	build=pg_proven-97e4fb5
+2026-12-10T11:39:59	readcost_run	cohere-1m	index=rc1	round=2	setting=recall=0.95	recall=0.9715	ms_median=1.095	ms_mean=1.162	ms_p95=1.694	pass_medians=1.063/1.095/1.214	nq=200	build=pg_proven-97e4fb5
+2026-12-10T11:40:00	readcost_run	cohere-1m	index=rc1	round=2	setting=probes=64	recall=0.9040	ms_median=0.893	ms_mean=0.937	ms_p95=1.259	pass_medians=0.887/0.893/0.962	nq=200	build=pg_proven-97e4fb5
+2026-12-10T11:40:01	readcost_run	cohere-1m	index=rc1	round=2	setting=probes=256	recall=0.9715	ms_median=1.066	ms_mean=1.141	ms_p95=1.678	pass_medians=1.037/1.066/1.103	nq=200	build=pg_proven-97e4fb5
+2026-12-10T11:40:40	readcost_run	cohere-1m	index=rc1	round=2	setting=exact	recall=1.0000	ms_median=46.951	ms_mean=48.317	ms_p95=59.370	pass_medians=46.857/46.951/48.225	nq=200	build=pg_proven-97e4fb5
+2026-12-10T11:40:41	readcost_run	cohere-1m	index=rc0	round=3	setting=recall=0.95	recall=0.9715	ms_median=1.171	ms_mean=1.350	ms_p95=2.345	pass_medians=1.169/1.171/1.195	nq=200	build=pg_proven-97e4fb5
+2026-12-10T11:40:41	readcost_run	cohere-1m	index=rc0	round=3	setting=probes=64	recall=0.9040	ms_median=1.025	ms_mean=1.105	ms_p95=1.662	pass_medians=0.965/1.025/1.055	nq=200	build=pg_proven-97e4fb5
+2026-12-10T11:40:43	readcost_run	cohere-1m	index=rc0	round=3	setting=probes=256	recall=0.9715	ms_median=1.145	ms_mean=1.296	ms_p95=1.849	pass_medians=1.133/1.145/1.217	nq=200	build=pg_proven-97e4fb5
+2026-12-10T11:41:15	readcost_run	cohere-1m	index=rc0	round=3	setting=exact	recall=1.0000	ms_median=39.660	ms_mean=40.960	ms_p95=50.977	pass_medians=38.549/39.660/39.815	nq=200	build=pg_proven-97e4fb5
+2026-12-10T11:41:16	readcost_run	cohere-1m	index=rc1	round=3	setting=recall=0.95	recall=0.9715	ms_median=1.126	ms_mean=1.203	ms_p95=1.627	pass_medians=1.123/1.126/1.194	nq=200	build=pg_proven-97e4fb5
+2026-12-10T11:41:17	readcost_run	cohere-1m	index=rc1	round=3	setting=probes=64	recall=0.9040	ms_median=0.980	ms_mean=1.122	ms_p95=1.740	pass_medians=0.978/0.980/0.988	nq=200	build=pg_proven-97e4fb5
+2026-12-10T11:41:18	readcost_run	cohere-1m	index=rc1	round=3	setting=probes=256	recall=0.9715	ms_median=1.128	ms_mean=1.169	ms_p95=1.637	pass_medians=1.049/1.128/1.143	nq=200	build=pg_proven-97e4fb5
+2026-12-10T11:41:55	readcost_run	cohere-1m	index=rc1	round=3	setting=exact	recall=1.0000	ms_median=45.195	ms_mean=46.480	ms_p95=57.444	pass_medians=45.071/45.195/45.470	nq=200	build=pg_proven-97e4fb5
+2026-12-10T11:41:56	readcost_run	cohere-1m	index=rc1	round=3	setting=recall=0.95	recall=0.9715	ms_median=1.077	ms_mean=1.134	ms_p95=1.646	pass_medians=1.035/1.077/1.164	nq=200	build=pg_proven-97e4fb5
+2026-12-10T11:41:57	readcost_run	cohere-1m	index=rc1	round=3	setting=probes=64	recall=0.9040	ms_median=0.910	ms_mean=0.951	ms_p95=1.260	pass_medians=0.896/0.910/0.968	nq=200	build=pg_proven-97e4fb5
+2026-12-10T11:41:58	readcost_run	cohere-1m	index=rc1	round=3	setting=probes=256	recall=0.9715	ms_median=1.121	ms_mean=1.152	ms_p95=1.632	pass_medians=1.103/1.121/1.176	nq=200	build=pg_proven-97e4fb5
+2026-12-10T11:42:37	readcost_run	cohere-1m	index=rc1	round=3	setting=exact	recall=1.0000	ms_median=47.627	ms_mean=49.264	ms_p95=62.929	pass_medians=46.765/47.627/47.658	nq=200	build=pg_proven-97e4fb5
+2026-12-10T11:42:38	readcost_run	cohere-1m	index=rc0	round=3	setting=recall=0.95	recall=0.9715	ms_median=1.161	ms_mean=1.203	ms_p95=1.642	pass_medians=1.071/1.161/1.172	nq=200	build=pg_proven-97e4fb5
+2026-12-10T11:42:39	readcost_run	cohere-1m	index=rc0	round=3	setting=probes=64	recall=0.9040	ms_median=0.966	ms_mean=1.002	ms_p95=1.342	pass_medians=0.942/0.966/0.986	nq=200	build=pg_proven-97e4fb5
+2026-12-10T11:42:40	readcost_run	cohere-1m	index=rc0	round=3	setting=probes=256	recall=0.9715	ms_median=1.037	ms_mean=1.078	ms_p95=1.486	pass_medians=1.027/1.037/1.120	nq=200	build=pg_proven-97e4fb5
+2026-12-10T11:43:13	readcost_run	cohere-1m	index=rc0	round=3	setting=exact	recall=1.0000	ms_median=40.484	ms_mean=41.919	ms_p95=53.477	pass_medians=39.957/40.484/41.050	nq=200	build=pg_proven-97e4fb5
+2026-12-10T11:47:59	readcost_cache	cohere-1m	index=rc0	magic=PROVEN06	build=pg_proven-97e4fb5-rc1first
+2026-12-10T11:47:59	readcost_cache	cohere-1m	index=rc1	magic=PROVEN07	build=pg_proven-97e4fb5-rc1first
+2026-12-10T11:48:03	readcost_filt	cohere-1m	index=rc1	run=0	setting=1in100_recall0.95	recall=0.9793	ms_median=2.668	ms_mean=2.790	ms_p95=3.845	nq=1000	build=pg_proven-97e4fb5-rc1first
+2026-12-10T11:48:05	readcost_filt	cohere-1m	index=rc0	run=1	setting=1in100_recall0.95	recall=0.9793	ms_median=2.141	ms_mean=2.215	ms_p95=2.883	nq=1000	build=pg_proven-97e4fb5-rc1first
+2026-12-10T11:48:08	readcost_filt	cohere-1m	index=rc0	run=2	setting=1in100_recall0.95	recall=0.9793	ms_median=2.222	ms_mean=2.273	ms_p95=2.972	nq=1000	build=pg_proven-97e4fb5-rc1first
+2026-12-10T11:48:10	readcost_filt	cohere-1m	index=rc1	run=3	setting=1in100_recall0.95	recall=0.9793	ms_median=2.364	ms_mean=2.473	ms_p95=3.360	nq=1000	build=pg_proven-97e4fb5-rc1first
+2026-12-10T11:48:13	readcost_filt	cohere-1m	index=rc1	run=4	setting=1in100_recall0.95	recall=0.9793	ms_median=2.510	ms_mean=2.619	ms_p95=3.519	nq=1000	build=pg_proven-97e4fb5-rc1first

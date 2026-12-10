@@ -10,7 +10,7 @@ with 10 values most do not.
 Runs alternate A B B A, 5 times, each in one connection with the other index dropped in a
 transaction that is rolled back. Recall is against exact truth among the rows each query keeps.
 
-  python -I lab/vec/readcost_filt.py cohere-1m [--blocks 5] [--nq 1000]
+  python -I lab/vec/readcost_filt.py cohere-1m [--blocks 5] [--nq 1000] [--first rc0|rc1]
 """
 import argparse, sys, time
 
@@ -63,6 +63,7 @@ def main():
     ap.add_argument("dataset")
     ap.add_argument("--blocks", type=int, default=5)
     ap.add_argument("--nq", type=int, default=1000)
+    ap.add_argument("--first", choices=["rc0", "rc1"], default="rc0", help="the index of each block of four that runs first (A in A B B A)")
     a = ap.parse_args()
     ds = Dataset(a.dataset)
     rng = np.random.default_rng(84)
@@ -79,7 +80,8 @@ def main():
             log("readcost_cache", ds.name, index=k, magic=readcost.magic(c, name))
         for keep, label, settings, Q, values, gt in cases:
             sql = f"SELECT id FROM {pgbench.table(ds)} WHERE {pgbench.col(keep).replace('%', '%%')} = %s ORDER BY embedding <=> %s LIMIT 10"
-            for n, k in enumerate(["rc0", "rc1", "rc1", "rc0"] * a.blocks):
+            a_, b_ = a.first, "rc1" if a.first == "rc0" else "rc0"
+            for n, k in enumerate([a_, b_, b_, a_] * a.blocks):
                 ids, ms = run(c, ds, names[k], names["rc1" if k == "rc0" else "rc0"], sql, settings, Q, values)
                 log("readcost_filt", ds.name, index=k, run=n, setting=label, recall=f"{recall(ids, gt, 10):.4f}",
                     ms_median=f"{np.median(ms):.3f}", ms_mean=f"{ms.mean():.3f}", ms_p95=f"{np.quantile(ms, .95):.3f}", nq=len(Q))
