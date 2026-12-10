@@ -10,7 +10,9 @@ pg_proven.so in one and the new commit's in the other, run one cluster in turn:
   P1 new  the same data directory under the new library (a binary upgrade): a5, a4 checked,
           rows inserted and folded; b5 and b4 indexed by the new library, rows inserted, folded
   P2 old  the same data directory under the old library again (a downgrade): every table
-  P3 new  pg_upgrade --link from P2's cluster (old library) to a new cluster (new library)
+  P2r old  the way back after a downgrade: each index made again by REINDEX under the old
+          library, then the same checks
+  P3 new  pg_upgrade --link from P2r's cluster (old library) to a new cluster (new library)
 
 Tables (COMPAT_ROWS rows of the dataset, id, embedding, t = id % 10), one proven index each:
   a5, b5  vector, format 5 (the default)          a4, b4  halfvec, format 4 (codes_in_pages = true)
@@ -192,7 +194,7 @@ def crashes(d, since):
     return [l for l in text.splitlines() if re.search(r"terminated by signal|PANIC|was terminated by exception|server process .* exited with exit code [^01]", l)]
 
 
-def phase(name, side, d, tables, build_tables=(), insert=True, verify=False):
+def phase(name, side, d, tables, build_tables=(), insert=True, verify=False, reindex=False):
     lib = OLD_NAME if side == "old" else NEW_NAME
     say(f"{name}: {lib} library ({side}); tables {', '.join(tables)}")
     since = (d / "log").stat().st_size if (d / "log").exists() else 0
@@ -207,6 +209,14 @@ def phase(name, side, d, tables, build_tables=(), insert=True, verify=False):
                 say(f"  {t}: built in {time.perf_counter() - t0:.1f} s")
         except Exception as e:
             err.append(f"build: {e}".splitlines()[0])
+        if reindex:
+            try:
+                t0 = time.perf_counter()
+                c.execute(f"REINDEX INDEX {t}_proven")
+                say(f"  {t}: REINDEX in {time.perf_counter() - t0:.1f} s")
+            except Exception as e:
+                err.append(f"reindex: {e}".splitlines()[0])
+                c = connect()
         bad0 = rec0 = n0 = tp0 = None
         try:
             bad0, n0, rec0, tp0 = check(c, t)  # before this phase writes anything
@@ -277,6 +287,7 @@ def main():
     phase("P0", "old", a, ["a5", "a4"], build_tables=("a5", "a4"))
     phase("P1", "new", a, ["a5", "a4", "b5", "b4"], build_tables=("b5", "b4"), verify=True)
     phase("P2", "old", a, ["a5", "a4", "b5", "b4"])
+    phase("P2r", "old", a, ["a5", "a4", "b5", "b4"], reindex=True)
     initdb("new", b)
     say("pg_upgrade --link from the old library's cluster to the new library's")
     r = run(INSTALL["new"] / "bin" / "pg_upgrade", "-b", INSTALL["old"] / "bin", "-B", INSTALL["new"] / "bin", "-d", a, "-D", b,
