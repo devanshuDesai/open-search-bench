@@ -8,6 +8,8 @@
   --columns    filter on real columns of a copy of the table (pg_pinecone takes no expression)
   --k K        LIMIT K instead of 10
   --clients C  after the one-client sweep, queries a second from C connections at once
+  --warm W     each of those connections first runs W queries untimed (default 10), as a pooled
+               connection has: its backend has mapped the shared buffers and cache pages they read
   --only TEXT  only the settings whose label contains TEXT
   --settings 'LABEL:SET a = 1;SET b = 2'  run these settings in place of each engine's own (repeat it)
   --lists L    VectorChord's list count (default: 2,000 from 400k rows, else sqrt(rows))
@@ -36,6 +38,7 @@ LISTS = 0  # --lists: vchordrq's list count, when not its default here
 COLUMNS = False  # --columns: filter on real columns of a copy of the table (`<dataset>_f`: cat = id % 100, bucket = id % 10)
 TYPE = "vector"  # --type: the column's type, vector or halfvec
 METRIC = "cos"  # the dataset's metric (meta.json): "cos" (unit vectors, <=>) or "l2" (<->)
+WARM = 10  # --warm: the queries each throughput connection runs before it is timed
 PROVEN_COLS = (100, 10)  # --proven-cols: the proven index's filter columns, as `id % N`
 
 
@@ -225,12 +228,14 @@ def cpu_fields():
     if not d:
         return {}
     out = {"cli_cpu_ms": f"{d['client'] / d['queries'] * 1e3:.3f}", "busy_cores": f"{d['busy'] / d['wall']:.2f}"}
+    if WARM != 10:
+        out["warm"] = str(WARM)
     if d.get("server") is not None:
         out["srv_cpu_ms"] = f"{d['server'] / d['queries'] * 1e3:.3f}"
     return out
 
 
-def client(sql, settings, Q, ready, go, out, own=None):
+def client(sql, settings, Q, ready, go, out, own=None, warm=10):
     """One connection of a throughput run, in its own process: the query set once, timed from `go`.
     Also put: this process's CPU time and its backend's over the timed queries."""
     with psycopg.connect(DSN, autocommit=True) as c:
@@ -241,8 +246,8 @@ def client(sql, settings, Q, ready, go, out, own=None):
             c.execute("SET enable_seqscan = off")
             planned(c, sql, Q[0], own)
         cur = c.cursor(binary=True)
-        for q in Q[:10]:
-            cur.execute(sql, (q,), prepare=True).fetchall()
+        for i in range(warm):
+            cur.execute(sql, (Q[i % len(Q)],), prepare=True).fetchall()
         backend = c.info.backend_pid
         ready.release()
         go.wait()
@@ -267,7 +272,7 @@ def throughput(c, ds, own, sql, settings, Q, clients):
     try:
         ctx = multiprocessing.get_context("spawn")
         ready, go, out = ctx.Semaphore(0), ctx.Event(), ctx.Queue()
-        procs = [ctx.Process(target=client, args=(sql, settings, Q, ready, go, out, own)) for _ in range(clients)]
+        procs = [ctx.Process(target=client, args=(sql, settings, Q, ready, go, out, own, WARM)) for _ in range(clients)]
         for p in procs:
             p.start()
         for _ in procs:
@@ -357,6 +362,7 @@ def main():
     ap.add_argument("--keep", type=int, default=0)
     ap.add_argument("--k", type=int, default=10)
     ap.add_argument("--clients", type=int, default=1)
+    ap.add_argument("--warm", type=int, default=10)
     ap.add_argument("--only", help="run only the settings whose label contains this")
     ap.add_argument("--lists", type=int, default=0)
     ap.add_argument("--columns", action="store_true")
@@ -365,7 +371,8 @@ def main():
     ap.add_argument("--settings", action="append", default=[], help="LABEL:SQL[;SQL], in place of the engines' own settings (repeat)")
     a = ap.parse_args()
     ds = Dataset(a.dataset)
-    global LISTS, COLUMNS, TYPE, PROVEN_COLS, METRIC
+    global LISTS, COLUMNS, TYPE, PROVEN_COLS, METRIC, WARM
+    WARM = a.warm
     LISTS, COLUMNS, TYPE, METRIC = a.lists, a.columns, a.type, ds.meta.get("metric", "cos")
     if METRIC == "l2" and a.keep:
         sys.exit("--keep scores filtered truth by cosine (filtered_truth): not for an l2 dataset")
