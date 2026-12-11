@@ -6983,3 +6983,223 @@ object closed its own channel (b1425ac). With one segment, the load waited for e
 merge first found too little free space while the last indexing step still held its files,
 merged 5 s later, and kept the first error in the collection's status (red). Ready now means
 every point indexed and no optimization running for 60 s (ceca2d7).
+
+## P88. Under sparse filters: kept rows read, not lists; Qdrant again after a restart (2026-12-10 to 2026-12-11)
+
+**The question.** P87 found one place where Qdrant 1.20.3 beat proven: under a filter that keeps one row in
+100, Qdrant's best setting (int8, one segment) used 0.75 ms of server CPU a query at recall 0.9926, and
+proven 1.22 ms at 0.9946. Can proven close that gap?
+
+**The profile (kernel 593f720).** In the kernel alone, an exact search under the filter spent about 40% of
+its time on bookkeeping: ranking all 15,627 centres, finding each kept row's list, seeds, batches and the
+filter bits. That cost as much as reading the rows. A search of 4,096 lists spent 15% in a loop that
+waited on memory, 9% ranking centres and 6.5% counting kept rows list by list.
+
+**The change (proven `092b5a6`, pinned in pg_proven `46d43f0`).** When a filter keeps fewer than one row
+in 8, the kernel reads the first level of each kept row in storage order (all of them for an exact search,
+or those of the lists the search reads), then takes rows to later levels most promising first, in blocks
+that double, with the rest in 64 buckets by bound. It stops when no row left can pass the bar. An exact
+search under such a filter no longer ranks centres or reads list offsets. The cache format is unchanged.
+A sub-agent wrote it; the kernel's 103 tests pass; every row and bound is the same in all 500 queries of
+each case.
+
+Kernel alone (Cohere 1M, 500 queries, old and new in turn, 5 rounds, median time new/old): 1 in 100 exact
+0.58, 1,024 lists 0.69, 2,048 lists 0.60, 4,096 lists 0.54; 1 in 10 exact 0.73; 1 in 1,000 exact 0.54;
+1 in 10,000 exact 0.37; no filter 1.00.
+
+**In Postgres** (pg-fold, the same index, the two libraries in turn: old, new, new, old; 500 queries;
+server CPU per query from /proc with 8 clients):
+
+Old is pg_proven `163ecbd` (kernel 593f720), new is `46d43f0` (kernel 092b5a6). Each cell gives the two runs of a build. `probes=N` reads N lists, `probes=0` is an exact search, and `recall=x` sets proven.recall.
+
+| filter | setting | recall | 1 client ms, old | new | 8 clients q/s, old | new | server CPU ms, old | new | CPU new/old |
+|---|---|---|---|---|---|---|---|---|---|
+| 1 in 100 | probes=0 | 1.0000 | 1.591/1.497 | 1.364/1.226 | 2359/2047 | 3061/2482 | 1.498/1.742 | 1.097/1.435 | 0.78 |
+| 1 in 100 | probes=1024 | 0.9320 | 0.708/0.688 | 0.918/0.822 | 3354/3963 | 4356/4609 | 0.983/0.802 | 0.713/0.667 | 0.77 |
+| 1 in 100 | probes=2048 | 0.9748 | 0.964/0.855 | 0.814/0.952 | 2986/3286 | 4356/3965 | 1.152/1.022 | 0.745/0.807 | 0.71 |
+| 1 in 100 | probes=256 | 0.7510 | 0.568/0.546 | 0.809/0.747 | 5144/4211 | 4914/5011 | 0.610/0.723 | 0.608/0.610 | 0.91 |
+| 1 in 100 | probes=4096 | 0.9946 | 1.323/1.587 | 0.969/1.162 | 2552/2543 | 3553/3667 | 1.300/1.355 | 0.917/0.922 | 0.69 |
+| 1 in 100 | probes=512 | 0.8550 | 0.652/0.634 | 0.848/0.780 | 4274/4555 | 5109/4652 | 0.718/0.698 | 0.575/0.660 | 0.87 |
+| 1 in 1 | probes=0 | 1.0000 | 17.462/13.196 | 15.682/12.725 | 266/246 | 267/264 | 14.440/15.505 | 14.527/14.570 | 0.97 |
+| 1 in 1 | probes=1024 | 0.9948 | 0.869/1.147 | 0.863/1.140 | 3315/3493 | 3823/3591 | 0.988/0.955 | 0.875/0.922 | 0.92 |
+| 1 in 1 | probes=128 | 0.9450 | 0.629/0.650 | 0.557/0.563 | 5017/4454 | 5254/4954 | 0.605/0.662 | 0.603/0.620 | 0.97 |
+| 1 in 1 | probes=256 | 0.9696 | 0.704/0.757 | 0.775/0.587 | 5220/4544 | 4779/4689 | 0.593/0.705 | 0.640/0.670 | 1.01 |
+| 1 in 1 | probes=32 | 0.8620 | 0.501/0.502 | 0.601/0.504 | 5416/4750 | 5757/5530 | 0.542/0.640 | 0.510/0.540 | 0.89 |
+| 1 in 1 | probes=512 | 0.9860 | 0.698/0.932 | 0.694/0.692 | 4198/4117 | 4550/4449 | 0.762/0.797 | 0.720/0.733 | 0.93 |
+| 1 in 1 | probes=64 | 0.9074 | 0.526/0.719 | 0.535/0.555 | 5200/4655 | 5997/5333 | 0.573/0.650 | 0.515/0.568 | 0.89 |
+| 1 in 1 | recall=0.9 | 0.9450 | 0.548/0.738 | 0.712/0.538 | 4988/4721 | 5540/4843 | 0.605/0.655 | 0.560/0.637 | 0.95 |
+| 1 in 1 | recall=0.95 | 0.9696 | 0.651/0.823 | 0.771/0.592 | 4531/4069 | 5229/4595 | 0.672/0.790 | 0.603/0.652 | 0.86 |
+| 1 in 1 | recall=0.99 | 0.9948 | 1.022/1.152 | 1.133/1.110 | 3223/3325 | 3565/3672 | 1.022/1.000 | 0.902/0.902 | 0.89 |
+
+At 4,096 lists, server CPU fell to 0.69 of the old build's, and 8 clients served 3,553 and 3,667 queries/s
+against 2,552 and 2,543.
+
+**An independent review found one fault.** A second sub-agent, given the code and not our conclusions,
+checked the new path for wrong rows, panics and read-check gaps. When no row was ruled out on the way, the
+new path chose its closing row (the row ruled out with proof, with no upper bound) from the least promising
+rows by their first-level bound alone, so it could choose a row it had already returned with bounds: the
+same id twice. A test built for it (`the_closing_row_is_not_a_row_returned_with_bounds`) found 12 such
+searches on the new path and none on the old. The fix keeps the rows found by (store, row) and leaves them
+out. pg_proven already skips an id it has handed out, so no SQL answer showed it. A second test runs each
+search both ways: 19,740 exact searches over 7 segment layouts, filters of 1 in 9, 20 and 300, one row, no
+rows, and k from 1 to the kept rows + 3, gave bit-identical rows and bounds; narrow searches found 137,223
+of 376,404 true neighbours against the old path's 137,220. The reviewer found the stop rule sound with
+bucketed bounds, every byte the new path uses checked before use, and no read of list offsets or centres in
+an exact search under a sparse filter.
+
+Tests on `46d43f0` (pg-F): once.py 27 of 27, all that read the changed code: read checks V1 to V11 (V2,
+V3 included), SERIALIZABLE Z1 to Z9 (locks per list, per group and per filter value), hidden copies H1 and
+H2, and the table pass Q4 and Q6.
+
+**A puzzle we did not resolve.** In pgbench.py's one-client runs, the new build was slower at 256 to
+1,024 lists (0.75 to 0.92 ms against 0.55 to 0.71). A direct test with one backend, outside pgbench.py's
+transaction, found the new build as fast or faster at every setting (256 lists 0.56 to 0.77 against 0.71 to
+0.83 ms; 1,024 lists 0.63 to 0.69 against 0.88 to 0.89). Runs on this machine differ by about 0.15 ms at
+that setting, and the order of the settings changed which backend was faster, so we read it as noise, not
+as a cost of the change. The settings a host uses under a filter (2,048 lists and up, and exact) were faster
+in every run.
+
+**Where the rest of the time goes (perf, one backend, 256 lists).** proven's search 54%; the executor's
+recheck of each returned row 22% (it computes the true distance from the table's vector, which is stored in
+TOAST, so each row costs a TOAST index lookup and two chunk reads); the heap fetch 13%; page faults 14.5% of
+the whole, most of them a new backend's first touch of shared buffers. Inside the search: ranking centres
+10%, the basis's read check 9% (its AVX-512 CRC is limited by reading the 1 to 2 MB basis, which the rotation
+reads too).
+
+**Huge pages and pooled connections did not help measurably.** With `huge_pages = on` (2,126 pages of 2 MB)
+and with each connection warmed by 500 queries instead of 10 (`pgbench.py --warm`), in turn (off, on, on,
+off), server CPU at 4,096 lists was 0.77 to 1.00 ms in every case; the medians ranged from 0.83 to 0.93,
+inside the spread between rounds (about 12%).
+
+**A rule for very selective filters (proven `5ca07d6`, pg_proven `a89ea30`).** In the kernel alone, a
+search of some lists under a filter of 1 in 1,000 or 1 in 10,000 ranked all 15,627 centres and read the
+lists it chose, and most of those lists held no kept row: recall was 0.37 to 0.97 at 256 to 4,096 lists. A
+sub-agent gave the kernel a rule: before it searches, it compares the cost of reading the first level of
+every kept row with the cost of ranking the centres and reading the lists, and it reads every kept row
+when that costs less. The answer is then exact. The rule is not used with read advice, copies, leaning
+lists or a radius search. In the kernel alone (5 rounds, old and new in turn), the time fell to 0.32 to
+0.46 of the old at 1 in 1,000 and to 0.30 to 0.38 at 1 in 10,000, and recall rose to 1.0. At 1 in 10 and
+1 in 100 the answers and times did not change. GloVe 1M gave the same result. The kernel's tests: 106
+pass, 1 ignored; the review's two tests are in the same commit.
+
+**In Postgres the rule changed nothing.** pg_proven already turns a search of some lists into an exact one
+where few rows are kept (`every_list_if_cheaper`), so recall was 1.0 at every setting for both builds.
+Old `46d43f0` and new `a89ea30` in turn (old, new, new, old), 500 queries, server CPU with 8 clients:
+
+| filter | setting | recall | 1 client ms, old | new | 8 clients q/s, old | new | server CPU ms, old | new | CPU new/old |
+|---|---|---|---|---|---|---|---|---|---|
+| 1 in 10000 | probes=0 | 1.0000 | 0.582/0.618 | 0.568/0.602 | 6841/6733 | 6327/6700 | 0.417/0.430 | 0.457/0.432 | 1.05 |
+| 1 in 10000 | probes=256 | 1.0000 | 0.535/0.620 | 0.579/0.606 | 6193/6473 | 6872/6249 | 0.427/0.430 | 0.425/0.462 | 1.04 |
+| 1 in 10000 | probes=4096 | 1.0000 | 0.557/0.579 | 0.567/0.567 | 6165/6452 | 6044/6311 | 0.420/0.425 | 0.427/0.440 | 1.03 |
+| 1 in 1000 | probes=0 | 1.0000 | 0.767/0.770 | 0.772/0.788 | 5407/5299 | 5396/4925 | 0.577/0.565 | 0.578/0.588 | 1.02 |
+| 1 in 1000 | probes=256 | 1.0000 | 0.768/0.733 | 0.773/0.734 | 5161/5264 | 5216/5327 | 0.565/0.575 | 0.570/0.575 | 1.00 |
+| 1 in 1000 | probes=4096 | 1.0000 | 0.807/0.760 | 0.773/0.741 | 5445/5286 | 5244/5317 | 0.562/0.583 | 0.585/0.565 | 1.00 |
+| 1 in 100 | probes=0 | 1.0000 | 1.831/1.725 | 1.717/1.773 | 2380/2350 | 2665/2469 | 1.438/1.465 | 1.305/1.397 | 0.93 |
+| 1 in 100 | probes=4096 | 0.9946 | 1.568/1.542 | 1.431/1.476 | 3024/3104 | 3135/2978 | 1.127/1.095 | 1.097/1.145 | 1.01 |
+
+**The machine changed between these runs.** The VM restarted between the first table and this one (its
+kernel went from 6.18.44-fc-v1478 to v1523), and has been slower since: the same search at 1 in 100 and
+4,096 lists cost 1.10 to 1.15 ms of server CPU after the restart, against 0.92 before. We compare only runs
+made on the same side of the restart.
+
+**Where a small tenant's time goes (perf, one backend, pg_proven `a89ea30`).** Under a filter of 1 in
+10,000 an exact search used 0.41 to 0.46 ms of CPU in one backend. Of that: the check of the rotation
+basis (`check::folded`, the CRC of the shared 1.5 MB basis, fused with the rotation) 12.7%; `push_set`,
+which turns the kept-row bitset into row numbers, 12.2%; the rotation 4.5%; the reading of the kept
+rows 6.3%; pg_proven's own code 2.9%. Postgres used 37.4% (its hash tables 4%, the B-tree compare for
+the TOAST recheck 3.2%, locks, buffer pins and heap reads), the Linux kernel 10.9% and libc 4.9%.
+
+The basis check reads 1.5 MB from memory for each query, and it is already fused with the rotation.
+To remove it, each backend would need a private copy of the basis, which P65 rejected: 64 clients lost
+11 to 17% of throughput to cache pressure. We keep the check.
+
+**`push_set` skips empty words (proven `5f8ff3b`, pg_proven `ddf301d`).** `push_set` read the bitset one
+64-bit word at a time, and under 1 in 10,000 almost every word is empty. It now reads 8 words at a time
+and passes over 8 empty words at once. A new test compares it with a bit-by-bit pass at densities from
+no bits to all bits, with a run of 20 empty words, fixed ranges and 200 random ranges. The kernel's
+tests: 107 pass, 1 ignored. In Postgres (pg-fold, old `a89ea30` and new `ddf301d` in turn: old, new,
+new, old; 500 queries; server CPU with 8 clients):
+
+| filter | setting | recall | 1 client ms, old | new | 8 clients q/s, old | new | server CPU ms, old | new | CPU new/old |
+|---|---|---|---|---|---|---|---|---|---|
+| 1 in 10000 | probes=0 | 1.0000 | 0.531/0.506 | 0.477/0.454 | 6378/5987 | 6802/7479 | 0.420/0.425 | 0.365/0.365 | 0.86 |
+| 1 in 10000 | probes=256 | 1.0000 | 0.521/0.523 | 0.519/0.459 | 6823/6705 | 6942/7240 | 0.430/0.407 | 0.383/0.375 | 0.91 |
+| 1 in 10000 | probes=4096 | 1.0000 | 0.468/0.537 | 0.445/0.446 | 5925/5758 | 7702/7228 | 0.438/0.440 | 0.357/0.365 | 0.82 |
+| 1 in 1000 | probes=0 | 1.0000 | 0.681/0.761 | 0.678/0.639 | 5266/5037 | 5101/5432 | 0.573/0.575 | 0.532/0.545 | 0.94 |
+| 1 in 1000 | probes=256 | 1.0000 | 0.699/0.739 | 0.686/0.663 | 5542/5370 | 5611/5091 | 0.560/0.570 | 0.540/0.545 | 0.96 |
+| 1 in 1000 | probes=4096 | 1.0000 | 0.691/0.703 | 0.634/0.653 | 5573/5337 | 5428/5294 | 0.560/0.570 | 0.527/0.535 | 0.94 |
+| 1 in 100 | probes=0 | 1.0000 | 1.606/1.607 | 1.668/1.664 | 2594/2581 | 2637/2686 | 1.342/1.337 | 1.320/1.310 | 0.98 |
+| 1 in 100 | probes=2048 | 0.9748 | 1.116/1.222 | 1.139/1.122 | 3415/3396 | 3398/3579 | 0.970/0.985 | 0.955/0.935 | 0.97 |
+| 1 in 100 | probes=4096 | 0.9946 | 1.366/1.403 | 1.372/1.292 | 2977/2945 | 3080/3063 | 1.125/1.157 | 1.080/1.100 | 0.96 |
+
+Under 1 in 10,000 the server CPU fell by 7 to 18% at every setting; under 1 in 1,000 by about 5%;
+under 1 in 100 by 2 to 4%, inside the spread between rounds. The full test suite of pg_proven on
+`ddf301d`: running when this entry was written; the result follows in the next commit.
+
+**Against Qdrant, on the machine as it is now.** After the restart we ran Qdrant 1.20.3 again (int8, one
+segment: its fastest setting under the filter in P87; 500 queries, 8 clients; each filter twice, in
+the order 100, 1,000, 10,000, 10,000, 1,000, 100). We loaded every point with all four filter fields
+indexed (m10000, m1000, m100 and m10, as the Postgres table has them), and then once more with only
+P87's two fields (m100 and m10, filter 1 in 100 only), because Qdrant's search under 1 in 100 cost more
+with four fields indexed. Qdrant's best rows near each recall, against proven
+(pg_proven `ddf301d`, kernel `5f8ff3b`, from the table above):
+
+| filter | system, setting | recall | server CPU ms | client CPU ms | 1 client ms | 8 clients q/s |
+|---|---|---|---|---|---|---|
+| 1 in 10,000 | proven, exact | 1.0000 | 0.365/0.365 | 0.12 | 0.477/0.454 | 6,802/7,479 |
+| 1 in 10,000 | Qdrant, ef 128, oversampling 2 | 1.0000 | 0.312/0.322 | 0.33 | 0.815/0.807 | 4,586/5,015 |
+| 1 in 10,000 | Qdrant, no rescoring | 0.9518 | 0.28 to 0.33 | 0.33 | 0.75 to 0.93 | 4,082 to 5,141 |
+| 1 in 1,000 | proven, exact | 1.0000 | 0.532/0.545 | 0.12 | 0.678/0.639 | 5,101/5,432 |
+| 1 in 1,000 | Qdrant, ef 128, oversampling 2 | 0.9998 | 0.505/0.447 | 0.35 to 0.39 | 1.065/1.090 | 3,347/3,968 |
+| 1 in 1,000 | Qdrant, no rescoring | 0.9292 | 0.43 to 0.55 | 0.35 | 0.99 to 1.17 | 3,192 to 4,178 |
+| 1 in 100 | proven, 2,048 lists | 0.9748 | 0.955/0.935 | 0.12 | 1.139/1.122 | 3,398/3,579 |
+| 1 in 100 | proven, 4,096 lists | 0.9946 | 1.080/1.100 | 0.12 | 1.372/1.292 | 3,080/3,063 |
+| 1 in 100 | proven, exact | 1.0000 | 1.320/1.310 | 0.12 | 1.668/1.664 | 2,637/2,686 |
+| 1 in 100 | Qdrant (2 fields), ef 64, oversampling 2 | 0.9800 | 0.782/0.712 | 0.36 to 0.39 | 1.515/1.348 | 2,713/2,844 |
+| 1 in 100 | Qdrant (2 fields), ef 128, oversampling 2 | 0.9924 | 1.043/1.015 | 0.39 | 1.854/1.779 | 2,256/2,327 |
+| 1 in 100 | Qdrant (2 fields), ef 256, oversampling 2 | 0.9964 | 1.580/1.450 | 0.39 to 0.44 | 2.595/2.391 | 1,612/1,864 |
+| 1 in 100 | Qdrant (2 fields), ef 512, oversampling 2 | 0.9976 | 2.350/2.197 | 0.40 to 0.49 | 3.576/3.056 | 1,224/1,375 |
+| 1 in 100 | Qdrant (2 fields), exact | 0.9998 | not run | | 3.468/3.680 | not run |
+| 1 in 100 | Qdrant (4 fields), ef 128, oversampling 2 | 0.9896 | 1.347/1.362 | 0.40 | 2.634/2.553 | 1,866/1,892 |
+
+Two numbers in a cell are the two passes. The 8 clients, the server and Qdrant's or psycopg's client
+code share the same 4 cores. "Client CPU" is the CPU that the Python client process used per query:
+Qdrant's client is `qdrant-client` over gRPC, and proven's is psycopg. A client in a compiled language
+would use less CPU, so the server CPU column is the fair measure of the two servers.
+
+Under 1 in 1,000 and 1 in 10,000 Qdrant scans the kept points through its payload index at every
+setting (the graph is not used: 1,000 and 100 points are below its full-scan threshold), so `hnsw_ef`
+does not change the answer; without rescoring, its int8 scores give 0.93 and 0.95 recall, and with
+oversampling 2 (rescoring with the float vectors) 0.9998 and 1.0.
+
+**What this shows.** On server CPU per query at the same recall, Qdrant still uses less up to a recall
+of about 0.993, but the gap is now small. Above that, proven uses less:
+
+- 1 in 10,000: Qdrant 0.31 to 0.32 ms, proven 0.365 ms (Qdrant uses about 13% less). Both give 1.0.
+- 1 in 1,000: Qdrant 0.45 to 0.51 ms, proven 0.53 to 0.55 ms (Qdrant uses about 5 to 15% less).
+- 1 in 100, near 0.99: Qdrant 1.02 to 1.04 ms at 0.9924 with two fields indexed, proven 1.08 to 1.10 ms
+  at 0.9946 (Qdrant uses about 5% less, at lower recall). With all four fields indexed, Qdrant uses
+  1.35 ms at 0.9896, about 25% more than proven.
+- 1 in 100, at 0.995 and above: proven wins. Its exact search (recall 1.0) uses 1.31 ms; Qdrant uses
+  1.45 to 1.58 ms for 0.9964 and 2.2 to 2.35 ms for 0.9976.
+- 1 in 100, near 0.98: Qdrant wins clearly. It uses 0.71 to 0.78 ms for 0.9800; proven uses 0.94 to
+  0.96 ms for 0.9748. This is the largest loss that remains.
+
+On the measures that a user sees, proven wins under every filter on this machine: one client waits
+0.45 to 0.48 ms against 0.81 ms (1 in 10,000), 0.64 to 0.68 against 1.07 to 1.09 (1 in 1,000) and 1.29
+to 1.37 against 1.78 to 1.85 (1 in 100, near 0.99), and 8 clients get 30 to 60% more queries a second.
+Part of this is the Python gRPC client, which uses about 0.35 ms of CPU per query against psycopg's
+0.12 ms on the shared cores. With a faster client, Qdrant's latency would come closer to proven's.
+
+Three more facts:
+
+- Qdrant needs rescoring with the float vectors (oversampling 2) for full recall under the selective
+  filters. Without it, its int8 scores give 0.93 (1 in 1,000) and 0.95 (1 in 10,000). proven gives
+  1.0 at every setting there, because pg_proven reads every kept row when few rows are kept.
+- Qdrant's exact search under 1 in 100, with one segment, took 3.5 to 3.7 ms for one client,
+  against proven's 1.66. With 4 segments, before the restart, it took 1.63 ms; we did not run that again.
+- Qdrant's ACORN option (`acorn`) did not help under 1 in 100: it used 8 to 30 ms of CPU per query and
+  gave 0.91 recall without rescoring.
+- Qdrant's storage was 8.2 to 8.6 GB right after the load and fell to 4.1 to 4.35 GB after its optimizer
+  merged the segments; its resident memory fell from 12.2 GB to 4.3 GB. The load of 1M points with four
+  indexed fields took 1,223 s until the collection was ready.
