@@ -22,6 +22,7 @@ import json
 import math
 import os
 import platform
+import re
 import statistics
 from collections import Counter
 
@@ -107,11 +108,11 @@ def cost_unit(rows: list[dict]) -> float:
 
 
 def crossover(rows: list[dict]) -> float:
-    """The match count from which the parallel row scan is faster than the serial one at every
-    larger count: interpolated in log(matches) between the last run it was slower and the next;
+    """The match count from which the parallel row scan is faster than the serial one (the same
+    query's on the same table) at every larger count: interpolated in log(matches) between the last run it was slower and the next;
     the smallest count run if it was always faster, infinity if it never ended faster."""
-    serial = {r["query"]: r["ms"] for r in rows if r["path"] == "row_unordered"}
-    gaps = sorted((r["matches"], r["ms"] - serial[r["query"]]) for r in rows if r["path"] == "parallel_row")
+    serial = {(r.get("table"), r["query"]): r["ms"] for r in rows if r["path"] == "row_unordered"}
+    gaps = sorted((r["matches"], r["ms"] - serial[r.get("table"), r["query"]]) for r in rows if r["path"] == "parallel_row")
     if not gaps:
         raise ValueError("no parallel_row runs")
     slower = [i for i, (_, d) in enumerate(gaps) if d >= 0]
@@ -152,16 +153,23 @@ def _nodes(node: dict):
         yield from _nodes(child)
 
 
+_LEAF_FILTER = re.compile(r"bitbm25\.leaf\('\d+'::bigint, \d+\)")
+
+
 def counters(plan, need: bool = True) -> dict:
     """A plan's (EXPLAIN (ANALYZE, FORMAT JSON)) bitbm25 scans' counters, summed over the scans,
-    under COUNTERS' keys, with the scan's provider, mode, width and matches (rows over every loop)
-    and the workers its Gathers launched. A scan whose counters are hidden (row-level security)
-    is refused, and with `need` one without them (a build before A4's)."""
+    under COUNTERS' keys, with the scan's provider, mode, width and matches (rows over every loop),
+    whether a multi scan probes a source (`probed`) and the workers its Gathers launched. A multi
+    scan's probes are its Probes counter (a scan with scores probes inside) plus, without scores,
+    its Filter's `bitbm25.leaf` calls, one per candidate: the rows the Filter passed and removed. A
+    scan whose counters are hidden (row-level security) is refused, and with `need` one without
+    them (a build before A4's), and a probing scan whose Filter holds anything beside one leaf
+    call (its calls would not be the candidates)."""
     if isinstance(plan, str):
         plan = json.loads(plan)
     top = plan[0]["Plan"] if isinstance(plan, list) else plan["Plan"]
     out = {k: 0 for k in COUNTERS.values()}
-    out.update(provider=None, mode=None, width=0, matches=0, workers_launched=0)
+    out.update(provider=None, mode=None, width=0, matches=0, workers_launched=0, probed=False)
     scans = 0
     for n in _nodes(top):
         out["workers_launched"] += n.get("Workers Launched", 0)
@@ -174,6 +182,13 @@ def counters(plan, need: bool = True) -> dict:
             raise ValueError(f"bitbm25 scan without its engine counters ({why}): {', '.join(missing)}")
         for p, k in COUNTERS.items():
             out[k] += n.get(p, 0)
+        if "Probed" in n:
+            out["probed"] = True
+            f = n.get("Filter")
+            if f is not None:
+                if not _LEAF_FILTER.fullmatch(f):
+                    raise ValueError(f"a probing scan's Filter is not one bitbm25.leaf call: {f}")
+                out["probes"] += round((n.get("Actual Rows", 0) + n.get("Rows Removed by Filter", 0)) * n.get("Actual Loops", 1))
         out["provider"] = out["provider"] or n["Custom Plan Provider"]
         out["mode"] = out["mode"] or n.get("Mode")
         out["width"] = max(out["width"], n.get("Plan Width", 0))
@@ -229,48 +244,78 @@ def queries(words: list[list[str]]) -> list[str]:
     return [" OR ".join(ws[:k]) for ws in words for k in range(1, len(ws) + 1)]
 
 
-# path -> (settings, SQL with {t} the table and {q} the body query)
+def probe_pairs(titles: list[str], body_words: list[list[str]]) -> list[tuple[str, str]]:
+    """The multi probe's (body query, title query) pairs: each title query (the driving source, at
+    every selectivity) beside the broadest selectivity's first body word, a search dearer than
+    probing the title's candidates while they are few (the planner streams both sources past
+    that: those runs are `multi_streamed`, recorded and not fitted)."""
+    return [(body_words[-1][0], t) for t in titles]
+
+
+# path -> (tables, settings, SQL with {t} the table, {q} the body query and {qt} the title's).
+# Tables: "one", the corpus table, its body index one segment (built at once); "eight", a copy
+# whose body index has 8 segments (`target_segment_count`), which a parallel scan divides among
+# its participants and which separates the per-segment cost from the rest. The parallel row path
+# zeroes Postgres's parallel setup and tuple costs so that it is planned at every selectivity
+# (its measured time is what the crossover compares, not its cost).
 PATHS = {
-    "row_unordered": ([], "SELECT id FROM {t} WHERE body ==> {q}"),
-    "row_ordered": ([], "SELECT id FROM {t} WHERE body ==> {q} ORDER BY bitbm25.score(ctid) DESC LIMIT 10"),
-    "count": ([], "SELECT count(*) FROM {t} WHERE body ==> {q}"),
+    "row_unordered": (("one", "eight"), [], "SELECT id FROM {t} WHERE body ==> {q}"),
+    "row_ordered": (("one", "eight"), [], "SELECT id FROM {t} WHERE body ==> {q} ORDER BY bitbm25.score(ctid) DESC LIMIT 10"),
+    "count": (("one", "eight"), [], "SELECT count(*) FROM {t} WHERE body ==> {q}"),
     # a `==>` under OR beside a column no index answers: the matcher scan
-    "matcher": ([], "SELECT id FROM {t} WHERE body ==> {q} OR n = -1"),
-    "multi_probe": (["SET bitbm25.debug_multi_index = 'intersect'"], "SELECT id FROM {t} WHERE title ==> {qt} AND body ==> {q}"),
+    "matcher": (("one",), [], "SELECT id FROM {t} WHERE body ==> {q} OR n = -1"),
+    "multi_probe": (("one",), ["SET bitbm25.debug_multi_index = 'intersect'"], "SELECT id FROM {t} WHERE title ==> {qt} AND body ==> {q}"),
     "parallel_row": (
-        ["SET max_parallel_workers_per_gather = 2", "SET bitbm25.max_parallel_workers = 2", "SET bitbm25.parallel_min_matches = 0"],
+        ("eight",),
+        ["SET max_parallel_workers_per_gather = 2", "SET bitbm25.max_parallel_workers = 2", "SET bitbm25.parallel_min_matches = 0",
+         "SET parallel_setup_cost = 0", "SET parallel_tuple_cost = 0"],
         "SELECT id FROM {t} WHERE body ==> {q}",
     ),
 }
 
 
-def _check(path: str, row: dict):
-    """The plan is the path it stands for."""
+def label(path: str, row: dict) -> str:
+    """The path a run's plan is: `path` itself, or `multi_streamed` for a multi probe's intersect
+    that streams every source (recorded, read by no fit); any other plan is refused."""
+    if path == "multi_probe" and row["provider"] == "bitbm25 multi" and not row["probed"]:
+        return "multi_streamed"
     ok = {
         "row_unordered": row["provider"] == "bitbm25" and row["workers_launched"] == 0,
         "row_ordered": row["provider"] == "bitbm25",
         "count": row["provider"] == "bitbm25 count",
         "matcher": row["mode"] == "matcher",
-        "multi_probe": row["provider"] == "bitbm25 multi" and row["probes"] > 0,
+        "multi_probe": row["provider"] == "bitbm25 multi" and row["probed"],
         "parallel_row": row["provider"] == "bitbm25" and row["workers_launched"] > 0,
     }[path]
     if not ok:
         raise ValueError(f"{path}: the plan is not that path: {row}")
+    return path
+
+
+def tables(table: str) -> dict[str, str]:
+    """PATHS' table names: the corpus table and its eight-segment copy."""
+    return {"one": table, "eight": f"{table}_eight"}
 
 
 def setup(c, docs: list[str], table: str):
     """The corpus table (id, body, its first 8 words as title, an unindexed n), a whitespace
-    bitbm25 index on body and one on title; kept when it exists."""
-    if c.execute("SELECT to_regclass(%s) IS NOT NULL", [table]).fetchone()[0]:
-        return
+    bitbm25 index on body (one segment) and one on title, and a copy of it with its body index in
+    8 segments; each kept when it exists."""
     c.execute("CREATE EXTENSION IF NOT EXISTS pg_bitbm25")
-    c.execute(f"CREATE TABLE {table} (id bigint PRIMARY KEY, body text, title text, n int NOT NULL DEFAULT 0)")
-    with c.cursor().copy(f"COPY {table} (id, body, title) FROM STDIN") as cp:
-        for i, d in enumerate(docs):
-            cp.write_row((i, d, " ".join(d.split()[:8])))
-    c.execute(f"CREATE INDEX {table}_body ON {table} USING bitbm25 (body) WITH (tokenizer = 'whitespace')")
-    c.execute(f"CREATE INDEX {table}_title ON {table} USING bitbm25 (title) WITH (tokenizer = 'whitespace')")
-    c.execute(f"VACUUM ANALYZE {table}")
+    one, eight = tables(table).values()
+    if not c.execute("SELECT to_regclass(%s) IS NOT NULL", [one]).fetchone()[0]:
+        c.execute(f"CREATE TABLE {one} (id bigint PRIMARY KEY, body text, title text, n int NOT NULL DEFAULT 0)")
+        with c.cursor().copy(f"COPY {one} (id, body, title) FROM STDIN") as cp:
+            for i, d in enumerate(docs):
+                cp.write_row((i, d, " ".join(d.split()[:8])))
+        c.execute(f"CREATE INDEX {one}_body ON {one} USING bitbm25 (body) WITH (tokenizer = 'whitespace')")
+        c.execute(f"CREATE INDEX {one}_title ON {one} USING bitbm25 (title) WITH (tokenizer = 'whitespace')")
+        c.execute(f"VACUUM ANALYZE {one}")
+    if not c.execute("SELECT to_regclass(%s) IS NOT NULL", [eight]).fetchone()[0]:
+        c.execute(f"CREATE TABLE {eight} (id bigint PRIMARY KEY, body text, title text, n int NOT NULL DEFAULT 0)")
+        c.execute(f"INSERT INTO {eight} SELECT * FROM {one} ORDER BY id")
+        c.execute(f"CREATE INDEX {eight}_body ON {eight} USING bitbm25 (body) WITH (tokenizer = 'whitespace', target_segment_count = 8)")
+        c.execute(f"VACUUM ANALYZE {eight}")
     c.execute("CHECKPOINT")
 
 
@@ -302,23 +347,27 @@ def collect(c, docs: list[str], table: str, paths: list[str], reps: int = 5) -> 
     _reset(c, index)
 
     sample = docs[:: max(1, n // SAMPLE)]  # document frequencies from at most SAMPLE rows
-    body = queries(terms(sample))
+    body_words = terms(sample)
+    body = queries(body_words)
     title = queries(terms([" ".join(d.split()[:8]) for d in sample]))
+    named = tables(table)
     for path in paths:
-        settings, sql = PATHS[path]
-        settings = serial + settings
+        on, settings, sql = PATHS[path]
+        settings = (["SET max_parallel_workers_per_gather = 0"] if path != "parallel_row" else []) + settings
         for s in settings:
             c.execute(s)
-        for q, qt in zip(body, title):
-            ms, plan = _explain(c, sql.format(t=table, q=_q(q), qt=_q(qt)), reps)
-            row = {"path": path, "query": q, "ms": ms, "cost": plan[0]["Plan"]["Total Cost"], **counters(plan, need=path != "matcher")}
-            _check(path, row)
-            if path == "multi_probe":
-                row["title_query"] = qt
-            if path == "matcher":
-                tuples = c.execute("SELECT reltuples FROM pg_class WHERE oid = %s::regclass", [table]).fetchone()[0]
-                row.update(seq_cost=seq_cost, tuples=tuples, width8=tuples * row["width"] / 8)
-            rows.append(row)
+        pairs = probe_pairs(title, body_words) if path == "multi_probe" else [(q, None) for q in body]
+        for t in (named[k] for k in on):
+            for q, qt in pairs:
+                ms, plan = _explain(c, sql.format(t=t, q=_q(q), qt=_q(qt) if qt else None), reps)
+                row = {"path": path, "table": t, "query": q, "ms": ms, "cost": plan[0]["Plan"]["Total Cost"], **counters(plan, need=path != "matcher")}
+                row["path"] = label(path, row)
+                if qt:
+                    row["title_query"] = qt
+                if path == "matcher":
+                    tuples = c.execute("SELECT reltuples FROM pg_class WHERE oid = %s::regclass", [t]).fetchone()[0]
+                    row.update(seq_cost=seq_cost, tuples=tuples, width8=tuples * row["width"] / 8)
+                rows.append(row)
         _reset(c, settings)
     return rows
 
@@ -349,6 +398,7 @@ def run(dsn: str, dataset: str, *, reps: int = 5, table: str = "calibrate_docs",
         "settings": settings,
         "ms_per_unit": cost_unit(rows),
         "constants": {p: fit(rows, p) for p in paths},
+        "not_fitted": {"multi_streamed": sum(r["path"] == "multi_streamed" for r in rows)},
         "runs": rows,
     }
 
@@ -365,7 +415,7 @@ def main():
     r = run(a.dsn, a.dataset, reps=a.reps, table=a.table, paths=a.paths)
     with open(a.out, "w") as f:
         json.dump(r, f, indent=1)
-    print(json.dumps({"ms_per_unit": r["ms_per_unit"], "constants": r["constants"]}, indent=1))
+    print(json.dumps({"ms_per_unit": r["ms_per_unit"], "constants": r["constants"], "not_fitted": r["not_fitted"]}, indent=1))
 
 
 if __name__ == "__main__":

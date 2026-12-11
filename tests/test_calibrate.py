@@ -78,11 +78,15 @@ def test_cost_unit():
 def test_parallel_crossover():
     # the parallel scan is slower below 10,000 matches and faster from 100,000 on; d crosses 0
     # halfway between them in log(matches)
-    serial = [{"path": "row_unordered", "query": f"q{m}", "matches": m, "ms": m / 1000} for m in (100, 1000, 10_000, 100_000, 1_000_000)]
+    serial = [{"path": "row_unordered", "table": "t8", "query": f"q{m}", "matches": m, "ms": m / 1000} for m in (100, 1000, 10_000, 100_000, 1_000_000)]
     gap = {100: 2.0, 1000: 1.5, 10_000: 1.0, 100_000: -1.0, 1_000_000: -400.0}
-    parallel = [{"path": "parallel_row", "query": r["query"], "matches": r["matches"], "ms": r["ms"] + gap[r["matches"]]} for r in serial]
+    parallel = [{"path": "parallel_row", "table": "t8", "query": r["query"], "matches": r["matches"], "ms": r["ms"] + gap[r["matches"]]} for r in serial]
     got = calibrate.fit(serial + parallel, "parallel_row")
     assert got == {"parallel_min_matches": 32_000}  # 10^4.5 = 31,623, to 2 significant digits
+    # the serial run compared is the same query's on the parallel run's table (the one-segment
+    # table's runs of the same queries, much faster here, would move the crossover)
+    other = [dict(r, table="t1", ms=r["ms"] / 100) for r in serial]
+    assert calibrate.fit(serial + parallel + other, "parallel_row") == {"parallel_min_matches": 32_000}
     # never faster: no crossover
     slower = [dict(r, ms=r["ms"] + 1.0) for r in serial]
     slower = [dict(r, path="parallel_row") for r in slower]
@@ -117,3 +121,53 @@ def test_counters_from_explain():
     hidden = [{"Plan": {"Node Type": "Custom Scan", "Custom Plan Provider": "bitbm25", "Engine Counters": "hidden (row-level security)"}}]
     with pytest.raises(ValueError, match="counters"):
         calibrate.counters(hidden)
+
+
+def _multi(filter_: str | None, rows: float, removed: float, loops: int = 1, probed: bool = True, probes: int = 0) -> list:
+    node = {
+        "Node Type": "Custom Scan", "Custom Plan Provider": "bitbm25 multi", "Actual Rows": rows, "Actual Loops": loops,
+        "Plan Width": 8, "Probes": probes, "Segments": 1, "Segments Pruned": 0, "Blocks Scored": 1, "Blocks Skipped By Bound": 0,
+        "Blocks Skipped By Filter": 0, "Rows Scored": 5, "Searches": 1, "Heap Fetches": 5, "Heap Pages": 5,
+        "Cache Files Mapped": 0, "Cache Files Built": 0, "Pending Rows Searched": 0,
+    }
+    if probed:
+        node["Probed"] = "t_body"
+    if filter_ is not None:
+        node["Filter"] = filter_
+        node["Rows Removed by Filter"] = removed
+    return [{"Plan": node}]
+
+
+def test_counters_count_filter_probes():
+    # without scores a probed leaf runs as the scan's Filter, one bitbm25.leaf call per candidate:
+    # the rows it passed and the rows it removed (per loop, as EXPLAIN shows both), over the loops
+    got = calibrate.counters(_multi("bitbm25.leaf('1'::bigint, 1)", rows=3.0, removed=5.0, loops=2))
+    assert got["probes"] == 16 and got["probed"]
+    # with scores the scan probes inside (its Probes counter); both are summed
+    assert calibrate.counters(_multi(None, rows=3.0, removed=0.0, probes=7))["probes"] == 7
+    # a Filter with anything beside the leaf call can't be counted as probes: refused
+    with pytest.raises(ValueError, match="Filter"):
+        calibrate.counters(_multi("(bitbm25.leaf('1'::bigint, 1) AND (n > 0))", rows=3.0, removed=5.0))
+    # an intersect streaming every source probes nothing
+    streamed = calibrate.counters(_multi(None, rows=3.0, removed=0.0, probed=False))
+    assert streamed["probes"] == 0 and not streamed["probed"]
+
+
+def test_multi_streamed_is_recorded_not_fitted():
+    # a multi plan that streams every source (no Probed) is labelled multi_streamed, which no fit
+    # reads; one that probes is multi_probe, even when its driving source found no candidate
+    base = {"provider": "bitbm25 multi", "mode": None, "workers_launched": 0}
+    assert calibrate.label("multi_probe", dict(base, probed=False, probes=0)) == "multi_streamed"
+    assert calibrate.label("multi_probe", dict(base, probed=True, probes=0)) == "multi_probe"
+    with pytest.raises(ValueError, match="not that path"):
+        calibrate.label("multi_probe", dict(base, provider="bitbm25", probed=False, probes=0))
+    assert calibrate.label("count", dict(base, provider="bitbm25 count", probed=False, probes=0)) == "count"
+
+
+def test_probe_pairs():
+    # each title query (the driving source, at every selectivity) beside the broadest body word,
+    # whose search costs more than probing the title's candidates
+    words = [["a1", "a2", "a3"], ["b1", "b2", "b3"], ["c1", "c2", "c3"]]
+    titles = calibrate.queries(words)
+    got = calibrate.probe_pairs(titles, [["x"], ["y"], ["z1", "z2"]])
+    assert got == [("z1", t) for t in titles]
