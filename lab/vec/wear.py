@@ -19,8 +19,10 @@ Counted from setup's end to the end (writes, vacuums and the closing checkpoint)
   wal_bytes, wal_fpi          pg_stat_wal
   relation bytes written      pg_stat_io, objects relation and temp relation, write_bytes, every
                               backend type (the table, its indexes, temporary files of relations)
-  cache bytes written         files under $PGDATA/pg_proven, polled every 0.1 s: for each file
+  cache bytes written         files under $PGDATA/pg_proven, polled every 0.05 s: for each file
                               (inode), the largest size it reached, less its size at the start
+                              (a fold faster than the poll is missed: compare folds times the
+                              cache's size, logged too)
   device bytes written        /proc/diskstats sectors written on WEAR_DIR's device (none on tmpfs)
 and the folds (proven), checkpoints, vacuum times, and the sizes of the table and index.
 
@@ -172,7 +174,7 @@ class CacheWatch:
         return out
 
     def run(self):
-        while not self.stop.wait(0.1):
+        while not self.stop.wait(0.05):
             for ino, size in self.scan().items():
                 if size > self.top.get(ino, -1):
                     self.top[ino] = size
@@ -275,6 +277,7 @@ def run(engine, ds):
         fold1 = c.execute("SELECT fold FROM proven_index_info('w_ix'::regclass)").fetchone()[0] if engine == "proven" else 0
     elapsed = time.time() - t0
     cache_bytes, cache_files = watch.finish()
+    cache_files1 = sum(f.stat().st_size for f in (DIR / "pg_proven").rglob("*") if f.is_file()) if (DIR / "pg_proven").exists() else 0
     d = {k: (after[k] - before[k]) if after[k] is not None and before[k] is not None else None for k in before}
     changed = state["ins"] + state["del"]
     total = d["wal_bytes"] + d["rel_write_bytes"] + cache_bytes
@@ -284,7 +287,7 @@ def run(engine, ds):
         writer_errors=len(errors), rows_after=rows, index_build_s=f"{build_s:.1f}", checkpoint_timeout=CKPT, max_wal_size=MAX_WAL,
         vacuums=len(vac), vacuum_s=";".join(f"{v:.1f}" for v in vac), folds=fold1 - fold0,
         wal_mb=mb(d["wal_bytes"]), wal_fpi=d["wal_fpi"], wal_records=d["wal_records"], rel_write_mb=mb(d["rel_write_bytes"]),
-        rel_extend_mb=mb(d["rel_extend_bytes"]), cache_write_mb=mb(cache_bytes), cache_files_new=cache_files, cache_mb_at_start=mb(cache_files0),
+        rel_extend_mb=mb(d["rel_extend_bytes"]), cache_write_mb=mb(cache_bytes), cache_files_new=cache_files, cache_mb_at_start=mb(cache_files0), cache_mb_at_end=mb(cache_files1),
         total_mb=mb(total), bytes_per_row_changed=f"{total / max(1, changed):.0f}", device_mb=mb(d["device_sectors"] * 512) if d["device_sectors"] is not None else "na",
         ckpt_timed=d["ckpt_timed"], ckpt_requested=d["ckpt_requested"], ckpt_buffers=d["ckpt_buffers"],
         table_mb_before=mb(size0[0]), table_mb_after=mb(size1[0]), indexes_mb_before=mb(size0[1]), indexes_mb_after=mb(size1[1]))

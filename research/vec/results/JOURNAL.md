@@ -7609,3 +7609,39 @@ The new build's figures are within the spread of the clean run, or up to 13% abo
 minutes apart differ here. A `VACUUM (INDEX_CLEANUP ON)` afterwards removed the 5,000 dead line
 pointers in 63 ms: each index already had those rows out, so no new cache was written. In the false
 start, the same VACUUM took 10.2 s, as each index wrote a new cache.
+
+**Qdrant again, in turn, with the vectors in TOAST** (`qrunH.sh`; pg_proven 2512a00, library
+fc0f5af6, on `cohere_1m` as pgvector stores it by default). The run repeats P90's in-turn run with
+the vectors in TOAST: Qdrant 1.20.3, int8, 2 segments; 500 queries; 8 clients for server CPU and
+queries a second, 1 client for latency. In each part, Qdrant ran, then proven twice, then Qdrant
+(the Qdrant server used no CPU while proven ran). Part A used the collection with four payload
+indexes (1 in 1,000 and 1 in 10,000); part B the collection with two (1 in 100 and no filter).
+`pgbench.py` stops a run whose plan does not read the index. Server CPU a query, both runs of each:
+
+| filter | proven | Qdrant |
+|---|---|---|
+| 1 in 10,000 | 1.0 at 0.355 to 0.405 ms at every setting (median 0.364) | 1.0 with rescoring at 0.322 to 0.387 (median 0.347); 0.9528 without it at 0.295 to 0.435 |
+| 1 in 1,000 | 1.0 at 0.530 to 0.603 at every setting (median 0.549) | 1.0 with rescoring at 0.508 to 0.590 (median 0.527); 0.9284 without it at 0.503 to 0.612 |
+| 1 in 100 | 0.9320 at 0.80 / 0.87; 0.9748 at 0.88 / 0.96; 0.9830 at 0.93 / 1.03; 0.9888 at 0.99 / 0.96; 0.9946 at 1.04 / 1.05 | 0.8298 at 0.54 / 0.56; 0.8976 at 0.80 / 0.87; 0.9812 at 0.80 / 0.85; 0.9922 at 1.10 / 1.27; 0.9952 at 1.68 / 1.83; 0.9954 at 2.71 / 3.38 |
+| none | 0.8620 at 0.65 / 0.73; 0.9450 at 0.80 / 0.77; 0.9696 at 0.86 / 0.86; 0.9860 at 0.98 / 0.97; 0.9948 at 1.32 / 1.19 | 0.8634 at 0.68 / 0.66; 0.9566 at 0.97 / 1.05; 0.9804 at 1.47 / 1.44; 0.9892 at 2.28 / 2.71; 0.9932 at 4.46 / 4.10 |
+
+What changed from the TOAST runs of P88 and P89 (pg_proven 1a8a10c, which read each returned vector
+twice; different runs, so compare with care): under 1 in 10,000 Qdrant cost 13% less then, and 5%
+less now in the medians, with ranges that overlap; under 1 in 1,000, 5% to 15% then, 4% now, with
+ranges that overlap. Under 1 in 100 near 0.98, Qdrant still costs 14% to 17% less (0.9812 at 0.80
+to 0.85 ms, against 0.9830 at 0.93 to 1.03, or 0.9748 at 0.88 to 0.96); both engines ran slower in
+this run than in P88's (Qdrant's 0.98 then cost 0.71 to 0.78). Near 0.99 and above, proven costs less:
+0.9946 at 1.04 to 1.05 against Qdrant's 0.9922 at 1.10 to 1.27, and 0.9952 at 1.68 to 1.83. Without
+a filter the two are even near 0.86, and proven costs less above it: 1.5 times less near 0.98, and
+3.1 to 3.7 times less near 0.99.
+
+For a client, proven was faster under every filter: one client waited 0.45 to 0.55 ms against 0.88
+to 1.37 under 1 in 10,000, and 0.69 to 0.83 against 1.22 to 1.44 under 1 in 1,000; 8 clients got
+6,179 to 7,405 queries a second against 3,179 to 4,874, and 4,784 to 5,646 against 2,789 to 3,654.
+Part of that is the client: Qdrant's Python gRPC client uses more CPU a query than psycopg (P88).
+
+**Losses left.** With the vectors in TOAST, Qdrant costs up to 5% less server CPU under 1 in 1,000
+and 1 in 10,000 (within the spread between runs), 14% to 17% less under 1 in 100 near 0.98, and less
+under 1 in 100 below about 0.93. With the vectors in the row (P90), proven costs less under the two
+selective filters, the two are even under 1 in 100 near 0.985, and Qdrant costs less there below
+about 0.93.
