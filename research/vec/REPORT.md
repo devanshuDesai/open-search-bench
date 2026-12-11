@@ -74,7 +74,7 @@ The builds:
 | "It is fast only at 768 dimensions." | OpenAI 500k, 1,536 d, x86, all five engines in one session with their plans checked: from 0.95 recall up proven is the fastest, 0.9914 in 1.53 ms against HNSW's 6.46, VectorChord's 12.0, PRISM's 3.67 to 4.13 and DiskANN's 16.6; 8 clients near 0.99: 2,475 queries/s against 689, 453, 1,118 and 295. At LIMIT 100 it is faster than PRISM at every recall and than HNSW wherever HNSW reaches the recall. Exact in 24.6 ms, against 2.66 s for a sequential scan (see "OpenAI 500k, 1,536 d, x86"). At 3,072 d (no real 3,072-d set was reachable: OpenAI 500k's first 200,000 rows, lifted to 3,072 d with noise in the added 1,536 directions; HNSW refuses `vector(3072)`), with the engines timed in turn and the 16-bit basis (`proven.half_basis`): near 0.975 recall PRISM is a little ahead (0.9767 in 2.63 ms against proven's 0.9703 in 2.58), and VectorChord's 0.9747 in 3.89 ms is slower than proven's 0.9873 in 2.91; from 0.99 up proven is the fastest: its 0.9980 in 3.03 ms beats PRISM's 0.9920 in 3.91 (1.3 times) and 0.9973 in 6.17 (2.0 times), and VectorChord's 0.9883 in 7.03 (2.3 times); on `halfvec` (before the 16-bit basis) 1.11 to 1.56 times HNSW from 0.984, 5.9 times at 0.999 (see "3,072 d, x86"). | Near 0.85 recall PRISM is 1.2 to 1.4 times faster and VectorChord 1.1 times; at LIMIT 100 below 0.90 VectorChord is 8% to 14% faster. proven rotates each query by a dense PCA basis (7.9 MB at 1,536 d), where the others use a Hadamard transform. `proven.recall` targets the top 10, so at LIMIT 100 it finds less than its target. At 3,072 d, below 0.95 recall PRISM and VectorChord are about 1.2 times faster even with the 16-bit basis (1.6 to 1.9 times without it), and HNSW on `halfvec` was 1.1 to 1.5 times faster before it. The basis there is 34 MB; its 16-bit copy costs each backend that searches the index 17 MB of its own memory (`proven.half_basis = off` gives it back). |
 | "It is fast only on LLM embeddings." | On SIFT 500k (128 d, L2) and GloVe 1M (200 d, cosine), each HNSW and VectorChord setting is slower than a proven setting of equal or higher recall: on SIFT by 1.6 to 5.7 times (0.9922 in 0.55 ms; HNSW 0.9946 in 3.34, VectorChord 0.9918 in 2.11), on GloVe by 1.6 to 10 times (0.955 in 2.13 ms; VectorChord 0.928 in 9.39, HNSW 0.929 in 21.9). On the pinned build 4cf1a30, the three engines in turn on GloVe 1M (JOURNAL P82): 0.8686 in 1.50 ms against HNSW's 0.8690 in 10.2 and VectorChord's 0.8852 in 7.81; 0.9136 in 1.86 ms against 0.9100 in 18.8 and 0.9278 in 11.9; 0.9542 in 2.96 ms, which HNSW did not reach. All three ran 1.3 to 1.5 times slower than on 2026-12-07, HNSW and VectorChord (whose builds did not change) by 1.3 to 1.4 times: the machine was slower that day. With 4 clients, 1,881 queries a second at 0.955 on GloVe against HNSW's 193 at 0.929 and VectorChord's 393 at 0.928. proven reached 0.9986 on SIFT (2.92 ms, with `proven.tail = 1`) and 0.989 on GloVe (3.47 ms); our sweeps of HNSW stopped at 0.997 and 0.929, of VectorChord at 0.993 and 0.964. Exact search takes 10.1 and 81.5 ms, against 122 and 962 ms for a sequential scan. The indexes are smaller: 134 and 353 MB with the cache file, against 385 and 710 MB for HNSW and 349 and 547 MB for VectorChord (see "Few dimensions"). | On GloVe, whose neighbours stand out least from the other rows, exact search takes 81.5 ms, 5 to 6 times its time on Cohere 1M. On SIFT the default `proven.tail` stops near 0.994, so `proven.recall = 0.995` found 0.993; above 0.993, set `proven.probes` and `proven.tail = 1` by hand. With 4 clients below 0.85 recall on SIFT, the three engines are within 10% of each other. |
 | "You tuned the competitors badly." | On GloVe 1M, the set where HNSW did worst, we built HNSW again with twice the links and twice the build effort (m 32, ef_construction 400). Its ceiling in our sweep rose from 0.92 to 0.97, but each `ef_search` took about twice as long, and it was 11 to 16 times slower than proven at nearby recall: 0.952 in 27.0 ms against 0.947 in 1.71, and 0.9665 in 42.9 ms against 0.9855 in 3.17. Its build took 26 minutes, against 1 minute for proven (see "Few dimensions"). The scorecard's HNSW is m 16, ef_construction 200, searched up to `ef_search` 1,000. | At Cohere 10M, HNSW was built with ef_construction 64 (11 hours) and not rebuilt stronger. VectorChord (2,000 lists, epsilon 1.9) was not retuned. No engine's own engineers tuned it for these runs. |
-| "A dedicated vector database is faster." | Qdrant 1.20.3 on the same machine, rows and queries (Cohere 1M, 4 cores; see "Against a dedicated vector database"). Without a filter, from about 0.98 recall up, proven costs 1.4 to 3.1 times less server CPU a query than Qdrant's fastest setting (int8 in one segment), and 13 times less than its defaults with float32 near 0.995: 0.96 ms at 0.9948 against 2.98 ms at 0.9956, with 3,542 queries/s from 8 clients against 1,095, and 0.97 ms for one client against 4.46 ms. Exact search: 15.9 ms against 104 to 316 ms. A 1M build: 48 to 150 s, against 392 to 1,419 s for Qdrant to index. Under filters (both run again after a restart slowed the machine; JOURNAL P88 and P89): under 1 in 100 near 0.99 recall and above, proven costs less (0.9946 at 0.97 ms against Qdrant's 0.9924 at 1.02 to 1.04 ms; its exact search, 1.27 ms, against Qdrant's 0.9964 at 1.45 to 1.58 ms); under every filter one client waits less (0.45 against 0.81 ms under 1 in 10,000) and 8 clients get 30% to 60% more queries a second. | Under filters, Qdrant costs less server CPU at the same recall up to about 0.99: 13% less under 1 in 10,000 (0.32 against 0.365 ms, both exact), 5% to 15% under 1 in 1,000, and 7% to 15% under 1 in 100 near 0.98 (0.9800 at 0.71 to 0.78 ms against 0.9748 at 0.84). Part of proven's lead in latency and queries a second comes from the client: Qdrant's Python gRPC client uses about 0.35 ms of CPU a query on the same cores, psycopg 0.12 ms. Below 0.9 recall Qdrant int8 costs less CPU (0.33 ms at 0.821, against 0.56 ms at 0.862); near 0.96 the two are even. One machine and one data set; Qdrant built here from source (its release binary was not reachable) and not tuned by its builders; its distributed mode was not measured. |
+| "A dedicated vector database is faster." | Qdrant 1.20.3 on the same machine, rows and queries (Cohere 1M, 4 cores; see "Against a dedicated vector database"). Without a filter, from about 0.98 recall up, proven costs 1.4 to 3.1 times less server CPU a query than Qdrant's fastest setting (int8 in one segment), and 13 times less than its defaults with float32 near 0.995: 0.96 ms at 0.9948 against 2.98 ms at 0.9956, with 3,542 queries/s from 8 clients against 1,095, and 0.97 ms for one client against 4.46 ms. Exact search: 15.9 ms against 104 to 316 ms. A 1M build: 48 to 150 s, against 392 to 1,419 s for Qdrant to index. With the vectors kept in the row (`SET STORAGE PLAIN`, a column setting), run in turn with Qdrant int8 in 2 segments (JOURNAL P90): at recall 1.0, proven costs 15% less server CPU under 1 in 10,000 (0.279 against 0.327 ms) and 8% less under 1 in 1,000 (0.443 against 0.483); under 1 in 100 the two are even near 0.985, and proven costs 15% to 28% less near 0.995 (0.9946 at 0.91 to 0.98 ms against 0.9960 at 1.15 to 1.27); with no filter it costs less at every recall from 0.86, and 3.3 to 4.2 times less near 0.995. One client waits 37% to 78% less. | The in-row setting is a trade: a scan that reads no vector reads 3.9 GB (a count took 526 ms against 22 to 30), an update of another column writes 4.4 times the WAL, and a row must fit a page (a `vector` of up to about 2,000 d, a `halfvec` of up to 4,000). With the vectors in TOAST (pgvector's default; JOURNAL P88 and P89), Qdrant costs less server CPU under filters up to about 0.99 recall: 13% less under 1 in 10,000, 5% to 15% under 1 in 1,000, and 7% to 15% under 1 in 100 near 0.98. Under 1 in 100 below about 0.93, Qdrant costs less in the in-turn run too (0.8268 at 0.57 to 0.59 ms; proven's lowest setting there gave 0.9320 at 0.66 to 0.70). Without a filter, below 0.9 recall, Qdrant int8 in one segment costs less CPU (0.33 ms at 0.821, against 0.56 ms at 0.862). Part of proven's lead in latency and queries a second comes from the client: Qdrant's Python gRPC client uses about 0.35 ms of CPU a query on the same cores, psycopg 0.12 ms. One machine and one data set; Qdrant built here from source (its release binary was not reachable) and not tuned by its builders; its distributed mode was not measured. |
 | "It falls apart at a large LIMIT." | GloVe 1M, the hardest set we have: at LIMIT 100 each HNSW setting is slower than a proven setting of higher recall by 2.3 to 5.8 times, and each VectorChord setting by 3.9 to 8.6 times below the top (0.913 in 4.04 ms; HNSW 0.870 in 23.3, VectorChord 0.890 in 24.0). At LIMIT 1000, HNSW stops at 0.745 (`ef_search` is capped at 1,000; its iterative scan found the same), where proven takes 14.0 ms against its 26.9; proven gives 0.948 in 23.7 ms against VectorChord's 0.950 in 152, and the exact top 1,000 in 96 ms against VectorChord's 0.992 in 319. With 4 clients at LIMIT 1000: 189 queries a second at 0.948 against VectorChord's 28 at 0.950 (see "LIMIT 100 and LIMIT 1000"). | `proven.recall` targets the top 10, so at a large LIMIT it finds less than its target (0.95 found 0.913 of the top 100 and 0.843 of the top 1,000): set `proven.probes` from a sweep. On GloVe a large LIMIT needs many lists (8,192 of 15,625 for 0.95 of the top 1,000). |
 | "It works only with limited data types." | `vector`, `halfvec`, `sparsevec` (up to 16,000 dimensions) and `bit` (Hamming, up to 16,000 bits), and arrays of `vector` and `halfvec`. L2, cosine and inner product (`<#>`), all exact. Filter columns of `int2`, `int4`, `int8`, `bool`, `date`, `timestamp` and `timestamptz`, with `=`, `<`, `<=`, `>`, `>=`, `<>`, `IN` and `= ANY`; and of `uuid`, `text` and `varchar` (kept as a 64-bit hash under the column's collation, ICU's case-insensitive ones too), with `=`, `IN` and `= ANY` (pg_proven 03c6153). | No Jaccard distance for `bit`. A `sparsevec` row is stored densely, so very wide sparse vectors (SPLADE-style, 30,000 dimensions) are refused. `<>` and ranges on `uuid` and `text` columns, `NOT IN`, and filter columns of `numeric` or `char(n)` go to the executor. |
 | "It is not crash safe." | After a kill without a checkpoint: 0 differences. After a fault injected between a fold's dead-row bits and its metapage: 0 differences. The old build returned wrong rows there in 107 of 200 queries. A cache file with 64 KiB zeroed fails its checksum, and proven makes it again from the table (from the pages with `codes_in_pages`). | The crash tests stop Postgres (a kill, or `pg_ctl -m immediate` 20 s into writes) and keep the OS page cache: an OS crash or a power loss was not tested. A cache file is synced before its rename, and its directory after since pg_proven 181abd9. Postgres's page checksums do not cover the cache file. Read checks (the default since JOURNAL P84) check each unit of the cache a search reads, at each read; a search that reads damaged bytes warns and answers from the table. Bytes that no search reads are checked when the whole file is read: by `proven_verify`, by a backend's first map of a file the server has not noted, by a fold (since 181abd9: before, a fold copied damaged bytes into the next file under a new checksum, and once.py V3 then found 41 of 100 exact answers wrong), or every `proven.verify_interval` (a day by default, and only with `proven.preload`). An index built `WITH (read_checks = false)` has only these whole-file checks, and until one runs, its searches can return wrong rows. |
@@ -225,7 +225,8 @@ index (they are below its full-scan threshold), and it needs rescoring with the 
 recall: without it, its int8 scores give 0.93 and 0.95. proven gives 1.0 there at every setting.
 Qdrant's ACORN option under 1 in 100 used 8 to 30 ms of CPU a query and gave 0.91.
 
-So, on server CPU at the same recall, Qdrant still costs less up to a recall of about 0.99: 13% less
+So, on server CPU at the same recall, with the vectors in TOAST (pgvector's default), Qdrant still
+costs less up to a recall of about 0.99: 13% less
 under 1 in 10,000, 5% to 15% under 1 in 1,000, and 7% to 15% under 1 in 100 near 0.98, the largest
 gap left. Under 1 in 100 near 0.99 and above, proven costs less: 5% to 7% near 0.99, at a higher
 recall (0.9946 against 0.9924). One client waits
@@ -239,6 +240,76 @@ In a profile of one backend under 1 in 10,000 (before 5f8ff3b), the check of the
 basis took 12.7% of the search, and Postgres's executor, its buffer pins and the TOAST recheck 37%.
 The basis check reads 1.5 MB a query; a private copy in each backend would remove it, but cost 64
 clients 11% to 17% of their throughput in an earlier test (JOURNAL P65), so we keep it.
+
+#### With the vectors kept in the row, in turn with Qdrant (pg_proven 1a8a10c, JOURNAL P90)
+
+Under a filter, the index returns 10 rows, and for each one Postgres computes `embedding <=> $1`
+again. pgvector's `vector` type keeps a 768-d vector (3,076 bytes) out of line, in the table's TOAST
+relation, so each returned row costs a TOAST index lookup and a TOAST page: about 5 buffers a row.
+One backend read 10 random rows with their distances in 0.115 to 0.190 ms of CPU, against 0.035 to
+0.040 ms for their ids only. This cost is Postgres's, not the index's: HNSW and VectorChord pay it
+too.
+
+A column setting removes it: `ALTER TABLE items ALTER COLUMN embedding SET STORAGE PLAIN`, before the
+rows are written. `pgbench.py --storage plain` copies a table with that setting (33 s for Cohere
+1M). We ran the same proven index on the copy and on the table in TOAST, in turn, each twice. Server
+CPU a query with 8 clients:
+
+| filter, setting (recall) | vectors in TOAST | in the row | change |
+|---|---|---|---|
+| 1 in 10,000, every setting (1.0) | 0.367 to 0.405 ms | 0.265 to 0.295 ms | 26% to 29% less |
+| 1 in 1,000, every setting (1.0) | 0.515 to 0.555 ms | 0.407 to 0.445 ms | 18% to 23% less |
+| 1 in 100, 2,048 lists (0.9748) | 0.828 to 0.865 ms | 0.695 to 0.718 ms | 17% less |
+| 1 in 100, 4,096 lists (0.9946) | 1.005 to 1.020 ms | 0.868 to 0.882 ms | 14% less |
+| none, 256 lists (0.9696) | 0.840 to 0.890 ms | 0.685 to 0.728 ms | 18% less |
+| none, 1,024 lists (0.9948) | 1.110 to 1.177 ms | 1.085 to 1.095 ms | 5% less |
+| none, exact (1.0) | 15.2 to 16.5 ms | 15.8 to 16.0 ms | the same |
+
+Recall does not change: the index and the queries are the same. The setting is a trade. A scan that
+reads no vector now reads the vectors too: a count over the table took 526 to 532 ms, against 22 to
+30. An update of another column writes the vector again: 3,966 WAL bytes a row against 901. A row
+must fit in a page, so the setting holds a `vector` of up to about 2,000 dimensions or a `halfvec` of
+up to about 4,000. The disk use does not grow (3,906 MB against 4,000 without indexes). A table whose
+other columns are scanned or updated often can keep its vectors, and the columns that searches filter
+on, in a table of their own, joined by id.
+
+Then we ran Qdrant again, in turn with proven on the in-row table: Qdrant 1.20.3 with int8 in 2
+segments (its fastest setting in P87 and P88), then proven, then proven, then Qdrant; 500 queries, 8
+clients. For 1 in 1,000 and 1 in 10,000, Qdrant indexed all four filter fields; for 1 in 100 and no
+filter, only m100 and m10 (its best setting there in P88). Qdrant stayed up while proven ran, and its
+CPU time did not move. Server CPU a query, one client's latency and queries a second from 8 clients;
+each range covers the two runs:
+
+| filter, recall | proven, vectors in the row | Qdrant 1.20.3, int8, 2 segments |
+|---|---|---|
+| 1 in 10,000, 1.0 | 1.0 (every setting): CPU 0.265 to 0.295 ms; one client 0.36 to 0.42 ms; 7,781 to 9,649 q/s | 1.0 (ef 64 to 512, oversampling 2): CPU 0.305 to 0.350 ms; 0.80 to 1.17 ms; 4,419 to 5,119 q/s |
+| 1 in 1,000, 1.0 | 1.0 (every setting): CPU 0.415 to 0.490 ms; 0.53 to 0.58 ms; 5,396 to 6,750 q/s | 1.0 (ef 64 to 512, oversampling 2): CPU 0.472 to 0.513 ms; 0.97 to 1.21 ms; 3,639 to 3,958 q/s |
+| 1 in 100, lowest | 0.9320 (1,024 lists): CPU 0.655 to 0.700 ms; 0.82 to 0.85 ms; 4,429 to 4,929 q/s | 0.8268 (ef 16): CPU 0.570 to 0.585 ms; 1.36 to 1.46 ms; 3,294 to 3,334 q/s |
+| 1 in 100, ~0.985 | 0.9830 (2,560 lists): CPU 0.833 to 0.835 ms; 1.02 to 1.06 ms; 3,823 to 3,932 q/s | 0.9854 (ef 64, oversampling 2): CPU 0.832 to 0.928 ms; 1.87 to 2.18 ms; 2,294 to 2,553 q/s |
+| 1 in 100, ~0.995 | 0.9946 (4,096 lists): CPU 0.910 to 0.983 ms; 1.12 to 1.14 ms; 3,429 to 3,650 q/s | 0.9960 (ef 128, oversampling 2): CPU 1.150 to 1.265 ms; 2.42 to 2.45 ms; 1,940 to 1,989 q/s |
+| none, ~0.86 | 0.8620 (32 lists): CPU 0.587 to 0.613 ms; 0.68 to 0.70 ms; 4,679 to 4,946 q/s | 0.8700 (ef 32): CPU 0.758 to 0.770 ms; 1.62 to 1.82 ms; 2,621 to 2,719 q/s; 0.8086 (ef 16): 0.558 to 0.630 ms |
+| none, ~0.97 | 0.9696 (256 lists): CPU 0.848 to 0.865 ms; 0.87 to 0.88 ms; 3,712 to 3,731 q/s | 0.9656 (ef 64, oversampling 2): CPU 0.910 to 0.988 ms; 2.02 to 2.25 ms; 2,351 to 2,375 q/s |
+| none, ~0.985 | 0.9860 (512 lists): CPU 0.912 to 1.005 ms; 1.06 to 1.08 ms; 3,275 to 3,555 q/s | 0.9844 (ef 128, oversampling 2): CPU 1.378 to 1.400 ms; 2.52 to 2.63 ms; 1,770 to 1,911 q/s |
+| none, ~0.995 | 0.9948 (1,024 lists): CPU 1.098 to 1.305 ms; 1.45 to 1.47 ms; 2,566 to 3,068 q/s | 0.9958 (ef 512, oversampling 2): CPU 4.267 to 4.652 ms; 6.46 to 6.77 ms; 681 to 754 q/s (0.9920 at ef 256: 2.155 to 2.600 ms) |
+| none, exact | 1.0: CPU 18.7 to 18.9 ms; 24.2 to 26.0 ms; 202 to 207 q/s | 1.0: 329 to 339 ms (one client) |
+
+On server CPU at the same recall, with the vectors in the row:
+
+- Under 1 in 10,000, proven costs 15% less than Qdrant (means 0.279 against 0.327 ms, both at 1.0;
+  the ranges do not overlap). Under 1 in 1,000, 8% less (0.443 against 0.483 ms; the ranges overlap).
+- Under 1 in 100, the two are even near 0.985, and proven costs 15% to 28% less near 0.995.
+- Under 1 in 100 below about 0.93, Qdrant costs less: 0.8268 at 0.570 to 0.585 ms, and the lowest
+  proven setting in this run gave 0.9320 at 0.655 to 0.700. (In the run against TOAST, an hour
+  before, 512 lists gave 0.8550 at 0.565 to 0.593 ms; that run was not in turn with Qdrant.)
+- With no filter, proven costs less at every recall from 0.86: 5% to 14% less near 0.97, 27% to 35%
+  near 0.985, and 3.3 to 4.2 times less near 0.995.
+- One client waits 37% to 78% less with proven, and 8 clients get 50% to 350% more queries a second.
+  Part of that comes from the client, as above.
+
+proven's CPU in these runs was 5% to 20% above its in-row CPU in the TOAST comparison an hour before
+(at 2,048 lists under 1 in 100, 0.765 to 0.808 ms against 0.695 to 0.718). The rows above are as
+measured, not corrected. Each Qdrant load builds a new graph, so its recall at a setting differs from
+load to load (0.9854 at ef 64 with oversampling 2, against 0.9800 in P88).
 
 ### Many connections: `lab/vec/conns.py` (pg_proven 80bd2ee)
 

@@ -7312,3 +7312,158 @@ Qdrant uses 13% and 5% to 15% less.
 - The spare buffers stay in each backend that has run a search, at most 8 MB. In the fault counts, a
   backend's resident private memory after 2,000 to 8,000 searches was 7.4 to 7.9 MB with the spare and
   7.1 to 7.7 MB with the two builds before it.
+
+## P90. Vectors kept in the row: no TOAST read for each row returned; Qdrant again, in turn (2026-12-11)
+
+**The question.** After P89, a flat profile of one backend under 1 in 100 at 2,048 lists put 64% of
+the CPU in pg_proven and the kernel, and 24% in Postgres. EXPLAIN showed that the index hands
+exactly 10 rows to the executor (median, p90 and maximum), with 122 buffers a query (median; p90
+142). For each row it returns, Postgres computes `embedding <=> $1`: the executor checks the order
+of rows from an ordering index, and the expression is in the query's target list. pgvector's
+`vector` type has storage EXTERNAL, so a 768-d vector (3,076 bytes, more than about 2 kB) is kept
+out of line in the table's TOAST relation. Each returned row then costs a TOAST index lookup and a
+TOAST page: about 5 buffers a row (the heap page 1, the TOAST B-tree about 3, the TOAST page 1).
+One backend, 2,000 queries, each reading 10 random rows that pass the filter, by ctid: ids only took
+0.035 to 0.040 ms; ids and distances took 0.115 to 0.190 ms, and 50 buffers. That is 9% to 18% of
+proven's 0.84 ms. The cost is Postgres's, not the index's: every index that returns rows ordered by
+distance pays it, HNSW and VectorChord too.
+
+**The change.** No code: a column setting, `ALTER TABLE ... ALTER COLUMN embedding SET STORAGE
+PLAIN`, before the rows are written (it applies to rows written after it). The row then holds the
+vector, 2 rows a page. pgbench.py's new `--storage plain` copies a loaded table into `<table>_p` with
+that setting, in row order, in one transaction (no WAL under `wal_level = minimal`): 33 s for
+Cohere 1M. The table is 3,906 MB of heap and no TOAST, against 50 MB of heap, 3,906 MB of TOAST and
+a 42 MB TOAST index (4,000 MB without its indexes): both hold 2 vectors a page. The same proven index on it, (embedding, id % 10000, id % 1000,
+id % 100, id % 10), built in 57 s and is the same size, 51 MB of pages and an 810 MB cache file.
+
+A limit: a row must fit in a page (about 8,160 bytes), so this holds a `vector` of up to about 2,000
+dimensions, or a `halfvec` of up to about 4,000. A 3,072-d `vector` (12,292 bytes) has to stay in
+TOAST; as a `halfvec` (6,148 bytes) it fits.
+
+**TOAST against in the row** (pg_proven `1a8a10c` on pg-fold; the same index on each table; in turn
+TOAST, in row, in row, TOAST; 500 queries; server CPU per query from /proc with 8 clients; each cell
+gives the two runs):
+
+| filter | setting | recall | 1 client ms, TOAST | in row | 8 clients q/s, TOAST | in row | server CPU ms, TOAST | in row | CPU in row/TOAST |
+|---|---|---|---|---|---|---|---|---|---|
+| 1 in 10000 | probes=0 | 1.0000 | 0.477/0.551 | 0.387/0.381 | 6580/7588 | 9047/9068 | 0.383/0.367 | 0.273/0.272 | 0.73 |
+| 1 in 10000 | probes=1024 | 1.0000 | 0.509/0.480 | 0.285/0.361 | 7102/6697 | 8018/8014 | 0.378/0.372 | 0.280/0.277 | 0.74 |
+| 1 in 10000 | probes=2048 | 1.0000 | 0.503/0.492 | 0.351/0.409 | 7363/6940 | 9115/8707 | 0.372/0.388 | 0.265/0.272 | 0.71 |
+| 1 in 10000 | probes=256 | 1.0000 | 0.493/0.492 | 0.349/0.359 | 6901/6638 | 8915/8467 | 0.397/0.372 | 0.277/0.275 | 0.72 |
+| 1 in 10000 | probes=4096 | 1.0000 | 0.505/0.476 | 0.354/0.382 | 6680/6736 | 8640/8142 | 0.372/0.372 | 0.268/0.275 | 0.73 |
+| 1 in 10000 | probes=512 | 1.0000 | 0.473/0.478 | 0.347/0.391 | 6164/6860 | 9409/8292 | 0.405/0.388 | 0.268/0.295 | 0.71 |
+| 1 in 1000 | probes=0 | 1.0000 | 0.710/0.668 | 0.573/0.552 | 5132/5812 | 6705/6221 | 0.550/0.522 | 0.422/0.438 | 0.80 |
+| 1 in 1000 | probes=1024 | 1.0000 | 0.675/0.690 | 0.615/0.566 | 4934/5502 | 5927/6707 | 0.555/0.527 | 0.445/0.443 | 0.82 |
+| 1 in 1000 | probes=2048 | 1.0000 | 0.673/0.679 | 0.583/0.584 | 5303/5597 | 6346/7022 | 0.532/0.555 | 0.427/0.412 | 0.77 |
+| 1 in 1000 | probes=256 | 1.0000 | 0.687/0.682 | 0.577/0.517 | 5211/5834 | 6294/6430 | 0.545/0.530 | 0.432/0.432 | 0.80 |
+| 1 in 1000 | probes=4096 | 1.0000 | 0.754/0.672 | 0.574/0.583 | 5625/5822 | 6594/6748 | 0.530/0.530 | 0.438/0.427 | 0.82 |
+| 1 in 1000 | probes=512 | 1.0000 | 0.651/0.713 | 0.589/0.539 | 5424/5443 | 6529/6743 | 0.515/0.518 | 0.407/0.432 | 0.81 |
+| 1 in 100 | probes=0 | 1.0000 | 1.479/1.501 | 1.293/1.396 | 2798/2654 | 2908/2879 | 1.248/1.315 | 1.152/1.147 | 0.90 |
+| 1 in 100 | probes=1024 | 0.9320 | 0.875/0.975 | 0.807/0.801 | 4473/4054 | 5049/4547 | 0.708/0.765 | 0.615/0.670 | 0.87 |
+| 1 in 100 | probes=2048 | 0.9748 | 1.040/1.034 | 0.877/0.985 | 4104/3670 | 4469/4448 | 0.828/0.865 | 0.695/0.718 | 0.83 |
+| 1 in 100 | probes=256 | 0.7510 | 0.810/0.802 | 0.633/0.739 | 4770/4562 | 5313/4978 | 0.670/0.660 | 0.545/0.587 | 0.85 |
+| 1 in 100 | probes=4096 | 0.9946 | 1.139/1.273 | 1.013/1.066 | 3115/3331 | 3804/3642 | 1.005/1.020 | 0.868/0.882 | 0.86 |
+| 1 in 100 | probes=512 | 0.8550 | 0.838/0.850 | 0.696/0.715 | 4844/4272 | 5189/5174 | 0.667/0.720 | 0.565/0.593 | 0.83 |
+| 1 in 1 | probes=0 | 1.0000 | 21.018/21.517 | 20.894/21.465 | 234/256 | 238/243 | 16.463/15.223 | 16.035/15.815 | 1.01 |
+| 1 in 1 | probes=1024 | 0.9948 | 1.348/1.337 | 1.136/1.183 | 2845/3179 | 3009/3033 | 1.177/1.110 | 1.095/1.085 | 0.95 |
+| 1 in 1 | probes=128 | 0.9450 | 1.048/0.867 | 0.716/0.724 | 4160/4463 | 4813/4742 | 0.753/0.742 | 0.647/0.645 | 0.86 |
+| 1 in 1 | probes=256 | 0.9696 | 1.080/0.968 | 0.816/0.790 | 3641/3932 | 4483/4402 | 0.890/0.840 | 0.685/0.728 | 0.82 |
+| 1 in 1 | probes=32 | 0.8620 | 0.769/0.811 | 0.627/0.643 | 4450/4873 | 5166/5465 | 0.690/0.655 | 0.545/0.573 | 0.83 |
+| 1 in 1 | probes=512 | 0.9860 | 1.189/1.130 | 0.941/1.086 | 3474/3563 | 3573/4068 | 0.942/0.960 | 0.900/0.823 | 0.91 |
+| 1 in 1 | probes=64 | 0.9074 | 0.817/0.894 | 0.692/0.655 | 4033/4495 | 5053/5148 | 0.732/0.708 | 0.598/0.583 | 0.82 |
+| 1 in 1 | recall=0.9 | 0.9450 | 0.949/0.880 | 0.739/0.794 | 4507/4374 | 4531/4732 | 0.728/0.738 | 0.665/0.645 | 0.89 |
+| 1 in 1 | recall=0.95 | 0.9696 | 1.097/0.927 | 0.815/0.861 | 4065/3737 | 4515/4272 | 0.802/0.843 | 0.705/0.748 | 0.88 |
+| 1 in 1 | recall=0.99 | 0.9948 | 1.393/1.324 | 1.165/1.211 | 3013/2794 | 2982/3199 | 1.140/1.200 | 1.123/1.068 | 0.94 |
+
+With the vectors in the row, server CPU fell under every filter and at every setting: by 26% to 29%
+under 1 in 10,000 (0.265 to 0.295 ms against 0.367 to 0.405), 18% to 23% under 1 in 1,000 (0.407 to
+0.445 against 0.515 to 0.555), 13% to 17% under 1 in 100 at the settings that read lists (at 2,048
+lists 0.695 to 0.718 against 0.828 to 0.865; at 4,096 lists 0.868 to 0.882 against 1.005 to 1.020)
+and 10% for its exact search, and 5% to 18% with no filter (near 0.97, 0.685 to 0.748 against 0.80
+to 0.89; near 0.995, 6%). One client waited about 0.1 to 0.2 ms less. 8 clients got up to 40% more
+queries a second under 1 in 10,000, and about the same near 0.995 with no filter. Recall did not change: the index and the
+queries are the same. An exact scan of every row with no filter (15 to 16 ms of CPU) did not change:
+it returns 10 rows too, and the scan of a million rows takes the time.
+
+**Against Qdrant, in turn.** P88's Qdrant numbers were from another run. So we ran both again, in
+turn on one machine state: Qdrant 1.20.3 with int8 in 2 segments (its fastest setting in P87 and
+P88), then proven on the in-row table, then proven, then Qdrant; 500 queries, 8 clients. Qdrant
+stayed up while proven ran: its CPU time did not move over any proven block. For 1 in 1,000 and
+1 in 10,000, Qdrant's collection indexed all four filter fields (as P88's qrunD); for 1 in 100, only
+m100 and m10 (as P88's qrunE, its best setting there). Each Qdrant load builds a new graph, so its
+recall at a setting differs from P88's (0.9854 at ef 64 with oversampling 2, against 0.9800). Server
+CPU a query; each cell gives the two runs:
+
+| filter, recall | proven, vectors in the row | Qdrant 1.20.3, int8, 2 segments |
+|---|---|---|
+| 1 in 10,000, 1.0 | 1.0 (every setting): CPU 0.265 to 0.295 ms; one client 0.36 to 0.42 ms; 7,781 to 9,649 q/s | 1.0 (ef 64 to 512, oversampling 2): CPU 0.305 to 0.350 ms; 0.80 to 1.17 ms; 4,419 to 5,119 q/s |
+| 1 in 1,000, 1.0 | 1.0 (every setting): CPU 0.415 to 0.490 ms; 0.53 to 0.58 ms; 5,396 to 6,750 q/s | 1.0 (ef 64 to 512, oversampling 2): CPU 0.472 to 0.513 ms; 0.97 to 1.21 ms; 3,639 to 3,958 q/s |
+| 1 in 100, lowest | 0.9320 (1,024 lists): CPU 0.655 to 0.700 ms; 0.82 to 0.85 ms; 4,429 to 4,929 q/s | 0.8268 (ef 16): CPU 0.570 to 0.585 ms; 1.36 to 1.46 ms; 3,294 to 3,334 q/s |
+| 1 in 100, ~0.985 | 0.9830 (2,560 lists): CPU 0.833 to 0.835 ms; 1.02 to 1.06 ms; 3,823 to 3,932 q/s | 0.9854 (ef 64, oversampling 2): CPU 0.832 to 0.928 ms; 1.87 to 2.18 ms; 2,294 to 2,553 q/s |
+| 1 in 100, ~0.995 | 0.9946 (4,096 lists): CPU 0.910 to 0.983 ms; 1.12 to 1.14 ms; 3,429 to 3,650 q/s | 0.9960 (ef 128, oversampling 2): CPU 1.150 to 1.265 ms; 2.42 to 2.45 ms; 1,940 to 1,989 q/s |
+| none, ~0.86 | 0.8620 (32 lists): CPU 0.587 to 0.613 ms; 0.68 to 0.70 ms; 4,679 to 4,946 q/s | 0.8700 (ef 32): CPU 0.758 to 0.770 ms; 1.62 to 1.82 ms; 2,621 to 2,719 q/s; 0.8086 (ef 16): 0.558 to 0.630 ms |
+| none, ~0.97 | 0.9696 (256 lists): CPU 0.848 to 0.865 ms; 0.87 to 0.88 ms; 3,712 to 3,731 q/s | 0.9656 (ef 64, oversampling 2): CPU 0.910 to 0.988 ms; 2.02 to 2.25 ms; 2,351 to 2,375 q/s |
+| none, ~0.985 | 0.9860 (512 lists): CPU 0.912 to 1.005 ms; 1.06 to 1.08 ms; 3,275 to 3,555 q/s | 0.9844 (ef 128, oversampling 2): CPU 1.378 to 1.400 ms; 2.52 to 2.63 ms; 1,770 to 1,911 q/s |
+| none, ~0.995 | 0.9948 (1,024 lists): CPU 1.098 to 1.305 ms; 1.45 to 1.47 ms; 2,566 to 3,068 q/s | 0.9958 (ef 512, oversampling 2): CPU 4.267 to 4.652 ms; 6.46 to 6.77 ms; 681 to 754 q/s (0.9920 at ef 256: 2.155 to 2.600 ms) |
+| none, exact | 1.0: CPU 18.7 to 18.9 ms; 24.2 to 26.0 ms; 202 to 207 q/s | 1.0: 329 to 339 ms (one client) |
+
+With no filter, the same in turn (qrunG), on P87's collection (payload m100 and m10): the rows marked
+"none" above.
+
+Under 1 in 10,000, proven used 15% less server CPU than Qdrant at recall 1.0 (means 0.279 against
+0.327 ms; the ranges do not overlap). Under 1 in 1,000, it used 8% less (0.443 against 0.483 ms); the
+ranges overlap, as proven's slowest cell, 0.490, is above Qdrant's fastest, 0.472. Each of the two
+rounds gave the same order. Under 1 in 100, near 0.985 the two were even (0.9830 at 0.833 to 0.835 ms, against
+0.9854 at 0.832 to 0.928); near 0.995, proven used 15% to 28% less (0.9946 at 0.910 to 0.983, against
+0.9960 at 1.150 to 1.265). Below 0.93, Qdrant used less: 0.8268 at 0.570 to 0.585 ms, and proven's
+settings in this run started at 0.9320 (0.655 to 0.700 ms); in the run against TOAST, 512 lists gave
+0.8550 at 0.565 to 0.593 ms. With no filter, proven used less at every recall: 5% to 14% less near
+0.97, 27% to 35% less near 0.985, 3.3 to 4.2 times less near 0.995, and near 0.86 0.59 to 0.61 ms
+against 0.76 to 0.77 for Qdrant at 0.8700. One client waited 37% to 78% less, and 8 clients got 50%
+to 350% more queries a second; part of that is the client (P88: Qdrant's Python gRPC client uses about 0.35 ms
+of CPU a query on the same cores, psycopg 0.12 ms).
+
+proven's CPU in these runs was above its in-row CPU in the TOAST comparison an hour before: 5% to 12% under
+1 in 100 (at 2,048 lists 0.765 to 0.808 ms against 0.695 to 0.718) and up to 20% with no filter
+(0.848 to 0.865 against 0.685 to 0.728 near 0.97). While proven ran, Qdrant held 4 to 7 GB of memory
+(idle); while Qdrant ran, Postgres was stopped. The rows above are as measured, not corrected.
+
+**What it costs** (`costplain.py`; pg-fold; each table with its one proven index):
+
+- Disk: none. Without its indexes the table takes about 3,906 MB against 4,000 (50 MB of heap, 3,906
+  MB of TOAST and a 42 MB TOAST index; `sizes.sh`).
+- A query that reads no vector, a parallel sequential scan (`SELECT count(*) ... WHERE id % 1000 =
+  7`): 526 to 532 ms, against 22 to 30 ms. It reads 3.9 GB of pages, not 49 MB.
+- An update of a column no index reads (a `note` column added for the test), 1,000 rows, the same
+  rows twice, rolled back: 3,966 WAL bytes a row against 901, 4.4 times as many. The heap pages are
+  full in both tables, so each new row version goes to another page and the index gets a new entry;
+  in the row, that version carries its 3 kB vector. Right after a checkpoint, full-page images
+  dominate both: 10,266 against 9,133 bytes a row.
+
+**A build's temporary file and `temp_tablespaces`.** The first build of the in-row copy failed with
+"could not write the build's temporary file: No space left on device": the disk had 2.2 GB free, and
+the build writes its rows (3 GB at 1M of 768 floats) to a temporary file. Setting `temp_tablespaces`
+to a tablespace in /dev/shm did not help: the file still went to `base/pgsql_tmp`. Postgres's
+`OpenTemporaryFile` only uses the tablespaces that `PrepareTempTablespaces` has read for the
+transaction, and pg_proven did not call it (Postgres's sorts and hash joins do). An administrator
+who points `temp_tablespaces` at a large volume would have seen the build fill the data volume
+instead. pg_proven aa67f3d calls `PrepareTempTablespaces` before it opens the file. Test X9 in
+once.py builds a 5,000-row index twice, with `temp_tablespaces` set to an in-place tablespace and
+unset, and reads the file's path from `log_temp_files`. On the old build (1a8a10c) it failed: both
+files were in `base/pgsql_tmp`. On aa67f3d it passes: the first file is in
+`pg_tblspc/16915/.../pgsql_tmp`, the second in `base/pgsql_tmp`. R1, X5 and X6 (rebuilds) pass too.
+
+**What this shows.**
+
+- Part of the gap to Qdrant under sparse filters was not the index: it was Postgres reading 10
+  vectors back out of TOAST to compute their distances. In Qdrant the vectors are in memory next to
+  the graph. With the vectors in the row, proven uses less server CPU than Qdrant under 1 in 10,000
+  and 1 in 1,000 (at recall 1.0), the same near 0.985 under 1 in 100, and less near 0.995.
+- Qdrant still uses less below about 0.93 recall under 1 in 100 (0.8268 at 0.57 to 0.59 ms; proven's
+  least is 0.9320 at 0.66 to 0.70 ms).
+- The setting is a trade, not a free gain: see the costs above. A table whose other columns are
+  scanned or updated often can keep its vectors in a table of their own with STORAGE PLAIN (id,
+  embedding, and the columns that searches filter on, since an index holds columns of one table),
+  joined by id.
+- Each Qdrant load gave a different graph and a different recall at the same setting; a comparison
+  between two products needs each load measured, not one load's numbers reused.
