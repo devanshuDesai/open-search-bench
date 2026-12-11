@@ -7711,3 +7711,137 @@ rows, the 30 dead ones with them, and `pg_class` shows 0 pages. On `315b363` it 
 suite passes (126 checks).
 
 HNSW and VectorChord under the same load: to follow in this entry.
+
+## P93. A bound on the distance, and windows over the scan: Supabase's two search functions (2026-12-11)
+
+**The objection.** Supabase's documentation gives two SQL functions for vector search, and many
+applications copy them as they are. A red-team agent asked whether pg_proven runs them as fast as
+the plain `ORDER BY ... LIMIT` form that our benchmarks use. It did not.
+
+- `match_documents` keeps the rows whose similarity passes a threshold:
+  `WHERE embedding <=> q < 1 - match_threshold ORDER BY embedding <=> q LIMIT least(match_count, 200)`.
+  When fewer rows than the LIMIT pass, the scan cannot know that no more will. It hands out rows
+  past the threshold, the executor drops them, and the scan continues to the end of the table.
+- `hybrid_search` fuses a full-text list and a vector list by reciprocal rank. Each list numbers
+  its rows with a window, `row_number() OVER (ORDER BY embedding <#> q) AS rank_ix ... ORDER BY
+  rank_ix LIMIT least(match_count, 30) * 2`. Postgres does not know that the window's numbers come
+  out in order, so it sorts them: the sort reads every row of the window, and the scan hands out
+  every row of the table.
+
+`lab/vec/threshold.py` and `lab/vec/window.py` measure both on Cohere 1M in pg-fold (pg_proven,
+one client, plans checked). Each threshold lies between two exact distances of the query, so that
+0, 3, 10 or 50 rows pass. The LIMIT is 10 for thresholds and 60 for windows.
+
+**Thresholds, before.** On pg_proven `315b363` (library a8fc0805), with 10 queries and a cap of
+60 s a cell: when 0 or 3 rows pass, an exact search took 19 to 32 s, and a search of 1,024 lists
+took 6.5 to 7.1 s. The cap stopped those cells after 2 to 9 queries. When 10 or more rows pass,
+the LIMIT ends the scan: 28 to 30 ms exact, 2.4 to 2.7 ms at 1,024 lists.
+
+**The fix (pg_proven `26c44d2`).** When the scan starts, it reads a bound on its ORDER BY distance
+`d` from the quals the executor checks on its rows: `d < t`, `d <= t`, `t > d`, `t >= d`, or a
+similarity, `c - d > s`, as `d < c - s`. The values `t`, `c` and `s` must be constants or
+parameters of the statement, or `+`, `-` and casts of them. The scan reads each constant and
+parameter as the executor does, and does the arithmetic itself, so a bound that the executor
+could not compute (an overflow, a NULL) gives no bound and no new error. A parameter bound twice
+(`$1` in the WHERE and `$3` in the ORDER BY, as drivers number them) counts as the same vector
+when the two values are equal. An exact scan ends at its first row past the bound. A scan of some
+of the lists hands out that row, and ends at the next call unless the executor found that row
+dead. Then the scan goes on, so that the widening for dead rows still works. These quals no longer
+make a generic plan search every list: they drop no row that the scan would not drop itself.
+
+once.py X12 checks this on 20,000 rows in custom and generic plans, with `match_documents` as a
+SQL function, an `EXECUTE`, a lateral subquery, and 1,417 deleted rows near the queries. All 165
+searches give a sequential scan's rows. Custom and generic plans each end at the bound 60 times,
+after 6 rows handed out.
+
+**Thresholds, after.** On `26c44d2` (library b1118b83), 50 queries, cap 30 s. Median ms; `lt` is
+`d < t`, `sim` is `1 - d > s`, `fn` is the SQL function:
+
+| setting | form | 0 pass | 3 pass | 10 pass | 50 pass |
+|---|---|---|---|---|---|
+| exact, before | lt | 32,311 | 19,574 | 30.0 | 29.9 |
+| exact, after | lt | 34.1 | 33.8 | 32.2 | 31.4 |
+| exact, before | fn | 19,301 | 23,328 | 28.5 | 29.8 |
+| exact, after | fn | 31.8 | 30.9 | 32.9 | 29.6 |
+| exact, after | sim | 30.8 | 32.2 | 31.6 | 32.4 |
+| 1,024 lists, before | lt | 7,105 | 6,932 | 2.60 | 2.73 |
+| 1,024 lists, after | lt | 2.34 | 2.42 | 2.27 | 2.23 |
+| 1,024 lists, before | fn | 6,612 | 6,493 | 2.59 | 2.39 |
+| 1,024 lists, after | fn | 2.18 | 2.40 | 2.65 | 2.75 |
+| 1,024 lists, after | sim | 2.12 | 2.37 | 2.33 | 2.38 |
+
+Exact searches returned the rows that pass, recall 1.0, in every cell. At 1,024 lists, 10 and 50
+passing gave recall 0.998 (one query of 50 returned 9 of the 10 rows that pass): the approximate
+recall of those lists, the same as without a bound. One exact cell had a p99 of 385 ms (lt, 0
+pass); the others had 56 to 65 ms.
+
+The first run after the fix used thresholds in the wrong units: gt.f64 holds squared L2 distances,
+twice the cosine distance for these unit vectors. We dropped its 16 rows before any commit and fixed
+threshold.py. HNSW and VectorChord were not compared: pg-fold holds no index of theirs, and a 1M
+HNSW build needs disk that this machine does not have free.
+
+**Windows.** Reciprocal rank fusion in SQL numbers each list's rows with a window. `window.py`
+runs three forms with LIMIT 60: `plain` (`ORDER BY embedding <=> q`), `dist` (`rank() OVER (ORDER
+BY d)`, ordered by the distance), and `rank` (Supabase's `row_number() OVER (ORDER BY d) AS rank_ix
+... ORDER BY rank_ix`).
+
+- In the `dist` form the plan is Limit → WindowAgg → Index Scan. pg_proven `26c44d2` passes the
+  LIMIT through the window to the scan (once.py X13). Before, the scan did not know the LIMIT: its
+  first search prepared rows for 10, and it searched again for more. `proven.k = 10` (the setting
+  `exact,k=10` below) prepares that same first search: 74 to 86 ms, against 31 to 33 ms.
+- In the `rank` form the plan is Limit → Sort → WindowAgg → Index Scan. On `26c44d2` (library
+  b1118b83) it took 35.0 s exact and 16.2 s at 1,024 lists, where recall at 60 fell to 0.77. With no
+  LIMIT known, the first search prepares rows for 10. A later search of the same lists finds rows
+  nearer than some already handed out, and cannot hand them out in order.
+
+**The fix (pg_proven `eb5d203`).** After Postgres plans a query, pg_proven's planner hook takes such a
+sort out of the plan where it changes no order. A window hands out its rows in the order it reads
+them and numbers them in that order: with no PARTITION BY, `row_number()` goes up by one each row,
+and `rank()` and `dense_rank()` never go down. So the hook takes out a sort under a LIMIT whose
+first key is `row_number()` (or whose only key is `rank()` or `dense_rank()`), ascending, of the
+window directly below it, with no PARTITION BY, over a proven index scan, and whose columns are the
+window's. A scrollable cursor keeps the sort, because it reads backward. The scan also reads a
+LIMIT of integer arithmetic, `least` and `greatest` over constants and parameters (Supabase's
+`least(match_count, 30) * 2`), and does the arithmetic itself. `proven.skip_rank_sort = off`
+turns the change off.
+
+| setting | plain | dist | rank, before | rank, after |
+|---|---|---|---|---|
+| exact | 33.4 ms | 31.6 ms | 35,003 ms | 32.1 ms |
+| 1,024 lists | 2.71 ms, 0.9925 | 2.97 ms, 0.9925 | 16,188 ms, 0.7708 | 3.31 ms, 0.9925 |
+| exact, k=10 | 76.5 ms | 74.3 ms | 21,788 ms | 78.8 ms |
+
+Medians of 20 queries (before: 2 to 4 queries, the 60 s cap). After: library a221f05e, a build of
+`eb5d203` before the review below; the review's changes do not touch the search (a LIMIT is read
+only above a scan of ours, one more integer cast, comments and tests). The plain and dist columns
+are from the same run. Recall is of the true 60 nearest; exact cells all had 1.0. The
+plain form's p99 of 381 ms is the run's first query, which mapped the cache.
+
+**The first query of a connection.** X14 found a gap that the earlier changes to the finished plan
+(P91's null for an unread distance) had too. Without `shared_preload_libraries`, a backend loads
+pg_proven while Postgres plans the first query that uses a proven index, after the moment the
+planner hook would have run. That plan kept its sort: a client that opens a connection for each
+query would have waited 35 s for each hybrid search. Now, when the library loads inside a
+transaction, the backend's saved plans are made again at their next use, as after `DISCARD
+PLANS`, and for the rest of that transaction the executor makes the hook's changes to each plan it
+starts. The policy rewrite for row-level security changes the query before it is planned, and the
+first query of a cold connection still goes without it: right rows, more slowly.
+
+once.py X14 checks, on 20,000 rows:
+
+- 10 searches in each of 15 cases give a sequential scan's rows. The cases are custom and generic
+  plans, Supabase's `hybrid_search` itself, WITH TIES, LATERAL with a LIMIT that depends on the
+  outer row, an InitPlan, and the forms that keep the sort.
+- The sort goes where it changes no order. It stays for DESC, for `rank()` with a second key, and
+  with the setting off.
+- The LIMIT `least(n, 30) * 2` reaches the scan in custom and generic plans.
+- In cold connections, the first plan has no sort, a generic plan made as the library loads reaches
+  the scan with its LIMIT, and the hidden distance is a null.
+- A scrollable cursor keeps the sort and fetches backward. A cursor declared without SCROLL cannot
+  fetch backward any more: Postgres allows that only where the plan can, as its manual says.
+
+A review by a separate agent of the rewrite, the LIMIT arithmetic and X14 found no wrong result.
+It noted that rows of equal `rank()` that cross the LIMIT may differ from the ones the sort kept
+(SQL leaves their order open), that the check of the PARTITION BY guard cannot fail through SQL (a
+PARTITION BY window always reads a sort), and that a LIMIT with an `int4` parameter was now read
+at the start of every query. The scan now reads a LIMIT only when one of its scans is below it.
