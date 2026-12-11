@@ -7326,7 +7326,16 @@ TOAST page: about 5 buffers a row (the heap page 1, the TOAST B-tree about 3, th
 One backend, 2,000 queries, each reading 10 random rows that pass the filter, by ctid: ids only took
 0.035 to 0.040 ms; ids and distances took 0.115 to 0.190 ms, and 50 buffers. That is 9% to 18% of
 proven's 0.84 ms. The cost is Postgres's, not the index's: every index that returns rows ordered by
-distance pays it, HNSW and VectorChord too.
+distance pays it, HNSW and VectorChord too. (Checked afterwards on a 20,000-row copy, `recheck2.sql`
+and `recheck3.sql`. HNSW and vchordrq scans set `xs_recheckorderby = false` and give exact distances,
+so the executor does not reorder their rows. But the plan keeps the ORDER BY expression as a hidden
+column, and EXPLAIN VERBOSE lists `(embedding <=> '...'::vector)` in the scan's output: the scan
+computes it from the table row for each row it returns. In pg_statio counts over 20 queries (200
+rows returned), HNSW and VectorChord each read 200 TOAST pages and 400 TOAST index pages: the vector
+once a row. proven read 540 and 1,080: the executor reads each row proven hands out to put the rows
+in order, and the scan reads each returned row again for the hidden column. With exact search on
+20,000 rows, proven handed out about 17 rows a query. So with TOAST, proven pays this cost about
+twice; P91 removes the second read.)
 
 **The change.** No code: a column setting, `ALTER TABLE ... ALTER COLUMN embedding SET STORAGE
 PLAIN`, before the rows are written (it applies to rows written after it). The row then holds the

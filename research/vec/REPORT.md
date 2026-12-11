@@ -248,7 +248,11 @@ again. pgvector's `vector` type keeps a 768-d vector (3,076 bytes) out of line, 
 relation, so each returned row costs a TOAST index lookup and a TOAST page: about 5 buffers a row.
 One backend read 10 random rows with their distances in 0.115 to 0.190 ms of CPU, against 0.035 to
 0.040 ms for their ids only. This cost is Postgres's, not the index's: HNSW and VectorChord pay it
-too.
+too. Their scans give exact distances, but the plan keeps the ORDER BY expression as a hidden
+column, and the scan computes it from the table row for each row it returns (EXPLAIN VERBOSE lists
+`(embedding <=> ...)` in the scan's output). proven paid it about twice: the executor also reads
+each row proven hands out, to put the rows in order (on 20,000 rows, 2.7 times the TOAST pages of
+HNSW or VectorChord for the same rows returned; JOURNAL P90).
 
 A column setting removes it: `ALTER TABLE items ALTER COLUMN embedding SET STORAGE PLAIN`, before the
 rows are written. `pgbench.py --storage plain` copies a table with that setting (33 s for Cohere
