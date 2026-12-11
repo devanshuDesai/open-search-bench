@@ -7134,7 +7134,10 @@ new, old; 500 queries; server CPU with 8 clients):
 
 Under 1 in 10,000 the server CPU fell by 7 to 18% at every setting; under 1 in 1,000 by about 5%;
 under 1 in 100 by 2 to 4%, inside the spread between rounds. The full test suite of pg_proven on
-`ddf301d`: running when this entry was written; the result follows in the next commit.
+`ddf301d` (once.py, 34 minutes): 106 checks passed and 3 tests failed, each because the disk filled
+(18 MB free: W2 could not write a build's temporary file, A3 refused a fold for want of room, and A1's
+server stopped). Run again alone with 2.5 to 4.4 GB free, all three passed (W2 6 of 6, A1, A3). On
+this machine the disk, not the code, limits a full run.
 
 **Against Qdrant, on the machine as it is now.** After the restart we ran Qdrant 1.20.3 again (int8, one
 segment: its fastest setting under the filter in P87; 500 queries, 8 clients; each filter twice, in
