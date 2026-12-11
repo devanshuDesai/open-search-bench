@@ -12,9 +12,9 @@ it spent on each query (`time` in its reply), logged as srv_ms_median.
 
 load: a collection with cosine distance and Qdrant's defaults for the graph (m 16, ef_construct 100)
 and for the optimizer; with --quant int8, scalar quantization (quantile 0.99, kept in memory), the
-setting Qdrant's documentation gives for speed. Each point has the payload m100 = id % 100 and
-m10 = id % 10, both indexed as integers before any point is loaded, so the graph is built with
-them (Qdrant's filterable HNSW). Logged: the seconds to load every point, and to the collection's
+setting Qdrant's documentation gives for speed. Each point has the payload m10000, m1000, m100 and
+m10 (id % 10000 and so on, as pgbench.py's filter columns), each indexed as an integer before any
+point is loaded, so the graph is built with them (Qdrant's filterable HNSW). Logged: the seconds to load every point, and to the collection's
 status green with every vector indexed. By default Qdrant chooses the number of segments from the
 cores (4 here), its setting for low latency; --segments 2 sets default_segment_number 2 and
 max_segment_size 5,000,000 KB, the setting its documentation gives for throughput.
@@ -61,7 +61,7 @@ def load(ds, name, quant, segments=0):
     oc = m.OptimizersConfigDiff(default_segment_number=segments, max_segment_size=5_000_000) if segments else None
     q.create_collection(name, vectors_config=m.VectorParams(size=ds.d, distance=m.Distance.COSINE), quantization_config=qc,
                         optimizers_config=oc)
-    for f in ("m100", "m10"):
+    for f in FIELDS:
         q.create_payload_index(name, f, field_schema=m.PayloadSchemaType.INTEGER, wait=True)
     start = time.perf_counter()
     batch = 1000
@@ -69,7 +69,7 @@ def load(ds, name, quant, segments=0):
         hi = min(lo + batch, ds.n)
         ids = list(range(lo, hi))
         q.upload_collection(name, vectors=np.asarray(ds.base[lo:hi]), ids=ids,
-                            payload=[{"m100": i % 100, "m10": i % 10} for i in ids], batch_size=batch, wait=False)
+                            payload=[{f: i % int(f[1:]) for f in FIELDS} for i in ids], batch_size=batch, wait=False)
     loaded = time.perf_counter() - start
     quiet = None
     while True:
@@ -106,6 +106,9 @@ def optimizing(name):
                     if e.get("status") == "optimizing":
                         return True
     return False
+
+
+FIELDS = ("m10000", "m1000", "m100", "m10")  # the payload: id % 10000 and so on, each indexed
 
 
 def request(name, v, ef=None, exact=False, oversampling=None, keep=0, acorn=False):
