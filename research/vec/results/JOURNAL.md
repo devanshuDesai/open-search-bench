@@ -7476,3 +7476,136 @@ files were in `base/pgsql_tmp`. On aa67f3d it passes: the first file is in
   joined by id.
 - Each Qdrant load gave a different graph and a different recall at the same setting; a comparison
   between two products needs each load measured, not one load's numbers reused.
+
+## P91. One read of each returned row's vector; dead rows kept out of a fold when VACUUM skips the indexes (2026-12-11)
+
+**The question.** P90 found that with the vectors in TOAST, proven read each returned row's vector
+twice. The executor reads it once, to compute the distance and put the rows in order, because proven
+hands out lower bounds. The scan reads it again, for the hidden ORDER BY column of the result. HNSW
+and VectorChord read it once. Can the second read go?
+
+**The change** (pg_proven, the planner hook in `policy.rs`). In `SELECT id ... ORDER BY embedding <=>
+$1 LIMIT 10`, the plan keeps `embedding <=> $1` as a hidden (resjunk) column. Nothing above the
+LIMIT reads it: Postgres's junk filter drops it from the result. The executor's reorder computes the
+distance from its own copy of the expression (`indexorderbyorig`), not from the scan's target list.
+So when the finished plan is a Limit (not `WITH TIES`) straight over a proven Index Scan with one
+ORDER BY expression, and a hidden column of the Limit is exactly that expression and no visible
+column reads it, the hook puts a typed null in the scan's target list there. Every other plan is left
+as it was: a visible distance, `WITH TIES` (it compares that column), `FOR UPDATE` (a LockRows between),
+a Gather, a Merge Append, a sort, a subquery. EXPLAIN VERBOSE shows the null. `proven.skip_unread_distance` (on by default; each user can set it) turns it
+off, and a change of it makes the backend's saved plans again, as DISCARD PLANS does.
+
+**Test X10** (once.py; 3,000 rows of `vector(768)`, kept in TOAST; index `(embedding vector_cosine_ops,
+cat)`):
+
+- EXPLAIN VERBOSE gives `NULL::double precision` in the scan's output with the setting on, and `<=>`
+  with it off.
+- 20 queries, and 20 more with `cat = 3` and `OFFSET 2`, give a sequential scan's rows in its order.
+- The 20 queries read 999 TOAST pages (table and index) with the setting on, and 1,599 with it off:
+  600 fewer, 3 pages for each of the 200 rows returned.
+- A visible distance, `WITH TIES` and `FOR UPDATE` keep `<=>` in the scan's output, and the visible
+  distances equal a sequential scan's.
+- A prepared statement's generic plan gives a sequential scan's rows, and a change of the setting
+  makes the plan again.
+
+**At 1M** (`skiprun.sh`; pg_proven 122ffc2b on pg-fold; `cohere_1m` with its vectors in TOAST; index
+`cohere_1m_proven`; on and off in turn at each setting, in two passes, the second with off first;
+500 queries; server CPU a query with 8 clients, each cell giving the two passes):
+
+| filter, setting | recall | server CPU ms, on | off | one client ms, on | off |
+|---|---|---|---|---|---|
+| 1 in 10,000, exact | 1.0000 | 0.335 / 0.338 | 0.367 / 0.342 | 0.445 / 0.427 | 0.477 / 0.434 |
+| 1 in 10,000, 1,024 lists | 1.0000 | 0.333 / 0.337 | 0.372 / 0.342 | 0.432 / 0.414 | 0.466 / 0.438 |
+| 1 in 1,000, exact | 1.0000 | 0.485 / 0.520 | 0.522 / 0.520 | 0.628 / 0.604 | 0.670 / 0.637 |
+| 1 in 1,000, 1,024 lists | 1.0000 | 0.508 / 0.490 | 0.532 / 0.527 | 0.640 / 0.634 | 0.711 / 0.667 |
+| 1 in 100, 1,024 lists | 0.9320 | 0.750 / 0.735 | 0.742 / 0.750 | 0.904 / 0.912 | 0.937 / 0.931 |
+| 1 in 100, 2,048 lists | 0.9748 | 0.825 / 0.810 | 0.853 / 0.858 | 1.036 / 1.009 | 1.062 / 1.018 |
+| 1 in 100, 4,096 lists | 0.9946 | 1.002 / 0.965 | 0.992 / 0.988 | 1.166 / 1.129 | 1.205 / 1.087 |
+| none, 32 lists | 0.8620 | 0.625 / 0.635 | 0.673 / 0.655 | 0.711 / 0.734 | 0.744 / 0.756 |
+| none, 256 lists | 0.9696 | 0.802 / 0.745 | 0.867 / 0.843 | 0.870 / 0.886 | 0.906 / 0.921 |
+| none, 1,024 lists | 0.9948 | 1.192 / 1.142 | 1.190 / 1.280 | 1.343 / 1.331 | 1.335 / 1.371 |
+
+In each pass, the mean of the ten cells fell 4.5% (0.954 and 0.955 of off). The setting was lower in
+16 of 20 cells, equal in 1, and higher in 3, by 0.010 ms at most. Under 1 in 10,000 and 1 in 1,000
+the saving was about 0.02 ms a query: 10 TOAST reads of about 2 µs. The two passes of one cell differ
+by up to 0.03 ms, as much as the effect, so one cell alone proves nothing. One client waited 0.01 to
+0.07 ms less in most cells. Recall did not change.
+
+**In the row, again.** P90 compared the in-row table with the TOAST table on 1a8a10c, which read
+twice. Its in-row figures (0.265 to 0.295 ms under 1 in 10,000, 0.407 to 0.445 under 1 in 1,000,
+0.695 to 0.718 under 1 in 100 at 2,048 lists, 0.685 to 0.728 with no filter at 256 lists) are 8% to 16%
+below TOAST with the setting on in this run. That compares runs an hour apart, not in turn, and P90
+saw proven's CPU move 5% to 20% between such runs. The in-row copy was dropped for disk room, so it
+was not run again in turn.
+
+**A false start: dead rows in the cache.** The first run of the A/B gave 0.82 ms of server CPU under 1
+in 10,000 (P90: 0.37), 2.1 ms for the exact search under 1 in 1,000, and recall 0.8306 at 1,024 lists
+under 1 in 1,000 (P90: 1.0). The search's debug line (now with the rows kept) said `6000 of 1005000
+rows kept` for the tenant of 1 in 1,000, which holds 1,000 rows. P90's cost test (`costplain.py`) had
+updated that tenant's 1,000 rows in transactions it rolled back, in several runs: 5,000 dead row
+versions, with the same vectors as the live rows. VACUUM found them on 35 of the table's 6,404 pages
+(0.55%). Under 2%, Postgres skips index vacuuming: it calls no `ambulkdelete`, and leaves the rows'
+line pointers dead (LP_DEAD) in the table. pg_proven's cleanup call (`amvacuumcleanup`) still folded
+the delta, with no verdict, so the dead rows went into the cache. The filter then counted them as
+kept, 6 rows for each live one. Each true neighbour had 5 dead copies at its own distance, and the
+executor fetched each copy from the table to drop it. Under 1 in 1,000, the larger count also moved
+the search from exact to 1,024 lists, hence the recall. `VACUUM (INDEX_CLEANUP ON)` forced index
+vacuuming ("5000 dead item identifiers removed", 10 s), and the A/B above ran after it.
+
+Server CPU a query in that run, against the clean run (setting on):
+
+| filter, setting | with 5,000 dead copies | clean |
+|---|---|---|
+| 1 in 10,000, exact and 1,024 lists | 0.818 to 0.823 ms | 0.333 to 0.338 |
+| 1 in 1,000, exact | 2.085 | 0.485 to 0.520 |
+| 1 in 1,000, 1,024 lists | 3.260 (recall 0.8306) | 0.490 to 0.508 (1.0) |
+| 1 in 100, 1,024 lists | 1.623 (recall 0.9420) | 0.735 to 0.750 (0.9320) |
+| none, 1,024 lists | 1.182 | 1.142 to 1.192 |
+
+Any Postgres index keeps such entries until a VACUUM vacuums the indexes, and HNSW's search skips
+them at the cost of a table fetch each. For proven they also changed how a filtered search was
+planned. A load that rolls back, or a batch that deletes part of a tenant, on under 2% of a large
+table's pages, would leave them in place until the dead rows grow past 2%.
+
+**The fix** (pg_proven, `amvacuumcleanup`). When it folds and no `ambulkdelete` ran in this VACUUM, it
+first lists the table's LP_DEAD line pointers, reading only the pages that the visibility map does not
+mark all-visible (Postgres never marks a page with LP_DEAD items all-visible). The fold leaves those
+rows out, as it does for `ambulkdelete`'s verdict, and marks them in the index's pages. This is safe:
+a dead line pointer comes from a pruning, which WAL-logged its own conflict horizon, so a standby has
+cancelled the queries that could see the row before it replays the marks; and Postgres does not use
+the line pointer again before a VACUUM that vacuums the indexes, which names the same ctid to the
+index. A fold that the cleanup would not make (nothing unfolded) is still not made: dead rows that
+were folded before stay until such a VACUUM, as in other indexes.
+
+**Test X11** (once.py; 40,000 rows of `halfvec(32)`, about 540 pages; index `(embedding, cat)`;
+autovacuum off). An INSERT of 300 rows of `cat = 3`, rolled back, then `VACUUM (VERBOSE)`: Postgres
+says the index scan was bypassed. Postgres reports the index's rows at DEBUG2.
+
+- On the old build (122ffc2b) the index then held 40,300 rows, and a search under `cat = 3`
+  counted 4,300 rows kept of 40,300. On the new build (pg_proven 2512a00, library fc0f5af6), 40,000 and 4,000
+  of 40,000.
+- 20 searches under `cat = 3` give a sequential scan's rows on both builds: the executor drops the
+  dead rows. The cost is in the count and the table fetches, not in the answers.
+- A later `VACUUM (INDEX_CLEANUP ON)` names the same 300 ctids to the index: it still holds 40,000
+  rows, and searches are exact.
+- A committed DELETE of 60 rows that the cache holds (on the first 8 pages), and one row inserted so
+  that the cleanup folds: the bypassed VACUUM leaves them out too (39,941 rows), and searches are
+  exact.
+
+**At 1M** (`dead1m.sh`; 2512a00 on pg-fold). Five updates of the tenant's 1,000 rows, each rolled
+back, gave 5,000 dead rows again. Before VACUUM, the search counted 1,000 of 1,000,000 rows kept: a
+fold had not yet taken the new records. `VACUUM (VERBOSE)` bypassed the index scan ("35 pages from
+table (0.55% of total) have 5000 dead item identifiers") and took 7.4 s, folding all three proven
+indexes of the table. After it, the search counted 1,000 of 1,000,000, where the old build had
+counted 6,000 of 1,005,000. Server CPU a query with 8 clients, with the dead rows still in the table:
+
+| filter, setting | after the bypassed VACUUM, 2512a00 | the same state on the old build | clean |
+|---|---|---|---|
+| 1 in 10,000, exact / 1,024 lists | 0.365 / 0.383 ms (1.0) | 0.818 / 0.823 (1.0) | 0.333 to 0.338 |
+| 1 in 1,000, exact / 1,024 lists | 0.545 / 0.512 (1.0) | 2.085 / 3.260 (1.0 / 0.8306) | 0.485 to 0.520 / 0.490 to 0.508 |
+| 1 in 100, 1,024 / 2,048 lists | 0.742 / 0.855 (0.9320 / 0.9748) | 1.623 / 1.895 (0.9420 / 0.9778) | 0.735 to 0.750 / 0.810 to 0.825 |
+
+The new build's figures are within the spread of the clean run, or up to 13% above it, as runs
+minutes apart differ here. A `VACUUM (INDEX_CLEANUP ON)` afterwards removed the 5,000 dead line
+pointers in 63 ms: each index already had those rows out, so no new cache was written. In the false
+start, the same VACUUM took 10.2 s, as each index wrote a new cache.
