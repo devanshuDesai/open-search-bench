@@ -73,7 +73,7 @@ def main():
                 for form in a.forms.split(","):
                     text, args = sql[form]
                     q0 = ds.queries[0]
-                    plan = "\n".join(r[0] for r in c.execute("EXPLAIN " + text, args(q0, float(ds.gt_d[0, 3]))).fetchall())
+                    plan = "\n".join(r[0] if isinstance(r[0], str) else r[0].decode() for r in c.execute("EXPLAIN " + text, args(q0, float(ds.gt_d[0, 3]))).fetchall())  # (bytes from a SQL_ASCII database)
                     if form != "fn" and f"Index Scan using {name}" not in plan:
                         print(f"{engine} {label} {form}: plan does not use {name}:\n{plan}", flush=True)
                         continue

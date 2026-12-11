@@ -7706,6 +7706,8 @@ VACUUM that finds the same dead line pointers writes nothing. If it cannot get t
 list, it warns and keeps the rows, as before. The VACUUM now also reports the index's page count,
 which `pg_class` showed as 0. once.py X11 has a new step for this: with nothing unfolded, 30 more folded
 rows are deleted, a bypassed VACUUM leaves 39,911 rows in the index, searches stay exact, and a
-second VACUUM writes no new cache: it passes on `315b363`, and the full suite passes (126 checks).
+second VACUUM writes no new cache. On `2512a00` that step fails: the index still holds 39,941
+rows, the 30 dead ones with them, and `pg_class` shows 0 pages. On `315b363` it passes, and the full
+suite passes (126 checks).
 
 HNSW and VectorChord under the same load: to follow in this entry.
