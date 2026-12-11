@@ -12,14 +12,18 @@ bitbm25 index, then runs two phases of `minutes` each on it:
 - the write phase: the same readers, and `writers` clients, each committing a transaction of `batch`
   new rows every `batch / rate` seconds (`rate` is each writer's rows a second), which also deletes
   and rewrites `churn` × `batch` of the writer's own rows, so VACUUM has rows to exclude and merge
-  debt can build. A write transaction is timed from its first statement to its commit; it is at a
-  flush when the index's pending list holds fewer rows after it than before (a flush, its own or
-  another's, emptied the list meanwhile).
+  debt can build. A write transaction is timed from its first statement to its commit, and nothing
+  else runs on a writer's connection.
 
 Every client is a process of its own, so no client's latency includes waiting for another's
-interpreter lock. Every 10 s a sampler reads `bitbm25.index_info`: merge debt is the largest excluded
+interpreter lock. A sampler on a connection of its own reads `bitbm25.index_info` once a second
+(`SAMPLE_S`): the index's generation, pending rows, segments and merge debt, the largest excluded
 fraction (excluded / rows) of any listed segment, the unit `dead_percent_threshold` is in.
 `index_info` lists 64 segments one by one; `debt_unlisted_max` says how many more there were.
+A flush is seen as a sampler interval over which the pending list's rows fell (`flush_timeline`;
+flushes within one interval are one), and a write transaction is at a flush when it overlaps such
+an interval (`label_inserts`): at-flush figures are at the sampler's 1-s resolution, and include the
+transactions that merely ran in a flush's second.
 """
 
 import argparse
@@ -31,20 +35,23 @@ import threading
 import time
 from typing import NamedTuple
 
-WINDOW_S = 10.0  # the debt sampler's period and the windows queries are judged in
+WINDOW_S = 10.0  # the windows queries are judged in
+SAMPLE_S = 1.0  # the sampler's period
 FLUSH_SPIKE = 10.0  # spec §9: insert p99 at the flush points over 10x the median insert
 DEGRADATION = 0.10  # spec §9: query p99 10% over the reference's while debt exceeds the threshold
 CHUNK = 50_000  # documents generated and copied at a time
 POOL = 2000  # documents each writer cycles through
 TOP10 = "SELECT id FROM {t} WHERE body ==> %s ORDER BY bitbm25.score(ctid) DESC LIMIT 10"
-STATE = "SELECT i->>'generation', i->'pending'->>'rows' FROM (SELECT bitbm25.index_info(%s::regclass) AS i) x"
+# (in FROM, so index_info runs once a reading; a scalar subquery's output is pulled up and runs it
+# once for each expression that uses it)
+INFO = "SELECT i FROM bitbm25.index_info(%s::regclass) AS i"
 
 
 class Insert(NamedTuple):
     t: float  # seconds into the phase, at the transaction's start
     ms: float
-    flushed: bool  # a flush emptied the pending list during it
-    generation: int  # the index's generation after it
+    flushed: bool  # it overlaps a sampler interval over which a flush emptied the pending list
+    generation: int  # the index's generation at the first reading after it
 
 
 class Query(NamedTuple):
@@ -57,6 +64,8 @@ class Sample(NamedTuple):
     debt: float  # the largest excluded / rows of a listed segment
     segments: int
     unlisted: int  # segments index_info didn't list one by one
+    generation: int = 0
+    pending: int = 0  # rows in the pending list
 
 
 def _pct(xs, p: float) -> float | None:
@@ -64,6 +73,34 @@ def _pct(xs, p: float) -> float | None:
     import numpy as np
 
     return float(np.percentile(xs, p)) if len(xs) else None
+
+
+def _flush_intervals(samples: list[Sample]) -> list[tuple[int, int]]:
+    """The sampler intervals (i, i + 1) over which the pending list's rows fell: a flush ran."""
+    return [(i, i + 1) for i in range(len(samples) - 1) if samples[i + 1].pending < samples[i].pending]
+
+
+def label_inserts(inserts, samples: list[Sample]):
+    """Write transactions as (t, ms) rows, labelled from the sampler's readings into `Insert`'s
+    columns (t, ms, flushed, generation): at a flush when [t, t + ms] overlaps a flush interval
+    (`_flush_intervals`), the generation the first reading at or after its end saw (the last
+    reading's when none is)."""
+    import numpy as np
+
+    ins = np.asarray(inserts, dtype=float).reshape(-1, 2)
+    out = np.zeros((len(ins), 4))
+    out[:, :2] = ins
+    if not len(ins) or not samples:
+        return out
+    ts = np.array([s.t for s in samples])
+    gens = np.array([s.generation for s in samples], dtype=float)
+    start, end = ins[:, 0], ins[:, 0] + ins[:, 1] / 1000
+    flushed = np.zeros(len(ins), dtype=bool)
+    for a, b in _flush_intervals(samples):
+        flushed |= (start <= ts[b]) & (end >= ts[a])
+    out[:, 2] = flushed
+    out[:, 3] = gens[np.minimum(np.searchsorted(ts, end, side="left"), len(ts) - 1)]
+    return out
 
 
 def summarize(inserts, queries, reference, samples: list[Sample], threshold: float, window_s: float = WINDOW_S) -> dict:
@@ -83,17 +120,27 @@ def summarize(inserts, queries, reference, samples: list[Sample], threshold: flo
         ks, starts = np.unique(k[order], return_index=True)
         for w, part in zip(ks, np.split(q[order, 1], starts[1:])):
             lo, hi = float(w * window_s), float((w + 1) * window_s)
-            debts = [s.debt for s in samples if lo <= s.t <= hi]  # the samples at the window's ends
+            debts = [s.debt for s in samples if lo <= s.t <= hi]  # the readings in it, its ends included
             w99 = _pct(part, 99)
             windows.append({"t": lo, "queries": int(len(part)), "query_p99_ms": w99, "query_p99_degradation": w99 / ref99 - 1 if ref99 else None, "debt": max(debts) if debts else None})
     p50 = _pct(ins[:, 1], 50)
     p99_at_flush = _pct(at_flush[:, 1], 99)
+    # each flush interval, and the slowest write transaction overlapping it (the flusher's own, or
+    # one held behind it)
+    timeline = []
+    for a, b in _flush_intervals(samples):
+        lo, hi = samples[a].t, samples[b].t
+        over = ins[(ins[:, 0] <= hi) & (ins[:, 0] + ins[:, 1] / 1000 >= lo), 1]
+        timeline.append({"t": lo, "t_end": hi, "pending_before": samples[a].pending, "pending_after": samples[b].pending, "generation": samples[b].generation, "segments": samples[b].segments, "inserts": len(over), "slowest_insert_ms": float(over.max()) if len(over) else None})
+    slowest = [f["slowest_insert_ms"] for f in timeline if f["slowest_insert_ms"] is not None]
     return {
         "insert_p50_ms": p50,
         "insert_p99_ms": _pct(ins[:, 1], 99),
         "insert_p99_at_flush_ms": p99_at_flush,
+        "insert_max_ms": float(ins[:, 1].max()) if len(ins) else None,
         "query_p50_ms": _pct(q[:, 1], 50),
         "query_p99_ms": p99,
+        "query_max_ms": float(q[:, 1].max()) if len(q) else None,
         "reference_query_p99_ms": ref99,
         "query_p99_degradation": p99 / ref99 - 1 if p99 is not None and ref99 else None,
         "debt_max": max((s.debt for s in samples), default=None),
@@ -106,6 +153,9 @@ def summarize(inserts, queries, reference, samples: list[Sample], threshold: flo
         "segments_max": max((s.segments for s in samples), default=None),
         "debt_unlisted_max": max((s.unlisted for s in samples), default=None),
         "windows": windows,
+        "flush_timeline": timeline,
+        "flusher_p50_ms": _pct(slowest, 50),
+        "flusher_max_ms": max(slowest, default=None),
         "calls_for_d3": {
             "flush_spike": None if p99_at_flush is None else p99_at_flush > FLUSH_SPIKE * p50,
             "degraded_under_debt": any(w["query_p99_degradation"] is not None and w["query_p99_degradation"] > DEGRADATION and w["debt"] is not None and w["debt"] > threshold for w in windows),
@@ -113,10 +163,11 @@ def summarize(inserts, queries, reference, samples: list[Sample], threshold: flo
     }
 
 
-def _connect(dsn: str):
+def _connect(dsn: str, name: str = "writes"):
+    """A connection named `name` (pg_stat_activity's application_name: reader<k>, writer<k>, ...)."""
     import psycopg
 
-    c = psycopg.connect(dsn, autocommit=True, prepare_threshold=None)
+    c = psycopg.connect(dsn, autocommit=True, prepare_threshold=None, application_name=name)
     c.execute("SET statement_timeout = 0")
     return c
 
@@ -163,8 +214,8 @@ def _read(c, k: int, table: str, work, go_wall: float, stop) -> array.array:
 
 def _write(c, w: int, table: str, work, go_wall: float, stop) -> array.array:
     """A writer: a transaction of `batch` rows every `batch / rate` seconds on a steady schedule (a
-    slow one doesn't lower the rate), with its own deletes and rewrites. Returns (t, ms, flushed,
-    generation) rows, flat."""
+    slow one doesn't lower the rate), with its own deletes and rewrites. Returns (t, ms) rows, flat
+    (`label_inserts` adds the rest from the sampler's readings)."""
     cfg, pool = work
     writers, rows, batch, churn = cfg["writers"], cfg["rows"], cfg["batch"], cfg["churn"]
     rng = random.Random(cfg["seed"] * 100 + w)
@@ -172,16 +223,11 @@ def _write(c, w: int, table: str, work, go_wall: float, stop) -> array.array:
     changed = round(batch * churn)
     interval, next_id, k, out = batch / cfg["rate"], rows + w, 0, array.array("d")
     start = time.perf_counter()
-
-    def state():
-        return tuple(int(v) for v in c.execute(STATE, [f"{table}_idx"]).fetchone())
-
     while not stop.is_set():
         if (wait := start + k * interval - time.perf_counter()) > 0 and stop.wait(wait):
             break
         ids = list(range(next_id, next_id + writers * batch, writers))
         next_id += writers * batch
-        gen, pending = state()
         wall, s = time.time(), time.perf_counter()
         with c.transaction():
             c.execute(f"INSERT INTO {table} (id, body) SELECT * FROM unnest(%s::bigint[], %s::text[])", [ids, [pool[(k * batch + j) % len(pool)] for j in range(batch)]])
@@ -192,8 +238,7 @@ def _write(c, w: int, table: str, work, go_wall: float, stop) -> array.array:
                     c.execute(f"UPDATE {table} SET body = %s WHERE id = %s", [pool[rng.randrange(len(pool))], i])
         ms = (time.perf_counter() - s) * 1000
         owned += ids
-        gen_after, pending_after = state()
-        out.extend((wall - go_wall, ms, float(pending_after < pending), float(gen_after)))
+        out.extend((wall - go_wall, ms))
         k += 1
     return out
 
@@ -202,7 +247,7 @@ def _client(role: str, k: int, dsn: str, table: str, work, ready, go, go_wall, s
     """One client process: connects, says it is ready, runs from `go` until `stop`, then sends
     its rows (or its error, which stops the phase)."""
     try:
-        with _connect(dsn) as c:
+        with _connect(dsn, f"{role}{k}") as c:
             ready.put(None)
             go.wait()
             out = (_read if role == "reader" else _write)(c, k, table, work, go_wall.value, stop)
@@ -214,17 +259,18 @@ def _client(role: str, k: int, dsn: str, table: str, work, ready, go, go_wall, s
 
 
 def _sample(c, table: str, t: float) -> tuple[Sample, float]:
-    info = c.execute("SELECT bitbm25.index_info(%s::regclass)", [f"{table}_idx"]).fetchone()[0]
+    info = c.execute(INFO, [f"{table}_idx"]).fetchone()[0]
     segs = info["segments"]
     listed = segs["first"]
     debt = max((e["excluded"] / e["rows"] for e in listed if e["rows"]), default=0.0)
-    return Sample(t, debt, segs["count"], segs["count"] - len(listed)), info["merge_debt"]["dead_percent_threshold"]
+    sample = Sample(t, debt, segs["count"], segs["count"] - len(listed), int(info["generation"]), int(info["pending"]["rows"]))
+    return sample, info["merge_debt"]["dead_percent_threshold"]
 
 
 def _phase(dsn: str, table: str, seconds: float, readers: int, qs: list[str], writers: int = 0, cfg: dict | None = None, pools=None, samples: list | None = None):
     """Runs `readers` and `writers` client processes for `seconds` from the moment all are
-    connected, and the debt sampler when `samples` is given. Returns the readers' and the writers'
-    rows as arrays of their columns."""
+    connected, and the sampler when `samples` is given. Returns the readers' rows and the writers'
+    (labelled by `label_inserts`) as arrays of their columns."""
     import numpy as np
 
     ctx = multiprocessing.get_context("spawn")
@@ -258,16 +304,16 @@ def _phase(dsn: str, table: str, seconds: float, readers: int, qs: list[str], wr
         parts = [np.frombuffer(out, dtype=float) for r, _, out, _ in got if r == role]
         return np.concatenate(parts or [np.empty(0)]).reshape(-1, n)
 
-    return cols("reader", 2), cols("writer", 4)
+    return cols("reader", 2), label_inserts(cols("writer", 2), samples or [])
 
 
 def _sampler(dsn: str, table: str, go_wall: float, stop, out: list[Sample]):
-    with _connect(dsn) as c:
+    with _connect(dsn, "sampler") as c:
         k = 0
         while True:
             out.append(_sample(c, table, time.time() - go_wall)[0])
             k += 1
-            if stop.wait(max(0.0, go_wall + k * WINDOW_S - time.time())):
+            if stop.wait(max(0.0, go_wall + k * SAMPLE_S - time.time())):
                 break
         out.append(_sample(c, table, time.time() - go_wall)[0])  # the phase's end
 
@@ -297,7 +343,11 @@ def run(dsn: str, minutes: int = 30, writers: int = 8, rate: int = 200, readers:
 
     out = summarize(inserts, found, reference[:, 1], samples, threshold)
     out["vacuums"] = _vacuums(dsn, table) - vacuums
+    out["query_qps"] = len(found) / seconds
+    out["reference_qps"] = len(reference) / seconds
     out["insert_rows_per_s"] = len(inserts) * batch / seconds
+    out["offered_rows_per_s"] = writers * rate
+    out["samples"] = [s._asdict() for s in samples]
     out["build_s"] = built
     out["settings"] = cfg
     return out

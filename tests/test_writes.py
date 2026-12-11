@@ -71,3 +71,60 @@ def test_writes_summary_flags_unlisted_segments():
     # index_info lists 64 segments one by one: the debt is over those, and the report says how many weren't
     assert s["debt_unlisted_max"] == 6
     assert not math.isnan(s["debt_max"])
+
+
+# readings a second: the pending list grows by 100 rows a second and a flush empties it between 2 s
+# and 3 s (generation 1 -> 2)
+def readings():
+    return [writes.Sample(t=float(k), debt=0.0, segments=3 if k < 3 else 4, unlisted=0, generation=1 if k < 3 else 2, pending=p) for k, p in enumerate([100, 200, 300, 20, 120, 220])]
+
+
+def test_label_inserts_from_the_readings():
+    rows = [(0.5, 10.0), (2.5, 600.0), (1.99, 20.0), (3.5, 1.0), (5.5, 1.0)]
+    got = writes.label_inserts(rows, readings())
+    # at a flush: those overlapping (2 s, 3 s]; generation: the first reading at or after the end
+    # (the last reading's past the last one)
+    assert [bool(f) for f in got[:, 2]] == [False, True, True, False, False]
+    assert list(got[:, 3]) == [1, 2, 2, 2, 2]  # (the one ending at 2.01 s: read at 3 s)
+    assert list(got[:, 1]) == [10.0, 600.0, 20.0, 1.0, 1.0]
+
+
+def test_label_inserts_without_readings():
+    got = writes.label_inserts([(0.0, 1.0)], [])
+    assert got.shape == (1, 4) and not got[0, 2]
+
+
+def test_summary_flush_timeline():
+    inserts = writes.label_inserts([(0.5, 10.0), (2.5, 600.0), (1.99, 20.0), (3.5, 1.0)], readings())
+    s = writes.summarize(inserts, [writes.Query(t=0.0, ms=1.0), writes.Query(t=1.0, ms=3.0)], [1.0], readings(), threshold=0.2)
+    assert s["flush_timeline"] == [{"t": 2.0, "t_end": 3.0, "pending_before": 300, "pending_after": 20, "generation": 2, "segments": 4, "inserts": 2, "slowest_insert_ms": 600.0}]
+    assert s["flusher_p50_ms"] == 600.0 and s["flusher_max_ms"] == 600.0
+    assert s["flushes"] == 1 and s["inserts_at_flush"] == 2
+    assert s["insert_max_ms"] == 600.0 and s["query_max_ms"] == 3.0
+
+
+def test_writers_run_nothing_but_their_transactions():
+    # (D2b: a probe of index_info around every write transaction slowed the writers it measured)
+    import contextlib
+    import threading
+    import time
+
+    stop, seen = threading.Event(), []
+
+    class Conn:
+        def execute(self, sql, params=None):
+            seen.append(sql.split()[0])
+            return self
+
+        def fetchone(self):
+            return (0, 0)
+
+        @contextlib.contextmanager
+        def transaction(self):
+            yield
+            stop.set()
+
+    cfg = {"writers": 1, "rows": 10, "batch": 2, "churn": 0.5, "seed": 0, "rate": 1000}
+    out = writes._write(Conn(), 0, "t", (cfg, ["a b", "c d"]), time.time(), stop)
+    assert seen == ["INSERT", "DELETE", "UPDATE"]
+    assert len(out) == 2  # one transaction: (t, ms)
