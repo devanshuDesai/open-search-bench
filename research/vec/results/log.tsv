@@ -8766,3 +8766,6 @@ levels=128,128,256,256	clip=4	k=10	probe=316/316	recall=1.0000	identical=20/20	m
 2026-12-11T04:07:26	pg_clients	cohere-1m	engine=proven	setting=probes=0	keep_one_in=10000	k=10	clients=8	qps=7617	cli_cpu_ms=0.112	busy_cores=4.02	srv_cpu_ms=0.357	build=1a8a10c
 2026-12-11T04:07:28	pg_clients	cohere-1m	engine=proven	setting=probes=256	keep_one_in=10000	k=10	clients=8	qps=7325	cli_cpu_ms=0.110	busy_cores=4.03	srv_cpu_ms=0.347	build=1a8a10c
 2026-12-11T04:07:30	pg_clients	cohere-1m	engine=proven	setting=probes=512	keep_one_in=10000	k=10	clients=8	qps=7563	cli_cpu_ms=0.121	busy_cores=4.06	srv_cpu_ms=0.378	build=1a8a10c
+2026-12-11T04:07:32	pg_clients	cohere-1m	engine=proven	setting=probes=1024	keep_one_in=10000	k=10	clients=8	qps=6793	cli_cpu_ms=0.112	busy_cores=4.01	srv_cpu_ms=0.365	build=1a8a10c
+2026-12-11T04:07:34	pg_clients	cohere-1m	engine=proven	setting=probes=2048	keep_one_in=10000	k=10	clients=8	qps=6760	cli_cpu_ms=0.120	busy_cores=4.02	srv_cpu_ms=0.375	build=1a8a10c
+2026-12-11T04:07:36	pg_clients	cohere-1m	engine=proven	setting=probes=4096	keep_one_in=10000	k=10	clients=8	qps=6771	cli_cpu_ms=0.115	busy_cores=3.94	srv_cpu_ms=0.360	build=1a8a10c
