@@ -7632,8 +7632,8 @@ indexes (1 in 1,000 and 1 in 10,000); part B the collection with two (1 in 100 a
 | 1 in 100 | 0.9320 at 0.80 / 0.87; 0.9748 at 0.88 / 0.96; 0.9830 at 0.93 / 1.03; 0.9888 at 0.99 / 0.96; 0.9946 at 1.04 / 1.05 | 0.8298 at 0.54 / 0.56; 0.8976 at 0.80 / 0.87; 0.9812 at 0.80 / 0.85; 0.9922 at 1.10 / 1.27; 0.9952 at 1.68 / 1.83; 0.9954 at 2.71 / 3.38 |
 | none | 0.8620 at 0.65 / 0.73; 0.9450 at 0.80 / 0.77; 0.9696 at 0.86 / 0.86; 0.9860 at 0.98 / 0.97; 0.9948 at 1.32 / 1.19 | 0.8634 at 0.68 / 0.66; 0.9566 at 0.97 / 1.05; 0.9804 at 1.47 / 1.44; 0.9892 at 2.28 / 2.71; 0.9932 at 4.46 / 4.10 |
 
-What changed from the TOAST runs of P88 and P89 (pg_proven 1a8a10c, which read each returned vector
-twice; different runs, so compare with care): under 1 in 10,000 Qdrant cost 13% less then, and 5%
+What changed from the TOAST runs of P88 and P89 (pg_proven ddf301d and 1a8a10c, which read each
+returned vector twice; different runs, so compare with care): under 1 in 10,000 Qdrant cost 13% less then, and 5%
 less now in the medians, with ranges that overlap; under 1 in 1,000, 5% to 15% then, 4% now, with
 ranges that overlap. Under 1 in 100 near 0.98, Qdrant still costs 14% to 17% less (0.9812 at 0.80
 to 0.85 ms, against 0.9830 at 0.93 to 1.03, or 0.9748 at 0.88 to 0.96); both engines ran slower in
@@ -7652,3 +7652,47 @@ and 1 in 10,000 (within the spread between runs), 14% to 17% less under 1 in 100
 under 1 in 100 below about 0.93. With the vectors in the row (P90), proven costs less under the two
 selective filters, the two are even under 1 in 100 near 0.985, and Qdrant costs less there below
 about 0.93.
+
+## P92. Bytes written under steady writes; a VACUUM that skips the indexes with nothing unfolded (2026-12-11)
+
+**The question.** Red-team round 9: "Each fold rewrites the whole cache, so under steady writes
+proven wears out SSDs and floods WAL archives." P90's row 90 measured a churn round (80,000 rows
+deleted and inserted, then a vacuum), not a steady load. `lab/vec/wear.py` (new) measures the bytes
+a cluster writes in 30 minutes of steady writes, per engine.
+
+**Method.** One cluster on /dev/shm (pg-sb, Postgres 18.7, pg_proven 2512a00, library fc0f5af6):
+`fsync`, `synchronous_commit` and `full_page_writes` on, `wal_level = replica`, `checkpoint_timeout`
+5 min, `max_wal_size` 4 GB, `shared_buffers` 1 GB, `proven.replaced_cache_keep = 0`. Per engine: 800,000
+rows of Cohere 1M (halfvec, in the row) in `w (id int PRIMARY KEY, embedding halfvec)` with
+autovacuum off; the index; VACUUM and CHECKPOINT. Then 4 writers, one row a transaction, insert 100
+rows and delete 100 random live rows a second for 30 minutes, and `VACUUM w` runs every 10 minutes;
+at the end one more VACUUM and a CHECKPOINT. Counted from before the writes to after the last
+checkpoint: WAL bytes (`pg_stat_wal`), relation pages written and extended (`pg_stat_io`), and the
+cache files pg_proven writes (their sizes, polled every 0.05 s, as `pg_stat_io` does not see them).
+/dev/shm has no device counter, so device-level writes (the file system's own) are not measured.
+
+**Results** (one run each, the same seeds, so the same rows are inserted and deleted):
+
+| | proven | the table alone |
+|---|---|---|
+| rows inserted / deleted | 180,000 / 180,000 | 180,000 / 180,000 |
+| folds (whole cache written) | 8, 4,856 MB (607 MB each) | |
+| WAL | 3,655 MB (468,889 full-page images) | 3,424 MB (441,247) |
+| relation pages written / extended | 3,097 / 206 MB | 2,787 / 98 MB |
+| total | 11,608 MB | 6,211 MB |
+| bytes a row changed (insert or delete) | 33,811 | 18,092 |
+| the 3 VACUUMs | 3.0, 3.7, 2.9 s | 1.0, 1.2, 1.8 s |
+| index pages before / after | 33 / 145 MB | 17 / 21 MB (the primary key) |
+
+proven wrote 5.4 GB more than the table alone, 1.87 times its total; 4.9 GB of that is the 8 folds.
+Its WAL was 7% more and its page writes 11% more (the delta records, which grew the index pages from
+33 to 145 MB). The writers kept their rate throughout (no second behind, no error).
+
+**Why 8 folds.** A fold runs when the unfolded rows pass 1/16 of the folded rows (50,000 here) and
+at each vacuum that removes rows: 180,000 inserts made 3 or 4 folds, and the 4 vacuums the rest. So
+the cost has two parts. Inserts cost about 16 times the cache's bytes a row (607 MB / 50,000 = 12 kB
+a row inserted), at any table size, as the line grows with the table. Each vacuum that removes rows
+costs one whole cache: at 10M, 7.1 GB. With autovacuum's default scale factor (0.2), a 10M table is
+vacuumed after 2M dead rows, 3.5 kB a deleted row; with the 10-minute vacuums here, 607 MB each.
+
+HNSW and VectorChord under the same load: to follow in this entry.
