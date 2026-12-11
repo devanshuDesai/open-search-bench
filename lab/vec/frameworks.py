@@ -189,6 +189,7 @@ def text(q):
 
 def connect(a, ref, prepare):
     c = psycopg.connect(a.dsn, autocommit=True, prepare_threshold=prepare)
+    c.execute("SET client_encoding = 'UTF8'")  # (the database is SQL_ASCII: text would come back as bytes)
     c.execute("SET statement_timeout = '120s'")
     if ref:
         c.execute("SET enable_indexscan = off")
@@ -266,6 +267,7 @@ def main():
     cases = [x for x in CASES if not prefixes or any(x.name.startswith(p) for p in prefixes)]
     summary = []
     with psycopg.connect(a.dsn, autocommit=True) as check:
+        check.execute("SET client_encoding = 'UTF8'")
         for case in cases:
             ref, ref_ms, ref_plan = run_cell(a, case, case.mode, True, qs)
             # (a statement whose text holds the vector is never run twice, so it has no generic plan)
