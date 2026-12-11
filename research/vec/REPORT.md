@@ -2819,6 +2819,11 @@ neither gave a wrong exact answer:
   Milvus or Weaviate (Qdrant: see "Against a dedicated vector database").
 - With `plan_cache_mode = force_generic_plan`, a scan whose filter has a parameter searches
   exactly, at 5 to 20 times the time of a plan made for the value.
+- An approximate scan (`proven.recall` below 1 or `proven.probes`) with no LIMIT it can see, as a
+  cursor read in batches or a LIMIT above a sort, prepares its first search for 10 rows. A later
+  search of the same lists can find rows nearer than those already handed out, and drops them to
+  keep the order: on Cohere 1M at 1,024 lists, recall of the first 60 rows fell to 0.77, against
+  0.9925 with the LIMIT seen (JOURNAL P93). Exact scans, the default, are not affected.
 - A standby removes a dropped index's cache file only when a backend there next uses the
   extension, or at its next rebuild.
 - If a cache sweep runs in the same transaction as `SAVEPOINT; REINDEX`, a later `ROLLBACK TO`

@@ -7792,7 +7792,8 @@ BY d)`, ordered by the distance), and `rank` (Supabase's `row_number() OVER (ORD
 - In the `rank` form the plan is Limit → Sort → WindowAgg → Index Scan. On `26c44d2` (library
   b1118b83) it took 35.0 s exact and 16.2 s at 1,024 lists, where recall at 60 fell to 0.77. With no
   LIMIT known, the first search prepares rows for 10. A later search of the same lists finds rows
-  nearer than some already handed out, and cannot hand them out in order.
+  nearer than some already handed out, and cannot hand them out in order. That loss remains for any
+  approximate scan with no LIMIT it can see, such as a cursor read in batches; REPORT lists it.
 
 **The fix (pg_proven `eb5d203`).** After Postgres plans a query, pg_proven's planner hook takes such a
 sort out of the plan where it changes no order. A window hands out its rows in the order it reads
