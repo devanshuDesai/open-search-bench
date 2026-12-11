@@ -7395,9 +7395,15 @@ queries are the same. An exact scan of every row with no filter (15 to 16 ms of 
 it returns 10 rows too, and the scan of a million rows takes the time.
 
 **Against Qdrant, in turn.** P88's Qdrant numbers were from another run. So we ran both again, in
-turn on one machine state: Qdrant 1.20.3 with int8 in 2 segments (its fastest setting in P87 and
-P88), then proven on the in-row table, then proven, then Qdrant; 500 queries, 8 clients. Qdrant
-stayed up while proven ran: its CPU time did not move over any proven block. For 1 in 1,000 and
+turn on one machine state: Qdrant 1.20.3 with int8 in 2 segments (`default_segment_number` 2, which
+gave one indexed segment and one empty one; its fastest setting in P87 and P88, where P87 calls it
+"one segment"), then proven on the in-row table, then proven, then Qdrant; 500 queries, 8 clients. Qdrant
+stayed up while proven ran: its CPU time did not move over any proven block. (Added after an audit:
+the load of the four-index collection ended with status red, `optimizer=error='... Not enough space
+available for optimization, needed: 8.41 GiB, available: 8.23 GiB'` (log.tsv, 05:37:52). All 1,000,000
+vectors were indexed, in 2 segments, before the error; without rescoring it gave 0.9256 under 1 in
+1,000 (P91's clean load: 0.9284) and with rescoring 1.0, so we keep the figures. We did not repeat the
+load with room for the optimizer.) For 1 in 1,000 and
 1 in 10,000, Qdrant's collection indexed all four filter fields (as P88's qrunD); for 1 in 100, only
 m100 and m10 (as P88's qrunE, its best setting there). Each Qdrant load builds a new graph, so its
 recall at a setting differs from P88's (0.9854 at ef 64 with oversampling 2, against 0.9800). Server
@@ -7528,7 +7534,8 @@ cat)`):
 In each pass, the mean of the ten cells fell 4.5% (0.954 and 0.955 of off). The setting was lower in
 16 of 20 cells, equal in 1, and higher in 3, by 0.010 ms at most. Under 1 in 10,000 and 1 in 1,000
 the saving was about 0.02 ms a query: 10 TOAST reads of about 2 µs. The two passes of one cell differ
-by up to 0.03 ms, as much as the effect, so one cell alone proves nothing. One client waited 0.01 to
+by up to 0.09 ms (no filter, 1,024 lists, off: 1.190 and 1.280), more than the effect, so one cell
+alone proves nothing. Under 1 in 100 the setting saved 0.5% to 4% by cell, inside that spread. One client waited 0.01 to
 0.07 ms less in most cells. Recall did not change.
 
 **In the row, again.** P90 compared the in-row table with the TOAST table on 1a8a10c, which read
@@ -7612,7 +7619,7 @@ start, the same VACUUM took 10.2 s, as each index wrote a new cache.
 
 **Qdrant again, in turn, with the vectors in TOAST** (`qrunH.sh`; pg_proven 2512a00, library
 fc0f5af6, on `cohere_1m` as pgvector stores it by default). The run repeats P90's in-turn run with
-the vectors in TOAST: Qdrant 1.20.3, int8, 2 segments; 500 queries; 8 clients for server CPU and
+the vectors in TOAST: Qdrant 1.20.3, int8, 2 segments (as in P90: one indexed, one empty); 500 queries; 8 clients for server CPU and
 queries a second, 1 client for latency. In each part, Qdrant ran, then proven twice, then Qdrant
 (the Qdrant server used no CPU while proven ran). Part A used the collection with four payload
 indexes (1 in 1,000 and 1 in 10,000); part B the collection with two (1 in 100 and no filter).
