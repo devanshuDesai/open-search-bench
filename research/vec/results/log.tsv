@@ -10108,3 +10108,5 @@ levels=128,128,256,256	clip=4	k=10	probe=316/316	recall=1.0000	identical=20/20	m
 2026-12-11T12:56:44	threshold	cohere-1m	engine=proven	setting=probes=1024	form=fn	passing=3	nq=50	ms_median=2.40	ms_p99=5.00	rows_mean=3.00	recall=1.0000	timeouts=0	capped=0	build=b1118b83
 2026-12-11T12:56:45	threshold	cohere-1m	engine=proven	setting=probes=1024	form=fn	passing=10	nq=50	ms_median=2.65	ms_p99=4.11	rows_mean=9.98	recall=0.9980	timeouts=0	capped=0	build=b1118b83
 2026-12-11T12:56:45	threshold	cohere-1m	engine=proven	setting=probes=1024	form=fn	passing=50	nq=50	ms_median=2.75	ms_p99=4.20	rows_mean=10.00	recall=0.9980	timeouts=0	capped=0	build=b1118b83
+2026-12-11T12:57:30	window	cohere-1m	engine=proven	setting=exact	form=plain	limit=60	plan=no sort	nq=20	ms_median=41.01	ms_p99=202.22	rows_mean=60.00	recall=1.0000	timeouts=0	capped=0	build=b1118b83
+2026-12-11T12:57:31	window	cohere-1m	engine=proven	setting=exact	form=dist	limit=60	plan=no sort	nq=20	ms_median=31.46	ms_p99=57.16	rows_mean=60.00	recall=1.0000	timeouts=0	capped=0	build=b1118b83
