@@ -73,18 +73,20 @@ class _Postgres:
             c.close()
 
 
+def pg_search_index(table: str, index: str) -> str:
+    """The index settings from ParadeDB's own benchmarker (datasets/*/paradedb/post.sql): posting-list
+    norms for faster top-k, and segments partitioned by heap position for faster counts."""
+    return (f"CREATE INDEX {index} ON {table} USING bm25 "
+            "(id, (body::pdb.unicode_words('pnorms=true'))) "
+            "WITH (key_field='id', target_segment_count=8, partition_by='ctid')")
+
+
 class ParadeDB(_Postgres):
     table, index = "docs_pdb", "docs_pdb_bm25"
 
     def create_index(self):
         self.con.execute("CREATE EXTENSION IF NOT EXISTS pg_search")
-        # The index settings from ParadeDB's own benchmarker (datasets/*/paradedb/post.sql): posting-list
-        # norms for faster top-k, and segments partitioned by heap position for faster counts.
-        self.con.execute(
-            f"CREATE INDEX {self.index} ON {self.table} USING bm25 "
-            "(id, (body::pdb.unicode_words('pnorms=true'))) "
-            "WITH (key_field='id', target_segment_count=8, partition_by='ctid')"
-        )
+        self.con.execute(pg_search_index(self.table, self.index))
 
     def top10(self, kind, terms):
         sql = f"SELECT id FROM {self.table} WHERE body {OPS[kind]} %s ORDER BY pdb.score(id) DESC LIMIT 10"

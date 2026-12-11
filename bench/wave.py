@@ -323,9 +323,10 @@ def report(n: int, verdicts: dict, facts: dict, path: pathlib.Path) -> None:
 
 
 @contextlib.contextmanager
-def bench_lock(judged: bool, lock: pathlib.Path = LOCK, quiet: pathlib.Path = QUIET):
+def bench_lock(judged: bool, lock: pathlib.Path = LOCK, quiet: pathlib.Path = QUIET, who: str = "bench.wave"):
     """The bench lock is a directory: taken with an atomic mkdir, removed in `finally` (lead
-    decision 2). A judged run also needs the lead's quiet lock, which pauses every other session."""
+    decision 2); its owner.txt names `who`. A judged run also needs the lead's quiet lock, which
+    pauses every other session."""
     if judged and not quiet.exists():
         raise SystemExit(f"a judged run (--pairs above 1) needs {quiet}, which the lead holds while every other session waits")
     try:
@@ -334,7 +335,7 @@ def bench_lock(judged: bool, lock: pathlib.Path = LOCK, quiet: pathlib.Path = QU
         owner = lock / "owner.txt"
         raise SystemExit(f"{lock} is held ({owner.read_text().strip() if owner.exists() else 'no owner.txt'}): rerun when it is free")
     try:
-        (lock / "owner.txt").write_text(f"bench.wave, pid {os.getpid()}, started {time.ctime()}\n")
+        (lock / "owner.txt").write_text(f"{who}, pid {os.getpid()}, started {time.ctime()}\n")
         yield
     finally:
         (lock / "owner.txt").unlink(missing_ok=True)
