@@ -8492,3 +8492,16 @@ levels=128,128,256,256	clip=4	k=10	probe=316/316	recall=1.0000	identical=20/20	m
 2026-12-11T02:28:11	pg_run	cohere-1m	engine=proven	setting=probes=0	keep_one_in=10000	k=10	recall=1.0000	ms_median=0.506	ms_mean=0.519	ms_p95=0.661	qps=1927	pass_medians=0.50/0.51/0.54	nq=500	build=a89ea30
 2026-12-11T02:28:12	pg_run	cohere-1m	engine=proven	setting=probes=256	keep_one_in=10000	k=10	recall=1.0000	ms_median=0.523	ms_mean=0.543	ms_p95=0.719	qps=1840	pass_medians=0.50/0.52/0.55	nq=500	build=a89ea30
 2026-12-11T02:28:13	pg_run	cohere-1m	engine=proven	setting=probes=512	keep_one_in=10000	k=10	recall=1.0000	ms_median=0.546	ms_mean=0.576	ms_p95=0.804	qps=1735	pass_medians=0.48/0.55/0.55	nq=500	build=a89ea30
+2026-12-11T02:28:14	pg_run	cohere-1m	engine=proven	setting=probes=1024	keep_one_in=10000	k=10	recall=1.0000	ms_median=0.503	ms_mean=0.526	ms_p95=0.716	qps=1902	pass_medians=0.50/0.50/0.52	nq=500	build=a89ea30
+2026-12-11T02:28:15	pg_run	cohere-1m	engine=proven	setting=probes=2048	keep_one_in=10000	k=10	recall=1.0000	ms_median=0.512	ms_mean=0.535	ms_p95=0.698	qps=1868	pass_medians=0.49/0.51/0.53	nq=500	build=a89ea30
+2026-12-11T02:28:16	pg_run	cohere-1m	engine=proven	setting=probes=4096	keep_one_in=10000	k=10	recall=1.0000	ms_median=0.537	ms_mean=0.579	ms_p95=0.831	qps=1728	pass_medians=0.53/0.54/0.58	nq=500	build=a89ea30
+2026-12-11T02:28:19	pg_clients	cohere-1m	engine=proven	setting=probes=0	keep_one_in=10000	k=10	clients=8	qps=5987	cli_cpu_ms=0.119	busy_cores=3.95	srv_cpu_ms=0.425	build=a89ea30
+2026-12-11T02:28:21	pg_clients	cohere-1m	engine=proven	setting=probes=256	keep_one_in=10000	k=10	clients=8	qps=6705	cli_cpu_ms=0.118	busy_cores=4.06	srv_cpu_ms=0.407	build=a89ea30
+2026-12-11T02:28:23	pg_clients	cohere-1m	engine=proven	setting=probes=512	keep_one_in=10000	k=10	clients=8	qps=6839	cli_cpu_ms=0.122	busy_cores=4.05	srv_cpu_ms=0.422	build=a89ea30
+2026-12-11T02:28:25	pg_clients	cohere-1m	engine=proven	setting=probes=1024	keep_one_in=10000	k=10	clients=8	qps=6907	cli_cpu_ms=0.117	busy_cores=3.99	srv_cpu_ms=0.407	build=a89ea30
+2026-12-11T02:28:27	pg_clients	cohere-1m	engine=proven	setting=probes=2048	keep_one_in=10000	k=10	clients=8	qps=5930	cli_cpu_ms=0.128	busy_cores=4.02	srv_cpu_ms=0.448	build=a89ea30
+2026-12-11T02:28:30	pg_clients	cohere-1m	engine=proven	setting=probes=4096	keep_one_in=10000	k=10	clients=8	qps=5758	cli_cpu_ms=0.128	busy_cores=3.99	srv_cpu_ms=0.440	build=a89ea30
+2026-12-11T02:28:32	pg_run	cohere-1m	engine=proven	setting=probes=0	keep_one_in=1000	k=10	recall=1.0000	ms_median=0.761	ms_mean=0.800	ms_p95=1.078	qps=1249	pass_medians=0.75/0.76/0.77	nq=500	build=a89ea30
+2026-12-11T02:28:33	pg_run	cohere-1m	engine=proven	setting=probes=256	keep_one_in=1000	k=10	recall=1.0000	ms_median=0.739	ms_mean=0.762	ms_p95=1.000	qps=1313	pass_medians=0.72/0.74/0.79	nq=500	build=a89ea30
+2026-12-11T02:28:35	pg_run	cohere-1m	engine=proven	setting=probes=512	keep_one_in=1000	k=10	recall=1.0000	ms_median=0.678	ms_mean=0.720	ms_p95=0.936	qps=1389	pass_medians=0.67/0.68/0.70	nq=500	build=a89ea30
+2026-12-11T02:28:36	pg_run	cohere-1m	engine=proven	setting=probes=1024	keep_one_in=1000	k=10	recall=1.0000	ms_median=0.735	ms_mean=0.751	ms_p95=0.951	qps=1332	pass_medians=0.71/0.73/0.74	nq=500	build=a89ea30
