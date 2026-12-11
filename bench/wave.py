@@ -2,7 +2,8 @@
 
     uv run python -m bench.wave <n> --dataset <name> --side pre=<pg>:<data>:<commit> \\
         --side prev=... --side head=... [--pairs 5] [--max-pairs 10] [--min-seconds 10] \\
-        [--clients 1,8] [--modules bench.functions,...] [--report PATH]
+        [--clients 1,8] [--modules bench.functions,...] [--side-options SIDE=SETTING=VALUE ...] \\
+        [--report PATH]
 
 Each side is a copy of the release Postgres (`install` builds a commit's pg_bitbm25 into one) and
 its own data directory, started in turn on port 28900 while the run holds the bench lock (a
@@ -19,8 +20,15 @@ ran it, and it isn't one of the workloads judged against both) reads "reported (
 it)" with the error, any other baseline failure "inconclusive"; a server that won't start or stop
 stops the gate. `--pairs 1` is a smoke: it never extends and judges nothing. Sides are checked
 before the lock: each install made by `install` at its commit, each data directory its own and,
-if it exists, stamped with this commit and dataset. Report: `bench/reports/wave-<n>.md`, raw runs
-beside it (`.jsonl`).
+if it exists, stamped with this commit, dataset and side options. Report: `bench/reports/wave-<n>.md`,
+raw runs beside it (`.jsonl`).
+
+`--side-options SIDE=SETTING=VALUE` (repeatable) starts that side's server with `-c SETTING=VALUE`
+after the gate's own settings: head-against-head runs put `prev` and `head` at one commit with a
+switch off on one side and on on the other. Before any pair, every side at head's commit must have
+`PARALLEL SAFE` markers (`proparallel = 's'`) on the functions of `==>` and `bitbm25.score`, or the
+gate stops: a database whose extension was created by an older build keeps its markers (R7) and
+would run every parallel workload serially.
 """
 
 import argparse
@@ -72,10 +80,58 @@ class Side:
     pg: pathlib.Path  # a copy of the release install with this side's pg_bitbm25
     data: pathlib.Path
     commit: str
+    options: list = dataclasses.field(default_factory=list)  # (setting, value): `-c` on its server
 
 
 class ServerStop(gate.GateStop):
     """A server that won't start or stop: the gate stops; no workload is charged with it."""
+
+
+SETTING = re.compile(r"[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)?")
+VALUE = re.compile(r"[A-Za-z0-9_.+:/,-]+")  # no space, quote or shell character: it rides pg_ctl -o
+
+
+def side_options(specs: list[str], names: set) -> dict:
+    """`--side-options` values, `SIDE=SETTING=VALUE` each, as {side: [(setting, value), ...]} in
+    the order given."""
+    out = {}
+    for spec in specs:
+        side, eq, rest = spec.partition("=")
+        if not eq or side not in names:
+            raise SystemExit(f"--side-options {spec!r}: SIDE must be one of {', '.join(sorted(names))}")
+        setting, eq, value = rest.partition("=")
+        if not eq or not value:
+            raise SystemExit(f"--side-options {spec!r}: give SIDE=SETTING=VALUE")
+        if not SETTING.fullmatch(setting):
+            raise SystemExit(f"--side-options {spec!r}: {setting!r} is not a setting name")
+        if not VALUE.fullmatch(value):
+            raise SystemExit(f"--side-options {spec!r}: the value {value!r} holds a space, quote or shell character")
+        if any(k == setting for k, _ in out.get(side, [])):
+            raise SystemExit(f"--side-options: {side}'s {setting} given twice")
+        out.setdefault(side, []).append((setting, value))
+    return out
+
+
+def _options(side: Side) -> str:
+    return "".join(f" -c {k}={v}" for k, v in side.options)
+
+
+MARKERS = """SELECT p.oid::regprocedure::text, p.proparallel FROM pg_proc p
+ WHERE p.oid IN (SELECT oprcode FROM pg_operator WHERE oprname = '==>')
+    OR (p.proname = 'score' AND p.pronamespace = to_regnamespace('bitbm25'))
+ ORDER BY 1"""
+
+
+def check_markers(c, side: str) -> None:
+    """The functions of `==>` and `bitbm25.score` in the side's database are PARALLEL SAFE (D6 Step
+    2), or the gate stops naming the others."""
+    rows = c.execute(MARKERS).fetchall()
+    if not rows:
+        raise gate.GateStop(f"{side}: no ==> function found: is pg_bitbm25 created in the gate's database?")
+    unsafe = [f"{f} ({p})" for f, p in rows if p != "s"]
+    if unsafe:
+        raise gate.GateStop(f"{side}: not PARALLEL SAFE: {', '.join(unsafe)}: create the extension from this side's install "
+                            "in a fresh data directory (R7: a database keeps the markers of the build that created it)")
 
 
 def _cmd(*cmd) -> str:
@@ -105,8 +161,9 @@ def install(side: Side, worktree: pathlib.Path) -> None:
 
 
 def stamp(side: Side, dataset: str) -> str:
-    """What a side's data directory holds: its install's commit and the dataset."""
-    return f"{(side.pg / 'wave.commit').read_text().strip()} {dataset}\n"
+    """What a side's data directory holds: its install's commit, the dataset and the side's options
+    (none: the stamp of a run before `--side-options`)."""
+    return f"{(side.pg / 'wave.commit').read_text().strip()} {dataset}{_options(side)}\n"
 
 
 def check_sides(sides: dict, dataset: str) -> None:
@@ -133,10 +190,11 @@ def _running(pg: pathlib.Path, data: pathlib.Path) -> bool:
 
 
 def start(side: Side) -> str:
-    """pg_ctl start on 28900 (`SERVER`), the data directory created first if missing; the DSN."""
+    """pg_ctl start on 28900 (`SERVER`, then the side's options), the data directory created first
+    if missing; the DSN."""
     if not (side.data / "PG_VERSION").exists():
         _cmd(side.pg / "bin" / "initdb", "-D", side.data, "-U", "bench", "--no-sync")
-    _cmd(side.pg / "bin" / "pg_ctl", "-D", side.data, "-l", side.data / "server.log", "-w", "-o", SERVER, "start")
+    _cmd(side.pg / "bin" / "pg_ctl", "-D", side.data, "-l", side.data / "server.log", "-w", "-o", SERVER + _options(side), "start")
     return f"postgresql://bench@localhost:{PORT}/postgres"
 
 
@@ -409,7 +467,9 @@ def _gate(a, sides: dict) -> int:
     path = a.report or pathlib.Path("bench") / "reports" / f"wave-{a.n}.md"
     path.parent.mkdir(parents=True, exist_ok=True)
     raw = path.with_suffix(".jsonl")
-    state = {"machine": None, "grew": False, "setup": set(), "steady": None, "pair": 0}
+    state = {"machine": None, "grew": False, "setup": set(), "steady": None, "pair": 0, "marked": set()}
+    head_build = (sides["head"].pg / "wave.commit").read_text().strip()
+    marked = {s for s, side in sides.items() if (side.pg / "wave.commit").read_text().strip() == head_build}
     facts = {"setup": {}, "setup errors": {}, "steady inserts": {}, "machine per session": []}
     res, errors, pair = {}, {}, 0
     if a.resume:  # the sides' data hold their setup; the log keeps only the completed pairs
@@ -463,6 +523,13 @@ def _gate(a, sides: dict) -> int:
             if s not in state["setup"]:
                 state["setup"].add(s)
                 setup(s)
+            if s in marked and s not in state["marked"]:  # before any timed run, a resumed one too
+                c = gate._con()
+                try:
+                    check_markers(c, s)
+                finally:
+                    c.close()
+                state["marked"].add(s)
             yield
         finally:
             if _running(side.pg, side.data):
@@ -543,7 +610,8 @@ def _gate(a, sides: dict) -> int:
         "machine": "laptop" if sys.platform == "darwin" else platform.node(),
         "gate": "smoke (one pair, not a verdict)" if a.pairs <= 1 else ("fail: " + ", ".join(bad + head_broke) if bad or head_broke else "pass"),
         "pairs": pair, "clients": a.clients, "at least seconds a run": a.min_seconds, "modules": a.modules or "none",
-        "server": SERVER, "raw runs": str(path.with_suffix(".jsonl")), **facts,
+        "server": SERVER, "side options": {s: _options(side).strip() for s, side in sides.items() if side.options} or "none",
+        "raw runs": str(path.with_suffix(".jsonl")), **facts,
     }
     report(a.n, verdicts, out, path)
     print(path.read_text())
@@ -561,6 +629,8 @@ def main(argv: list[str], lock: pathlib.Path = LOCK, quiet: pathlib.Path = QUIET
     ap.add_argument("--clients", type=lambda v: [int(x) for x in v.split(",")], default=[1, 8])
     ap.add_argument("--modules", default="", help="comma-separated modules with WAVE_WORKLOADS, e.g. bench.functions")
     ap.add_argument("--pg-search-docker", action="store_true")
+    ap.add_argument("--side-options", action="append", default=[], metavar="SIDE=SETTING=VALUE",
+                    help="start SIDE's server with -c SETTING=VALUE (repeatable), e.g. head=bitbm25.enable_read_stream=on")
     ap.add_argument("--report", type=pathlib.Path, help="default bench/reports/wave-<n>.md")
     ap.add_argument("--resume", type=int, default=0, metavar="PAIR",
                     help="continue a stopped run at this pair: the pairs before it come from the raw-runs log (`replay`), on the sides' set-up data")
@@ -574,6 +644,8 @@ def main(argv: list[str], lock: pathlib.Path = LOCK, quiet: pathlib.Path = QUIET
         sides[name] = Side(name, pathlib.Path(pg), pathlib.Path(data), commit)
     if "head" not in sides or not {"pre", "prev"} & set(sides) or not set(sides) <= {"pre", "prev", "head"}:
         raise SystemExit("--side: head and at least one of pre, prev")
+    for name, opts in side_options(a.side_options, set(sides)).items():
+        sides[name].options = opts
     check_sides(sides, a.dataset)
     if a.resume and not all((s.data / "wave.stamp").exists() for s in sides.values()):
         raise SystemExit(f"--resume: {', '.join(str(s.data) for s in sides.values() if not (s.data / 'wave.stamp').exists())} not set up: nothing to resume")

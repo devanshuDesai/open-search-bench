@@ -358,9 +358,16 @@ def test_every_side_is_set_up_before_any_timed_pair(tmp_path, monkeypatch):
     monkeypatch.setattr(wave, "_running", lambda pg, data: data != wave.SHARED_DATA)
     monkeypatch.setattr(gate, "_setup", lambda side, docs, cfg, pg_search=True, post_foundation=None: events.append(("setup", side)) or {})
     monkeypatch.setattr(wave, "run_pair", run_pair)
+    no_markers(monkeypatch)
     rc = wave.main(sides_argv(tmp_path) + ["--pairs", "1", "--report", str(tmp_path / "r.md")], lock=tmp_path / "l", quiet=tmp_path / "q")
     assert events == [("setup", "prev"), ("setup", "head"), ("pair", 0)]
     assert rc == 1  # the stub failed every workload on head
+
+
+def no_markers(monkeypatch):
+    """No server behind these runs: the marker check (D6 Step 2, its own tests below) is stubbed."""
+    monkeypatch.setattr(gate, "_con", lambda dsn=None: type("C", (), {"close": lambda self: None})())
+    monkeypatch.setattr(wave, "check_markers", lambda c, side: None)
 
 
 def logging_runner(log, fail=frozenset(), refused=frozenset()):
@@ -434,6 +441,7 @@ def test_resume_continues_at_its_pair(tmp_path, monkeypatch):
     monkeypatch.setattr(wave, "_running", lambda pg, data: data != wave.SHARED_DATA)
     monkeypatch.setattr(gate, "_setup", lambda *a, **k: events.append(("setup",)) or {})
     monkeypatch.setattr(wave, "run_pair", run_pair)
+    no_markers(monkeypatch)
     (tmp_path / "q").mkdir()
     wave.main(argv + ["--pairs", "2", "--max-pairs", "2", "--resume", "1", "--report", str(tmp_path / "r.md")], lock=tmp_path / "l", quiet=tmp_path / "q")
     assert events == [("pair", 1, "replayed")]
@@ -459,3 +467,171 @@ def test_guard_waits_out_critical_pressure(monkeypatch):
     with pytest.raises(gate.GateStop, match="memory pressure level 4"):
         wave._guard("pair 0 head sparse")
     assert len(slept) == 2 + wave.PRESSURE_WAIT
+
+
+# ---- D6 Step 2: head-against-head side options and the PARALLEL SAFE marker assertion ----
+
+def test_side_options_parse():
+    sides = {"prev", "head"}
+    got = wave.side_options(["head=bitbm25.enable_read_stream=on", "head=work_mem=128MB", "prev=bitbm25.enable_read_stream=off"], sides)
+    assert got == {"head": [("bitbm25.enable_read_stream", "on"), ("work_mem", "128MB")], "prev": [("bitbm25.enable_read_stream", "off")]}
+    assert wave.side_options([], sides) == {}
+    assert wave.side_options(["head=bitbm25.max_parallel_workers=-1"], sides) == {"head": [("bitbm25.max_parallel_workers", "-1")]}
+    for bad, why in [("pre=work_mem=1MB", "pre"), ("head=work_mem", "SETTING=VALUE"), ("head=work_mem=", "SETTING=VALUE"),
+                     ("head=1bad=on", "1bad"), ("head=work_mem=1 MB", "1 MB"), ("headwork_mem=1MB", "SIDE")]:
+        with pytest.raises(SystemExit, match=why):
+            wave.side_options([bad], sides)
+    with pytest.raises(SystemExit, match="twice"):  # one setting given two values on a side
+        wave.side_options(["head=work_mem=1MB", "head=work_mem=2MB"], sides)
+
+
+def test_side_options_reach_the_server(tmp_path, monkeypatch):
+    """A side's options follow the gate's own (`SERVER`) on its postmaster's command line, so they
+    win; a side without options starts as before; a cold restart keeps them."""
+    cmds = []
+    monkeypatch.setattr(wave, "_cmd", lambda *cmd: cmds.append([str(c) for c in cmd]) or "")
+    (tmp_path / "d" ).mkdir()
+    (tmp_path / "d" / "PG_VERSION").write_text("18\n")
+    side = wave.Side("head", tmp_path / "pg", tmp_path / "d", "ed045fb", [("bitbm25.enable_read_stream", "on"), ("work_mem", "128MB")])
+    wave.start(side)
+    o = cmds[-1][cmds[-1].index("-o") + 1]
+    assert o == wave.SERVER + " -c bitbm25.enable_read_stream=on -c work_mem=128MB"
+    wave.restart_cold(side, False)
+    assert cmds[-1][cmds[-1].index("-o") + 1] == o
+    plain = wave.Side("prev", tmp_path / "pg", tmp_path / "d", "ed045fb")
+    wave.start(plain)
+    assert cmds[-1][cmds[-1].index("-o") + 1] == wave.SERVER
+
+
+def test_side_options_stamp_the_data(tmp_path):
+    """A data directory set up under some options holds what they built (e.g. a parallel build's
+    segments): it is stamped with them, and another set of options refuses it."""
+    pg = tmp_path / "pg"
+    pg.mkdir()
+    (pg / "wave.commit").write_text("ed045fb207a0c9\n")
+    on = [("bitbm25.enable_parallel_build", "on")]
+    prev, head = wave.Side("prev", pg, tmp_path / "d1", "ed045fb"), wave.Side("head", pg, tmp_path / "d2", "ed045fb", on)
+    assert wave.stamp(prev, "synthetic-10000") == "ed045fb207a0c9 synthetic-10000\n"  # as before: old stamps stay valid
+    assert wave.stamp(head, "synthetic-10000") == "ed045fb207a0c9 synthetic-10000 -c bitbm25.enable_parallel_build=on\n"
+    (tmp_path / "d2").mkdir()
+    (tmp_path / "d2" / "wave.stamp").write_text(wave.stamp(head, "synthetic-10000"))
+    wave.check_sides({"prev": prev, "head": head}, "synthetic-10000")
+    head.options = [("bitbm25.enable_parallel_build", "off")]
+    with pytest.raises(SystemExit, match="enable_parallel_build=on"):
+        wave.check_sides({"prev": prev, "head": head}, "synthetic-10000")
+
+
+class _Cur:
+    def __init__(self, rows):
+        self.rows, self.sql = rows, []
+
+    def execute(self, sql, params=None):
+        self.sql.append(sql)
+        return self
+
+    def fetchall(self):
+        return self.rows
+
+    def close(self):
+        pass
+
+
+def test_markers_parallel_safe():
+    """Every function of `==>` and `bitbm25.score` is PARALLEL SAFE (`proparallel = 's'`), or the gate
+    stops naming the others; none found (no extension, or another's) stops it too."""
+    ok = _Cur([("bitbm25_match(text,text)", "s"), ("bitbm25_match_array(text,text[])", "s"), ("bitbm25.score(tid)", "s")])
+    wave.check_markers(ok, "head")
+    assert "proparallel" in ok.sql[0] and "==>" in ok.sql[0] and "score" in ok.sql[0]
+    with pytest.raises(gate.GateStop, match=r"head: .*bitbm25\.score\(tid\) \(r\).*R7"):
+        wave.check_markers(_Cur([("bitbm25_match(text,text)", "s"), ("bitbm25.score(tid)", "r")]), "head")
+    with pytest.raises(gate.GateStop, match="no ==> function"):
+        wave.check_markers(_Cur([]), "head")
+
+
+def test_markers_checked_on_head_before_any_pair(tmp_path, monkeypatch):
+    """The head side (and a side at head's commit, head against head) is checked once, after its
+    setup and before pair 0; a resumed run, which skips the setup, checks it too; a failure stops
+    the gate before any timed run."""
+    from bench import corpus
+
+    (tmp_path / "data" / "synthetic-10000").mkdir(parents=True)
+    (tmp_path / "data" / "synthetic-10000" / "queries.jsonl").write_text(json.dumps({"kind": "or", "terms": ["w1"]}) + "\n")
+    monkeypatch.setattr(corpus, "DATA", tmp_path / "data")
+    monkeypatch.setattr(corpus, "load", lambda name: ["w1 w2"])
+    monkeypatch.setattr(gate, "machine_ok", lambda prev, sh=None: (True, (0.0, 0, "1")))
+    events = []
+
+    def start(side):
+        side.data.mkdir(exist_ok=True)
+        return "postgresql://bench@localhost:1/postgres"
+
+    def run_pair(pair, baselines, names, runner, res, errors, session, guard):
+        events.append(("pair", pair))
+        errors.update({("head", n): "stub" for n in names})
+
+    class Con:
+        def __init__(self, side):
+            self.side = side
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(wave, "start", start)
+    monkeypatch.setattr(wave, "stop", lambda side: None)
+    monkeypatch.setattr(wave, "_running", lambda pg, data: data != wave.SHARED_DATA)
+    monkeypatch.setattr(gate, "_setup", lambda side, docs, cfg, pg_search=True, post_foundation=None: events.append(("setup", side)) or {})
+    monkeypatch.setattr(gate, "_con", lambda dsn=None: Con(None))
+    monkeypatch.setattr(wave, "check_markers", lambda c, side: events.append(("markers", side)))
+    monkeypatch.setattr(wave, "run_pair", run_pair)
+    # sides_argv puts prev and head at one commit: head against head, both checked
+    wave.main(sides_argv(tmp_path) + ["--pairs", "1", "--report", str(tmp_path / "r.md")], lock=tmp_path / "l", quiet=tmp_path / "q")
+    assert events == [("setup", "prev"), ("markers", "prev"), ("setup", "head"), ("markers", "head"), ("pair", 0)]
+    # a prev at another commit (a baseline without the markers) is not checked
+    events.clear()
+    other = tmp_path / "pg-prev"
+    other.mkdir()
+    (other / "wave.commit").write_text("741d794aaaa\n")
+    argv = ["3", "--dataset", "synthetic-10000", "--side", f"prev={other}:{tmp_path / 'data-prev2'}:741d794",
+            "--side", f"head={tmp_path / 'pg'}:{tmp_path / 'data-head2'}:ed045fb", "--pairs", "1", "--report", str(tmp_path / "r2.md")]
+    wave.main(argv, lock=tmp_path / "l", quiet=tmp_path / "q")
+    assert events == [("setup", "prev"), ("setup", "head"), ("markers", "head"), ("pair", 0)]
+
+    def refuse(c, side):
+        raise gate.GateStop(f"{side}: not PARALLEL SAFE")
+
+    events.clear()
+    monkeypatch.setattr(wave, "check_markers", refuse)
+    rc = wave.main(sides_argv(tmp_path) + ["--pairs", "1", "--report", str(tmp_path / "r3.md")], lock=tmp_path / "l", quiet=tmp_path / "q")
+    assert rc == 1 and ("pair", 0) not in events and not (tmp_path / "l").exists()
+
+
+def test_markers_checked_on_resume(tmp_path, monkeypatch):
+    """--resume skips the setup, not the marker check."""
+    from bench import corpus
+
+    (tmp_path / "data" / "synthetic-10000").mkdir(parents=True)
+    (tmp_path / "data" / "synthetic-10000" / "queries.jsonl").write_text(json.dumps({"kind": "or", "terms": ["w1"]}) + "\n")
+    monkeypatch.setattr(corpus, "DATA", tmp_path / "data")
+    monkeypatch.setattr(corpus, "load", lambda name: ["w1 w2"])
+    monkeypatch.setattr(gate, "machine_ok", lambda prev, sh=None: (True, (0.0, 0, "1")))
+    argv = sides_argv(tmp_path)
+    for s in ("prev", "head"):
+        (tmp_path / f"data-{s}").mkdir()
+        (tmp_path / f"data-{s}" / "wave.stamp").write_text("ed045fb207a0c9 synthetic-10000\n")
+    (tmp_path / "r.jsonl").write_text(json.dumps({"pair": 0, "side": "prev", "workload": "size-build", "size_bytes": 1, "build_s": 1.0}) + "\n")
+    monkeypatch.setattr(wave, "replay", lambda path, upto, baselines, names: ({}, {}))
+    events = []
+
+    def run_pair(pair, baselines, names, runner, res, errors, session, guard):
+        events.append(("pair", pair))
+        errors.update({("head", n): "stub" for n in names})
+
+    monkeypatch.setattr(wave, "start", lambda side: "postgresql://bench@localhost:1/postgres")
+    monkeypatch.setattr(wave, "stop", lambda side: None)
+    monkeypatch.setattr(wave, "_running", lambda pg, data: data != wave.SHARED_DATA)
+    monkeypatch.setattr(gate, "_setup", lambda *a, **k: events.append(("setup",)) or {})
+    monkeypatch.setattr(wave, "run_pair", run_pair)
+    monkeypatch.setattr(gate, "_con", lambda dsn=None: type("C", (), {"close": lambda self: None})())
+    monkeypatch.setattr(wave, "check_markers", lambda c, side: events.append(("markers", side)))
+    wave.main(argv + ["--pairs", "1", "--resume", "1", "--report", str(tmp_path / "r.md")], lock=tmp_path / "l", quiet=tmp_path / "q")
+    assert events == [("markers", "prev"), ("markers", "head"), ("pair", 1)]
