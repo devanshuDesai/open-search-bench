@@ -17,6 +17,8 @@
                an index already built keeps the columns it was built with)
   --type halfvec  a halfvec(d) column (table `<dataset>_h`) and the engines' halfvec operator classes
                (pgvector's HNSW indexes a vector of at most 2,000 dimensions, a halfvec of 4,000)
+  --storage plain  a copy of the table (`<dataset>_p`) whose vectors are kept in the row (STORAGE
+               PLAIN), not in TOAST: a vector of more than about 2 kB is otherwise stored out of line
 
 Every engine indexes the same table (`<dataset>` with id int, embedding vector(d)). An index is
 built once and kept; a run hides the other engines' indexes by dropping them inside a transaction
@@ -37,6 +39,7 @@ DSN = "host=localhost port=28900 user=bench dbname=postgres"
 LISTS = 0  # --lists: vchordrq's list count, when not its default here
 COLUMNS = False  # --columns: filter on real columns of a copy of the table (`<dataset>_f`: cat = id % 100, bucket = id % 10)
 TYPE = "vector"  # --type: the column's type, vector or halfvec
+PLAIN = False  # --storage plain: a copy of the table (`<dataset>_p`) with the vectors kept in the row
 METRIC = "cos"  # the dataset's metric (meta.json): "cos" (unit vectors, <=>) or "l2" (<->)
 WARM = 10  # --warm: the queries each throughput connection runs before it is timed
 PROVEN_COLS = (100, 10)  # --proven-cols: the proven index's filter columns, as `id % N`
@@ -93,12 +96,12 @@ FILTERED = {
 
 
 def table(ds):
-    return ds.name.replace("-", "_") + ("_h" if TYPE == "halfvec" else "") + ("_f" if COLUMNS else "")
+    return ds.name.replace("-", "_") + ("_h" if TYPE == "halfvec" else "") + ("_f" if COLUMNS else "") + ("_p" if PLAIN else "")
 
 
 def logged(ds):
     """The dataset as logged: with /halfvec and /columns where they apply."""
-    return ds.name + ("/halfvec" if TYPE == "halfvec" else "") + ("/columns" if COLUMNS else "")
+    return ds.name + ("/halfvec" if TYPE == "halfvec" else "") + ("/columns" if COLUMNS else "") + ("/plain" if PLAIN else "")
 
 
 def half(using):
@@ -122,6 +125,25 @@ def copy_with_columns(c, ds):
         return
     c.execute(f"CREATE TABLE {table(ds)} AS SELECT id, id % 100 AS cat, id % 10 AS bucket, embedding FROM {table(ds)[:-2]}")
     c.execute(f"VACUUM (ANALYZE) {table(ds)}")
+
+
+def copy_plain(c, ds):
+    """A copy of the table whose vectors stay in the row (STORAGE PLAIN), in the same row order.
+
+    The executor computes the distance of each row it returns (the ORDER BY expression), so a
+    vector stored out of line costs a TOAST index lookup and a TOAST page for each of them.
+    """
+    if c.execute("SELECT 1 FROM pg_class WHERE relname = %s", (table(ds),)).fetchone():
+        return
+    start = time.perf_counter()
+    c.execute("SET synchronize_seqscans = off")  # the copy keeps the table's row order
+    with c.transaction():  # created and filled in one transaction: no WAL under wal_level minimal
+        c.execute(f"CREATE TABLE {table(ds)} (id int, embedding {TYPE}({ds.d}))")
+        c.execute(f"ALTER TABLE {table(ds)} ALTER COLUMN embedding SET STORAGE PLAIN")
+        c.execute(f"INSERT INTO {table(ds)} SELECT id, embedding FROM {table(ds)[:-2]}")
+    c.execute(f"VACUUM (ANALYZE) {table(ds)}")
+    size = c.execute(f"SELECT pg_total_relation_size('{table(ds)}')").fetchone()[0]
+    log("pg_load", logged(ds), rows=ds.n, seconds=f"{time.perf_counter() - start:.1f}", table_mb=size >> 20, storage="plain")
 
 
 def load(ds):
@@ -305,6 +327,8 @@ def run(ds, engines, nq, keep=0, k=10, clients=1):
         register_vector(c)
         if COLUMNS:
             copy_with_columns(c, ds)
+        if PLAIN:
+            copy_plain(c, ds)
         for e in engines:
             ensure_index(c, ds, e, keep)
         where = f"WHERE {col(keep).replace('%', '%%')} = {residue(keep)} " if keep else ""
@@ -367,13 +391,17 @@ def main():
     ap.add_argument("--lists", type=int, default=0)
     ap.add_argument("--columns", action="store_true")
     ap.add_argument("--type", choices=["vector", "halfvec"], default="vector")
+    ap.add_argument("--storage", choices=["default", "plain"], default="default")
     ap.add_argument("--proven-cols", default="100,10")
     ap.add_argument("--settings", action="append", default=[], help="LABEL:SQL[;SQL], in place of the engines' own settings (repeat)")
     a = ap.parse_args()
     ds = Dataset(a.dataset)
-    global LISTS, COLUMNS, TYPE, PROVEN_COLS, METRIC, WARM
+    global LISTS, COLUMNS, TYPE, PROVEN_COLS, METRIC, WARM, PLAIN
     WARM = a.warm
     LISTS, COLUMNS, TYPE, METRIC = a.lists, a.columns, a.type, ds.meta.get("metric", "cos")
+    PLAIN = a.storage == "plain"
+    if PLAIN and (COLUMNS or a.what == "load"):
+        sys.exit("--storage plain copies the loaded table, and not with --columns")
     if METRIC == "l2" and a.keep:
         sys.exit("--keep scores filtered truth by cosine (filtered_truth): not for an l2 dataset")
     PROVEN_COLS = tuple(int(x) for x in a.proven_cols.split(","))
