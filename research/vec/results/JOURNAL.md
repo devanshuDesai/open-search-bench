@@ -7695,4 +7695,17 @@ a row inserted), at any table size, as the line grows with the table. Each vacuu
 costs one whole cache: at 10M, 7.1 GB. With autovacuum's default scale factor (0.2), a 10M table is
 vacuumed after 2M dead rows, 3.5 kB a deleted row; with the 10-minute vacuums here, 607 MB each.
 
+**A VACUUM that skips the indexes with nothing unfolded.** An audit of P91's fix (pg_proven
+`2512a00`) found a gap. A VACUUM that finds dead rows on under 2% of the table's pages skips index
+vacuuming, and pg_proven then folded only when it had new rows to fold. With nothing unfolded, the
+cache kept rows that a fold took before they died, until a vacuum of the indexes. Searches dropped
+those rows as they drop any dead row, so answers stayed right, but the cache stayed larger.
+pg_proven `315b363` folds them out at that VACUUM also with nothing unfolded. It reads the table's
+dead line pointers once a vacuum for all the table's proven indexes, at vacuum's cost limit. A later
+VACUUM that finds the same dead line pointers writes nothing. If it cannot get the memory for the
+list, it warns and keeps the rows, as before. The VACUUM now also reports the index's page count,
+which `pg_class` showed as 0. once.py X11 has a new step for this: with nothing unfolded, 30 more folded
+rows are deleted, a bypassed VACUUM leaves 39,911 rows in the index, searches stay exact, and a
+second VACUUM writes no new cache: it passes on `315b363`, and the full suite passes (126 checks).
+
 HNSW and VectorChord under the same load: to follow in this entry.
