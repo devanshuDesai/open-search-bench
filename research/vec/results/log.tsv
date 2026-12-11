@@ -10117,3 +10117,12 @@ levels=128,128,256,256	clip=4	k=10	probe=316/316	recall=1.0000	identical=20/20	m
 2026-12-11T12:59:47	window	cohere-1m	engine=proven	setting=exact,k=10	form=plain	limit=60	plan=no sort	nq=20	ms_median=81.80	ms_p99=108.22	rows_mean=60.00	recall=1.0000	timeouts=0	capped=0	build=b1118b83
 2026-12-11T12:59:48	window	cohere-1m	engine=proven	setting=exact,k=10	form=dist	limit=60	plan=no sort	nq=20	ms_median=86.23	ms_p99=107.42	rows_mean=60.00	recall=1.0000	timeouts=0	capped=0	build=b1118b83
 2026-12-11T13:00:54	window	cohere-1m	engine=proven	setting=exact,k=10	form=rank	limit=60	plan=sort	nq=3	ms_median=21787.88	ms_p99=21966.06	rows_mean=60.00	recall=1.0000	timeouts=0	capped=1	build=b1118b83
+2026-12-11T13:16:03	window	cohere-1m	engine=proven	setting=exact	form=plain	limit=60	plan=no sort	nq=20	ms_median=33.43	ms_p99=381.27	rows_mean=60.00	recall=1.0000	timeouts=0	capped=0	build=a221f05e
+2026-12-11T13:16:04	window	cohere-1m	engine=proven	setting=exact	form=dist	limit=60	plan=no sort	nq=20	ms_median=31.62	ms_p99=56.85	rows_mean=60.00	recall=1.0000	timeouts=0	capped=0	build=a221f05e
+2026-12-11T13:16:05	window	cohere-1m	engine=proven	setting=exact	form=rank	limit=60	plan=no sort	nq=20	ms_median=32.12	ms_p99=60.04	rows_mean=60.00	recall=1.0000	timeouts=0	capped=0	build=a221f05e
+2026-12-11T13:16:05	window	cohere-1m	engine=proven	setting=probes=1024	form=plain	limit=60	plan=no sort	nq=20	ms_median=2.71	ms_p99=4.69	rows_mean=60.00	recall=0.9925	timeouts=0	capped=0	build=a221f05e
+2026-12-11T13:16:05	window	cohere-1m	engine=proven	setting=probes=1024	form=dist	limit=60	plan=no sort	nq=20	ms_median=2.97	ms_p99=5.54	rows_mean=60.00	recall=0.9925	timeouts=0	capped=0	build=a221f05e
+2026-12-11T13:16:05	window	cohere-1m	engine=proven	setting=probes=1024	form=rank	limit=60	plan=no sort	nq=20	ms_median=3.31	ms_p99=4.87	rows_mean=60.00	recall=0.9925	timeouts=0	capped=0	build=a221f05e
+2026-12-11T13:16:06	window	cohere-1m	engine=proven	setting=exact,k=10	form=plain	limit=60	plan=no sort	nq=20	ms_median=76.54	ms_p99=98.91	rows_mean=60.00	recall=1.0000	timeouts=0	capped=0	build=a221f05e
+2026-12-11T13:16:08	window	cohere-1m	engine=proven	setting=exact,k=10	form=dist	limit=60	plan=no sort	nq=20	ms_median=74.33	ms_p99=97.58	rows_mean=60.00	recall=1.0000	timeouts=0	capped=0	build=a221f05e
+2026-12-11T13:16:09	window	cohere-1m	engine=proven	setting=exact,k=10	form=rank	limit=60	plan=no sort	nq=20	ms_median=78.83	ms_p99=101.81	rows_mean=60.00	recall=1.0000	timeouts=0	capped=0	build=a221f05e
