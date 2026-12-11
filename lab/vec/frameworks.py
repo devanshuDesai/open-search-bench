@@ -21,13 +21,14 @@ not in their tables. The rows' collections c0..c3 hold 90%, 9%, 0.9% and 0.1% of
 three of them with no embedding (a document Haystack stored before it was embedded).
 
   python -I lab/vec/frameworks.py setup                      # load cohere-1m, build a GIN and a proven index
-  python -I lab/vec/frameworks.py run [--nq 20] [--cases lc1,li] [--index plain|coll]
+  python -I lab/vec/frameworks.py run [--nq 20] [--cases lc1,li] [--index plain|coll] [--set "SET proven.recall = 0.95"]
 
 `--index coll` builds a proven index with the collection as a filter column (`(embedding, collection_id)`) and
 drops the plain one. Logged per case and mode (bind: psycopg's server-side binds; literal: values in the SQL text;
 generic: a prepared statement under plan_cache_mode = force_generic_plan): median and max ms with proven's plan,
 median ms of the reference plan (enable_indexscan off, which is exact), mean rows of each, the queries whose rows
-differ from the reference's, and both plans.
+differ from the reference's, the mean recall against the reference (`recall`), and both plans. `--set` runs a SET
+statement on the index's connections only.
 """
 import argparse, re, statistics, sys, time, uuid
 
@@ -194,6 +195,8 @@ def connect(a, ref, prepare):
     if ref:
         c.execute("SET enable_indexscan = off")
         c.execute("SET enable_indexonlyscan = off")
+    elif a.set:
+        c.execute(a.set)
     return c
 
 
@@ -232,6 +235,17 @@ def run_cell(a, case, mode, ref, qs):
     return out, ms, plan
 
 
+def recall(c, q, got, ref):
+    """The share of the reference's rows with a distance (rows with no vector, which no index holds, left out) that
+    the rows got match: rows got no farther than the reference's farthest, ties counted as matches."""
+    d = dict(c.execute("SELECT id, embedding <=> %s::halfvec FROM docs WHERE id = ANY(%s)", (q, list(set(got) | set(ref)))).fetchall())
+    want = [d.get(r) for r in ref if d.get(r) is not None]
+    if not want:
+        return 1.0
+    edge = max(want) + 1e-9
+    return min(1.0, sum(1 for g in set(got) if d.get(g) is not None and d[g] <= edge) / len(want))
+
+
 def equivalent(c, q, got, ref):
     """Same rows in an order the reference's distances allow: at each place the same distance (ties in any order)."""
     if got == ref:
@@ -251,6 +265,7 @@ def main():
     ap.add_argument("--cases", default="", help="comma-separated prefixes of case names")
     ap.add_argument("--index", default="plain", choices=["plain", "coll"])
     ap.add_argument("--cap", type=float, default=90.0)
+    ap.add_argument("--set", default="", help="a SET statement for the index's connections (not the reference's), e.g. 'SET proven.recall = 0.95'")
     a = ap.parse_args()
     if a.what == "setup":
         return setup(a)
@@ -277,15 +292,16 @@ def main():
                 got, ms, plan = run_cell(a, case, mode, False, qs)
                 n = min(len(got), len(ref))
                 differ = sum(not equivalent(check, qs[i], got[i], ref[i]) for i in range(n))
-                row = dict(case=case.name, mode=mode, index=a.index, queries=n, ms=f"{statistics.median(ms):.2f}", max_ms=f"{max(ms):.1f}",
+                rec = np.mean([recall(check, qs[i], got[i], ref[i]) for i in range(n)]) if n else float("nan")
+                row = dict(case=case.name, mode=mode, index=a.index, set=a.set.replace("SET ", "") or "-", queries=n, ms=f"{statistics.median(ms):.2f}", max_ms=f"{max(ms):.1f}",
                            ref_ms=f"{statistics.median(ref_ms):.1f}", rows=f"{np.mean([len(x) for x in got]):.1f}",
-                           ref_rows=f"{np.mean([len(x) for x in ref]):.1f}", differ=differ, plan=plan, ref_plan=ref_plan)
+                           ref_rows=f"{np.mean([len(x) for x in ref]):.1f}", differ=differ, recall=f"{rec:.4f}", plan=plan, ref_plan=ref_plan)
                 log("frameworks", "cohere-1m/halfvec", **row)
                 summary.append(row)
     print()
     for r in summary:
         print(f"{r['case']:34} {r['mode']:8} {r['ms']:>9} ms (max {r['max_ms']:>7})  ref {r['ref_ms']:>8} ms  rows {r['rows']:>5}/{r['ref_rows']:<5} "
-              f"differ {r['differ']}  | {r['plan'][:90]}")
+              f"differ {r['differ']} recall {r['recall']}  | {r['plan'][:80]}")
 
 
 if __name__ == "__main__":
