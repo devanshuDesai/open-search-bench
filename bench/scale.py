@@ -23,7 +23,8 @@ Two halves:
   `global`, set once at a file's start). A baseline without `partition_by` or partitioned indexes
   has none of these tables.
 - The per-wave gate's (`bench/wave.py --modules bench.scale`): `WAVE_WORKLOADS` (covered-only
-  output and the foreign-key join's top 10 over the gate's corpus; Part B's top 10 and count over
+  output and the foreign-key join's top 10 over the gate's corpus; the planning of the clean top 10,
+  count and the join (EXPLAIN, lead decision 20); Part B's top 10 and count over
   `sc_big`, the corpus repeated to 5,000,000 rows and indexed into 8 segments, with 4 workers and
   serially, and over `sc_eight`, the corpus indexed into 8 segments), `COLD_WORKLOADS` (a restart,
   then `bitbm25.prewarm` of the clean index before the cold queries), `BUILD_WORKLOADS` (Part B's
@@ -298,9 +299,15 @@ FOUR = "SET max_parallel_workers_per_gather = 4;\nSET bitbm25.max_parallel_worke
 SERIAL = "SET max_parallel_workers_per_gather = 0;\n"
 TOP10 = f"SELECT id FROM {{t}} WHERE body ==> %s {TOP}"
 COUNT = "SELECT count(*) FROM {t} WHERE body ==> %s"
+# Lead decision 20: planning-heavy work timed with the PARALLEL SAFE markers on, at the server's
+# default max_parallel_workers_per_gather (R36): EXPLAIN plans and never runs the query
+PLAN = "EXPLAIN (COSTS OFF) "
 WAVE_WORKLOADS = [
     ("scale-covered-only", COVERED.format(t="sc_covered")),
     ("scale-join-top10", JOIN.format(p="sc_posts", a="sc_authors")),
+    ("scale-plan-top10", PLAN + TOP10.format(t="docs_bb")),
+    ("scale-plan-count", PLAN + COUNT.format(t="docs_bb")),
+    ("scale-plan-join", PLAN + JOIN.format(p="sc_posts", a="sc_authors")),
     ("scale-5m-top10-4w", FOUR + TOP10.format(t="sc_big")),
     ("scale-5m-top10-serial", SERIAL + TOP10.format(t="sc_big")),
     ("scale-5m-count-4w", FOUR + COUNT.format(t="sc_big")),

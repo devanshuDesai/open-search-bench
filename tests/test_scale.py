@@ -41,3 +41,14 @@ def test_wave_and_pg_search_counterparts():
         if name.startswith(("scale-pb-", "scale-ts-", "scale-p16")):
             assert "==>" not in sql and "bitbm25" not in sql and "@@@ %s" in sql, name
             assert sql.replace("@@@", "==>").replace("pdb.score(id)", "bitbm25.score(ctid)") == names[name], name
+
+
+def test_wave_planning_workloads():
+    """Lead decision 20: D6 times planning-heavy work with the PARALLEL SAFE markers on, at the
+    server's default max_parallel_workers_per_gather (R36): EXPLAIN (plans, never runs) of the
+    clean top 10, of the count and of the foreign-key join, each the query's `%s`."""
+    names = dict(scale.WAVE_WORKLOADS)
+    assert names["scale-plan-top10"] == "EXPLAIN (COSTS OFF) SELECT id FROM docs_bb WHERE body ==> %s " + scale.TOP
+    assert names["scale-plan-count"] == "EXPLAIN (COSTS OFF) SELECT count(*) FROM docs_bb WHERE body ==> %s"
+    assert names["scale-plan-join"] == "EXPLAIN (COSTS OFF) " + names["scale-join-top10"]
+    assert not any(names[n].startswith("SET ") for n in ("scale-plan-top10", "scale-plan-count", "scale-plan-join"))
