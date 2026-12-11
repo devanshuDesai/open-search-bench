@@ -208,7 +208,9 @@ def connect(a, ref, prepare):
         c.execute("SET enable_indexscan = off")
         c.execute("SET enable_indexonlyscan = off")
     elif a.set:
-        c.execute(a.set)
+        for stmt in a.set.split(";"):  # (one statement at a time: a connection that prepares cannot prepare several)
+            if stmt.strip():
+                c.execute(stmt)
     return c
 
 
