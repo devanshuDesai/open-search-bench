@@ -7206,3 +7206,109 @@ Three more facts:
 - Qdrant's storage was 8.2 to 8.6 GB right after the load and fell to 4.1 to 4.35 GB after its optimizer
   merged the segments; its resident memory fell from 12.2 GB to 4.3 GB. The load of 1M points with four
   indexed fields took 1,223 s until the collection was ready.
+
+## P89. Under 1 in 100: the search buffers kept from query to query (2026-12-11)
+
+**The question.** After P88, Qdrant still used less server CPU under a filter that keeps one row in 100.
+Near recall 0.98 the gap was about 20%: Qdrant 0.71 to 0.78 ms a query at 0.9800, proven (pg_proven
+`ddf301d`) 0.94 to 0.96 ms at 0.9748 with 2,048 lists. Where does proven's time go?
+
+**The profile.** One backend, 500 queries at 2,048 lists under the filter, perf with DWARF call stacks
+(the library has no frame pointers, so frame-pointer stacks are broken). Of 1.16 ms a query under perf:
+reading the kept rows' first level (`scan_kept`) 9.8%, ranking all 15,627 centres (`rank_vnni`) 8.4%,
+read checks 6%, later levels 4.8%, `first_rows` 4.4%, the scan's own code 4.1% plus about 7% for
+reading on past the lists asked for (a partial sort over about 13,500 lists, and rebuilding the list
+of lists), and counting the kept rows of each list (`push_set`) 3.7%. Postgres took 22%, the Linux
+kernel 13% and libc 5%.
+
+**Page faults.** We then counted a backend's minor page faults (from /proc) in blocks of 500 queries.
+Under the filter, a new backend took 62.9 faults a query in its first block and none after. But a
+backend that had first run queries with no filter and under 1 in 10,000 took 35.4 faults a query under
+1 in 100, block after block, and 0.96 to 1.04 ms of CPU against 0.92 to 0.96. perf, counting page
+faults with call stacks, put 94% of them in the scan's writes into its list of the lists it reads, which
+grows to every list (250 KB at 15,627 lists) when the search reads on, and 6% in malloc as it grew.
+
+**A first fix that did not work (proven `6f57320`, pg_proven `195ed1c`).** The kernel kept that list in
+its search buffers (`Scratch`) instead of making it anew in each search. Old and new in turn (old, new,
+new, old; 8 clients) moved server CPU by 0% to 4% under 1 in 100, within the spread between runs. A
+count showed why: a new backend now took 52 faults a query in every block, and perf put a third of them
+in the list's growth (realloc) again. pg_proven made a new `Scratch` for each index scan, that is, for
+each query, so every buffer in it was made and freed by each query. Which of them the system took back,
+and faulted in again, depended on what malloc had done before.
+
+**The fix (pg_proven `1a8a10c`, proven `57751f3`).** pg_proven keeps one spare `Scratch` in each
+backend. When a scan ends (`amendscan`), it gives its buffers back, and the next scan takes them, with
+the counts it sums set to zero. It keeps them only if they hold at most 8 MB: a search of every list of
+a large index can leave them larger (the kernel's new `Scratch::bytes` says how much they hold). A scan
+that ends in an error frees its own. A new kernel test searches two segments with different list
+counts, under no filter, 1 in 3 and 1 in 100, at several list counts and k, with one `Scratch` kept
+throughout, and checks every answer against that of a new `Scratch`: rows and bounds are the same. The
+kernel's 108 tests pass.
+
+Faults in one backend, blocks of 500 queries: under 1 in 100 at 2,048 lists, 47.4 a query in the first
+block, then 0; after queries with no filter and under 1 in 10,000, still 0 (35.4 before). CPU in that
+backend was 0.82 to 0.90 ms a query, against 0.92 to 1.04 ms.
+
+**Correctness.** pg_proven's once.py on `1a8a10c`: 108 checks passed. W2 (fold workers) failed when the
+disk filled during the run (219 MB free) and passed 6 of 6 when run again alone with room, as on
+`ddf301d` in P88.
+
+**In Postgres** (pg-fold, the same index; old is pg_proven `ddf301d`, new is `1a8a10c`; in turn old,
+new, new, old; 500 queries; server CPU per query from /proc with 8 clients). Each cell gives the two
+runs of a build:
+
+| filter | setting | recall | 1 client ms, old | new | 8 clients q/s, old | new | server CPU ms, old | new | CPU new/old |
+|---|---|---|---|---|---|---|---|---|---|
+| 1 in 10000 | probes=0 | 1.0000 | 0.495/0.483 | 0.435/0.472 | 7699/7203 | 7617/6457 | 0.362/0.365 | 0.357/0.405 | 1.05 |
+| 1 in 10000 | probes=1024 | 1.0000 | 0.434/0.495 | 0.482/0.418 | 7459/6738 | 6793/7078 | 0.378/0.375 | 0.365/0.367 | 0.97 |
+| 1 in 10000 | probes=2048 | 1.0000 | 0.467/0.464 | 0.430/0.424 | 7330/7486 | 6760/6756 | 0.365/0.370 | 0.375/0.383 | 1.03 |
+| 1 in 10000 | probes=256 | 1.0000 | 0.425/0.473 | 0.491/0.463 | 6309/7250 | 7325/7339 | 0.410/0.357 | 0.347/0.378 | 0.95 |
+| 1 in 10000 | probes=4096 | 1.0000 | 0.471/0.499 | 0.396/0.466 | 6952/6826 | 6771/7715 | 0.375/0.388 | 0.360/0.362 | 0.95 |
+| 1 in 10000 | probes=512 | 1.0000 | 0.449/0.422 | 0.470/0.421 | 6445/7052 | 7563/6721 | 0.438/0.365 | 0.378/0.367 | 0.93 |
+| 1 in 100 | probes=0 | 1.0000 | 1.540/1.532 | 1.375/1.442 | 2706/2730 | 2687/2645 | 1.262/1.285 | 1.275/1.270 | 1.00 |
+| 1 in 100 | probes=1024 | 0.9320 | 0.969/1.000 | 0.828/0.874 | 3971/3885 | 4150/4005 | 0.827/0.820 | 0.762/0.752 | 0.92 |
+| 1 in 100 | probes=2048 | 0.9748 | 1.067/1.135 | 0.960/0.989 | 3486/3286 | 3863/3863 | 0.932/0.995 | 0.837/0.838 | 0.87 |
+| 1 in 100 | probes=256 | 0.7510 | 0.832/0.880 | 0.696/0.779 | 4545/4853 | 4782/5013 | 0.720/0.667 | 0.645/0.630 | 0.92 |
+| 1 in 100 | probes=4096 | 0.9946 | 1.328/1.358 | 1.133/1.132 | 3120/3262 | 3511/3480 | 1.083/1.070 | 0.968/0.968 | 0.90 |
+| 1 in 100 | probes=512 | 0.8550 | 0.883/0.923 | 0.769/0.819 | 4149/4286 | 4727/4619 | 0.762/0.730 | 0.682/0.680 | 0.91 |
+| 1 in 1 | probes=0 | 1.0000 | 21.327/20.748 | 20.848/20.690 | 260/266 | 233/268 | 14.852/14.560 | 16.457/14.547 | 1.05 |
+| 1 in 1 | probes=1024 | 0.9948 | 1.212/1.329 | 1.318/1.212 | 2992/3080 | 3070/2988 | 1.147/1.117 | 1.120/1.137 | 1.00 |
+| 1 in 1 | probes=128 | 0.9450 | 0.840/0.864 | 0.827/0.864 | 4311/4259 | 4351/4513 | 0.730/0.752 | 0.708/0.720 | 0.96 |
+| 1 in 1 | probes=256 | 0.9696 | 0.911/0.977 | 0.919/0.940 | 4076/3994 | 3883/3998 | 0.807/0.812 | 0.830/0.833 | 1.03 |
+| 1 in 1 | probes=32 | 0.8620 | 0.706/0.748 | 0.714/0.775 | 4880/4749 | 4788/4719 | 0.650/0.663 | 0.660/0.667 | 1.01 |
+| 1 in 1 | probes=512 | 0.9860 | 1.023/1.158 | 1.097/1.062 | 3515/3500 | 3455/3612 | 0.943/0.927 | 0.978/0.912 | 1.01 |
+| 1 in 1 | probes=64 | 0.9074 | 0.765/0.800 | 0.746/0.810 | 4501/4703 | 4609/4609 | 0.715/0.688 | 0.680/0.667 | 0.96 |
+| 1 in 1 | recall=0.9 | 0.9450 | 0.784/0.879 | 0.838/0.865 | 4368/4225 | 4244/4341 | 0.735/0.742 | 0.730/0.752 | 1.00 |
+| 1 in 1 | recall=0.95 | 0.9696 | 0.830/0.937 | 0.910/0.900 | 3883/4020 | 4131/4434 | 0.825/0.807 | 0.807/0.760 | 0.96 |
+| 1 in 1 | recall=0.99 | 0.9948 | 1.276/1.295 | 1.263/1.275 | 3072/2936 | 2952/3027 | 1.117/1.135 | 1.160/1.123 | 1.01 |
+
+Under 1 in 100, every setting that reads some lists used 8% to 13% less server CPU: at 2,048 lists
+0.837 and 0.838 ms against 0.932 and 0.995, and at 4,096 lists 0.968 against 1.083 and 1.070. One
+client waited 10% to 16% less, and 8 clients got 4% to 13% more queries a second. Exact search under the
+filter did not change; it reads no list of lists. Under 1 in 10,000 and with no filter, the changes lie
+within the spread between runs of one build, as expected: there, a backend faulted only while it was
+new.
+
+**Against Qdrant.** Qdrant's numbers are those of P88's rerun after the restart, on this machine; they
+were not run in turn with these.
+
+| filter, recall | proven `1a8a10c` | Qdrant 1.20.3, int8, one segment |
+|---|---|---|
+| 1 in 100, ~0.98 | 0.9748 (2,048 lists): CPU 0.837 to 0.838 ms, 0.96 to 0.99 ms, 3,863 q/s | 0.9800 (ef 64, oversampling 2): CPU 0.71 to 0.78 ms, 1.35 to 1.52 ms, 2,713 to 2,844 q/s |
+| 1 in 100, ~0.99 | 0.9946 (4,096 lists): CPU 0.968 ms, 1.13 ms, 3,480 to 3,511 q/s | 0.9924 (ef 128, oversampling 2): CPU 1.02 to 1.04 ms, 1.78 to 1.85 ms, 2,256 to 2,327 q/s |
+
+Near 0.99 under 1 in 100, proven now uses 5% to 7% less server CPU than Qdrant and finds more of the
+true neighbours (0.9946 against 0.9924); in P88 it used 5% more. Near 0.98, Qdrant still uses 7% to 15%
+less, at a higher recall (0.9800 against 0.9748). Under 1 in 10,000 and 1 in 1,000, nothing changed:
+Qdrant uses 13% and 5% to 15% less.
+
+**What this shows.**
+
+- Memory that each query makes and frees can cost as much as a step of the search: here 8% to 13% of
+  the server CPU under a sparse filter. Count page faults in a backend that has run other queries, not
+  only in a new one: a new backend hid them.
+- The first fix measured as noise, and a fault count showed why before we wrote it up as a gain or a
+  loss. A change made to cut a cost needs a measure of that cost, not only of the time.
+- The spare buffers stay in each backend that has run a search, at most 8 MB. In the fault counts, a
+  backend's resident private memory after 2,000 to 8,000 searches was 7.4 to 7.9 MB with the spare and
+  7.1 to 7.7 MB with the two builds before it.
