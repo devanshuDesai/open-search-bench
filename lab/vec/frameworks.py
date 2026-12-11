@@ -92,8 +92,20 @@ def setup(a):
             build(c, name, using)
 
 
+# --index: the vector index the cases run on. HNSW at pgvector's defaults (m 16, ef_construction 64), as a framework
+# creates it; VectorChord as lab/vec/pgbench.py builds it for 1M rows. Their search settings come with --set, such as
+# "SET hnsw.iterative_scan = relaxed_order; SET hnsw.ef_search = 200" (pgbench.py's filtered settings).
+INDEXES = {
+    "plain": ("docs_proven", "proven (embedding halfvec_cosine_ops)"),
+    "coll": ("docs_proven_coll", "proven (embedding halfvec_cosine_ops, collection_id)"),
+    "hnsw": ("docs_hnsw", "hnsw (embedding halfvec_cosine_ops) WITH (m = 16, ef_construction = 64)"),
+    "vchord": ("docs_vchord", "vchordrq (embedding halfvec_cosine_ops) WITH (options = $$\nresidual_quantization = true\n[build.internal]\n"
+                              "lists = [2000]\nspherical_centroids = true\nbuild_threads = 4\n$$)"),
+}
+
+
 def build(c, name, using):
-    c.execute("SET maintenance_work_mem = '2GB'")
+    c.execute("SET maintenance_work_mem = '4GB'" if "hnsw" in using else "SET maintenance_work_mem = '2GB'")
     c.execute("SET max_parallel_maintenance_workers = 3")
     c.execute("ALTER TABLE docs SET (parallel_workers = 3)")
     t = time.perf_counter()
@@ -263,7 +275,7 @@ def main():
     ap.add_argument("--dsn", default=DSN)
     ap.add_argument("--nq", type=int, default=20)
     ap.add_argument("--cases", default="", help="comma-separated prefixes of case names")
-    ap.add_argument("--index", default="plain", choices=["plain", "coll"])
+    ap.add_argument("--index", default="plain", choices=list(INDEXES))
     ap.add_argument("--cap", type=float, default=90.0)
     ap.add_argument("--set", default="", help="a SET statement for the index's connections (not the reference's), e.g. 'SET proven.recall = 0.95'")
     a = ap.parse_args()
@@ -274,13 +286,12 @@ def main():
     with psycopg.connect(a.dsn, autocommit=True) as c:
         c.execute("SET client_encoding = 'UTF8'")  # (SQL_ASCII: the names would come back as bytes, and match no name below)
         have = {r[0] for r in c.execute("SELECT indexrelid::regclass::text FROM pg_index WHERE indrelid = 'docs'::regclass")}
-        if a.index == "coll" and "docs_proven_coll" not in have:
-            build(c, "docs_proven_coll", "proven (embedding halfvec_cosine_ops, collection_id)")
-        if a.index == "plain" and "docs_proven" not in have:
-            build(c, "docs_proven", "proven (embedding halfvec_cosine_ops)")
-        drop = "docs_proven" if a.index == "coll" else "docs_proven_coll"
-        if drop in have:
-            c.execute(f"DROP INDEX {drop}")
+        name, using = INDEXES[a.index]
+        for other, _ in INDEXES.values():  # (one vector index at a time, so that the plans use the one named)
+            if other != name and other in have:
+                c.execute(f"DROP INDEX {other}")
+        if name not in have:
+            build(c, name, using)
     prefixes = [p for p in a.cases.split(",") if p]
     cases = [x for x in CASES if not prefixes or any(x.name.startswith(p) for p in prefixes)]
     summary = []
