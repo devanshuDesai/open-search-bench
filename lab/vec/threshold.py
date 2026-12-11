@@ -44,6 +44,9 @@ def main():
     nq = min(a.nq, ds.nq)
     passing = [int(x) for x in a.passing.split(",")]
     assert max(passing) < ds.gt_d.shape[1], "gt has too few distances"
+    # gt.f64 holds squared L2 distances. On unit vectors (as these are) the cosine distance `<=>` is half of that.
+    assert np.allclose(np.linalg.norm(ds.queries[:100], axis=1), 1, atol=1e-3), "the thresholds assume unit vectors"
+    gt_cos = ds.gt_d / 2
     sql = {
         "lt": (f"SELECT id FROM {tab} WHERE embedding <=> %s < %s ORDER BY embedding <=> %s LIMIT 10", lambda q, t: (q, t, q)),
         "sim": (f"SELECT id FROM {tab} WHERE 1 - (embedding <=> %s) > %s ORDER BY embedding <=> %s LIMIT 10", lambda q, t: (q, 1 - t, q)),
@@ -73,14 +76,14 @@ def main():
                 for form in a.forms.split(","):
                     text, args = sql[form]
                     q0 = ds.queries[0]
-                    plan = "\n".join(r[0] if isinstance(r[0], str) else r[0].decode() for r in c.execute("EXPLAIN " + text, args(q0, float(ds.gt_d[0, 3]))).fetchall())  # (bytes from a SQL_ASCII database)
+                    plan = "\n".join(r[0] if isinstance(r[0], str) else r[0].decode() for r in c.execute("EXPLAIN " + text, args(q0, float(gt_cos[0, 3]))).fetchall())  # (bytes from a SQL_ASCII database)
                     if form != "fn" and f"Index Scan using {name}" not in plan:
                         print(f"{engine} {label} {form}: plan does not use {name}:\n{plan}", flush=True)
                         continue
                     for m in passing:
                         times, rows, recalls, timeouts, spent = [], [], [], 0, 0.0
                         for i in range(nq):
-                            d = ds.gt_d[i]
+                            d = gt_cos[i]
                             t = float(d[0] / 2) if m == 0 else float((d[m - 1] + d[m]) / 2)
                             true = set(int(x) for x in ds.gt[i][:min(m, 10)])
                             c.execute("SAVEPOINT q")  # (a timeout must not end the transaction that hides the other indexes)
