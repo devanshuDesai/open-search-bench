@@ -7846,3 +7846,5 @@ It noted that rows of equal `rank()` that cross the LIMIT may differ from the on
 (SQL leaves their order open), that the check of the PARTITION BY guard cannot fail through SQL (a
 PARTITION BY window always reads a sort), and that a LIMIT with an `int4` parameter was now read
 at the start of every query. The scan now reads a LIMIT only when one of its scans is below it.
+
+The full once.py suite on `eb5d203` passes: 139 checks, none failed.
