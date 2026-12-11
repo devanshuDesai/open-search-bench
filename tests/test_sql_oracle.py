@@ -117,6 +117,39 @@ def test_query_shape_against_extension():
     so.run(DSN, seeds=range(300, 304), rows=3000, statements=60, several=True)
 
 
+def test_partition_bounds():
+    assert so.partition_bounds(3000) == ((1, 751), (751, 1501), (1501, 2251), (2251, 3001))
+    assert so.partition_bounds(10) == ((1, 3), (3, 6), (6, 8), (8, 11))
+
+
+def test_partitioned_leaves_score_per_partition():
+    """Under `partitioned`, each partition's rows are scored by that partition's statistics alone
+    (its own index); under every other layout, by all the rows."""
+    rng = random.Random(11)
+    values = {i: " ".join(rng.choice(so.VOCAB[:20]) for _ in range(rng.randint(2, 12))) for i in range(1, 201)}
+    parts = so.partition_bounds(200)
+    per = so.layout_scores(values, "w1 OR w2", so.Spec("t", 200, False, layout="partitioned", parts=parts))
+    for lo, hi in parts:
+        own = so.leaf_scores({i: v for i, v in values.items() if lo <= i < hi}, "w1 OR w2")
+        assert {i: per[i] for i in own} == own
+    every = so.layout_scores(values, "w1 OR w2", so.Spec("t", 200, False, layout="partitioned-global"))
+    assert every == so.leaf_scores(values, "w1 OR w2")
+    assert any(per[i][1] != every[i][1] for i in values if per[i][0]), "per-partition statistics differ from all rows'"
+    # ==> ANY's elements alike
+    per = so.layout_scores(values, ["w3", None], so.Spec("t", 200, False, layout="partitioned", parts=parts))
+    lo, hi = parts[1]
+    assert {i: per[i] for i in range(lo, hi)} == so.any_leaf({i: v for i, v in values.items() if lo <= i < hi}, ["w3", None])
+
+
+@server
+@pytest.mark.parametrize("layout", so.LAYOUTS)
+def test_layouts_against_extension(layout):
+    """300 random statements per layout (execution and scale C7): 150 at the switches' defaults,
+    150 with every bitbm25.enable_* switch on; results equal the oracle's."""
+    so.run(DSN, seeds=range(500, 503), rows=3000, statements=50, layout=layout)
+    so.run(DSN, seeds=range(510, 513), rows=3000, statements=50, layout=layout, switches=True)
+
+
 def test_repeated_term_weighs_twice():
     """Foundation revision 5: a term written twice counts twice; matching is unchanged."""
     from bench.sql_oracle import leaf_scores

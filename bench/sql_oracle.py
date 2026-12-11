@@ -119,6 +119,10 @@ class Spec:
     transpositions: bool = False  # bitbm25.fuzzy_transposition_cost = 1
     several: bool = False  # one bitbm25 index per searched column (query shape: several indexes)
     cv: bool = False  # the covering surface's table (make_cv_table) and statements
+    layout: str = "plain"  # LAYOUTS
+    # partitioned with per-partition statistics: each partition's id range [lo, hi), whose rows
+    # alone a leaf's statistics count (each partition's index is its own collection)
+    parts: tuple = ()
 
 
 @dataclasses.dataclass
@@ -254,18 +258,53 @@ def _text(rng: random.Random):
     return " ".join(rng.choices(VOCAB, weights=[1 / (i + 1) for i in range(len(VOCAB))], k=rng.randint(3, 25)))
 
 
-def make_table(con, name: str, seed: int, rows: int, several: bool = False) -> Spec:
+# Execution and scale, Part C (C7): the same statements over other layouts of the same rows.
+# plain: one table, one index. partitioned: 4 range partitions by id, a partitioned index, each
+# partition scored by its own statistics; partitioned-global: the same table under
+# bitbm25.partition_statistics = global, scored over every row; partition_by: one index clustered
+# by the covered int `n` (NULLs in a range of their own); parallel: built by 2 workers (asserted
+# from the build NOTICE) and queried with workers forced.
+LAYOUTS = ("plain", "partitioned", "partitioned-global", "partition_by", "parallel")
+# Every bitbm25.enable_* execution switch (registered off until the wave gate), each run once on.
+SWITCHES = ["bitbm25.enable_read_stream", "bitbm25.enable_index_only", "bitbm25.enable_join_limit_hint", "bitbm25.enable_pending_reuse"]
+FORCE_PARALLEL = [
+    "max_parallel_workers_per_gather = 2", "parallel_setup_cost = 0", "parallel_tuple_cost = 0", "min_parallel_table_scan_size = 0",
+    "bitbm25.max_parallel_workers = 2", "bitbm25.parallel_min_matches = 0",
+]
+
+
+def partition_bounds(rows: int, n: int = 4) -> tuple:
+    """`n` id ranges [lo, hi) of about equal rows over ids 1..rows."""
+    cuts = [1 + rows * k // n for k in range(n + 1)]
+    return tuple((cuts[k], cuts[k + 1]) for k in range(n))
+
+
+def session(con, spec: Spec, switches: bool = False):
+    """The connection's settings for `spec`'s layout, with every enable_* switch on or reset."""
+    con.execute(f"SET bitbm25.partition_statistics = {'global' if spec.layout == 'partitioned-global' else 'partition'}")
+    for s in FORCE_PARALLEL:
+        con.execute(f"SET {s}" if spec.layout == "parallel" else f"RESET {s.split(' = ')[0]}")
+    for s in SWITCHES:
+        con.execute(f"SET {s} = {'on' if switches else 'off'}")
+
+
+def make_table(con, name: str, seed: int, rows: int, several: bool = False, layout: str = "plain") -> Spec:
+    assert layout in LAYOUTS and (layout == "plain" or not several), layout
     rng = random.Random(seed)
     icu = bool(con.execute("SELECT count(*) FROM pg_collation WHERE collprovider = 'i'").fetchone()[0])
     if icu:
         con.execute("CREATE COLLATION IF NOT EXISTS bench_ci (provider = icu, locale = 'und-u-ks-level2', deterministic = false)")
     ci = 'COLLATE "bench_ci"' if icu else ""
     con.execute(f"DROP TABLE IF EXISTS {name}")
+    partitioned = layout.startswith("partitioned")
     con.execute(
         f"""CREATE TABLE {name} (id bigint, title text, body text, tags text[], category text, category_c text COLLATE "C",
             category_ci text {ci}, n int4, big int8, price numeric(12,3), huge numeric(1,-100), tiny numeric(2,5), v float8,
-            at timestamptz, d date, flag bool, u uuid, during tstzrange, meta jsonb, note text)"""
+            at timestamptz, d date, flag bool, u uuid, during tstzrange, meta jsonb, note text){' PARTITION BY RANGE (id)' if partitioned else ''}"""
     )
+    parts = partition_bounds(rows) if partitioned else ()
+    for k, (lo, hi) in enumerate(parts):
+        con.execute(f"CREATE TABLE {name}_p{k} PARTITION OF {name} FOR VALUES FROM ({'MINVALUE' if k == 0 else lo}) TO ({'MAXVALUE' if k == len(parts) - 1 else hi})")
     t0 = datetime.datetime(2020, 1, 1, tzinfo=datetime.timezone.utc)
     vals = []
     for i in range(1, rows + 1):
@@ -298,23 +337,51 @@ def make_table(con, name: str, seed: int, rows: int, several: bool = False) -> S
         con.execute(f"CREATE INDEX {name}_n ON {name} (n)")
         con.execute(f"CREATE INDEX {name}_category ON {name} (category)")
     else:
+        # parallel: four segments (a row scan plans a worker fewer than the index's parts)
+        opts = "tokenizer = 'whitespace'" + {"partition_by": ", partition_by = 'n', target_segment_count = 4", "parallel": ", target_segment_count = 4"}.get(layout, "")
+        notices = []
+        if layout == "parallel":
+            con.execute(f"ALTER TABLE {name} SET (parallel_workers = 2)")
+            con.execute("SET max_parallel_maintenance_workers = 2")
+            con.execute("SET maintenance_work_mem = '96MB'")  # Postgres plans a worker per 32 MB
+            con.execute("SET bitbm25.build_summary_min_duration = 0")
+            def heard(d):
+                notices.append(d.message_primary or "")
+
+            con.add_notice_handler(heard)
         con.execute(
             f"""CREATE INDEX {name}_idx ON {name} USING bitbm25 (title, body, tags, category bitbm25_keyword_ops,
                 category_c bitbm25_keyword_ops, category_ci bitbm25_keyword_ops, n, big, price, huge, tiny, v, at, d, flag, u,
-                during, meta) WITH (tokenizer = 'whitespace')"""
+                during, meta) WITH ({opts})"""
         )
+        if layout == "parallel":
+            con.remove_notice_handler(heard)
+            con.execute("RESET max_parallel_maintenance_workers")
+            con.execute("RESET maintenance_work_mem")
+            con.execute("RESET bitbm25.build_summary_min_duration")
+            built = [t for t in notices if t.startswith("bitbm25 build:")]
+            assert built and ", 2 workers," in built[-1], f"a build by two workers: {notices}"
     con.execute(f"ANALYZE {name}")
-    return Spec(name, rows, icu, several=several)
+    return Spec(name, rows, icu, several=several, layout=layout, parts=parts if layout == "partitioned" else ())
+
+
+def layout_scores(values: dict, query, spec: Spec) -> dict:
+    """A leaf's oracle answer over `values` (id -> field value) under `spec`'s layout: over every
+    row, or, partitioned with per-partition statistics, each partition's rows scored alone."""
+    score = any_leaf if isinstance(query, list) else leaf_scores
+    if not spec.parts:
+        return score(values, query, spec.gaps, spec.transpositions)
+    out = {}
+    for lo, hi in spec.parts:
+        out.update(score({i: v for i, v in values.items() if lo <= i < hi}, query, spec.gaps, spec.transpositions))
+    return out
 
 
 def load_leaves(con, spec: Spec, stmt: Stmt):
     """Each leaf's oracle answer over the heap as the current snapshot sees it, in temp table l<i>."""
     for i, (field, query) in enumerate(stmt.leaves):
         values = dict(con.execute(f"SELECT id, {field} FROM {spec.name}").fetchall())
-        if isinstance(query, list):
-            scores = any_leaf(values, query, spec.gaps, spec.transpositions)
-        else:
-            scores = leaf_scores(values, query, spec.gaps, spec.transpositions)
+        scores = layout_scores(values, query, spec)
         con.execute(f"CREATE TEMP TABLE l{i} (id bigint, m bool, s float8) ON COMMIT DROP")
         with con.cursor().copy(f"COPY l{i} (id, m, s) FROM STDIN") as cp:
             for id_, (m, s) in scores.items():
@@ -397,14 +464,20 @@ def compare(con, stmt: Stmt, spec: Spec, scores_valid: bool):
             assert not ours, ctx
 
 
-def run(dsn: str, seeds, rows: int, statements: int = 50, concurrent: bool = False, several: bool = False):
+def run(dsn: str, seeds, rows: int, statements: int = 50, concurrent: bool = False, several: bool = False, layout: str = "plain", switches: bool = False):
     """`statements` random statements on a fresh table per seed, each compared. With
     `concurrent`, a second connection updates and deletes rows between comparisons: the index's
-    statistics then count row versions the heap oracle doesn't see, so scores aren't compared."""
+    statistics then count row versions the heap oracle doesn't see, so scores aren't compared.
+    `layout` (LAYOUTS) builds the table and sets the session for it; `switches` turns every
+    bitbm25.enable_* switch on."""
     with psycopg.connect(dsn, autocommit=True) as con, psycopg.connect(dsn, autocommit=True) as writer:
         for seed in seeds:
             rng = random.Random(seed)
-            spec = make_table(con, f"so_{seed}", seed, rows, several)
+            spec = make_table(con, f"so_{seed}", seed, rows, several, layout)
+            session(con, spec, switches)
+            if layout == "parallel":
+                plan = "\n".join(r[0] for r in con.execute(f"EXPLAIN SELECT id FROM {spec.name} WHERE body ==> 'w1 OR w2' ORDER BY bitbm25.score(ctid) DESC LIMIT 10").fetchall())
+                assert "Workers Planned: 2" in plan, plan
             for _ in range(statements):
                 if concurrent:
                     ids = [rng.randint(1, rows) for _ in range(20)]
@@ -1007,3 +1080,28 @@ def run_cv(dsn: str, seeds, rows: int, statements: int = 40, stop: bool = True, 
                 stats["notes"].update(notes)
             con.execute(f"DROP TABLE {spec.name}")
     return stats
+
+
+def main(argv=None):
+    import argparse
+
+    p = argparse.ArgumentParser(description="the SQL oracle: random statements, the extension against Postgres over leaf oracles")
+    p.add_argument("--dsn", default=None, help="default: bench.engines.postgres.DSN (BENCH_PG_DSN)")
+    p.add_argument("--seeds", default="0-4", help="a range lo-hi (inclusive) or a comma list")
+    p.add_argument("--rows", type=int, default=3000)
+    p.add_argument("--statements", type=int, default=50)
+    p.add_argument("--layout", choices=LAYOUTS, default="plain")
+    p.add_argument("--switches", action="store_true", help="every bitbm25.enable_* switch on")
+    a = p.parse_args(argv)
+    if a.dsn is None:
+        from .engines.postgres import DSN
+
+        a.dsn = DSN
+    lo, _, hi = a.seeds.partition("-")
+    seeds = range(int(lo), int(hi) + 1) if hi else [int(x) for x in a.seeds.split(",")]
+    run(a.dsn, seeds, a.rows, a.statements, layout=a.layout, switches=a.switches)
+    print(f"ok: {len(seeds) * a.statements} statements, layout {a.layout}, switches {'on' if a.switches else 'off'}")
+
+
+if __name__ == "__main__":
+    main()
