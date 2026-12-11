@@ -29,6 +29,11 @@ switch off on one side and on on the other. Before any pair, every side at head'
 `PARALLEL SAFE` markers (`proparallel = 's'`) on the functions of `==>` and `bitbm25.score`, or the
 gate stops: a database whose extension was created by an older build keeps its markers (R7) and
 would run every parallel workload serially.
+
+`--pg-search-docker` and `--tin-docker` run instead the competitor columns (D6 Step 3, lead decision
+22; `bench.competitors`): our extension at head's commit beside pg_search, or beside TIN in
+PlanetScale's Lead image, in one container, with Docker started by the user; no native pair runs
+with them. Docker and the images are checked before the lock.
 """
 
 import argparse
@@ -71,6 +76,8 @@ SQL = {
     "agg-group": ("SELECT cat FROM (SELECT cat, count(*), sum(n) FROM feat_bb WHERE body ==> %s GROUP BY cat) x", None),
 }
 VS_PRE = ("steady:top10", "steady:count", "cold:restart", "size-build")  # with the term workloads
+# the competitor columns (bench.competitors fills them): pg_search, and TIN at its index defaults and at ours
+COMPETITOR_COLUMNS = ["pg_search", "TIN (TIN's defaults)", "TIN (our options)"]
 NAN = float("nan")
 
 
@@ -298,8 +305,9 @@ def _num(x: float) -> str:
 def report(n: int, verdicts: dict, facts: dict, path: pathlib.Path) -> None:
     f = dict(facts)
     commits, dataset, machine, pg = f.pop("commits"), f.pop("dataset"), f.pop("machine", "laptop"), f.pop("pg_search", {})
+    competitors = {"pg_search": pg, **f.pop("competitors", {})}
     bases = [b for b in ("prev", "pre") if any(b in rows for rows in verdicts.values())]
-    cols = ["workload"] + [f"{b} {c}" for b in bases for c in ("ratio", "95% CI", "p99", "verdict")] + ["pg_search"]
+    cols = ["workload"] + [f"{b} {c}" for b in bases for c in ("ratio", "95% CI", "p99", "verdict")] + COMPETITOR_COLUMNS
     lines = [f"# Wave {n} gate: {dataset} on {machine}; " + ", ".join(f"{s} {c}" for s, c in commits.items()), "",
              "| " + " | ".join(cols) + " |", "|" + "---|" * len(cols)]
     for name, rows in verdicts.items():
@@ -308,7 +316,7 @@ def report(n: int, verdicts: dict, facts: dict, path: pathlib.Path) -> None:
             v = rows[b]
             ci = "-" if math.isnan(v.ci[0]) else f"[{_num(v.ci[0])}, {_num(v.ci[1])}]"
             cells += [_num(v.mean), ci, _num(v.p99_mean), v.verdict.replace("|", "\\|")]
-        lines.append("| " + " | ".join(cells + [pg.get(name, "not run")]) + " |")
+        lines.append("| " + " | ".join(cells + [competitors.get(c, {}).get(name, "not run") for c in COMPETITOR_COLUMNS]) + " |")
     lines += [""] + [f"{k}: {v}" for k, v in f.items()]
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text("\n".join(lines) + "\n")
@@ -407,9 +415,10 @@ def _p99(lat: list[float]) -> float:
     return float(statistics.quantiles(lat, n=100)[98]) if len(lat) > 1 else lat[0]
 
 
-def _sql_timed(sql: str, texts: list[str], min_s: float):
+def _sql_timed(sql: str, texts: list[str], min_s: float, check=None):
     """A SQL workload on one connection: an untimed pass, then passes until `min_s` of query time.
-    Each `%s` in the SQL is the query; its leading `SET ...;` lines run once, untimed, first."""
+    Each `%s` in the SQL is the query; its leading `SET ...;` lines run once, untimed, first.
+    `check(i, rows)`, if given, scores the untimed pass's answer to query i (the Run's correct)."""
     import psycopg
 
     from .engines import postgres
@@ -422,15 +431,18 @@ def _sql_timed(sql: str, texts: list[str], min_s: float):
     with psycopg.connect(postgres.DSN, autocommit=True) as c:
         for s in sets:
             c.execute(s)
-        for t in texts:
-            c.execute(sql, [t] * n).fetchall()
+        correct = 1.0
+        for i, t in enumerate(texts):
+            rows = c.execute(sql, [t] * n).fetchall()
+            if check is not None:
+                correct = min(correct, check(i, rows))
         lat = []
         while sum(lat) < min_s * 1000 or not lat:
             for t in texts:
                 t0 = time.perf_counter_ns()
                 c.execute(sql, [t] * n).fetchall()
                 lat.append((time.perf_counter_ns() - t0) / 1e6)
-    return gate.Run("", len(lat) / (sum(lat) / 1000), _p99(lat)), lat
+    return gate.Run("", len(lat) / (sum(lat) / 1000), _p99(lat), correct), lat
 
 
 def _build(sql: str):
@@ -628,20 +640,24 @@ def main(argv: list[str], lock: pathlib.Path = LOCK, quiet: pathlib.Path = QUIET
     ap.add_argument("--min-seconds", type=float, default=10.0, help="each timed run repeats its queries at least this long")
     ap.add_argument("--clients", type=lambda v: [int(x) for x in v.split(",")], default=[1, 8])
     ap.add_argument("--modules", default="", help="comma-separated modules with WAVE_WORKLOADS, e.g. bench.functions")
-    ap.add_argument("--pg-search-docker", action="store_true")
+    ap.add_argument("--pg-search-docker", action="store_true",
+                    help="fill the pg_search column instead: ours beside pg_search in one container (Docker started by the user)")
+    ap.add_argument("--tin-docker", action="store_true",
+                    help="fill the TIN columns instead: ours beside TIN in PlanetScale's Lead image, one container")
     ap.add_argument("--side-options", action="append", default=[], metavar="SIDE=SETTING=VALUE",
                     help="start SIDE's server with -c SETTING=VALUE (repeatable), e.g. head=bitbm25.enable_read_stream=on")
     ap.add_argument("--report", type=pathlib.Path, help="default bench/reports/wave-<n>.md")
     ap.add_argument("--resume", type=int, default=0, metavar="PAIR",
                     help="continue a stopped run at this pair: the pairs before it come from the raw-runs log (`replay`), on the sides' set-up data")
     a = ap.parse_args(argv)
-    if a.pg_search_docker:
-        raise SystemExit("--pg-search-docker isn't built yet (D6 adds it, with Docker started by the user); pg_search rows read 'not run'")
     sides = {}
     for s in a.side:
         name, _, spec = s.partition("=")
         pg, data, commit = spec.split(":")
         sides[name] = Side(name, pathlib.Path(pg), pathlib.Path(data), commit)
+    docker = [e for e, on in (("pg_search", a.pg_search_docker), ("tin", a.tin_docker)) if on]
+    if docker:
+        return _competitors(a, sides, docker, lock, quiet)
     if "head" not in sides or not {"pre", "prev"} & set(sides) or not set(sides) <= {"pre", "prev", "head"}:
         raise SystemExit("--side: head and at least one of pre, prev")
     for name, opts in side_options(a.side_options, set(sides)).items():
@@ -649,19 +665,49 @@ def main(argv: list[str], lock: pathlib.Path = LOCK, quiet: pathlib.Path = QUIET
     check_sides(sides, a.dataset)
     if a.resume and not all((s.data / "wave.stamp").exists() for s in sides.values()):
         raise SystemExit(f"--resume: {', '.join(str(s.data) for s in sides.values() if not (s.data / 'wave.stamp').exists())} not set up: nothing to resume")
-    # a SIGTERM or SIGHUP (a stopped background task) unwinds like Ctrl-C: servers stopped, the shared
-    # server restarted, the lock removed
+    with _unwinding(), bench_lock(a.pairs > 1, lock, quiet):
+        try:
+            return _gate(a, sides)
+        except gate.GateStop as e:
+            print(e, file=sys.stderr)
+            return 1
+
+
+@contextlib.contextmanager
+def _unwinding():
+    """A SIGTERM or SIGHUP (a stopped background task) unwinds like Ctrl-C: servers stopped, the
+    shared server restarted, the lock removed."""
     old = {sig: signal.signal(sig, lambda signum, frame: sys.exit(128 + signum)) for sig in (signal.SIGTERM, signal.SIGHUP)}
     try:
-        with bench_lock(a.pairs > 1, lock, quiet):
-            try:
-                return _gate(a, sides)
-            except gate.GateStop as e:
-                print(e, file=sys.stderr)
-                return 1
+        yield
     finally:
         for sig, handler in old.items():
             signal.signal(sig, handler)
+
+
+def _competitors(a, sides: dict, engines: list[str], lock: pathlib.Path, quiet: pathlib.Path) -> int:
+    """The competitor columns alone (bench.competitors): Docker and the images checked before the
+    lock, the shared server stopped while they run."""
+    from . import competitors
+
+    if "head" not in sides:
+        raise SystemExit("--pg-search-docker/--tin-docker: --side head=<pg>:<data>:<commit> names our extension's commit")
+    if a.resume or a.side_options:
+        raise SystemExit("--resume and --side-options are the native gate's: the competitor columns run whole, at head's settings")
+    commit = sides["head"].commit
+    competitors.check(engines, commit, competitors.run_cmd)
+    with _unwinding(), bench_lock(a.pairs > 1, lock, quiet):
+        shared = _running(RELEASE, SHARED_DATA)
+        if shared:
+            _cmd("sh", PG_SH, "stop")
+        try:
+            return competitors.phase(a, commit, engines, competitors.run_cmd)
+        except gate.GateStop as e:
+            print(e, file=sys.stderr)
+            return 1
+        finally:
+            if shared:
+                _cmd("sh", PG_SH, "start")
 
 
 if __name__ == "__main__":

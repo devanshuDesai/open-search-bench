@@ -149,10 +149,42 @@ def test_judged_run_needs_quiet_lock(tmp_path):
     assert not lock.exists()
 
 
-def test_pg_search_docker_refused(tmp_path):
-    with pytest.raises(SystemExit, match="pg_search"):
-        wave.main(sides_argv(tmp_path) + ["--pairs", "1", "--pg-search-docker"], lock=tmp_path / "l", quiet=tmp_path / "q")
-    assert not (tmp_path / "l").exists()
+def test_docker_flags_check_docker_before_the_lock(tmp_path, monkeypatch):
+    """--pg-search-docker and --tin-docker check Docker and their images first (D6 Step 3): Docker
+    down stops before the lock is taken, naming the user's step."""
+    from bench import competitors
+
+    monkeypatch.setattr(competitors, "run_cmd", lambda cmd, input=None: subprocess.CompletedProcess(cmd, 1, "", "Cannot connect"))
+    for flag in ("--pg-search-docker", "--tin-docker"):
+        with pytest.raises(SystemExit, match="Docker isn't running"):
+            wave.main(sides_argv(tmp_path) + ["--pairs", "1", flag], lock=tmp_path / "l", quiet=tmp_path / "q")
+        assert not (tmp_path / "l").exists()
+
+
+def test_docker_flags_run_the_competitors_alone(tmp_path, monkeypatch):
+    """With Docker and the images there, the competitor phase runs alone under the bench lock: head's
+    commit only (no install is checked: ours is built into each image), the shared server stopped
+    and restarted around it, no native pair."""
+    from bench import competitors
+
+    seen = {}
+    monkeypatch.setattr(competitors, "check", lambda engines, commit, run: seen.setdefault("check", (engines, commit)))
+
+    def phase(a, commit, engines, run):
+        seen["phase"] = (commit, engines, (tmp_path / "l").exists())
+        return 0
+
+    monkeypatch.setattr(competitors, "phase", phase)
+    monkeypatch.setattr(wave, "_gate", lambda a, sides: pytest.fail("no native pair beside the competitors"))
+    monkeypatch.setattr(wave, "_running", lambda pg, data: True)
+    cmds = []
+    monkeypatch.setattr(wave, "_cmd", lambda *cmd: cmds.append(cmd) or "")
+    argv = ["3", "--dataset", "synthetic-10000", "--side", "head=/nonexistent:/nonexistent:ed045fb", "--pairs", "1", "--pg-search-docker", "--tin-docker"]
+    assert wave.main(argv, lock=tmp_path / "l", quiet=tmp_path / "q") == 0
+    assert seen == {"check": (["pg_search", "tin"], "ed045fb"), "phase": ("ed045fb", ["pg_search", "tin"], True)}
+    assert [c[-1] for c in cmds] == ["stop", "start"] and not (tmp_path / "l").exists()
+    with pytest.raises(SystemExit, match="--resume"):
+        wave.main(argv + ["--resume", "2"], lock=tmp_path / "l", quiet=tmp_path / "q")
 
 
 def test_baseline_failure_on_a_judged_row_is_inconclusive():
