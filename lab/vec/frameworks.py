@@ -272,6 +272,7 @@ def main():
     ds = Dataset("cohere-1m")
     qs = [text(ds.queries[i]) for i in range(a.nq)]
     with psycopg.connect(a.dsn, autocommit=True) as c:
+        c.execute("SET client_encoding = 'UTF8'")  # (SQL_ASCII: the names would come back as bytes, and match no name below)
         have = {r[0] for r in c.execute("SELECT indexrelid::regclass::text FROM pg_index WHERE indrelid = 'docs'::regclass")}
         if a.index == "coll" and "docs_proven_coll" not in have:
             build(c, "docs_proven_coll", "proven (embedding halfvec_cosine_ops, collection_id)")
