@@ -8849,3 +8849,11 @@ levels=128,128,256,256	clip=4	k=10	probe=316/316	recall=1.0000	identical=20/20	m
 2026-12-11T04:12:31	pg_run	cohere-1m	engine=proven	setting=probes=256	keep_one_in=10000	k=10	recall=1.0000	ms_median=0.473	ms_mean=0.489	ms_p95=0.630	qps=2045	pass_medians=0.45/0.47/0.48	nq=500	build=ddf301d
 2026-12-11T04:12:32	pg_run	cohere-1m	engine=proven	setting=probes=512	keep_one_in=10000	k=10	recall=1.0000	ms_median=0.422	ms_mean=0.439	ms_p95=0.581	qps=2278	pass_medians=0.41/0.42/0.44	nq=500	build=ddf301d
 2026-12-11T04:12:33	pg_run	cohere-1m	engine=proven	setting=probes=1024	keep_one_in=10000	k=10	recall=1.0000	ms_median=0.495	ms_mean=0.524	ms_p95=0.704	qps=1907	pass_medians=0.44/0.49/0.53	nq=500	build=ddf301d
+2026-12-11T04:12:34	pg_run	cohere-1m	engine=proven	setting=probes=2048	keep_one_in=10000	k=10	recall=1.0000	ms_median=0.464	ms_mean=0.489	ms_p95=0.710	qps=2044	pass_medians=0.45/0.46/0.49	nq=500	build=ddf301d
+2026-12-11T04:12:35	pg_run	cohere-1m	engine=proven	setting=probes=4096	keep_one_in=10000	k=10	recall=1.0000	ms_median=0.499	ms_mean=0.520	ms_p95=0.712	qps=1923	pass_medians=0.49/0.50/0.53	nq=500	build=ddf301d
+2026-12-11T04:12:37	pg_clients	cohere-1m	engine=proven	setting=probes=0	keep_one_in=10000	k=10	clients=8	qps=7203	cli_cpu_ms=0.118	busy_cores=3.98	srv_cpu_ms=0.365	build=ddf301d
+2026-12-11T04:12:39	pg_clients	cohere-1m	engine=proven	setting=probes=256	keep_one_in=10000	k=10	clients=8	qps=7250	cli_cpu_ms=0.114	busy_cores=4.04	srv_cpu_ms=0.357	build=ddf301d
+2026-12-11T04:12:42	pg_clients	cohere-1m	engine=proven	setting=probes=512	keep_one_in=10000	k=10	clients=8	qps=7052	cli_cpu_ms=0.113	busy_cores=3.88	srv_cpu_ms=0.365	build=ddf301d
+2026-12-11T04:12:44	pg_clients	cohere-1m	engine=proven	setting=probes=1024	keep_one_in=10000	k=10	clients=8	qps=6738	cli_cpu_ms=0.118	busy_cores=3.99	srv_cpu_ms=0.375	build=ddf301d
+2026-12-11T04:12:46	pg_clients	cohere-1m	engine=proven	setting=probes=2048	keep_one_in=10000	k=10	clients=8	qps=7486	cli_cpu_ms=0.121	busy_cores=4.04	srv_cpu_ms=0.370	build=ddf301d
+2026-12-11T04:12:48	pg_clients	cohere-1m	engine=proven	setting=probes=4096	keep_one_in=10000	k=10	clients=8	qps=6826	cli_cpu_ms=0.121	busy_cores=4.01	srv_cpu_ms=0.388	build=ddf301d
