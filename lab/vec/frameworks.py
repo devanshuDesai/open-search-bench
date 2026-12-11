@@ -260,6 +260,8 @@ def main():
         have = {r[0] for r in c.execute("SELECT indexrelid::regclass::text FROM pg_index WHERE indrelid = 'docs'::regclass")}
         if a.index == "coll" and "docs_proven_coll" not in have:
             build(c, "docs_proven_coll", "proven (embedding halfvec_cosine_ops, collection_id)")
+        if a.index == "plain" and "docs_proven" not in have:
+            build(c, "docs_proven", "proven (embedding halfvec_cosine_ops)")
         drop = "docs_proven" if a.index == "coll" else "docs_proven_coll"
         if drop in have:
             c.execute(f"DROP INDEX {drop}")
