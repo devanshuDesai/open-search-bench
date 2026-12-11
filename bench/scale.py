@@ -13,12 +13,23 @@ Two halves:
   into 8 segments (`target_segment_count`, where the build has it): the `eight-*` files run
   today's top 10 and count there, reported against `docs_bb` on the same side (what 8 segments
   cost today's serial queries).
+- Part C's (Task C8), reported on the head: `det-setup` also builds `pc_tenant` (tenant 0 holds 10%
+  of the rows, tenants 1-90 1% each) with `partition_by = 'tenant'` and `uc_tenant`, the same rows
+  unclustered; `pc_ts`, whose `at` rises with id (`partition_by = 'at'`) and whose `u` holds the same
+  instants in another order (both covered); `pc16`, 16 list partitions on `b = id % 16`, each its own
+  index. The `pc-*` files run top 10 and count for tenant 7 (1%) and tenant 0 (10%) on both tenant
+  tables, top 10 and count under a 10% range of `at` and of `u`, and `pc16`'s top 10 over all 16
+  partitions and pruned to one (`b = 3`), under each `bitbm25.partition_statistics` (`pc16g-*`:
+  `global`, set once at a file's start). A baseline without `partition_by` or partitioned indexes
+  has none of these tables.
 - The per-wave gate's (`bench/wave.py --modules bench.scale`): `WAVE_WORKLOADS` (covered-only
   output and the foreign-key join's top 10 over the gate's corpus; Part B's top 10 and count over
   `sc_big`, the corpus repeated to 5,000,000 rows and indexed into 8 segments, with 4 workers and
   serially, and over `sc_eight`, the corpus indexed into 8 segments), `COLD_WORKLOADS` (a restart,
   then `bitbm25.prewarm` of the clean index before the cold queries), `BUILD_WORKLOADS` (Part B's
-  `CREATE INDEX` over the corpus with 1, 2 and 4 workers), `PG_SEARCH` (pg_search's counterparts).
+  `CREATE INDEX` over the corpus with 1, 2 and 4 workers), `PG_SEARCH` (pg_search's counterparts,
+  `PG_SEARCH_SETUP` its indexes). Part C's: Part C's tables above over the gate's corpus (`sc_tenant`,
+  `sc_untenant`, `sc_ts`, `sc_p16`), the same workloads.
 
 Usage (from the repo root):
     uv run python -m bench.scale det-setup DSN
@@ -29,6 +40,7 @@ Usage (from the repo root):
 import itertools
 import pathlib
 import random
+import re
 import subprocess
 import sys
 
@@ -59,6 +71,60 @@ def _scale_tables(c, docs, p: str = "") -> None:
     _copy(c, f"{p}posts", "id, author_id, body", ((i, i % AUTHORS, d) for i, d in enumerate(docs)))
     c.execute(f"CREATE INDEX {p}posts_idx ON {p}posts USING bitbm25 (body, id, author_id) WITH (tokenizer = 'whitespace')")
     c.execute(f"VACUUM ANALYZE {p}covered, {p}authors, {p}posts")
+
+
+# Part C's tables (Task C8). Tenants: 0 every tenth row (10%), 1-90 the rest in runs of ten (1% each).
+TENANT_1, TENANT_10 = 7, 0
+TENANT = "CASE WHEN id % 10 = 0 THEN 0 ELSE (id / 10) % 90 + 1 END"
+T0 = "timestamptz '2020-01-01 00:00+00'"
+SPAN = 100_000  # minutes: `ts`'s instants, whatever its rows
+
+
+def _part_c_tables(c, src: str, n: int, p: str) -> None:
+    """`{p}tenant` (`partition_by = 'tenant'`, 16 ranges) and `{p}untenant` (the same rows, one
+    index without it); `{p}ts` (`at` = T0 + id * SPAN / n minutes, `partition_by = 'at'`; `u` the
+    same instants in another order, id * 7919 mod n for id); `{p}p16` (list partitions on
+    `b = id % 16`, an index on the parent: one per partition); from `src (id, body)` of `n` rows, ids
+    0..n-1."""
+    ws = "tokenizer = 'whitespace'"
+    c.execute(f"CREATE TABLE {p}tenant AS SELECT id, ({TENANT})::int AS tenant, body FROM {src}")
+    c.execute(f"CREATE TABLE {p}untenant AS SELECT * FROM {p}tenant")
+    c.execute(f"CREATE INDEX {p}tenant_idx ON {p}tenant USING bitbm25 (body, tenant) WITH ({ws}, partition_by = 'tenant', target_segment_count = 16)")
+    c.execute(f"CREATE INDEX {p}untenant_idx ON {p}untenant USING bitbm25 (body, tenant) WITH ({ws})")
+    c.execute(f"""CREATE TABLE {p}ts AS SELECT id, {T0} + id * interval '{SPAN} minutes' / {n} AS at,
+        {T0} + ((id * 7919) % {n}) * interval '{SPAN} minutes' / {n} AS u, body FROM {src}""")
+    c.execute(f"CREATE INDEX {p}ts_idx ON {p}ts USING bitbm25 (body, at, u) WITH ({ws}, partition_by = 'at', target_segment_count = 16)")
+    c.execute(f"CREATE TABLE {p}p16 (id bigint NOT NULL, b int NOT NULL, body text NOT NULL) PARTITION BY LIST (b)")
+    for k in range(16):
+        c.execute(f"CREATE TABLE {p}p16_{k} PARTITION OF {p}p16 FOR VALUES IN ({k})")
+    c.execute(f"INSERT INTO {p}p16 SELECT id, id % 16, body FROM {src}")
+    c.execute(f"CREATE INDEX {p}p16_idx ON {p}p16 USING bitbm25 (body, b) WITH ({ws})")
+    c.execute(f"VACUUM ANALYZE {p}tenant, {p}untenant, {p}ts, {p}p16")
+
+
+def _part_c(t: dict) -> dict:
+    """{name: SQL with %s for a query} over Part C's tables (`t`: tenant, untenant, ts, p16), the
+    10% ranges the middle tenth of SPAN."""
+    lo, hi = SPAN * 45 // 100, SPAN * 55 // 100
+    rng = lambda col: f"{col} >= {T0} + interval '{lo} minutes' AND {col} < {T0} + interval '{hi} minutes'"
+    out = {}
+    for tag, tenant in (("t1", TENANT_1), ("t10", TENANT_10)):
+        for side, table in (("pb", t["tenant"]), ("un", t["untenant"])):
+            out[f"{side}-{tag}-top10"] = f"SELECT id FROM {table} WHERE body ==> %s AND tenant = {tenant} {TOP}"
+            out[f"{side}-{tag}-count"] = f"SELECT count(*) FROM {table} WHERE body ==> %s AND tenant = {tenant}"
+    for col in ("at", "u"):
+        out[f"ts-{col}10-top10"] = f"SELECT id FROM {t['ts']} WHERE body ==> %s AND {rng(col)} {TOP}"
+        out[f"ts-{col}10-count"] = f"SELECT count(*) FROM {t['ts']} WHERE body ==> %s AND {rng(col)}"
+    out["p16-top10"] = f"SELECT id FROM {t['p16']} WHERE body ==> %s {TOP}"
+    out["p16-pruned-top10"] = f"SELECT id FROM {t['p16']} WHERE body ==> %s AND b = 3 {TOP}"
+    return out
+
+
+GLOBAL = "SET bitbm25.partition_statistics = global;\n"
+PC = {"tenant": "pc_tenant", "untenant": "pc_untenant", "ts": "pc_ts", "p16": "pc_p16"}
+SC = {"tenant": "sc_tenant", "untenant": "sc_untenant", "ts": "sc_ts", "p16": "sc_p16"}
+# det files that start with a SET, once (not repeated with the statements)
+PREFIX = {f"pc16g-{name}": GLOBAL for name in ("p16-top10", "p16-pruned-top10")}
 
 
 def det_setup(dsn: str) -> None:
@@ -93,6 +159,12 @@ def det_setup(dsn: str) -> None:
     except Exception as e:  # noqa: BLE001 (a baseline before the option: reported, not set up)
         print(f"docs_eight: no index ({str(e).splitlines()[0]})")
         c.execute("DROP TABLE docs_eight")
+    # Part C's (a baseline without partition_by or partitioned indexes: reported, not set up)
+    try:
+        _part_c_tables(c, "docs_bb", len(docs), "pc_")
+    except Exception as e:  # noqa: BLE001
+        print(f"Part C's tables: not set up ({str(e).splitlines()[0]})")
+        c.execute("DROP TABLE IF EXISTS pc_tenant, pc_untenant, pc_ts, pc_p16")
     c.execute("VACUUM ANALYZE")
     c.execute("CHECKPOINT")
 
@@ -127,7 +199,21 @@ def reported() -> dict:
         texts = [join.join(t) for t in _queries(kind)]
         out[f"eight-top10-{kind}"] = [f"SELECT id FROM docs_eight WHERE body ==> {_lit(t)} {TOP};" for t in texts]
         out[f"eight-count-{kind}"] = [f"SELECT count(*) FROM docs_eight WHERE body ==> {_lit(t)};" for t in texts]
+    for name, sql in _part_c(PC).items():
+        out[f"pc-{name}"] = [sql % _lit(t) + ";" for t in ors]
+        if f"pc16g-{name}" in PREFIX:
+            out[f"pc16g-{name}"] = out[f"pc-{name}"]
     return out
+
+
+# Part C's reported pairs (head against head): (file, against)
+PART_C_PAIRS = [
+    *((f"pc-pb-{t}-{m}", f"pc-un-{t}-{m}") for t in ("t1", "t10") for m in ("top10", "count")),
+    *((f"pc-ts-at10-{m}", f"pc-ts-u10-{m}") for m in ("top10", "count")),
+    ("pc-p16-pruned-top10", "pc-p16-top10"),
+    ("pc16g-p16-pruned-top10", "pc16g-p16-top10"),
+    ("pc16g-p16-top10", "pc-p16-top10"),
+]
 
 
 def det_sql(dirname: str) -> None:
@@ -136,6 +222,7 @@ def det_sql(dirname: str) -> None:
     for name, stmts in {**judged(), **reported()}.items():
         plans = [f"EXPLAIN (COSTS OFF) {s}" for s in stmts]
         for suffix, first in VARIANTS:
+            first += PREFIX.get(name, "")
             (d / f"{name}{suffix}.sql").write_text(first + "\n".join(stmts * REPS) + "\n")
             (d / f"{name}{suffix}.open.sql").write_text(first + stmts[0] + "\n")
             (d / f"plan-{name}{suffix}.sql").write_text(first + "\n".join(plans * PLAN_REPS) + "\n")
@@ -166,9 +253,39 @@ def check(dsn: str, dirname: str, which: str = "all") -> None:
             plan = "\n".join(r[0] for r in c.execute(f"EXPLAIN (COSTS OFF) {reported()[name][0]}").fetchall())
             if want not in plan:
                 bad.append(f"{name}: no {want!r} in\n{plan}")
+        for s in SWITCHES:
+            c.execute(f"RESET bitbm25.{s}")
+        bad += part_c_plans(c, reported())
     if bad:
         sys.exit("\n".join(bad))
     print("ok")
+
+
+def part_c_plans(c, files: dict) -> list:
+    """Part C's files plan what they're named for: the tenant and `at` filters prune segments
+    (`Segments Pruned` above 0) where `un-*` and `u10` prune none, `pc16`'s pruned top 10 scans one
+    partition and its other 16."""
+    bad = []
+
+    def plan(name, analyze=False):
+        opts = "ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF" if analyze else "COSTS OFF"
+        return "\n".join(r[0] for r in c.execute(f"EXPLAIN ({opts}) {files[name][0]}").fetchall())
+
+    def pruned(text):
+        return sum(int(x) for x in re.findall(r"Segments Pruned: (\d+)", text))
+
+    for name in files:
+        if not name.startswith("pc-") or "p16" in name:
+            continue
+        got = pruned(plan(name, analyze=True))
+        want_some = name.startswith(("pc-pb-", "pc-ts-at10"))
+        if (got > 0) != want_some:
+            bad.append(f"{name}: Segments Pruned {got}")
+    for name, scans in (("pc-p16-pruned-top10", 1), ("pc-p16-top10", 16)):
+        got = plan(name).count("Custom Scan (bitbm25")
+        if got != scans:
+            bad.append(f"{name}: {got} bitbm25 scans, not {scans}\n{plan(name)}")
+    return bad
 
 
 # The per-wave gate's: over the gate's corpus (`sc_covered`, `sc_posts`, `sc_authors`), each `%s`
@@ -190,6 +307,9 @@ WAVE_WORKLOADS = [
     ("scale-5m-count-serial", SERIAL + COUNT.format(t="sc_big")),
     ("scale-eight-top10", TOP10.format(t="sc_eight")),
     ("scale-eight-count", COUNT.format(t="sc_eight")),
+    # Part C's: over `sc_tenant`, `sc_untenant`, `sc_ts` and `sc_p16` (WAVE_SETUP)
+    *((f"scale-{name}", sql) for name, sql in _part_c(SC).items()),
+    *((f"scale-p16g-{name.removeprefix('p16-')}", GLOBAL + sql) for name, sql in _part_c(SC).items() if name.startswith("p16")),
 ]
 
 # Part B's builds over the corpus (`sc_build`, `parallel_workers = 4`): 1, 2 and 4 workers
@@ -201,19 +321,32 @@ BUILD_WORKLOADS = [
 # after the restart, before the cold queries
 COLD_WORKLOADS = [("cold_prewarm", "SELECT bitbm25.prewarm('docs_bb_idx')")]
 
-# pg_search's counterparts (its fast fields for the covered columns)
+# pg_search's counterparts (its fast fields for the covered columns); Part C's tables hold a bm25
+# index each (PG_SEARCH_SETUP), the partitioned one an index per partition
+PG_SEARCH_SETUP = [
+    "CREATE INDEX {t}_bm25 ON {t} USING bm25 (id, body, tenant) WITH (key_field = 'id')".replace("{t}", t) for t in ("sc_tenant", "sc_untenant")
+] + [
+    "CREATE INDEX sc_ts_bm25 ON sc_ts USING bm25 (id, body, at, u) WITH (key_field = 'id')",
+    "CREATE INDEX sc_p16_bm25 ON sc_p16 USING bm25 (id, body, b) WITH (key_field = 'id')",
+]
 PG_SEARCH = {
     "scale-covered-only": "SELECT id, price FROM {t} WHERE body @@@ %s ORDER BY pdb.score(id) DESC LIMIT 10",
     "scale-join-top10": "SELECT p.id, a.name FROM {p} p JOIN {a} a ON a.id = p.author_id WHERE p.body @@@ %s ORDER BY pdb.score(p.id) DESC LIMIT 10",
     "scale-5m-top10-4w": "SET max_parallel_workers_per_gather = 4;\nSELECT id FROM {t} WHERE body @@@ %s ORDER BY pdb.score(id) DESC LIMIT 10",
     "scale-5m-count-4w": "SET max_parallel_workers_per_gather = 4;\nSELECT count(*) FROM {t} WHERE body @@@ %s",
     "scale-build-4w": "SET max_parallel_maintenance_workers = 4;\nCREATE INDEX {t}_idx ON {t} USING bm25 (id, body) WITH (key_field = 'id')",
+    # Part C's: the same tables and filters (pg_search has no partition_by: `pb-*` and `un-*` alike)
+    **{
+        f"scale-{name}": sql.replace("==>", "@@@").replace("bitbm25.score(ctid)", "pdb.score(id)")
+        for name, sql in _part_c(SC).items()
+        if not name.startswith("un-")
+    },
 }
 
 
 def WAVE_SETUP(con, docs, side: str) -> None:
     """`sc_covered`, `sc_posts` and `sc_authors` over the gate's corpus; Part B's `sc_build`,
-    `sc_eight` and `sc_big`; each once."""
+    `sc_eight` and `sc_big`; Part C's `sc_tenant`, `sc_untenant`, `sc_ts` and `sc_p16`; each once."""
     con.execute("CREATE EXTENSION IF NOT EXISTS pg_bitbm25")
     if not con.execute("SELECT to_regclass('sc_posts_idx') IS NOT NULL").fetchone()[0]:
         con.execute("DROP TABLE IF EXISTS sc_covered, sc_posts, sc_authors")
@@ -229,6 +362,9 @@ def WAVE_SETUP(con, docs, side: str) -> None:
         for t in ("sc_eight", "sc_big"):
             con.execute(f"CREATE INDEX {t}_idx ON {t} USING bitbm25 (body) WITH (tokenizer = 'whitespace', target_segment_count = 8)")
         con.execute("VACUUM ANALYZE sc_build, sc_eight, sc_big")
+    if not con.execute("SELECT to_regclass('sc_p16_idx') IS NOT NULL").fetchone()[0]:
+        con.execute("DROP TABLE IF EXISTS sc_tenant, sc_untenant, sc_ts, sc_p16")
+        _part_c_tables(con, "sc_build", len(docs), "sc_")
     con.execute("CHECKPOINT")
 
 
