@@ -8593,3 +8593,23 @@ levels=128,128,256,256	clip=4	k=10	probe=316/316	recall=1.0000	identical=20/20	m
 2026-12-11T03:39:10	pg_clients	cohere-1m	engine=proven	setting=probes=1024	keep_one_in=10000	k=10	clients=8	qps=7231	cli_cpu_ms=0.120	busy_cores=3.99	srv_cpu_ms=0.378	build=195ed1c
 2026-12-11T03:39:13	pg_clients	cohere-1m	engine=proven	setting=probes=2048	keep_one_in=10000	k=10	clients=8	qps=7111	cli_cpu_ms=0.130	busy_cores=4.11	srv_cpu_ms=0.388	build=195ed1c
 2026-12-11T03:39:15	pg_clients	cohere-1m	engine=proven	setting=probes=4096	keep_one_in=10000	k=10	clients=8	qps=7424	cli_cpu_ms=0.111	busy_cores=4.03	srv_cpu_ms=0.352	build=195ed1c
+2026-12-11T03:40:01	pg_run	cohere-1m	engine=proven	setting=probes=0	keep_one_in=1	k=10	recall=1.0000	ms_median=21.378	ms_mean=22.969	ms_p95=32.939	qps=44	pass_medians=20.98/21.38/21.65	nq=500	build=195ed1c
+2026-12-11T03:40:03	pg_run	cohere-1m	engine=proven	setting=probes=32	keep_one_in=1	k=10	recall=0.8620	ms_median=0.749	ms_mean=0.782	ms_p95=1.045	qps=1279	pass_medians=0.73/0.75/0.79	nq=500	build=195ed1c
+2026-12-11T03:40:04	pg_run	cohere-1m	engine=proven	setting=probes=64	keep_one_in=1	k=10	recall=0.9074	ms_median=0.794	ms_mean=0.823	ms_p95=1.073	qps=1215	pass_medians=0.76/0.79/0.80	nq=500	build=195ed1c
+2026-12-11T03:40:06	pg_run	cohere-1m	engine=proven	setting=probes=128	keep_one_in=1	k=10	recall=0.9450	ms_median=0.880	ms_mean=0.919	ms_p95=1.258	qps=1088	pass_medians=0.85/0.88/0.90	nq=500	build=195ed1c
+2026-12-11T03:40:08	pg_run	cohere-1m	engine=proven	setting=probes=256	keep_one_in=1	k=10	recall=0.9696	ms_median=0.960	ms_mean=1.001	ms_p95=1.398	qps=999	pass_medians=0.90/0.96/0.98	nq=500	build=195ed1c
+2026-12-11T03:40:11	pg_run	cohere-1m	engine=proven	setting=probes=512	keep_one_in=1	k=10	recall=0.9860	ms_median=1.028	ms_mean=1.089	ms_p95=1.600	qps=918	pass_medians=1.02/1.03/1.12	nq=500	build=195ed1c
+2026-12-11T03:40:13	pg_run	cohere-1m	engine=proven	setting=probes=1024	keep_one_in=1	k=10	recall=0.9948	ms_median=1.311	ms_mean=1.380	ms_p95=1.984	qps=725	pass_medians=1.23/1.31/1.31	nq=500	build=195ed1c
+2026-12-11T03:40:15	pg_run	cohere-1m	engine=proven	setting=recall=0.9	keep_one_in=1	k=10	recall=0.9450	ms_median=0.882	ms_mean=0.911	ms_p95=1.195	qps=1098	pass_medians=0.86/0.88/0.90	nq=500	build=195ed1c
+2026-12-11T03:40:17	pg_run	cohere-1m	engine=proven	setting=recall=0.95	keep_one_in=1	k=10	recall=0.9696	ms_median=1.001	ms_mean=1.074	ms_p95=1.516	qps=931	pass_medians=0.97/1.00/1.03	nq=500	build=195ed1c
+2026-12-11T03:40:20	pg_run	cohere-1m	engine=proven	setting=recall=0.99	keep_one_in=1	k=10	recall=0.9948	ms_median=1.377	ms_mean=1.468	ms_p95=2.096	qps=681	pass_medians=1.34/1.38/1.40	nq=500	build=195ed1c
+2026-12-11T03:40:39	pg_clients	cohere-1m	engine=proven	setting=probes=0	keep_one_in=1	k=10	clients=8	qps=235	cli_cpu_ms=0.237	busy_cores=3.91	srv_cpu_ms=16.157	build=195ed1c
+2026-12-11T03:40:42	pg_clients	cohere-1m	engine=proven	setting=probes=32	keep_one_in=1	k=10	clients=8	qps=4711	cli_cpu_ms=0.116	busy_cores=4.08	srv_cpu_ms=0.652	build=195ed1c
+2026-12-11T03:40:45	pg_clients	cohere-1m	engine=proven	setting=probes=64	keep_one_in=1	k=10	clients=8	qps=4544	cli_cpu_ms=0.118	busy_cores=4.02	srv_cpu_ms=0.700	build=195ed1c
+2026-12-11T03:40:47	pg_clients	cohere-1m	engine=proven	setting=probes=128	keep_one_in=1	k=10	clients=8	qps=4225	cli_cpu_ms=0.121	busy_cores=4.02	srv_cpu_ms=0.758	build=195ed1c
+2026-12-11T03:40:50	pg_clients	cohere-1m	engine=proven	setting=probes=256	keep_one_in=1	k=10	clients=8	qps=3787	cli_cpu_ms=0.121	busy_cores=4.01	srv_cpu_ms=0.835	build=195ed1c
+2026-12-11T03:40:53	pg_clients	cohere-1m	engine=proven	setting=probes=512	keep_one_in=1	k=10	clients=8	qps=3516	cli_cpu_ms=0.120	busy_cores=4.01	srv_cpu_ms=0.963	build=195ed1c
+2026-12-11T03:40:56	pg_clients	cohere-1m	engine=proven	setting=probes=1024	keep_one_in=1	k=10	clients=8	qps=2871	cli_cpu_ms=0.123	busy_cores=4.03	srv_cpu_ms=1.208	build=195ed1c
+2026-12-11T03:40:58	pg_clients	cohere-1m	engine=proven	setting=recall=0.9	keep_one_in=1	k=10	clients=8	qps=4353	cli_cpu_ms=0.117	busy_cores=4.03	srv_cpu_ms=0.750	build=195ed1c
+2026-12-11T03:41:01	pg_clients	cohere-1m	engine=proven	setting=recall=0.95	keep_one_in=1	k=10	clients=8	qps=3667	cli_cpu_ms=0.123	busy_cores=4.00	srv_cpu_ms=0.880	build=195ed1c
+2026-12-11T03:41:04	pg_clients	cohere-1m	engine=proven	setting=recall=0.99	keep_one_in=1	k=10	clients=8	qps=2997	cli_cpu_ms=0.113	busy_cores=4.04	srv_cpu_ms=1.140	build=195ed1c
