@@ -29,4 +29,7 @@ RUN --mount=type=cache,target=/opt/cargo/registry --mount=type=cache,target=/src
  && cp -r target/release/pg_bitbm25-pg18 /out
 
 FROM paradedb/paradedb:${PARADEDB_TAG}
+ARG BITBM25_COMMIT=unknown
+# bench.competitors checks it against the wave gate's head commit before a run
+LABEL bitbm25.commit=$BITBM25_COMMIT
 COPY --from=build /out/usr/ /usr/

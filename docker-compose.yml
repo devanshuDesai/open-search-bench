@@ -7,7 +7,7 @@ services:
     build:
       context: docker
       dockerfile: pg_bitbm25.Dockerfile
-      args: {PARADEDB_TAG: "${PARADEDB_TAG:-0.26.6-pg18}"}
+      args: {PARADEDB_TAG: "${PARADEDB_TAG:-0.26.6-pg18}", BITBM25_COMMIT: "${BITBM25_COMMIT:-unknown}"}
       additional_contexts: {engine: "${BITBM25_DIR:-../bitbm25-pg}"}
     environment:
       POSTGRES_USER: bench
@@ -18,6 +18,16 @@ services:
     command: postgres -c shared_buffers=${PG_SHARED_BUFFERS:-2GB} -c work_mem=64MB -c maintenance_work_mem=1GB
     # (the gate gives each side its own named volume)
     volumes: ["pgdata:/var/lib/postgresql"]
+  lead:  # TIN beside pg_bitbm25: the wave gate's TIN columns (bench.competitors), built only on request
+    # PlanetScale's Lead image with pg_bitbm25 added (docker/pg_bitbm25-lead.Dockerfile), the tag
+    # bitbm25's scripts/lead-fixtures.sh names; bench.competitors runs the container itself (`docker run`)
+    profiles: ["lead"]
+    image: bench-lead-bitbm25:${BITBM25_REF:-local}-${LEAD_TAG:-1.0.6-pg18}
+    build:
+      context: docker
+      dockerfile: pg_bitbm25-lead.Dockerfile
+      args: {LEAD_TAG: "${LEAD_TAG:-1.0.6-pg18}", BITBM25_COMMIT: "${BITBM25_COMMIT:-unknown}"}
+      additional_contexts: {engine: "${BITBM25_DIR:-../bitbm25-pg}"}
 volumes:
   pgdata:
     name: ${BENCH_VOLUME:-bench-pgdata}
