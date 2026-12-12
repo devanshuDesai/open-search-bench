@@ -7848,3 +7848,422 @@ PARTITION BY window always reads a sort), and that a LIMIT with an `int4` parame
 at the start of every query. The scan now reads a LIMIT only when one of its scans is below it.
 
 The full once.py suite on `eb5d203` passes: 139 checks, none failed.
+
+## P94. The queries that Python frameworks send; a filter that keeps almost nothing (2026-12-11)
+
+**The objection.** Benchmarks run the plain `ORDER BY embedding <=> q LIMIT k`. Applications run
+what their framework writes: a join to a collection table, JSONB metadata filters in several
+forms, server-side binds that become generic plans, literals, a similarity sorted descending, rows
+stored before they were embedded. A buyer can ask whether pg_proven is still fast, and still
+exact, on those queries.
+
+**The forms.** A sub-agent read the current releases of five packages from PyPI and wrote down the
+SQL each one sends: LangChain (`langchain-postgres` 0.0.19, both its PGVector and its
+PGVectorStore), LlamaIndex (`llama-index-vector-stores-postgres` 0.10.0), Supabase's `vecs`
+0.4.5, Haystack (`pgvector-haystack` 8.2.3), and Django and SQLAlchemy (`pgvector-python` 0.5.1).
+None wraps the ORDER BY in a CTE or a window; hybrid search and score thresholds are applied in
+Python. The forms differ in their filters, joins, binds and sort keys.
+
+`lab/vec/frameworks.py` loads Cohere 1M as `halfvec(768)` into one table with framework-style JSONB
+metadata (a category, a tenant, a year, a language, tags, and a key that 10 rows have), a
+collection id for LangChain (four collections: 90%, 9%, 0.9% and 0.1% of the rows), a GIN index
+(`jsonb_path_ops`) for vecs, and six more rows with category 5000, three of them with no embedding.
+It runs 31 cases as each framework sends them: server-side binds (and the same statements under
+`plan_cache_mode = force_generic_plan`), or literals. Each query is compared with the same query
+planned with no index scans, distance by distance with ties allowed. The cluster runs from
+`/dev/shm` (shared_buffers 1 GB; the table is 1,975 MB), one client, 10 queries a case, at most
+60 s a case.
+
+**Before (pg_proven `eb5d203`, library from `build=eb5d203` in log.tsv).** Every case but one gave
+the reference's rows. Medians, proven against the reference plan (a parallel sequential scan, or
+the GIN bitmap for vecs):
+
+| case | proven | reference |
+|---|---|---|
+| LangChain, collection of 90% / 0.1% | 26 / 159 ms | 456 / 256 ms |
+| LangChain, tenant 0.1% (jsonb_path_match) | 204 ms | 390 ms |
+| LangChain, a tenant no row has | 9,717 ms | 385 ms |
+| LangChain, a category no row of the collection has | 9,308 ms | 504 ms |
+| LangChain PGVectorStore, year 4% (bind) | 75 ms | 449 ms |
+| LangChain PGVectorStore, year 4% (forced generic plan) | 428 ms (sequential scan) | 449 ms |
+| LlamaIndex, plain / category 1% / tenant IN 0.2% | 34 / 83 / 151 ms | 470 / 369 / 361 ms |
+| vecs, `@>` category 1% | 78 ms | 15 ms (GIN) |
+| vecs, `@>` language 25% / `= '"de"'` 25% | 52 / 80 ms | 224 / 545 ms |
+| Haystack, category 1% | 90 ms | 475 ms |
+| Haystack, category 5000 (3 of 6 rows have no embedding) | 9,387 ms, 3 rows | 482 ms, 6 rows |
+| Django, plain / similarity DESC | 25 / 464 ms (sequential scan) | 480 / 478 ms |
+
+Four findings:
+
+1. *A filter that keeps almost nothing.* When no row or a few rows pass a filter the index does not
+   hold, the scan handed out every row of the index in distance order. Each costs a random read of
+   the table and the exact distance, about 9.4 µs, half of them reads that miss shared buffers: 9.3
+   to 9.7 s, against 0.4 to 0.5 s for a parallel sequential scan. Postgres prices
+   `jsonb_path_match` and `(meta->>'k')::numeric = v` at fixed shares (a third, and 0.5%), so
+   it plans the index scan whatever the value.
+2. *Rows with no embedding.* Haystack stores a document before it is embedded. The index does not
+   hold NULL vectors (as pgvector's indexes do not), so where fewer rows than the LIMIT have both
+   the category and an embedding, proven returns those (3) and the sequential scan also returns
+   the NULLs, last (6). README already says this; it does not change.
+3. *A selective filter with an index of its own.* vecs filters with `@>` under a GIN index. At 1%,
+   the GIN bitmap and a sort take 15 ms, an exact proven scan 78 ms, and Postgres picks proven.
+4. *Forms no index serves.* `ORDER BY 1 - (embedding <=> q) DESC` (a Django annotation sorted
+   descending) reads the table, as with any Postgres vector index. A statement forced to a generic
+   plan, with its filter as a parameter, reads the table too: P80 priced such plans as if their
+   filter kept one row, so that Postgres's plan cache keeps the custom plans. Under the default
+   `plan_cache_mode` the custom plans ran (75 ms).
+
+**The fix for 1 (pg_proven `b237b85`).** Once an ordered scan has handed out a 32nd of the table's
+rows (at least 1,000) and the plan still wants more, it reads the table once. It checks the scan's
+index quals and filter on each row, in the scan's own expression context; computes the exact
+distance of the rows that pass with the ORDER BY operator; maps heap-only tuples to the root of
+their chain; leaves out the rows it handed out before; and hands out the rest sorted by distance.
+With a LIMIT, it first estimates the rows still to read at the rate seen so far, and reads on
+through the index while that is under a tenth of the table. It does not read the table when a
+qual calls a volatile function or holds a subquery, the index has a predicate or holds sets, the
+snapshot is not an MVCC snapshot, the table is not a heap table, or the scan runs in parallel mode.
+
+once.py X15 checks it on 20,000 rows with heap-only tuples, a NULL vector and a zero vector: an
+absent value, a rare value, a rare value under LIMIT 30, a 2% filter under LIMIT 100, LATERAL, a
+generic plan, a cursor read to its end, a volatile qual and a partial index. All 90 searches give
+a sequential scan's rows. The scan reads the table in the forms where it should (10 of 10
+queries; 29 times in the LATERAL form) and not with the volatile qual or the partial index. X10,
+X12, X13 and X14 still pass (21 checks).
+
+**After (library 347f7dfb).** The two LangChain cases took 1.9 to 2.2 s (from 9.3 to 9.7), and the
+Haystack case 1.8 s (from 9.4). The other cases changed by less than the run-to-run spread. Of
+the 1.85 s, handing out 31,250 rows takes about 0.3 s and the pass over the table about 1.5 s; the
+same query as a sequential scan in one process took 1.27 s, and with two workers 0.48 s. An index
+scan cannot use parallel workers, so the drain stays about four times slower than Postgres's
+parallel plan in this case. pgvector 0.8.7's HNSW would return no rows here quickly, which is
+right only when no row passes. Where three rows pass, it returns those among its first
+`hnsw.ef_search` candidates, or, with iterative scans on, those among the first
+`hnsw.max_scan_tuples` rows it visits (20,000 by default).
+
+**Review (pg_proven `af9d12c`).** A sub-agent read `b237b85` and found these faults:
+
+1. A vector copied out of TOAST for its distance stayed in the query's memory until the query
+   ended.
+2. A qual could raise an error on a row that the index path never reached: a cast of a bad value,
+   or any qual on a row with no vector. Such a query failed where it ran before.
+3. `contain_volatile_functions` does not enter subqueries, so a volatile function in a correlated
+   subquery did not stop the pass.
+4. A plan entry for a scan that never began (a UNION ALL branch after its LIMIT was met) stayed in
+   the backend. A later scan whose keys came to lie at the same address could take it.
+5. Under a UNION ALL, the rows of the branches before counted as rows of the scan, which skewed
+   its estimate of the rows still to read.
+
+`af9d12c` fixes all five. The pass computes each distance in a memory context that it resets for
+each row. It skips rows with no vector before it checks the quals. It runs in a subtransaction:
+a data error (class 22) rolls the pass back, and the scan goes on through the index, so no query
+fails that did not fail before. Other errors, such as a cancel, end the query. A subquery in the
+quals, or parallel mode (where Postgres allows no subtransaction), stops the pass. Plan entries go
+when the query's memory goes, and the estimate counts only the rows through the LIMIT since the
+scan began. The rows of the pass are also handed out with no recheck, and HOT roots are read once
+for each page.
+
+once.py X16 adds 19 forms on 20,000 rows with HOT chains pruned by VACUUM, 30 rows inserted after
+the build and 16 deleted before the searches: OFFSET, WITH TIES, a UNION ALL under the LIMIT (and
+one whose LIMIT the first branch meets), a distance bound, L2, inner product, three subquery forms,
+a bad cast on a row with no vector and on the row farthest from the query, a cursor fetched in
+parts, a parallel worker, a guessed search, a partial index and 4,000 `vector(768)` rows in TOAST.
+All give a sequential scan's rows, with no error. The pass ran in each form where it should, and
+not for a 5% filter under LIMIT 100, a subquery, a parallel worker or a partial index. With the
+bad cast on the farthest row, it rolled back in each of the 4 searches where the same search
+without that row ran it. X10 and X12 to X16 pass (21 checks).
+
+**Red team, round 11 (pg_proven `2faf662`).** A second sub-agent read `af9d12c` and found one more
+fault. An uncorrelated subquery in the quals (an InitPlan, such as `meta->>'y' = (SELECT y FROM ys
+WHERE id = 1)`) runs at its first use. When a cheaper qual rejected every row the index path handed
+out, the pass ran the subquery first, inside its subtransaction, which then owned the subquery's
+index scan. X16 "InitPlan, late" puts the only row that passes the cheaper qual farthest from the
+query. On `af9d12c` all 10 searches failed: Postgres warned "resource was not closed: relation
+ys_pkey" as the subtransaction ended, and the query failed with "relcache reference ... is not
+owned by resource owner Portal". No search returned wrong rows. The pass now waits while a
+parameter of the node still has its InitPlan pending; then all 10 searches give a sequential
+scan's rows with no warning, and with the InitPlan's qual first, the pass runs as before. A failed
+allocation for the pass's rows now leaves the scan as it was, where it would have aborted the
+backend. The full once.py suite passed on `af9d12c` (143 checks), and X15 and X16 on `2faf662`.
+
+Limits that stay, in README: the rows of the pass are sorted in memory, 16 bytes each, outside
+`work_mem`. The estimate takes a row of the pass to cost a tenth of a row handed out, which is low
+for a qual that costs more than reading the row. In a guessed search, rows nearer than the last row
+handed out stay out. EXPLAIN's "Rows Removed by Filter" does not count the rows the pass checks.
+
+**Collections as filter columns.** LangChain filters every query by its collection. With
+`collection_id` as a filter column of the index (`--index coll`), the 0.1% collection took 1.7 ms
+(from 140), 0.9% 2.7 ms (from 72), 9% 12 ms (from 49), and 90% 27 ms (as before); all gave the
+reference's rows. The category that no row of the 0.1% collection has took 11 ms: the index
+answers the collection, so the scan hands out only that collection's 1,000 rows.
+
+**Finding 3: GIN against proven (`lab/vec/gincost.py`).** `meta @> '{...}'` filters, LIMIT 10,
+medians of 8 queries, on the index with `collection_id` (the plain index gave the same within 8%):
+
+| filter keeps | proven exact | proven, 128 lists | GIN + sort | Postgres picks |
+|---|---|---|---|---|
+| 10 rows | 2,167 ms | 2,505 ms | 0.9 ms | GIN |
+| 0.1% | 563 ms | 719 ms | 1.5 ms | GIN |
+| 1% | 73 ms | 9.8 ms | 16 ms | proven |
+| 4% | 46 ms | 3.7 ms | 61 ms | proven |
+| 25% | 39 ms | 2.4 ms | 252 ms | proven |
+
+An exact scan loses to the GIN plan from about 3% down, and Postgres still picks it at 1%, with
+`random_page_cost` at 4 or 1.1. A search of 128 lists wins from 1% up. No pricing of the scan
+fixes this alone. Postgres prices the GIN plan at 34,145 and a parallel sequential scan of the
+table at about 261,000, against real times of 16 ms and 480 ms: with `random_page_cost` at 4 on
+data in memory, its random reads cost 13 times as much per millisecond as its sequential ones.
+Priced to match the GIN plan, an exact scan would lose to the sequential scan where it is 2.5
+times faster (LlamaIndex's tenant IN, 0.2%: 151 against 361 ms). README now says when to turn
+index scans off for such a query, or to give the column to the index.
+
+**Recall at `proven.recall` below 1 (pg_proven `35a9235` and `64d3c57`, library 1d14294a).** With `--set "SET
+proven.recall = 0.99"` (and 0.95, 0.9), frameworks.py measures the share of the reference's rows
+that each case finds, in place of requiring all of them. On `2faf662` (library e3ca240e), four
+cases at 0.99, and three at 0.95 and at 0.9, found less than the target less 0.02. All of them
+filter rows on a JSONB key the index does not hold. Share found and median time, before and after:
+
+| case | 0.99 | 0.95 | 0.9 |
+|---|---|---|---|
+| LangChain, tenant 0.1% (jsonb_path_match) | 0.825 → 1.000; 66 → 90 ms | 0.825 → 1.000; 64 → 63 ms | 0.700 → 1.000; 41 → 71 ms |
+| LangChain PGVectorStore, tenants `= ANY` 0.3% | 0.900 → 1.000; 40 → 53 ms | 0.875 → 0.975; 30 → 44 ms | 0.825 → 0.900; 25 → 42 ms |
+| LlamaIndex, tenant IN 0.2% | 0.790 → 1.000; 94 → 102 ms | 0.770 → 0.960; 97 → 99 ms | 0.760 → 0.900; 77 → 73 ms |
+| Haystack, language IS DISTINCT FROM (75%) | 0.940 → 1.000; 5.1 → 5.0 ms | 0.940 → 1.000; 4.6 → 5.2 ms | 0.940 → 1.000; 3.5 → 3.5 ms |
+
+*The cause.* A trace with DEBUG1 notices (one case, the missed rows' distance ranks) showed it. A
+search's lists find the nearest rows that pass only as far out as the LIMIT over the planned
+share. The first search hands out about 2.5 times that many rows, and the kernel returns more
+beyond them. A later search drops the rows nearer than the last row handed out, because the
+executor has passed them. So when the filter keeps fewer rows than planned, a row that passes,
+lies in a list the first search did not read, and is nearer than the last row handed out, is lost
+for good. LlamaIndex's tenant IN at 0.95: the first search read 2,044 of 15,622 lists and handed
+out about 3,250 rows; the rows it missed lay at distance ranks 3,300 to 4,900. Haystack's IS
+DISTINCT FROM at 0.99: the search planned 10 rows and handed out 11 to 14, and the rows it missed
+lay at ranks 10 to 13. A first try that only widened the later searches gave the same shares as
+`2faf662` in every case.
+
+*The fix.* Once the rows handed out pass the reach of the search's lists (the LIMIT over the share
+for the first search, the rows it hands out for a later one), and after each 16th of that reach
+again, the scan counts the rows that came through the LIMIT. It counts them against the rows the
+executor has seen: the rows handed out, less the rows still in the executor's reorder queue. If a
+binomial count at the share (taken as at most 0.9999) gives so few with a chance below one in
+1,000, the scan stops handing out that search's rows, and the next search reads more lists. The
+check is off in an exact scan and when `proven.probes` names the list count. Two earlier tries
+missed: one took the rows with an upper bound past the last row handed out as held (about half of
+them), and still missed LlamaIndex's q2 and Haystack's q0 to q2; one took the share as at most
+0.999, and missed one failure in 8 rows (chance 0.008).
+
+*The review (pg_proven `64d3c57`).* A sub-agent read `35a9235` and found two faults. First, a search
+that came back with fewer rows than it needed widens itself, at last to every list, after the
+scan set the reach of the lists it began with; the test could then fire on such a search, skip
+its rows and, when the search held every row, end the scan with rows missing. once.py X17 (a)
+builds that case: 4,000 rows, a partial index (so the scan never reads the table), a JSONB filter
+the planner takes to keep 0.5% that keeps 8 rows, all between the 3,200th and the 3,990th nearest,
+LIMIT 10 at 0.95. Second, the executor drops rows its snapshot does not see before its quals, and
+the test counted them as rows the filter dropped: with one dead copy among the first 10 rows of a
+plain LIMIT 10, it searched again. X17 (b) updates the 3 rows nearest each query (the old
+versions dead, not vacuumed) and counts the searches again. The test now never runs once a search
+has read every list, holds every row, or reads the table; when it says short, it counts the rows
+handed out that the snapshot does not see on the table and leaves them out before it decides; and
+it checks after each 16th more rows handed out, so that counting the executor's queue costs
+little. The share now includes the estimated share of rows that pass an array qual's signature
+only by chance. On `64d3c57` the framework cases found the same shares as on `35a9235` at every
+target, in the same or less time (LangChain's 0.1% tenant at 0.95: 107 → 63 ms), and check.sql
+and X10 to X16 pass. X17 (a) passes on both libraries. On d1637ac2 the first search of its case also read every list (its DEBUG1 line says 0 lists), so the case guards against the first fault but does not show it. X17 (b) shows the second fault: on d1637ac2 all 10 searches searched again for the dead copies, and on 1d14294a none did. Both libraries miss 2 of the 30 nearest rows, as the same searches do before the updates (an approximate search at 0.95). The full once.py suite on 1d14294a passed 144 of 145 checks. The one that failed was X17 (b) in its first form, which required all 30 nearest rows; the form with the control passes.
+
+The other cases changed by less than the run-to-run spread, except vecs's `@>` category at 1%,
+29 → 18 ms at 0.95, and vecs's `@>` language, 1.000 → 0.960 at 0.95 (above 0.93). The cases where
+the filter keeps no row or 3 rows still take 2.0 to 2.3 s. check.sql passes in full: its check of
+the 300 or 304 list counts had failed the same way on `2faf662` (no count found all 10 for all 30
+queries), and `c66c0b7` corrects it. The full once.py suite passes on `35a9235` (143 checks).
+
+**Where the drain costs most (`lab/vec/cliff.py`, library d1637ac2).** A filter that keeps exactly
+one row (`id + 0 = x`, which no index serves), LIMIT 1, with the row that passes at a chosen rank
+in distance order: 3 queries, 3 runs each, medians. The parallel plan (enable_indexscan off) is
+the reference.
+
+| rank of the row that passes | proven | table pass ran | parallel plan |
+|---|---|---|---|
+| 5,000 | 172 ms | 0 of 9 | 286 ms |
+| 15,000 | 362 ms | 0 of 9 | 307 ms |
+| 25,000 | 1,282 ms | 9 of 9 | 319 ms |
+| 30,000 to 990,000 | 1,182 to 1,261 ms | 9 of 9 | 285 to 310 ms |
+
+With EXPLAIN (ANALYZE, BUFFERS), every read was a shared-buffer hit (7,103 at rank 5,000, 20,628 at
+rank 15,000), and ranks 100 and 1,000 took 62 to 69 ms. So the time before the pass goes mostly
+to the exact searches: the first prepares 2,188 rows (62 ms), and each later search four times
+as many (about 100 ms, then about 200 ms). At rank 25,000 the scan handed out 31,250 rows (rows
+the executor still held to sort count as handed out) and then read the table. The pass kept no
+row, because the row that passes was among those handed out. An exact scan under such a filter
+is slower than the parallel plan once the row that passes lies past about the nearest 1% of the
+table, and at most about four times slower once the pass runs. An index scan cannot use parallel
+workers, and the pass alone costs about what a sequential scan costs in one process.
+
+**Against HNSW and VectorChord on the same SQL.** On the same cluster and table, one index at a
+time (frameworks.py `--index`; the proven index dropped while the other ran):
+
+- pgvector's HNSW as a framework creates it: m 16, ef_construction 64. Build 249.7 s, 1,952 MB.
+- VectorChord's vchordrq as `pgbench.py` builds it for 1M rows: 2,000 lists, residual
+  quantization. Build 97.6 s, 1,763 MB.
+
+HNSW ran with `hnsw.iterative_scan = relaxed_order` (pgvector 0.8's filtered setting) and
+`ef_search` 40 or 200; a third run added `hnsw.max_scan_tuples = 1000000`. VectorChord ran with
+`probes` 80 or 320, `epsilon` 1.9 and `prefilter` on. proven ran at `proven.recall` 0.95 on
+library 1d14294a, with no statistics and with statistics on the JSONB expressions (below). Each
+cell gives the share of the reference's rows found (left out at 1.000) and the median time, for
+the first mode of each case. The reference column is the plan with no index scans.
+
+| case | mode | proven 0.95 | proven 0.95 stats | HNSW ef40 | HNSW ef200 | VChord p80 | VChord p320 | reference |
+|---|---|---|---|---|---|---|---|---|
+| lc1 c0 | bind | 1.9 ms | 1.8 ms | 10 ms | 25 ms | 0.975 / 12 ms | 0.975 / 27 ms | 488 ms |
+| lc1 c1 | bind | 4.6 ms | 5.0 ms | 0.950 / 11 ms | 25 ms | 8.6 ms | 24 ms | 296 ms |
+| lc1 c2 | bind | 0.975 / 19 ms | 0.975 / 21 ms | 0.825 / 56 ms | 0.875 / 53 ms | 0.925 / 26 ms | 0.975 / 42 ms | 286 ms |
+| lc1 c3 | bind | 110 ms | 0.975 / 89 ms | 0.925 / 91 ms | 0.925 / 119 ms | 0.800 / 91 ms | 0.950 / 110 ms | 268 ms |
+| lc1 c0 tenant (jsonpath, 0.1%) | bind | 63 ms | 62 ms | 0.925 / 81 ms | 0.925 / 114 ms | 0.700 / 44 ms | 0.950 / 77 ms | 432 ms |
+| lc1 c0 tenant absent (jsonpath) | bind | 1840 ms | 1885 ms | 188 ms | 224 ms | 214 ms | 955 ms | 435 ms |
+| lc1 c3 cat (jsonpath) | bind | 1913 ms | 2156 ms | 188 ms | 230 ms | 239 ms | 982 ms | 507 ms |
+| lc1 c0 lang (jsonpath, 25%) | bind | 2.9 ms | 3.9 ms | 0.975 / 5.5 ms | 23 ms | 0.975 / 12 ms | 34 ms | 539 ms |
+| lc1 c0 cat IN (2%) | bind | 15 ms | 17 ms | 0.950 / 18 ms | 0.950 / 16 ms | 0.925 / 21 ms | 33 ms | 455 ms |
+| lc1 c0 mmr k=20 | bind | 0.975 / 3.4 ms | 0.975 / 4.6 ms | 0.975 / 4.2 ms | 0.995 / 14 ms | 0.970 / 11 ms | 0.995 / 25 ms | 526 ms |
+| lc2 year (4%) | bind | 21 ms | 7.4 ms | 0.975 / 9.3 ms | 0.975 / 12 ms | 0.950 / 13 ms | 24 ms | 441 ms |
+| lc2 tenants ANY (0.3%) | bind | 0.975 / 44 ms | 0.975 / 40 ms | 0.875 / 90 ms | 0.900 / 99 ms | 0.875 / 51 ms | 68 ms | 425 ms |
+| lc2 lang (25%) | bind | 24 ms | 3.0 ms | 0.975 / 3.1 ms | 14 ms | 0.975 / 11 ms | 22 ms | 447 ms |
+| li plain | literal | 2.1 ms | 2.0 ms | 0.990 / 3.1 ms | 9.9 ms | 0.990 / 11 ms | 22 ms | 470 ms |
+| li cat float (1%) | literal | 37 ms | 0.970 / 26 ms | 0.950 / 72 ms | 0.940 / 77 ms | 0.850 / 28 ms | 0.960 / 46 ms | 362 ms |
+| li tenant IN (0.2%) | literal | 0.960 / 99 ms | 0.990 / 78 ms | 0.800 / 120 ms | 0.800 / 131 ms | 0.730 / 75 ms | 0.930 / 82 ms | 345 ms |
+| li tags contains (2%) | literal | 0.980 / 21 ms | 0.980 / 27 ms | 0.940 / 28 ms | 0.940 / 38 ms | 0.930 / 19 ms | 31 ms | 424 ms |
+| li lang (25%) | literal | 28 ms | 0.990 / 3.6 ms | 0.970 / 3.6 ms | 0.980 / 10 ms | 0.980 / 11 ms | 25 ms | 457 ms |
+| li mmr k=40 | literal | 0.965 / 4.7 ms | 0.965 / 4.4 ms | 0.938 / 5.0 ms | 0.990 / 11 ms | 0.968 / 13 ms | 0.998 / 29 ms | 506 ms |
+| li async cat (1%) | bind | 37 ms | 0.970 / 26 ms | 0.950 / 79 ms | 0.940 / 75 ms | 0.850 / 23 ms | 0.960 / 42 ms | 407 ms |
+| vecs cat @> (1%) | literal | 16 ms | 15 ms | 13 ms | 14 ms | 0.850 / 14 ms | 0.960 / 25 ms | 15 ms |
+| vecs lang @> (25%) | literal | 0.960 / 4.7 ms | 6.5 ms | 0.920 / 3.7 ms | 0.970 / 9.9 ms | 0.950 / 7.7 ms | 17 ms | 426 ms |
+| vecs rare @> (10 rows) | literal | 0.7 ms | 1.0 ms | 0.8 ms | 0.9 ms | 0.020 / 213 ms (0.2 of 10 rows) | 0.090 / 952 ms (0.9 of 10 rows) | 1 ms |
+| vecs lang = (25%) | literal | 27 ms | 0.980 / 4.0 ms | 0.960 / 5.4 ms | 8.8 ms | 0.950 / 16 ms | 0.990 / 30 ms | 470 ms |
+| vecs year > (16%) | literal | 0.970 / 3.9 ms | 0.970 / 4.7 ms | 0.930 / 5.8 ms | 0.960 / 9.5 ms | 0.930 / 12 ms | 0.980 / 27 ms | 418 ms |
+| hs cat (1%) | bind | 38 ms | 0.970 / 36 ms | 0.950 / 84 ms | 0.940 / 71 ms | 0.850 / 30 ms | 0.960 / 64 ms | 393 ms |
+| hs cat 5000 (3 of 6 rows NULL) | bind | 1917 ms (3 of 6 rows) | 506 ms | 0.000 / 204 ms (0 of 6 rows) | 0.000 / 199 ms (0 of 6 rows) | 0.033 / 220 ms (0.1 of 6 rows) | 0.133 / 988 ms (0.4 of 6 rows) | 381 ms |
+| hs lang IS DISTINCT FROM (75%) | bind | 5.2 ms | 3.5 ms | 0.980 / 5.3 ms | 19 ms | 0.990 / 12 ms | 30 ms | 654 ms |
+| dj plain | literal | 1.9 ms | 1.4 ms | 3.3 ms | 9.8 ms | 9.0 ms | 26 ms | 513 ms |
+| dj alias | literal | 2.3 ms | 1.8 ms | 3.3 ms | 12 ms | 9.4 ms | 29 ms | 538 ms |
+| dj bound 0.5 | literal | 3.0 ms | 3.0 ms | 3.5 ms | 11 ms | 9.1 ms | 27 ms | 583 ms |
+| dj similarity DESC | literal | 494 ms | 404 ms | 457 ms | 438 ms | 1505 ms | 1549 ms | 538 ms |
+| sa bind | bind | 2.0 ms | 1.7 ms | 6.8 ms | 24 ms | 10.0 ms | 26 ms | 491 ms |
+
+A case counts as a win when one index finds at least the other's share less 0.005 in less than
+0.9 times its time, or a share at least 0.02 higher:
+
+| proven | against | proven wins | proven loses | within 10% |
+|---|---|---|---|---|
+| 0.95 | HNSW, ef_search 40 | 29 | 3 | 1 |
+| 0.95 | VectorChord, 80 probes | 31 | 2 | 0 |
+| 0.99 | HNSW, ef_search 200 | 28 | 4 | 1 |
+| 0.99 | VectorChord, 320 probes | 26 | 3 | 4 |
+| 0.99 | HNSW, ef_search 200, max_scan_tuples 1,000,000 | 26 | 4 | 3 |
+
+Where HNSW and VectorChord lose, they mostly lose rows. Under the tenant filters (0.1 to 0.3% of
+rows), HNSW finds 0.80 to 0.925 of the true rows in 81 to 131 ms, and VectorChord with 320 probes
+0.93 to 1.000 in 68 to 82 ms; proven at 0.95 finds 0.960 to 1.000 in 44 to 99 ms. Under vecs's
+`@>` on a key that 10 rows have, VectorChord finds 0.02 to 0.09 of them in 213 to 952 ms (the GIN
+plan takes 1 ms, and Postgres picks it with HNSW and with proven).
+
+proven loses in two kinds of case:
+
+1. *Filters that keep no row* (LangChain's tenant that no row has, and a category that no row
+   of the collection has, both by `jsonb_path_match`). proven takes 1.84 to 1.91 s; HNSW 188 to
+   230 ms; VectorChord 214 ms with 80 probes and 955 to 982 ms with 320; the parallel plan 0.39
+   to 0.51 s. HNSW is fast here because its iterative scan stops: after `max_scan_tuples` rows
+   (20,000 by default) or when it fills its memory (`hnsw.scan_mem_multiplier`), it returns what
+   it has. Its answer of no rows is right only because no row passes. In Haystack's category
+   5000, where 3 rows with embeddings pass, HNSW returns none of them in 199 to 211 ms, also with
+   `max_scan_tuples` at 1,000,000, and VectorChord 0.1 to 0.4 of them in 220 to 988 ms. proven
+   returns all 3 in 1.9 s, by an exact scan that ends in a pass over the table in one process.
+   (The 3 rows with no embedding are in no vector index; the parallel plan returns them last.)
+2. *JSONB filters that keep a large share, with no statistics.* `meta->>'lang' = 'ja'` keeps
+   25% of the rows. Postgres has no statistics on the expression and takes 0.5% (its default for
+   an equality), and proven sizes its search for that share: about 50 times as many lists as 25%
+   needs. LangChain's PGVectorStore language filter: proven 24 ms, HNSW 3.1 ms; LlamaIndex's:
+   28 against 3.6 ms; vecs's `=`: 27 against 5.4 ms; PGVectorStore's year (4%): 21 against
+   9.3 ms. HNSW's iterative scan does not use the estimate.
+
+*Statistics on the expressions.* `frameworks.py stats` makes one statistics object a filtered
+JSONB expression (`CREATE STATISTICS docs_meta_0 ON (meta->>'lang') FROM docs`, ten in all; Postgres
+14 and later), then `ANALYZE docs`. Postgres then estimates each filter's share from the rows.
+At 0.95, with statistics:
+
+| case | proven 0.95 | with statistics | HNSW, ef_search 40 |
+|---|---|---|---|
+| PGVectorStore language (25%) | 24 ms | 3.0 ms | 0.975 / 3.1 ms |
+| LlamaIndex language (25%) | 28 ms | 0.990 / 3.6 ms | 0.970 / 3.6 ms |
+| vecs language `=` (25%) | 27 ms | 0.980 / 4.0 ms | 0.960 / 5.4 ms |
+| PGVectorStore year (4%) | 21 ms | 7.4 ms | 0.975 / 9.3 ms |
+| LlamaIndex tenant IN (0.2%) | 0.960 / 99 ms | 0.990 / 78 ms | 0.800 / 120 ms |
+| Haystack category 5000 (3 of 6 rows pass) | 1,917 ms | 506 ms | 0 of 6 rows / 204 ms |
+
+With statistics, Postgres picks the parallel plan for Haystack's category 5000 (506 ms), as it
+should. Three cells lose a little share and stay above the target: LlamaIndex's category as a
+float, 1.000 → 0.970; Haystack's category, 1.000 → 0.970; LangChain's smallest collection,
+1.000 → 0.975. The filters that keep no row take as long as before: `jsonb_path_match` is a
+function call, not an expression the statistics cover. README now advises statistics on each
+JSONB expression an application filters by, or the key as a filter column of the index.
+
+**Plans forced generic (pg_proven `b468b9d` and `7c2a81b`, library d8a7cda8).** Under
+`plan_cache_mode = force_generic_plan`, four cases bind their filter's value and the LIMIT as
+parameters (LangChain's PGVectorStore year, tenants and language; LlamaIndex's async category).
+proven's index then lost to a parallel sequential scan, 364 to 447 ms, where HNSW at `ef_search` 40
+took 3.0 to 37 ms (0.875 to 0.975 of the rows) and VectorChord at 320 probes 16 to 26 ms (0.96 to
+1.000). The cause was P70's fix for generic plans. A plan whose filter holds a parameter was priced
+as if the filter kept one row, so that in auto mode the plan cache keeps making plans for the
+values; and a scan with a guessed share read every list, because a search sized by the guess lost
+rows for good. Forced, the price made the planner take the sequential scan even where the exact
+scan would take 39 to 73 ms.
+
+The share test (`64d3c57`) now catches a search whose rows pass less often than its share says, so
+the guess need only size the first search. `b468b9d` prices a plan forced generic from the guess
+and lets the share test replace the search of every list. A sub-agent reviewed it and found:
+
+- *Certain:* where the share test cannot run, a guessed search now lost rows for good: no LIMIT
+  in reach of the scan (an Incremental Sort above it for `ORDER BY embedding <=> $1, id`, a cursor,
+  `LIMIT (SELECT ...)`), or `proven.probes` set. `7c2a81b` reads every list again there.
+- *Likely:* a value far rarer than the guess, where a B-tree on the column served the old plan in
+  about 1 ms, would now take the proven scan and its exact searches. `7c2a81b` prices the plan at a
+  tenth of the guessed share.
+- *Possible:* the setting is read when the plan is made, and Postgres keeps a saved plan when it
+  changes; `EXPLAIN (GENERIC_PLAN)` and SPI's CURSOR_OPT_GENERIC_PLAN make generic plans the
+  setting does not name. `7c2a81b` prices those as forced (the planner hook records the option);
+  the saved-plan cases are documented.
+- *Certain:* check.sql's case passed with or without the share test. once.py X18 now tests the
+  mechanism: 20,000 rows, `price < $2` at 0.95, forced generic. A value that keeps 1% found 0.985 of
+  the true rows, and every one of its 20 queries searched again, wider; 30% found 0.945; the first
+  search read 90 lists, not all. Ordered by distance and then id (an Incremental Sort), and with
+  `proven.probes` set, each search read every list and all 20 queries gave the exact rows. In auto
+  mode, 8 runs still got plans for the values.
+
+On d8a7cda8, against 1d14294a (medians, share found):
+
+| case, forced generic | 0.99 | 0.95 | 0.9 |
+|---|---|---|---|
+| PGVectorStore year (4%) | 420 → 25 ms | 434 → 22 ms | 447 → 17 ms |
+| PGVectorStore tenants `= ANY` (0.3%) | 392 → 64 ms | 1.000 → 0.975; 406 → 56 ms | 1.000 → 0.950; 396 → 45 ms |
+| PGVectorStore language (25%) | 408 → 26 ms | 439 → 20 ms | 424 → 18 ms |
+| LlamaIndex async category (1%) | 364 → 40 ms | 404 → 34 ms | 1.000 → 0.940; 393 → 29 ms |
+
+No case found less than the target less 0.02 at any target, and the same queries with values in
+the SQL took the same time as before. One case changed plan between the runs: vecs's `@>` category
+at 1%, a GIN bitmap scan (13 to 16 ms) before and a proven scan after (20 to 34 ms; 0.910 at 0.9).
+Both libraries plan it the same on the same statistics: the ANALYZE after the statistics run took a
+new sample, and Postgres now estimates 2% for the filter. check.sql passes (199 s, no false line),
+and the full once.py suite passes (148 checks).
+
+The correlated-filter cases (P63) show the same change on a million rows. pg-fold's cohere 1M
+table, a proven index only, forced generic, medians of 100 queries:
+
+| filter, forced generic | 1d14294a, every target | d8a7cda8 at 0.9 / 0.95 / 0.99 |
+|---|---|---|
+| `price < 10` (10%) | exact, 56 to 58 ms | 0.932 / 0.973 / 0.995 in 3.7 / 4.4 / 6.2 ms |
+| `price < 1` (1%) | exact, 152 to 155 ms | 0.937 / 0.983 / 0.997 in 30 / 35 / 42 ms |
+| same topic and `price < 10` | exact, 21 to 22 ms | 0.997 / 1.000 / 1.000 in 4.2 to 4.4 ms |
+| far topic and `price < 10` | exact, 19 to 20 ms | 0.995 / 0.998 / 0.991 in 4.1 to 4.8 ms |
+
+The exact setting took the same time on both libraries (57 and 157 ms). In auto mode both
+libraries gave the same results: `price < 1` found 0.944 / 0.979 / 0.998 in 12 to 17 ms, and
+`price < 10` found 0.942 / 0.979 / 0.995 in 2.3 to 3.6 ms. At 1%, a plan forced generic is now about 2.5 times
+slower than a custom plan, not 9 to 13 times, and finds the target. No query came up short.
