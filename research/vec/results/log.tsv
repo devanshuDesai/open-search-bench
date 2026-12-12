@@ -10765,3 +10765,13 @@ levels=128,128,256,256	clip=4	k=10	probe=316/316	recall=1.0000	identical=20/20	m
 2026-12-12T19:35:48	frameworks	cohere-1m/halfvec	case=dj similarity DESC	mode=literal	index=plain	set=proven.recall = 0.9	queries=10	ms=439.37	max_ms=476.4	ref_ms=461.5	rows=5.0	ref_rows=5.0	differ=0	recall=1.0000	plan=Limit > Gather Merge > Sort > Parallel Seq Scan	ref_plan=Limit > Gather Merge > Sort > Parallel Seq Scan	build=d1637ac2
 2026-12-12T19:35:52	frameworks	cohere-1m/halfvec	case=sa bind	mode=bind	index=plain	set=proven.recall = 0.9	queries=10	ms=1.91	max_ms=6.6	ref_ms=438.7	rows=5.0	ref_rows=5.0	differ=1	recall=0.9800	plan=Limit > Index Scan docs_proven	ref_plan=Limit > Gather Merge > Sort > Parallel Seq Scan	build=d1637ac2
 2026-12-12T19:35:52	frameworks	cohere-1m/halfvec	case=sa bind	mode=generic	index=plain	set=proven.recall = 0.9	queries=10	ms=1.53	max_ms=6.2	ref_ms=438.7	rows=5.0	ref_rows=5.0	differ=1	recall=0.9800	plan=Limit > Index Scan docs_proven	ref_plan=Limit > Gather Merge > Sort > Parallel Seq Scan	build=d1637ac2
+2026-12-12T20:17:02	cliff	cohere-1m/halfvec	index=docs_proven	rank=5000	proven_ms=172.47	passes=0/9	seq_ms=286.11	nq=3	build=d1637ac2
+2026-12-12T20:17:02	cliff	cohere-1m/halfvec	index=docs_proven	rank=15000	proven_ms=361.84	passes=0/9	seq_ms=307.22	nq=3	build=d1637ac2
+2026-12-12T20:17:02	cliff	cohere-1m/halfvec	index=docs_proven	rank=25000	proven_ms=1281.78	passes=9/9	seq_ms=318.99	nq=3	build=d1637ac2
+2026-12-12T20:17:02	cliff	cohere-1m/halfvec	index=docs_proven	rank=30000	proven_ms=1261.41	passes=9/9	seq_ms=310.11	nq=3	build=d1637ac2
+2026-12-12T20:17:02	cliff	cohere-1m/halfvec	index=docs_proven	rank=35000	proven_ms=1226.58	passes=9/9	seq_ms=308.48	nq=3	build=d1637ac2
+2026-12-12T20:17:02	cliff	cohere-1m/halfvec	index=docs_proven	rank=50000	proven_ms=1223.39	passes=9/9	seq_ms=285.0	nq=3	build=d1637ac2
+2026-12-12T20:17:02	cliff	cohere-1m/halfvec	index=docs_proven	rank=100000	proven_ms=1218.39	passes=9/9	seq_ms=306.78	nq=3	build=d1637ac2
+2026-12-12T20:17:02	cliff	cohere-1m/halfvec	index=docs_proven	rank=190000	proven_ms=1197.28	passes=9/9	seq_ms=304.13	nq=3	build=d1637ac2
+2026-12-12T20:17:02	cliff	cohere-1m/halfvec	index=docs_proven	rank=400000	proven_ms=1252.27	passes=9/9	seq_ms=308.23	nq=3	build=d1637ac2
+2026-12-12T20:17:02	cliff	cohere-1m/halfvec	index=docs_proven	rank=990000	proven_ms=1182.4	passes=9/9	seq_ms=297.43	nq=3	build=d1637ac2
