@@ -22,6 +22,7 @@ three of them with no embedding (a document Haystack stored before it was embedd
 
   python -I lab/vec/frameworks.py setup                      # load cohere-1m, build a GIN and a proven index
   python -I lab/vec/frameworks.py run [--nq 20] [--cases lc1,li] [--index plain|coll] [--set "SET proven.recall = 0.95"]
+  python -I lab/vec/frameworks.py stats | nostats            # make (or drop) statistics on the JSONB expressions the cases filter by
 
 `--index coll` builds a proven index with the collection as a filter column (`(embedding, collection_id)`) and
 drops the plain one. Logged per case and mode (bind: psycopg's server-side binds; literal: values in the SQL text;
@@ -102,6 +103,21 @@ INDEXES = {
     "vchord": ("docs_vchord", "vchordrq (embedding halfvec_cosine_ops) WITH (options = $$\nresidual_quantization = true\n[build.internal]\n"
                               "lists = [2000]\nspherical_centroids = true\nbuild_threads = 4\n$$)"),
 }
+
+
+# `stats`: statistics on each JSONB expression a case filters by (Postgres 14+), so that the planner estimates the
+# share of rows each filter keeps from the data, not a fixed default (0.5% for `meta->>'k' = v`). Logged as `stats`.
+STATS = ["(meta->>'lang')", "(meta->>'tenant')", "(meta->>'cat')", "(meta->>'year')", "((meta->>'year')::integer)",
+         "((meta->>'tenant')::integer)", "((meta->>'cat')::float8)", "((meta->>'cat')::numeric)", "(meta->'lang')", "(meta->'year')"]
+
+
+def stats(a, make):
+    with psycopg.connect(a.dsn, autocommit=True) as c:
+        for i, e in enumerate(STATS):
+            c.execute(f"DROP STATISTICS IF EXISTS docs_meta_{i}")
+            if make:
+                c.execute(f"CREATE STATISTICS docs_meta_{i} ON {e} FROM docs")
+        c.execute("ANALYZE docs")
 
 
 def build(c, name, using):
@@ -273,7 +289,7 @@ def equivalent(c, q, got, ref):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("what", choices=["setup", "run"])
+    ap.add_argument("what", choices=["setup", "run", "stats", "nostats"])
     ap.add_argument("--dsn", default=DSN)
     ap.add_argument("--nq", type=int, default=20)
     ap.add_argument("--cases", default="", help="comma-separated prefixes of case names")
@@ -283,6 +299,8 @@ def main():
     a = ap.parse_args()
     if a.what == "setup":
         return setup(a)
+    if a.what in ("stats", "nostats"):
+        return stats(a, a.what == "stats")
     ds = Dataset("cohere-1m")
     qs = [text(ds.queries[i]) for i in range(a.nq)]
     with psycopg.connect(a.dsn, autocommit=True) as c:
@@ -294,6 +312,7 @@ def main():
                 c.execute(f"DROP INDEX {other}")
         if name not in have:
             build(c, name, using)
+        n_stats = c.execute("SELECT count(*) FROM pg_statistic_ext WHERE stxrelid = 'docs'::regclass").fetchone()[0]
     prefixes = [p for p in a.cases.split(",") if p]
     cases = [x for x in CASES if not prefixes or any(x.name.startswith(p) for p in prefixes)]
     summary = []
@@ -309,7 +328,8 @@ def main():
                 rec = np.mean([recall(check, qs[i], got[i], ref[i]) for i in range(n)]) if n else float("nan")
                 row = dict(case=case.name, mode=mode, index=a.index, set=a.set.replace("SET ", "") or "-", queries=n, ms=f"{statistics.median(ms):.2f}", max_ms=f"{max(ms):.1f}",
                            ref_ms=f"{statistics.median(ref_ms):.1f}", rows=f"{np.mean([len(x) for x in got]):.1f}",
-                           ref_rows=f"{np.mean([len(x) for x in ref]):.1f}", differ=differ, recall=f"{rec:.4f}", plan=plan, ref_plan=ref_plan)
+                           ref_rows=f"{np.mean([len(x) for x in ref]):.1f}", differ=differ, recall=f"{rec:.4f}", plan=plan, ref_plan=ref_plan,
+                           **({"stats": n_stats} if n_stats else {}))
                 log("frameworks", "cohere-1m/halfvec", **row)
                 summary.append(row)
     print()
