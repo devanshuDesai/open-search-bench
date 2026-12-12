@@ -8267,3 +8267,67 @@ The exact setting took the same time on both libraries (57 and 157 ms). In auto 
 libraries gave the same results: `price < 1` found 0.944 / 0.979 / 0.998 in 12 to 17 ms, and
 `price < 10` found 0.942 / 0.979 / 0.995 in 2.3 to 3.6 ms. At 1%, a plan forced generic is now about 2.5 times
 slower than a custom plan, not 9 to 13 times, and finds the target. No query came up short.
+
+## P95. One partition per tenant: proven against an HNSW index on each partition (2026-12-12)
+
+**The question.** Many applications keep each tenant in a partition of its own
+(`PARTITION BY LIST (tenant)`), and Postgres gives each partition its own index. Two objections
+meet here. Round 11: a search across tenants reads every partition through a Merge Append, which
+starts each partition's index scan, so an index with a high fixed cost a scan loses. Round 12: the
+multi-tenant comparisons (P52, P67) set proven against one HNSW index over all tenants, not against
+an HNSW index on each tenant's partition, which is how HNSW users keep tenants apart.
+
+**Method.** `lab/vec/partitions.py` (new): the 1M rows of frameworks.py's `docs` that have a vector
+(Cohere 1M, `halfvec(768)`), in 100 partitions, the tenant being the row's id mod 100 (10,000 rows a
+partition). One index at a time on the partitioned table, so each partition has its own: proven
+with its defaults, or HNSW with pgvector's defaults (m 16, `ef_construction` 64). Cases: one tenant
+(as a literal, as a server-side bind, and as a generic plan, where Postgres prunes at run time),
+three tenants by `IN`, and all tenants at LIMIT 10 and LIMIT 100. 20 queries a case, one client;
+each query is compared with the same query planned with no index scans, distance by distance with
+ties allowed, and each plan is checked for the partitions it reads. The fw cluster on /dev/shm
+(pg-F, Postgres 18.7), pg_proven `7c2a81b` (library d8a7cda8). Two runs: shared_buffers 1 GB,
+each index once; then 3 GB, each index built once and each setting run twice (a and b). The table is
+1,566 MB.
+
+The first HNSW builds stopped at the harness's 120 s `statement_timeout`; partitions.py now sets it
+to 0 for the build.
+
+**Results at 3 GB** (medians in ms, recall in parentheses; the ranges cover the three forms of one
+tenant and the two runs):
+
+| case | proven 0.95 | proven 0.99 | proven exact | HNSW `ef_search` 40 | HNSW `ef_search` 200 | no index |
+|---|---|---|---|---|---|---|
+| one tenant | 0.76 to 0.87 (0.950) | 0.82 to 0.86 (0.995) | 1.07 to 1.19 | 1.51 to 2.00 (0.960) | 2.97 to 3.30 (0.990) | 4.6 to 9.2 |
+| three tenants, `IN` | 1.65 to 1.74 (0.970) | 1.79 (0.990) | 2.20 | 4.18 to 4.40 (0.995) | 11.65 (1.000) | 21.8 to 23.3 |
+| all tenants | 46.1 to 46.3 (0.995) | 56.2 (1.000) | 91.8 | 188 to 197 (0.975) | 442 (1.000) | 280 to 302 |
+| all tenants, LIMIT 100 | 74.8 to 76.3 (0.986) | 88.8 (0.997) | 126.7 | 197 to 200 (0.983) | 475 (0.999) | 274 to 302 |
+
+Builds: proven 63.7 s and 166 MB of index pages (the harness did not count its cache files, which
+are not relation pages); HNSW 142.3 s and 1,953 MB.
+
+**Results at 1 GB** (one run): one tenant, proven 0.88 to 1.17 ms at 0.95 and 1.18 to 1.39 exact,
+HNSW 2.0 to 2.1 ms at 0.96 and 3.0 to 3.8 at 0.99; three tenants, proven 1.96 ms (0.970), HNSW 5.6
+(0.995); all tenants, proven 49 ms (0.995) and 97 exact, HNSW 294 ms (0.990) and 1,023 (1.000); all
+tenants at LIMIT 100, proven 75 ms (0.986) and 139 exact, HNSW 281 (0.985) and 1,067 (0.998). The
+plan with no index took 530 to 613 ms across all tenants. HNSW's 100 indexes (1,953 MB) do not fit in
+1 GB of shared buffers. Builds: proven 65 to 71 s, HNSW 154 s.
+
+**What it shows.** In one tenant's partition, proven at 0.99 took 0.82 to 0.86 ms, against 2.97 to
+3.30 ms for HNSW at 0.99; at the lowest settings, 0.76 to 0.87 ms against 1.51 to 2.00. Across all
+100 partitions the Merge Append starts 100 scans: proven's exact search (92 ms) took less than
+HNSW at `ef_search` 40 (188 to 197 ms, 0.975) and than the plan with no index (280 to 302 ms).
+HNSW at 200 took longer than the plan with no index there. The loss: across three tenants HNSW at
+its lowest setting found more of the true rows (0.995 against proven's 0.970 at 0.95, which met its
+target); proven at 0.99 found 0.990 in 1.79 ms against HNSW's 0.995 in 4.2 to 4.4.
+
+**The share test under a Merge Append.** Round 12 found that each partition's scan reads the LIMIT's
+position, which counts rows from every partition, as its own rows: under a filter the planner
+overestimates, the share test could fire late. once.py X21 tests it: 100,000 rows in 8 hash
+partitions and in one table, `proven.recall` 0.95, LIMIT 10, 20 queries, two JSONB filters the
+planner takes at 0.5% and 1% where 12 rows and 0.2% pass. The partitioned table found 1.0 and 0.99 of
+the true rows, against 0.98 and 0.965 for the one table, on the library before and after round 12.
+The extra count is at most the LIMIT less one row, and each partition's scan searches for the whole
+LIMIT on its own, so each searches more than one table's scan would. We did not change the count.
+
+**Not measured.** 1,000 partitions (tenants of 1,000 rows), skewed tenant sizes on partitions,
+concurrent clients, and VectorChord on partitions.
