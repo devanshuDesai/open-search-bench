@@ -77,6 +77,7 @@ def index(c, a):
             c.execute(f"DROP INDEX {other}")
     if name not in have:
         c.execute("SET maintenance_work_mem = '2GB'")
+        c.execute("SET statement_timeout = 0")  # (an HNSW build over 100 partitions takes more than 120 s)
         t = time.perf_counter()
         c.execute(f"CREATE INDEX {name} ON parts USING {using}")
         mb = c.execute("SELECT sum(pg_relation_size(inhrelid)) FROM pg_inherits WHERE inhparent = %s::regclass", (name,)).fetchone()[0]
