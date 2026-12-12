@@ -20,10 +20,15 @@ interpreter lock. A sampler on a connection of its own reads `bitbm25.index_info
 (`SAMPLE_S`): the index's generation, pending rows, segments and merge debt, the largest excluded
 fraction (excluded / rows) of any listed segment, the unit `dead_percent_threshold` is in.
 `index_info` lists 64 segments one by one; `debt_unlisted_max` says how many more there were.
-A flush is seen as a sampler interval over which the pending list's rows fell (`flush_timeline`;
-flushes within one interval are one), and a write transaction is at a flush when it overlaps such
-an interval (`label_inserts`): at-flush figures are at the sampler's 1-s resolution, and include the
-transactions that merely ran in a flush's second.
+A write transaction is at a flush exactly when it published one: after each commit, outside the
+timed window, its writer reads `bitbm25.backend_flushes()` (`FLUSHES`: one counter in its backend's
+memory, which only that connection's statements raise; no index is read), and the rise is the
+transaction's flushes (`Insert.flushed`). The at-flush figures and `flushes` are those transactions'.
+The sampler's readings place each flush in time (`flush_timeline`, at its 1-s resolution: each
+interval over which the pending list's rows fell, flushes within one interval being one, and the
+slowest write transaction overlapping it, the flusher's own or one held behind it). The sampler is
+a ninth client: its `index_info` opens the index's view once a second, so it maps every new segment
+and sweeps once a minute (and would build a cache file a publisher failed to write).
 
     uv run python -m bench.writes --pg-search-docker --commit <ours, short> [--ours-setting NAME=VALUE ...] \\
         [--minutes 30] [--writers 8] [--rate 200] [--readers 8] [--rows 500000] [--index-options ...] [--out PATH]
@@ -49,6 +54,7 @@ engine: the rows change under the queries.
 import argparse
 import array
 import json
+import math
 import multiprocessing
 import random
 import re
@@ -67,6 +73,8 @@ TOP10 = "SELECT id FROM {t} WHERE body ==> %s ORDER BY bitbm25.score(ctid) DESC 
 # (in FROM, so index_info runs once a reading; a scalar subquery's output is pulled up and runs it
 # once for each expression that uses it)
 INFO = "SELECT i FROM bitbm25.index_info(%s::regclass) AS i"
+# the flushes this writer's backend has published (bitbm25 D3 review M11)
+FLUSHES = "SELECT bitbm25.backend_flushes()"
 # pg_search's segments: a row a visible segment (num_docs live, num_deleted deleted); read by column
 # name, the set of columns differing between its versions
 PG_SEARCH_INFO = "SELECT * FROM paradedb.index_info(%s::regclass)"
@@ -81,7 +89,7 @@ INDEX_STATE = {
 class Insert(NamedTuple):
     t: float  # seconds into the phase, at the transaction's start
     ms: float
-    flushed: bool  # it overlaps a sampler interval over which a flush emptied the pending list
+    flushed: float  # the flushes it published (its backend's backend_flushes() rose by that); NaN: not read (pg_search)
     generation: int  # the index's generation at the first reading after it
 
 
@@ -114,24 +122,20 @@ def _flush_intervals(samples: list[Sample]) -> list[tuple[int, int]]:
 
 
 def label_inserts(inserts, samples: list[Sample]):
-    """Write transactions as (t, ms) rows, labelled from the sampler's readings into `Insert`'s
-    columns (t, ms, flushed, generation): at a flush when [t, t + ms] overlaps a flush interval
-    (`_flush_intervals`), the generation the first reading at or after its end saw (the last
-    reading's when none is; NaN where the engine shows no generation)."""
+    """Write transactions as (t, ms, flushes) rows (flushes NaN where not read: pg_search's), into
+    `Insert`'s columns (t, ms, flushed, generation): the generation is the one the first reading at
+    or after its end saw (the last reading's when none is; NaN where the engine shows no
+    generation)."""
     import numpy as np
 
-    ins = np.asarray(inserts, dtype=float).reshape(-1, 2)
-    out = np.zeros((len(ins), 4))
-    out[:, :2] = ins
+    ins = np.asarray(inserts, dtype=float).reshape(-1, 3)
+    out = np.full((len(ins), 4), np.nan)
+    out[:, :3] = ins
     if not len(ins) or not samples:
         return out
     ts = np.array([s.t for s in samples])
-    gens = np.array([s.generation for s in samples], dtype=float)
-    start, end = ins[:, 0], ins[:, 0] + ins[:, 1] / 1000
-    flushed = np.zeros(len(ins), dtype=bool)
-    for a, b in _flush_intervals(samples):
-        flushed |= (start <= ts[b]) & (end >= ts[a])
-    out[:, 2] = flushed
+    gens = np.array([np.nan if s.generation is None else s.generation for s in samples], dtype=float)
+    end = ins[:, 0] + ins[:, 1] / 1000
     out[:, 3] = gens[np.minimum(np.searchsorted(ts, end, side="left"), len(ts) - 1)]
     return out
 
@@ -139,15 +143,15 @@ def label_inserts(inserts, samples: list[Sample]):
 def summarize(inserts, queries, reference, samples: list[Sample], threshold: float | None, window_s: float = WINDOW_S) -> dict:
     """The run's numbers and spec §9's two triggers for D3 (None when the run can't tell).
     `inserts` and `queries` are sequences of `Insert` and `Query`, or arrays of their columns.
-    Without pending-list readings (pg_search's, or none at all) the flush figures are None, not
-    observed; without a merge threshold, so is the debt trigger."""
+    The at-flush figures are the transactions that published a flush (`Insert.flushed`); without
+    flush counts (pg_search's writers read none) they are None, not observed, as is the flush
+    timeline without pending-list readings; without a merge threshold, so is the debt trigger."""
     import numpy as np
 
-    observed = any(s.pending is not None for s in samples)
-
     ins = np.asarray(inserts, dtype=float).reshape(-1, 4)
+    observed = bool(len(ins)) and not np.isnan(ins[:, 2]).all()
     q = np.asarray(queries, dtype=float).reshape(-1, 2)
-    at_flush = ins[ins[:, 2] != 0]
+    at_flush = ins[ins[:, 2] > 0]
     ref99 = _pct(np.asarray(reference, dtype=float), 99)
     p99 = _pct(q[:, 1], 99)
     windows = []
@@ -169,7 +173,7 @@ def summarize(inserts, queries, reference, samples: list[Sample], threshold: flo
         lo, hi = samples[a].t, samples[b].t
         over = ins[(ins[:, 0] <= hi) & (ins[:, 0] + ins[:, 1] / 1000 >= lo), 1]
         timeline.append({"t": lo, "t_end": hi, "pending_before": samples[a].pending, "pending_after": samples[b].pending, "generation": samples[b].generation, "segments": samples[b].segments, "inserts": len(over), "slowest_insert_ms": float(over.max()) if len(over) else None})
-    slowest = [f["slowest_insert_ms"] for f in timeline if f["slowest_insert_ms"] is not None]
+    flushers = at_flush[:, 1]
     return {
         "insert_p50_ms": p50,
         "insert_p99_ms": _pct(ins[:, 1], 99),
@@ -181,7 +185,7 @@ def summarize(inserts, queries, reference, samples: list[Sample], threshold: flo
         "reference_query_p99_ms": ref99,
         "query_p99_degradation": p99 / ref99 - 1 if p99 is not None and ref99 else None,
         "debt_max": max((s.debt for s in samples), default=None),
-        "flushes": int(len(np.unique(at_flush[:, 3]))) if observed else None,
+        "flushes": int(np.nansum(ins[:, 2])) if observed else None,
         "inserts": int(len(ins)),
         "inserts_at_flush": int(len(at_flush)) if observed else None,
         "queries": int(len(q)),
@@ -191,8 +195,8 @@ def summarize(inserts, queries, reference, samples: list[Sample], threshold: flo
         "debt_unlisted_max": max((s.unlisted for s in samples), default=None),
         "windows": windows,
         "flush_timeline": timeline,
-        "flusher_p50_ms": _pct(slowest, 50),
-        "flusher_max_ms": max(slowest, default=None),
+        "flusher_p50_ms": _pct(flushers, 50),
+        "flusher_max_ms": float(flushers.max()) if len(flushers) else None,
         "calls_for_d3": {
             "flush_spike": None if p99_at_flush is None else p99_at_flush > FLUSH_SPIKE * p50,
             "degraded_under_debt": None if threshold is None else any(
@@ -279,9 +283,12 @@ def _read(c, k: int, table: str, work, go_wall: float, stop) -> array.array:
 
 def _write(c, w: int, table: str, work, go_wall: float, stop) -> array.array:
     """A writer: a transaction of `batch` rows every `batch / rate` seconds on a steady schedule (a
-    slow one doesn't lower the rate), with its own deletes and rewrites. Returns (t, ms) rows, flat
-    (`label_inserts` adds the rest from the sampler's readings)."""
+    slow one doesn't lower the rate), with its own deletes and rewrites. Returns (t, ms, flushes)
+    rows, flat: the flushes it published, read from its backend's counter after its commit, outside
+    the timed window (NaN on an engine without one: pg_search); `label_inserts` adds the rest."""
     cfg, pool = work
+    counted = cfg.get("engine", "bitbm25") == "bitbm25"
+    flushes = c.execute(FLUSHES).fetchone()[0] if counted else math.nan
     writers, rows, batch, churn = cfg["writers"], cfg["rows"], cfg["batch"], cfg["churn"]
     rng = random.Random(cfg["seed"] * 100 + w)
     owned = list(range(w, rows, writers))  # the base rows this writer may delete and rewrite
@@ -302,8 +309,12 @@ def _write(c, w: int, table: str, work, go_wall: float, stop) -> array.array:
                 for i in rng.sample(owned, min(changed, len(owned))):
                     c.execute(f"UPDATE {table} SET body = %s WHERE id = %s", [pool[rng.randrange(len(pool))], i])
         ms = (time.perf_counter() - s) * 1000
+        published = math.nan
+        if counted:
+            now = c.execute(FLUSHES).fetchone()[0]
+            published, flushes = now - flushes, now
         owned += ids
-        out.extend((wall - go_wall, ms))
+        out.extend((wall - go_wall, ms, published))
         k += 1
     return out
 
@@ -390,7 +401,7 @@ def _phase(dsn: str, table: str, seconds: float, readers: int, qs: list[str], wr
         parts = [np.frombuffer(out, dtype=float) for r, _, out, _ in got if r == role]
         return np.concatenate(parts or [np.empty(0)]).reshape(-1, n)
 
-    return cols("reader", 2), label_inserts(cols("writer", 2), samples or [])
+    return cols("reader", 2), label_inserts(cols("writer", 3), samples or [])
 
 
 def _sampler(dsn: str, table: str, go_wall: float, stop, out: list[Sample], engine: str = "bitbm25", errors: list | None = None):
@@ -426,7 +437,7 @@ def measure(dsn: str, engine: str, reader: tuple[str | None, str], table: str, b
 
     from . import corpus
 
-    cfg = {"minutes": minutes, "writers": writers, "rate": rate, "readers": readers, "rows": rows, "batch": batch, "churn": churn, "seed": seed, "index_options": index_options}
+    cfg = {"minutes": minutes, "writers": writers, "rate": rate, "readers": readers, "rows": rows, "batch": batch, "churn": churn, "seed": seed, "index_options": index_options, "engine": engine}
     seconds = minutes * 60
     with _connect(dsn) as c:
         _, threshold = _sample(c, table, 0.0, engine)  # (the sampler reads this engine before anything runs)

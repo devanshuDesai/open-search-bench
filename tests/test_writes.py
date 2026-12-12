@@ -12,11 +12,12 @@ from bench import writes
 
 
 def test_writes_summary():
-    # 1,000 write transactions of 2 ms, one in a hundred at a flush (8 ms); flush 3 seen by two writers
-    inserts = [writes.Insert(t=i * 0.1, ms=2.0, flushed=False, generation=0) for i in range(1000)]
+    # 1,000 write transactions of 2 ms, one in a hundred published a flush (8 ms), and one more flush
+    # of 40 ms
+    inserts = [writes.Insert(t=i * 0.1, ms=2.0, flushed=0, generation=0) for i in range(1000)]
     for k, i in enumerate(range(50, 1000, 100)):
-        inserts[i] = writes.Insert(t=i * 0.1, ms=8.0, flushed=True, generation=k + 1)
-    inserts.append(writes.Insert(t=35.05, ms=40.0, flushed=True, generation=4))
+        inserts[i] = writes.Insert(t=i * 0.1, ms=8.0, flushed=1, generation=k + 1)
+    inserts.append(writes.Insert(t=35.05, ms=40.0, flushed=1, generation=4))
     # queries: 10 ms through the first 70 s, then 20 ms; the reference run's p99 is 10 ms
     queries = [writes.Query(t=i * 0.05, ms=10.0 if i * 0.05 < 70 else 20.0) for i in range(2000)]
     reference = [10.0] * 2000
@@ -28,7 +29,8 @@ def test_writes_summary():
     assert s["insert_p50_ms"] == 2.0
     assert s["insert_p99_ms"] == pytest.approx(8.0)
     assert s["insert_p99_at_flush_ms"] == pytest.approx(36.8)  # [8] * 10 + [40], linear interpolation
-    assert s["flushes"] == 10  # distinct generations among the inserts at a flush
+    assert s["flushes"] == 11  # the flushes the transactions published, each counted by its own
+    assert s["inserts_at_flush"] == 11 and s["flusher_max_ms"] == 40.0 and s["flusher_p50_ms"] == 8.0
     assert s["query_p50_ms"] == 10.0
     assert s["query_p99_ms"] == 20.0
     assert s["reference_query_p99_ms"] == 10.0
@@ -83,27 +85,40 @@ def readings():
 
 
 def test_label_inserts_from_the_readings():
-    rows = [(0.5, 10.0), (2.5, 600.0), (1.99, 20.0), (3.5, 1.0), (5.5, 1.0)]
+    rows = [(0.5, 10.0, 0), (2.5, 600.0, 1), (1.99, 20.0, 0), (3.5, 1.0, 0), (5.5, 1.0, 0)]
     got = writes.label_inserts(rows, readings())
-    # at a flush: those overlapping (2 s, 3 s]; generation: the first reading at or after the end
-    # (the last reading's past the last one)
-    assert [bool(f) for f in got[:, 2]] == [False, True, True, False, False]
+    # at a flush: exactly the transaction that published one, not the one that merely overlapped its
+    # second (1.99 s + 20 ms); generation: the first reading at or after the end (the last reading's
+    # past the last one)
+    assert list(got[:, 2]) == [0, 1, 0, 0, 0]
     assert list(got[:, 3]) == [1, 2, 2, 2, 2]  # (the one ending at 2.01 s: read at 3 s)
     assert list(got[:, 1]) == [10.0, 600.0, 20.0, 1.0, 1.0]
 
 
 def test_label_inserts_without_readings():
-    got = writes.label_inserts([(0.0, 1.0)], [])
-    assert got.shape == (1, 4) and not got[0, 2]
+    got = writes.label_inserts([(0.0, 1.0, 1)], [])
+    assert got.shape == (1, 4) and got[0, 2] == 1 and math.isnan(got[0, 3])
 
 
 def test_summary_flush_timeline():
-    inserts = writes.label_inserts([(0.5, 10.0), (2.5, 600.0), (1.99, 20.0), (3.5, 1.0)], readings())
+    inserts = writes.label_inserts([(0.5, 10.0, 0), (2.5, 600.0, 1), (1.99, 20.0, 0), (3.5, 1.0, 0)], readings())
     s = writes.summarize(inserts, [writes.Query(t=0.0, ms=1.0), writes.Query(t=1.0, ms=3.0)], [1.0], readings(), threshold=0.2)
+    # the timeline places the flush in its sampler second, with the slowest transaction overlapping it
     assert s["flush_timeline"] == [{"t": 2.0, "t_end": 3.0, "pending_before": 300, "pending_after": 20, "generation": 2, "segments": 4, "inserts": 2, "slowest_insert_ms": 600.0}]
+    # the at-flush figures are the flusher's alone
     assert s["flusher_p50_ms"] == 600.0 and s["flusher_max_ms"] == 600.0
-    assert s["flushes"] == 1 and s["inserts_at_flush"] == 2
+    assert s["flushes"] == 1 and s["inserts_at_flush"] == 1 and s["insert_p99_at_flush_ms"] == 600.0
     assert s["insert_max_ms"] == 600.0 and s["query_max_ms"] == 3.0
+
+
+def test_at_flush_is_exact_not_its_sampler_second():
+    """(D3 review M11) A transaction that ran in a flush's second without publishing it is not at a
+    flush, so the flush-spike trigger reads the flushers' latencies, undiluted."""
+    rows = [(2.0 + i * 0.01, 2.0, 0) for i in range(99)] + [(2.5, 50.0, 1)]
+    samples = [writes.Sample(t=float(k), debt=0.0, segments=3, unlisted=0, generation=1 + (k >= 3), pending=p) for k, p in enumerate([100, 200, 300, 20])]
+    s = writes.summarize(writes.label_inserts(rows, samples), [writes.Query(t=0.0, ms=1.0)], [1.0], samples, threshold=0.2)
+    assert s["inserts_at_flush"] == 1 and s["insert_p99_at_flush_ms"] == 50.0
+    assert s["calls_for_d3"]["flush_spike"] is True  # 50 ms > 10 x the 2 ms median
 
 
 def test_writers_run_nothing_but_their_transactions():
@@ -115,22 +130,54 @@ def test_writers_run_nothing_but_their_transactions():
     stop, seen = threading.Event(), []
 
     class Conn:
+        flushes, inside = 4, False
+
         def execute(self, sql, params=None):
-            seen.append(sql.split()[0])
+            seen.append(("in " if self.inside else "out ") + sql.split()[0])
+            if sql.startswith("INSERT"):
+                self.flushes += 1  # this transaction's insert flushed
+            self.row = (self.flushes,)
             return self
 
         def fetchone(self):
-            return (0, 0)
+            return self.row
+
+        @contextlib.contextmanager
+        def transaction(self):
+            self.inside = True
+            yield
+            self.inside = False
+            stop.set()
+
+    cfg = {"writers": 1, "rows": 10, "batch": 2, "churn": 0.5, "seed": 0, "rate": 1000}
+    out = writes._write(Conn(), 0, "t", (cfg, ["a b", "c d"]), time.time(), stop)
+    # the transaction runs its own statements alone; its flush count is read outside it (D3 review
+    # M11: backend_flushes(), one backend-local counter, after the commit and off the timed window)
+    assert seen == ["out SELECT", "in INSERT", "in DELETE", "in UPDATE", "out SELECT"]
+    assert writes.FLUSHES == "SELECT bitbm25.backend_flushes()"
+    assert len(out) == 3 and out[2] == 1  # one transaction: (t, ms, the flushes it published)
+
+
+def test_pg_search_writers_read_no_flush_count():
+    import contextlib
+    import threading
+    import time
+
+    stop, seen = threading.Event(), []
+
+    class Conn:
+        def execute(self, sql, params=None):
+            seen.append(sql.split()[0])
+            return self
 
         @contextlib.contextmanager
         def transaction(self):
             yield
             stop.set()
 
-    cfg = {"writers": 1, "rows": 10, "batch": 2, "churn": 0.5, "seed": 0, "rate": 1000}
+    cfg = {"writers": 1, "rows": 10, "batch": 2, "churn": 0.0, "seed": 0, "rate": 1000, "engine": "pg_search"}
     out = writes._write(Conn(), 0, "t", (cfg, ["a b", "c d"]), time.time(), stop)
-    assert seen == ["INSERT", "DELETE", "UPDATE"]
-    assert len(out) == 2  # one transaction: (t, ms)
+    assert seen == ["INSERT"] and len(out) == 3 and math.isnan(out[2])
 
 
 # ---- --pg-search-docker (lead decisions 22 and 25; D6): the same benchmark on pg_search, beside
@@ -220,7 +267,7 @@ def test_summary_without_a_pending_list_reads_not_observed():
     """With no pending list to read (pg_search), flushes and the at-flush figures read None (not
     observed), never 0; without a merge threshold the debt trigger is undecided."""
     samples = [writes.Sample(t=float(k), debt=0.1, segments=5, unlisted=0, generation=None, pending=None) for k in range(5)]
-    ins = writes.label_inserts([(0.5, 2.0), (2.5, 3.0)], samples)
+    ins = writes.label_inserts([(0.5, 2.0, math.nan), (2.5, 3.0, math.nan)], samples)
     s = writes.summarize(ins, [writes.Query(t=0.0, ms=1.0)], [1.0], samples, threshold=None)
     assert s["flushes"] is None and s["inserts_at_flush"] is None and s["flush_timeline"] == []
     assert s["insert_p99_at_flush_ms"] is None and s["flusher_p50_ms"] is None and s["flusher_max_ms"] is None
