@@ -4,8 +4,8 @@
 proven is an IVF index: as rows grow it has more lists, and a search at a fixed recall reads more of them. A graph's
 search grows more slowly with the rows (about with their logarithm) when the graph is in memory. On this machine the
 10M HNSW did not fit in memory, so the 1M to 10M comparison in REPORT is not of like with like. This script measures
-both in memory at 125,000, 250,000, 500,000 and 1,000,000 rows of Cohere 1M (halfvec(768), in the row), and fits
-time = a * rows^b at recall 0.95 and 0.99 for each engine.
+both in memory at 125,000, 250,000, 500,000 and 1,000,000 rows of Cohere 1M (halfvec(768), in the row). It logs each
+setting's recall and time; the fit of time against rows at a fixed recall is made from the logged rows (JOURNAL P103).
 
 For each size below 1M, a table `sc_<rows>` holds the first rows of `cohere_1m_s` (skewfilters.py made it; its HNSW,
 m 16 and ef_construction 200, and its proven index serve the 1M point), with the same column storage, and gets an HNSW
