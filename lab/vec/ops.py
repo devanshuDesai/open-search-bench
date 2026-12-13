@@ -1379,6 +1379,9 @@ def main():
         for node, b in ((RESTORED, None), (SUB2, None), (SUB1, None), (PRIMARY, None), (NEW18, None), (OLD17, BIN17)):
             if running(node, b):
                 stop(node, "fast", b)
+        for p in [*OPS.glob("bb*"), *OPS.glob("fc*")]:  # (a restored backup a failed test left running)
+            if running((p, RESTORED[1])):
+                stop((p, RESTORED[1]), "immediate")
     print("\n".join(f"{'pass' if ok else 'FAIL'}  {t}" for t, ok in results))
     return 0 if all(ok for _, ok in results) else 1
 
