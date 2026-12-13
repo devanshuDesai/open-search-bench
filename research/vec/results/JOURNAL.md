@@ -8867,8 +8867,14 @@ for it: the same machine and table, 2,000 lists, 500 queries, a different day.
 | 320 | 0.9970, 17.1 / 16.6 | 0.9945, 10.2 | 0.9932, 11.4 |
 
 What it shows:
-- `rerank_in_table` costs VectorChord time. At the same probes, it took 1.1 to 1.5 times as long
-  as the index that holds the vectors (not in turn, so the ratio is approximate).
+- This run cannot show what `rerank_in_table` costs. At the same probes, VectorChord took 1.1 to
+  1.5 times as long as the index that holds the vectors did on 12-03. But proven also took 1.2 to
+  1.5 times as long as on 12-03 (0.9715 in 1.02 to 1.13 ms against 0.9692 in 0.90; exact 22 to
+  24 ms against 15.4): the host has been slower since its restart (P88), and proven's build
+  changed. Each engine's time as a multiple of proven's at the nearest recall, on its own day:
+  1.78, 2.01, 3.05, 3.66, 7.92 and 9.67 on 12-03 (probes 10 to 320); 1.37 to 1.69, 1.96 to 2.13,
+  2.78 to 3.05, 4.17 to 4.67, 6.96 to 7.80 and 9.8 to 11.8 today. The quotient is 0.8 to 1.3.
+  (A review, round 13, found this.)
 - 4,000 lists help VectorChord above 0.95. Each list holds half as many rows, so a probe count
   gives lower recall in less time: 0.9845 in 5.6 ms, against 0.9895 in 8.8 to 9.0 ms at 2,000
   lists; 0.9945 in 10.2 ms, against 0.997 in 16.6 to 17.1 ms.
