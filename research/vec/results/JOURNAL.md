@@ -9784,3 +9784,46 @@ did not run proven's exact search under that filter in this run.
 **Not done.** proven under 1 in 100 above 4,096 lists, and its exact search there, in turn with
 this collection. Qdrant at m 48 or 64, with its vectors on disk, in distributed mode, or with a
 compiled client. More cores, other data.
+
+## P107. Round 16: a review of what is left, and six claims checked (2026-12-13)
+
+A sub-agent read REPORT, the README and the journal (no runs) and named the objections a buyer of a
+competing database would still raise, and the claims our evidence does not carry. We checked each
+claim against the journal before changing anything.
+
+**Claims checked.**
+
+| Claim (REPORT) | Finding | Done |
+|---|---|---|
+| Round 3: "Nothing else ran during the timings." | True for most tables, but the x86 kernel table says it was taken while builds ran, and some later timings (P92's HNSW, P105's build) ran beside other work | Reworded: each table that ran beside other work says so |
+| The Qdrant row led with "1.4 to 3.1 times less server CPU ... than the fastest of the four Qdrant setups" | All four used Qdrant's default graph. Against the larger graph (P106), proven costs 18% to 27% less near 0.98 | The row now leads with the strongest setup |
+| Near-duplicates: "proven's index is 4 MiB of pages against 539 MiB" | P102 says the codes are in the cache file; the REPORT row left that out. HNSW's differing rows were differences among near-equal distances (P102 says so) | The row names the cache file and calls HNSW's differences ties |
+| "Exact search now reads about 7 GB/s. That is this machine's memory bandwidth for one thread" | P102's `bw.py`: one copy process moves 19.9 GB/s (reads and writes), so one thread reads about 10 GB/s; exact search is at about 70% of that | Reworded: some gain is left, not twice |
+| The recall and scale rows did not cite P104 | True: P104's undershoot at 2M and 4M rows (0.99 found 0.977 at 2M; 0.85 found 0.793 at 4M) was in no REPORT row | Both rows now cite it, as an open fault |
+| "postgres_fdw still queries shards one after another" is a setup fault (log: `async_append=False`) | Partly. REPORT already gives the cause: the Limit node above each foreign scan rules out an async Append. But shards.py's comment said the four run at once | Comment corrected; a way to run them at once inside Postgres is on the list below |
+
+**Objections still open**, ranked by the review, with what we plan:
+
+1. "Without your Python client, Qdrant ties you on filtered search." Under 1 in 100 near 0.995 the two
+   cost the same server CPU (P106), and Qdrant's tenant setup costs less under 1 in 1,000 (P99). Every
+   queries-a-second figure had the clients on the server's 4 cores. Plan: `srvonly.sh` (written, not
+   run): servers on cores 0 to 2, a compiled client on core 3 (C with libpq; Rust with Qdrant's gRPC
+   crate), each reading the server's CPU at the moments its clock starts and stops.
+2. "Your index wants about 0.9 GB of RAM per million vectors; Qdrant with binary quantization keeps a
+   tenth." Every Qdrant run kept its storage in memory. Plan: Qdrant with vectors on disk and binary
+   quantization against proven, both under a memory limit.
+3. "The build you would ship has never run for long." The one-hour soak predates the read checks,
+   the current cache layout and masks. Plan: a long soak on the mask build with a standby, autovacuum
+   writing masks, and rebuilds.
+4. "The recall setting misses its target as the table grows" (P104). Plan: `proven_calibrate` at 2M
+   and 4M (queued; the first try failed on a catalog made before the function joined version 0.3.0),
+   then a finer build-time table if calibration is the only fix.
+5. "Your headline rows come from builds you no longer ship." The scorecard and the 10M tables
+   predate the read checks. Plan: one pinned build, one session, in turn.
+6. "The cache and mask files are outside the WAL: show a power cut." Every crash test kept the page
+   cache. Plan: only if a write-dropping layer (FUSE or dm-log-writes) works in this container.
+7. "You never timed the keyword half of hybrid search." Plan: reciprocal rank fusion in one SQL
+   statement against Weaviate's hybrid search on the same text and vectors.
+8. "Your harness has set competitors up wrong before." Weaviate's ACORN found 0.47 to 0.75 under an
+   uncorrelated 1% filter and we did not find why (P103). Plan: compare its results with its own flat
+   search on the same filter, query by query.
