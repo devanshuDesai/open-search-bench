@@ -8896,3 +8896,27 @@ What it shows:
 
 **Not done.** VectorChord without `rerank_in_table` in turn with proven (disk), more lists than
 4,000, a smaller epsilon, and more clients.
+
+## P101. Two small cuts in proven's fixed cost a query (2026-12-13)
+
+pg_proven d96aeae (library 80d68612) makes two changes from P99's profile:
+- A search that reads every list no longer calls `getrusage` before and after. It cannot wait on a
+  cache fault worth reporting.
+- The cache of filter bitsets keeps how many bits each bitset sets. A rescan with a cached filter
+  no longer counts 15,625 words again.
+
+Backend CPU a query on cohere_1m (pg-fold, 5,000 queries a case). The blocks ran old, new, new,
+old; each value is the mean of two blocks:
+
+| Case | 5c9e81a4 (ms) | 80d68612 (ms) | Change |
+|---|---|---|---|
+| 1 in 10,000, probes 0 | 0.370 | 0.361 | -2% |
+| 1 in 10,000, probes 1024 | 0.375 | 0.360 | -4% |
+| 1 in 1,000, probes 0 | 0.594 | 0.551 | -7% |
+| 1 in 1,000, probes 1024 | 0.582 | 0.539 | -7% |
+| 1 in 100, probes 0 | 1.499 | 1.430 | -5% |
+| 1 in 100, probes 1024 | 0.810 | 0.784 | -3% |
+| No filter, probes 1024 | 1.340 | 1.304 | -3% |
+
+The two blocks of one library differ by up to 0.06 ms at 1 in 100, probes 0, so only the cuts at
+1 in 1,000 are clearly larger than the noise. once.py passed 156 of 156 on this build.
