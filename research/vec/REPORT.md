@@ -3696,6 +3696,18 @@ which gives 4.0x).
 
 ## What it does worse, and what is not done
 
+*This list is round 1's (the index of 2026-11-27). Round 3 answers most of it; see "The
+objections, and the evidence" at the top of this report. L2: "Few dimensions" (SIFT 500k).
+Inserts after the build: "Inserts into a 1M index" and "Writes under load" (a background worker
+folds them in). Queries unlike the rows: "Drift". PRISM and pgvectorscale: round 2. More than 1M
+rows: "Cohere 10M in Postgres". Clients: 3,248 queries a second at 8 clients against HNSW's 839.
+Stored twice: "Storing the index once". x86: AVX-512 VNNI and AVX2 kernels ("What the x86 kernels
+changed"). Inner product, `halfvec` and `IN` lists: "New SQL features". `uuid` and `text` filter
+columns, and filters the index does not hold: "Filtered search". Still true today: the recall
+setting is a measurement, not a guarantee (`proven_calibrate` can now take it on your own
+queries); there is no proof on paper; there are no parallel index scans; and the in-process
+comparison with Faiss HNSW below was not run again.*
+
 - **It is linear.** Nothing here beats HNSW's growth rate. The approximate mode is an ordinary
   inverted-file scan with a good first-level code; beyond a few million rows a graph will win at
   0.95 recall by a growing margin, in the library and eventually in Postgres.
