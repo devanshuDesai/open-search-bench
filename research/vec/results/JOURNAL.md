@@ -8731,3 +8731,96 @@ against 20 to 22 ms. Across all 1,000 partitions, proven's 1,000 scans took 324 
 times as long, as each of the 1,000 scans prepares for 100 rows from a partition of 1,000. At this
 size a tenant's partition gains little from any vector index: the sequential scan of one partition
 takes under 1 ms.
+
+## P99. Against Qdrant set up for multitenancy (2026-12-13)
+
+**The question.** A review (round 12, objection 7) held that P87 to P91 ran Qdrant with a payload
+index on the tenant field but not as Qdrant's multitenancy guide says, and that the guide's setup
+might close proven's lead under selective filters. The guide: a keyword payload index on the
+tenant field with `is_tenant = true`, a graph per tenant (`payload_m` 16) and none over all points
+(`m` 0).
+
+**Method.** `lab/vec/qdrantbench.py load --tenant`: Qdrant 1.20.3, int8 scalar quantization (always
+in RAM), 2 segments as in P88 to P91, one collection a filter (field `m100`, `m1000` or `m10000`,
+the row's id mod N as a keyword). proven: pg-fold (Postgres 18.7, vectors in TOAST, pgvector's
+default), pg_proven library 5c9e81a4, its index with the four filter columns. Each system 500
+queries, one client for the latency, then 8 clients for the queries a second and the server's CPU
+a query. Each filter in turn: Qdrant, proven, proven, Qdrant (ABBA), Qdrant idle while proven ran
+(its CPU time did not move in any proven block). Scripts: `qrunI.sh` and `qrunJ.sh` (scratch);
+rows in log.tsv from 2026-12-13T05:47 to 06:14.
+
+**The first load of the 1-in-1,000 collection was killed.** Qdrant's storage was on a tmpfs, which
+counts against the machine's 16 GB memory limit, and it reached 15.8 GB while Qdrant indexed
+segments during the upload (the 1-in-100 load peaked at 7.8 GB). `--bulk` turns indexing off for
+the upload and back to the server's default after it, as Qdrant advises for bulk loads; storage
+then peaked at 5.5 GB (1 in 1,000) and 7.0 GB (1 in 10,000), and each collection was ready 70 s
+after the upload began. The collections are the same once indexed: 2 segments, every vector
+indexed, status green.
+
+**Results.** Ranges are over the two passes of each system. Server CPU is a query's CPU in the
+server process under 8 clients.
+
+| filter | Qdrant (tenant setup) | proven |
+|---|---|---|
+| 1 in 10,000 | 1.0 (oversampling 2): 1.03 to 1.22 ms, 4,075 to 4,692 q/s, CPU 0.33 to 0.37 ms | 1.0 (exact at every setting): 0.51 to 0.62 ms, 6,258 to 7,328 q/s, CPU 0.35 to 0.41 ms |
+| 1 in 1,000 | 0.9998 (oversampling 2): 1.18 to 1.38 ms, 3,208 to 4,310 q/s, CPU 0.38 to 0.48 ms | 1.0 (exact at every setting): 0.86 to 1.03 ms, 4,206 to 5,426 q/s, CPU 0.55 to 0.73 ms |
+| 1 in 100, ~0.97 | 0.9654 (ef 64, oversampling 2): 1.31 to 1.47 ms, 3,078 to 3,363 q/s, CPU 0.53 to 0.63 ms | 0.9748 (2,048 lists): 1.03 to 1.20 ms, 3,404 to 3,938 q/s, CPU 0.84 to 0.96 ms |
+| 1 in 100, ~0.983 | 0.9822 (ef 128, oversampling 2): 1.63 to 1.74 ms, 2,666 to 2,987 q/s, CPU 0.66 to 0.69 ms | 0.9830 (2,560 lists): 1.21 to 1.26 ms, 3,651 to 3,688 q/s, CPU 0.91 ms |
+| 1 in 100, ~0.99 | 0.9902 (ef 256, oversampling 2): 1.71 to 1.73 ms, 2,450 to 2,495 q/s, CPU 0.79 to 0.84 ms | 0.9888 (3,072 lists): 1.35 to 1.39 ms, 3,412 to 3,566 q/s, CPU 0.91 to 0.97 ms |
+| 1 in 100, ~0.993 and up | 0.9926 (ef 512, oversampling 2): 1.91 to 2.11 ms, 1,791 to 1,932 q/s, CPU 1.14 to 1.31 ms | 0.9946 (4,096 lists): 1.39 to 1.40 ms, 3,140 to 3,226 q/s, CPU 1.05 to 1.07 ms |
+
+Without rescoring (oversampling 1), Qdrant's int8 scores gave 0.926 under 1 in 1,000 and 0.950
+under 1 in 10,000 at every `ef`, and 0.889 to 0.906 under 1 in 100. Under 1 in 100 its lowest
+setting gave 0.8048 at 0.42 to 0.46 ms of CPU, below proven's lowest (0.9320 at 0.79 to 0.85 ms).
+
+**What it shows.**
+- One client waits less with proven at every filter and recall: 0.51 to 0.62 ms against 1.03 to
+  1.22 under 1 in 10,000, and 1.21 to 1.26 against 1.63 to 1.74 under 1 in 100 near 0.983. With 8
+  clients on the machine's 4 cores, proven served 14% to 71% more queries a second (means of the
+  two passes, against the Qdrant row beside it; 46% under 1 in 10,000 against Qdrant's best).
+- **Server CPU: the tenant setup is Qdrant's best yet, and it now costs less than proven under 1
+  in 1,000 and under 1 in 100 up to about 0.99.** Under 1 in 1,000, 0.38 to 0.48 ms against 0.55
+  to 0.73 (about 30% less); under 1 in 100 near 0.983, 0.66 to 0.69 against 0.91 (26% less); near
+  0.99, 13% less. Under 1 in 10,000 the ranges nearly meet (0.33 to 0.37 against 0.35 to 0.41).
+  From about 0.993 up, proven costs 7% to 19% less, at higher recall. Against P91 (Qdrant's earlier
+  setup, the same table in TOAST), the tenant setup cut Qdrant's CPU by about a fifth under 1 in
+  1,000 (0.527 there) and near 0.98 under 1 in 100 (0.80 to 0.85 there).
+- So proven's lead in latency and queries a second comes from the client side: Qdrant's Python
+  gRPC client spent 0.35 to 0.48 ms of CPU a query against psycopg's 0.12 to 0.16 (P90 found the
+  same). On a separate client machine, the server CPU above is what would bound each system's
+  queries a second.
+
+**Where proven's server CPU goes.** Stack samples (gdb, 300 a filter, of one backend running the
+benchmark's query in a loop; samples that waited for the client left out), on the same build:
+
+| share of the backend's CPU | 1 in 1,000 (208 samples) | 1 in 10,000 (204 samples) |
+|---|---|---|
+| the kernel's search, all | 44% | 44% |
+| of it: reading the kept rows' first level and bounds | 27% | 13% |
+| of it: read checks (CRC of the basis each query; row checks) | 15% | 20% |
+| rotating the query | 2% | 8% |
+| the executor's exact distances (vectors read from TOAST) | 16% | 19% |
+| sending the result (`send`) | 10% | 16% |
+| heap fetches, rescan, planner and executor start | the rest | the rest |
+
+- The read checks cost about 0.05 to 0.06 ms a query in the basis alone: a search checks the
+  basis's CRC as it rotates the query with it (512 rows of 768 floats, 1.5 MB), at every filter. Qdrant's
+  vector storage, quantized vectors and graph code hold no such check (its source's matches for
+  crc32, checksum and xxhash are in its id tracker logs and two payload index files). So part of
+  the gap is work proven does that Qdrant does not: a check of every cache read against damage
+  below the file system (P84).
+- We weighed two ways to check the basis once instead of each query, and built neither: a checked
+  copy in each backend (P65 found that the f16 copies cost 11% to 17% of queries a second at 64
+  clients: each pushes the others out of the processor's cache), and locking the mapped basis in memory
+  (`mlock`) and trusting it once checked. Locked pages are never read again from the device, but a
+  write through the page cache (once.py V4 to V6 damage the file so) still changes them. A check
+  fused into the rotation would cost about what the CRC does. Not done.
+- The rows read from TOAST (16% to 19%) are the executor's: it computes each returned row's exact
+  distance from the table's vector (about 11 rows a query; the scan hands out lower bounds). With
+  the vectors kept in the row, P90 measured 15% less CPU under 1 in 10,000 and 8% less under 1 in
+  1,000.
+- Each search with no list left out calls `getrusage` once for nothing (about 3%): its page-fault
+  count is used only by searches of some lists. A one-line fix, not yet built.
+
+**Not done.** Qdrant with its vectors on disk (here int8 in RAM, float vectors for rescoring on
+mmap in a tmpfs), a compiled Qdrant client, more cores, other data.
