@@ -8693,6 +8693,9 @@ collection holds 90%. The plan cache in auto mode, the default, keeps the plans 
 this statement: with its LIMIT a parameter, the generic plan costs 200 times more (102,326 against
 510). README says so.
 
+**Checks on library 5c9e81a4 (pg_proven `7dee46b`).** `tests/once.py`, all tests: 156 of 156 checks in one run
+(about 37 minutes).
+
 ## P98. 1,000 partitions of 1,000 rows (2026-12-13)
 
 **The question.** P95 left 1,000 partitions unmeasured. With 1,000 rows in a partition an index
