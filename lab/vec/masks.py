@@ -8,9 +8,14 @@ One throwaway cluster of the benchmark's build ($VECBENCH_PG), on loopback port 
 MASKS_DIR (removed at the start and the end). For each share s in SHARES (percent of the rows):
 two tables, m<s>a and m<s>b, each the first ROWS rows of Cohere 1M as halfvec, each with a proven
 index. In both, the same rows are deleted (ids whose id mod 20 falls below s/5), then VACUUM: each
-vacuum writes a mask. Then proven_fold on m<s>b writes a whole cache of the live rows; m<s>a keeps
-its mask. Checked: m<s>a has a mask and m<s>b has none; the exact search (proven.recall = 1) of each
-query gives the same ids on both tables, and the same as a sequential scan for the first 20.
+vacuum writes a mask. Then one row (the data set's row ROWS, not in either table) goes into both,
+and proven_fold on m<s>b folds it: a fold that is not a vacuum's writes a whole cache, the live rows
+of the masked file and the new row. m<s>a keeps its mask and holds the new row unfolded (a search
+reads it from the index pages). proven_fold folds nothing while no row waits, so without that row
+m<s>b would keep its mask too (the first run of this script, 2026-12-13 22:40, so compared a mask
+with a mask). Logged: each index's fold and cache file (proven_index_info) and the .mask files that
+name it. Checked: the exact search (proven.recall = 1) of each query gives the same ids on both
+tables, and the same as a sequential scan for the first 20.
 
 Then ROUNDS rounds, in turn: in each round each table (a then b, b then a in the next round) runs
 NQ queries at each setting in SETTINGS, one client. Logged per table, setting and round: median,
@@ -149,6 +154,7 @@ def main():
                 t0 = time.perf_counter()
                 c.execute(f"VACUUM {t}")
                 vac_s = time.perf_counter() - t0
+                c.execute(f"INSERT INTO {t} (id, embedding) VALUES (%s, %s)", (ROWS, HalfVector(ds.base[ROWS])))
                 fold_s = ""
                 if side == "b":
                     t0 = time.perf_counter()
@@ -156,11 +162,12 @@ def main():
                     fold_s = f"{time.perf_counter() - t0:.1f}"
                 live = c.execute(f"SELECT count(*) FROM {t}").fetchone()[0]
                 m = masks_of(t)
+                fold, cache = c.execute("SELECT fold, cache_file FROM proven_index_info(%s::regclass::oid)", (f"{t}_ix",)).fetchone()
                 exact, _ = answers(c, t, 1, qs)
                 truth[t] = exact
                 sc = scan(c, t, qs[:20])
                 log("masks", DS, step="setup", table=t, build=LABEL, rows=ROWS, share=s, live=live, build_s=f"{build_s:.1f}",
-                    vacuum_s=f"{vac_s:.2f}", fold_s=fold_s, masks=len(m), mask_bytes=sum(f.stat().st_size for f in m),
+                    vacuum_s=f"{vac_s:.2f}", fold_s=fold_s, fold=fold, cache_file=Path(cache or "").name, masks=len(m), mask_bytes=sum(f.stat().st_size for f in m),
                     exact_vs_scan_differ=sum(a != b for a, b in zip(exact[:20], sc)))
             same = sum(a != b for a, b in zip(truth[f"m{s}a"], truth[f"m{s}b"]))
             log("masks", DS, step="check", share=s, build=LABEL, exact_differ_a_b=same, nq=NQ)
