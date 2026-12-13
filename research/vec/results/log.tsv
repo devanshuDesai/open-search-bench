@@ -12689,3 +12689,15 @@ levels=128,128,256,256	clip=4	k=10	probe=316/316	recall=1.0000	identical=20/20	m
 2026-12-13T07:58:24	rollback_swap	cohere-1m	step=80d68612->70e983b2	restart_s=0.42	no_write_s=0.00	errors=12	other_errors=0	other=-	build=70e983b2
 2026-12-13T07:58:24	rollback_swap	cohere-1m	step=70e983b2->dedec913	restart_s=0.42	no_write_s=0.00	errors=8	other_errors=0	other=-	build=70e983b2
 2026-12-13T07:58:24	rollback_swap	cohere-1m	step=dedec913->70e983b2	restart_s=0.42	no_write_s=0.00	errors=4	other_errors=0	other=-	build=70e983b2
+2026-12-13T08:39:35	pg_run	glove-1m/halfvec	engine=proven	setting=probes=0	keep_one_in=1	k=10	recall=0.9995	ms_median=113.208	ms_mean=118.332	ms_p95=187.047	qps=8	pass_medians=112.32/113.21/131.84	nq=200	build=70e983b2
+2026-12-13T08:39:36	pg_run	glove-1m/halfvec	engine=proven	setting=probes=32	keep_one_in=1	k=10	recall=0.5710	ms_median=0.834	ms_mean=0.844	ms_p95=1.050	qps=1185	pass_medians=0.74/0.83/0.89	nq=200	build=70e983b2
+2026-12-13T08:39:37	pg_run	glove-1m/halfvec	engine=proven	setting=probes=64	keep_one_in=1	k=10	recall=0.6500	ms_median=0.891	ms_mean=0.903	ms_p95=1.195	qps=1108	pass_medians=0.87/0.89/0.91	nq=200	build=70e983b2
+2026-12-13T08:39:37	pg_run	glove-1m/halfvec	engine=proven	setting=probes=128	keep_one_in=1	k=10	recall=0.7130	ms_median=0.981	ms_mean=1.034	ms_p95=1.549	qps=968	pass_medians=0.96/0.98/1.12	nq=200	build=70e983b2
+2026-12-13T08:39:39	pg_run	glove-1m/halfvec	engine=proven	setting=probes=256	keep_one_in=1	k=10	recall=0.7750	ms_median=1.358	ms_mean=1.427	ms_p95=2.353	qps=701	pass_medians=1.24/1.36/1.39	nq=200	build=70e983b2
+2026-12-13T08:39:40	pg_run	glove-1m/halfvec	engine=proven	setting=probes=512	keep_one_in=1	k=10	recall=0.8195	ms_median=1.760	ms_mean=1.925	ms_p95=2.969	qps=519	pass_medians=1.72/1.76/1.79	nq=200	build=70e983b2
+2026-12-13T08:39:42	pg_run	glove-1m/halfvec	engine=proven	setting=probes=1024	keep_one_in=1	k=10	recall=0.8660	ms_median=2.041	ms_mean=2.296	ms_p95=3.860	qps=435	pass_medians=1.88/2.04/2.04	nq=200	build=70e983b2
+2026-12-13T08:39:44	pg_run	glove-1m/halfvec	engine=proven	setting=recall=0.9	keep_one_in=1	k=10	recall=0.9080	ms_median=2.480	ms_mean=2.814	ms_p95=5.103	qps=355	pass_medians=2.47/2.48/2.99	nq=200	build=70e983b2
+2026-12-13T08:39:49	pg_run	glove-1m/halfvec	engine=proven	setting=recall=0.95	keep_one_in=1	k=10	recall=0.9470	ms_median=4.912	ms_mean=5.553	ms_p95=9.672	qps=180	pass_medians=4.11/4.91/5.39	nq=200	build=70e983b2
+2026-12-13T08:39:56	pg_run	glove-1m/halfvec	engine=proven	setting=recall=0.99	keep_one_in=1	k=10	recall=0.9850	ms_median=7.574	ms_mean=9.634	ms_p95=16.363	qps=104	pass_medians=6.60/7.57/7.59	nq=200	build=70e983b2
+2026-12-13T08:41:37	pg_run	glove-1m/halfvec	engine=proven	setting=probes=0	keep_one_in=1	k=100	recall=0.9995	ms_median=121.932	ms_mean=125.919	ms_p95=181.859	qps=8	pass_medians=117.56/121.93/124.70	nq=200	build=70e983b2
+2026-12-13T08:41:39	pg_run	glove-1m/halfvec	engine=proven	setting=probes=32	keep_one_in=1	k=100	recall=0.4599	ms_median=1.476	ms_mean=1.520	ms_p95=1.880	qps=658	pass_medians=1.44/1.48/1.49	nq=200	build=70e983b2
