@@ -8329,8 +8329,8 @@ the true rows, against 0.98 and 0.965 for the one table, on the library before a
 The extra count is at most the LIMIT less one row, and each partition's scan searches for the whole
 LIMIT on its own, so each searches more than one table's scan would. We did not change the count.
 
-**Not measured.** 1,000 partitions (tenants of 1,000 rows), skewed tenant sizes on partitions,
-concurrent clients, and VectorChord on partitions.
+**Not measured.** 1,000 partitions (tenants of 1,000 rows; measured in P98), skewed tenant sizes on
+partitions, concurrent clients, and VectorChord on partitions.
 
 ## P96. Round 12: a review's faults, a differential fuzzer, and what both found (2026-12-13)
 
@@ -8464,3 +8464,267 @@ same limit: it skips a row nearer than the last row it returned (`hnswscan.c`), 
 return fewer rows than its LIMIT. The review and the fuzzer each found faults the other missed, and
 the second review found faults in the first round's fixes. X23 and X24 now hold those fixes in the
 suite.
+
+## P97. Framework queries at 200 a case, with intervals; VectorChord's one tenant win, and later searches sized from the share kept (2026-12-13)
+
+**The objection.** P94 compared proven, HNSW and VectorChord on the SQL that Python frameworks
+send, with 10 queries a case. A buyer can say that 10 queries prove nothing about a share of rows
+found, that P94 ran only the settings that suit proven, and that it never asked why VectorChord
+is close under the tenant filters.
+
+**The run.** The 16 tenant, category, language and year cases of P94 (12 queries; binds also as
+generic plans), 200 queries a case, the same reference rows for every index (`fw-refs200.json`),
+Cohere 1M as `halfvec(768)` from `/dev/shm`, shared_buffers 1 GB, one client, pg_proven library
+956cb379. Each cell gives the share of the true rows found and the median time; `log.tsv` also
+holds a 95% interval for each share (a bootstrap over the queries). proven runs at `proven.recall` 0.8, 0.85, 0.9, 0.95 and
+0.99; HNSW (pgvector 0.8.7, `iterative_scan = relaxed_order`) at `ef_search` 40 and 200; VectorChord
+(the unreleased commit of REPORT, `vchordrq.prefilter = on`, `epsilon` 1.9) at 80 and 320 probes. Each is run twice: with no
+statistics on the JSONB expressions, as frameworks leave them, and with the statistics README
+advises (`frameworks.py stats`).
+
+**proven meets every target.** The lowest share found in any case: 0.930 at 0.9, 0.970 at 0.95,
+0.992 at 0.99 (interval 0.987 to 0.996).
+
+No statistics (share found / median ms):
+
+| case | mode | proven 0.8 | 0.9 | 0.95 | 0.99 | HNSW ef 40 | ef 200 | VC 80 | VC 320 |
+|---|---|---|---|---|---|---|---|---|---|
+| hs cat (1%) | bind | 0.914 / 19.9 | 0.966 / 26.9 | 0.991 / 31.9 | 0.998 / 36.2 | 0.938 / 60.4 | 0.942 / 66.2 | 0.860 / 26.9 | 0.971 / 38.1 |
+| hs lang IS DISTINCT FROM (75%) | bind |  | 0.948 / 3.4 | 0.970 / 3.6 | 0.996 / 4.5 | 0.912 / 4.4 | 0.976 / 12.9 | 0.957 / 6.5 | 0.990 / 16.6 |
+| lc1 c0 cat IN (2%) | bind | 0.948 / 8.9 | 0.981 / 11.9 | 0.994 / 13.9 | 1.000 / 17.0 | 0.915 / 15.3 | 0.935 / 18.4 | 0.920 / 9.8 | 0.981 / 20.9 |
+| lc1 c0 cat IN (2%) | generic | 0.983 / 21.9 | 0.993 / 26.1 | 1.000 / 33.4 | 1.000 / 37.9 | 0.915 / 15.6 | 0.935 / 18.5 | 0.920 / 8.9 | 0.981 / 19.2 |
+| lc1 c0 tenant (jsonpath, 0.1%) | bind | 0.956 / 86.5 | 0.985 / 92.1 | 0.995 / 113.0 | 0.998 / 126.2 | 0.844 / 107.4 | 0.848 / 101.9 | 0.701 / 43.2 | 0.944 / 65.3 |
+| lc1 c0 tenant (jsonpath, 0.1%) | generic | 0.963 / 83.9 | 0.985 / 93.1 | 0.995 / 112.0 | 0.998 / 129.0 | 0.844 / 99.5 | 0.848 / 103.8 | 0.701 / 41.6 | 0.944 / 61.9 |
+| lc2 tenants ANY (0.3%) | bind | 0.907 / 30.3 | 0.959 / 36.1 | 0.986 / 41.5 | 0.998 / 47.4 | 0.917 / 67.0 | 0.920 / 72.2 | 0.841 / 20.4 | 0.966 / 32.8 |
+| lc2 tenants ANY (0.3%) | generic | 0.938 / 36.6 | 0.974 / 42.2 | 0.995 / 49.6 | 0.999 / 59.1 | 0.917 / 67.1 | 0.920 / 70.6 | 0.841 / 20.0 | 0.966 / 32.5 |
+| lc2 year (4%) | bind | 0.968 / 12.6 | 0.985 / 16.4 | 0.998 / 19.7 | 0.999 / 23.8 | 0.915 / 8.7 | 0.949 / 13.4 | 0.934 / 7.3 | 0.983 / 17.7 |
+| lc2 year (4%) | generic | 0.968 / 12.2 | 0.985 / 15.6 | 0.998 / 19.8 | 0.999 / 22.9 | 0.915 / 8.9 | 0.949 / 13.3 | 0.934 / 5.1 | 0.983 / 15.2 |
+| li cat float (1%) | literal | 0.914 / 20.3 | 0.966 / 27.2 | 0.991 / 30.6 | 0.998 / 36.5 | 0.938 / 60.0 | 0.942 / 63.8 | 0.860 / 25.4 | 0.971 / 36.8 |
+| li lang (25%) | literal | 0.987 / 15.7 | 0.993 / 21.2 | 0.998 / 25.6 | 1.000 / 30.8 | 0.896 / 4.7 | 0.968 / 13.1 | 0.965 / 6.3 | 0.989 / 16.1 |
+| li tags contains (2%) | literal | 0.899 / 11.5 | 0.952 / 16.2 | 0.985 / 17.6 | 0.997 / 22.3 | 0.926 / 31.8 | 0.935 / 36.0 | 0.895 / 15.9 | 0.978 / 27.4 |
+| li tenant IN (0.2%) | literal | 0.878 / 66.7 | 0.940 / 77.2 | 0.988 / 87.5 | 0.997 / 100.2 | 0.808 / 105.8 | 0.814 / 109.3 | 0.687 / 54.2 | 0.921 / 81.0 |
+| vecs lang @> (25%) | literal |  | 0.964 / 4.5 | 0.980 / 5.4 | 0.996 / 7.5 | 0.892 / 4.9 | 0.973 / 12.7 | 0.953 / 5.7 | 0.989 / 16.4 |
+| vecs year > (16%) | literal |  | 0.930 / 3.4 | 0.970 / 3.7 | 0.992 / 5.1 | 0.911 / 6.6 | 0.964 / 13.1 | 0.952 / 6.0 | 0.988 / 16.1 |
+
+With statistics:
+
+| case | mode | proven 0.8 | 0.9 | 0.95 | 0.99 | HNSW ef 40 | ef 200 | VC 80 | VC 320 |
+|---|---|---|---|---|---|---|---|---|---|
+| hs cat (1%) | bind | 0.868 / 14.7 | 0.938 / 17.3 | 0.984 / 21.3 | 0.997 / 25.0 | 0.936 / 63.5 | 0.940 / 66.1 | 0.855 / 26.3 | 0.969 / 39.0 |
+| hs lang IS DISTINCT FROM (75%) | bind | 0.846 / 1.9 | 0.941 / 2.0 | 0.963 / 2.2 | 0.995 / 2.5 | 0.922 / 4.4 | 0.978 / 12.8 | 0.960 / 6.4 | 0.992 / 16.3 |
+| lc1 c0 cat IN (2%) | bind | 0.909 / 7.5 | 0.969 / 6.9 | 0.993 / 8.7 | 1.000 / 10.9 | 0.921 / 15.9 | 0.938 / 21.9 | 0.910 / 11.1 | 0.983 / 20.2 |
+| lc1 c0 cat IN (2%) | generic | 0.966 / 12.9 | 0.989 / 15.5 | 0.998 / 19.4 | 1.000 / 23.7 | 0.921 / 16.3 | 0.938 / 18.7 | 0.910 / 9.1 | 0.983 / 19.7 |
+| lc1 c0 tenant (jsonpath, 0.1%) | bind | 0.956 / 84.2 | 0.985 / 90.0 | 0.995 / 108.8 | 0.998 / 126.9 | 0.839 / 106.5 | 0.845 / 105.4 | 0.699 / 44.7 | 0.925 / 62.9 |
+| lc1 c0 tenant (jsonpath, 0.1%) | generic | 0.963 / 85.4 | 0.985 / 91.7 | 0.995 / 114.8 | 0.998 / 127.1 | 0.839 / 103.3 | 0.845 / 105.8 | 0.699 / 47.1 | 0.925 / 61.8 |
+| lc2 tenants ANY (0.3%) | bind | 0.939 / 24.9 | 0.971 / 29.0 | 0.993 / 35.0 | 1.000 / 41.3 | 0.917 / 69.8 | 0.922 / 72.3 | 0.821 / 20.8 | 0.959 / 32.6 |
+| lc2 tenants ANY (0.3%) | generic | 0.886 / 13.8 | 0.958 / 16.6 | 0.985 / 20.9 | 0.998 / 24.3 | 0.917 / 68.0 | 0.922 / 71.9 | 0.821 / 19.5 | 0.959 / 32.1 |
+| lc2 year (4%) | bind | 0.896 / 3.6 | 0.953 / 4.2 | 0.980 / 5.3 | 0.998 / 6.5 | 0.914 / 8.9 | 0.950 / 13.3 | 0.922 / 7.8 | 0.981 / 18.3 |
+| lc2 year (4%) | generic | 0.896 / 3.3 | 0.953 / 4.1 | 0.980 / 5.0 | 0.998 / 6.5 | 0.914 / 8.8 | 0.950 / 13.4 | 0.922 / 5.0 | 0.981 / 15.6 |
+| li cat float (1%) | literal | 0.868 / 14.9 | 0.938 / 17.1 | 0.984 / 20.9 | 0.997 / 25.0 | 0.936 / 59.8 | 0.940 / 65.5 | 0.855 / 25.9 | 0.969 / 37.6 |
+| li lang (25%) | literal | 0.865 / 1.8 | 0.949 / 2.2 | 0.974 / 2.5 | 0.994 / 3.2 | 0.904 / 5.0 | 0.970 / 12.5 | 0.955 / 6.2 | 0.990 / 15.9 |
+| li tags contains (2%) | literal | 0.899 / 11.8 | 0.952 / 13.6 | 0.985 / 17.1 | 0.997 / 20.8 | 0.928 / 33.0 | 0.938 / 36.5 | 0.879 / 16.6 | 0.977 / 27.3 |
+| li tenant IN (0.2%) | literal | 0.871 / 60.2 | 0.934 / 67.3 | 0.986 / 77.2 | 0.997 / 85.2 | 0.801 / 112.2 | 0.807 / 113.0 | 0.697 / 52.0 | 0.917 / 78.0 |
+| vecs lang @> (25%) | literal | 0.849 / 2.0 | 0.940 / 2.3 | 0.967 / 2.5 | 0.991 / 3.3 | 0.904 / 4.8 | 0.973 / 12.6 | 0.954 / 5.6 | 0.987 / 16.2 |
+| vecs year > (16%) | literal | 0.852 / 2.3 | 0.934 / 2.8 | 0.971 / 3.1 | 0.994 / 4.0 | 0.914 / 6.7 | 0.965 / 13.3 | 0.944 / 6.0 | 0.983 / 16.1 |
+
+**Two ways to count.** P94's rule: one index wins a case where it finds at least the other's share
+less 0.005 in less than 0.9 times the time, or a share 0.02 higher. A Pareto count is stricter for
+proven: a point of HNSW or VectorChord counts as beaten only if some proven setting finds at least
+its share less 0.005 in no more time.
+
+| against | P94 rule (proven 0.95 / 0.99) | Pareto, no statistics | Pareto, statistics |
+|---|---|---|---|
+| HNSW, `ef_search` 40 and 200 | 16 of 16 at both; proven's interval above HNSW's in every case | 24 of 32 points (26 with targets 0.8 and 0.85) | 32 of 32 |
+| VectorChord, 80 probes | 16 of 16 | 17 of 32 points, with the lower targets | 25 of 32 |
+| VectorChord, 320 probes | 12 wins, 4 within 10% | (counted with 80 probes) | (counted with 80 probes) |
+
+Where HNSW keeps a point, it is a filter that keeps a large share with no statistics: Postgres
+takes 0.5% for `meta->>'lang' = 'ja'` (25%), and proven searches about 50 times the lists it needs
+(P94). With statistics, every HNSW point is beaten: the language filter at 25% (LlamaIndex), proven
+0.949 in 2.2 ms and 0.974 in 2.5 ms against HNSW's 0.904 in 5.0 ms and 0.970 in 12.5 ms; the year
+filter at 4%, proven 0.953 in 4.2 ms against 0.950 in 13.3 ms.
+
+**Where VectorChord keeps points (with statistics).** Seven points of 32:
+
+- LangChain's tenant by `jsonb_path_match` (0.1%), bind and generic, at both probe counts:
+  VectorChord 0.699 in 45 ms and 0.925 in 62 ms; proven's fastest is 0.956 in 84 ms.
+- LangChain PGVectorStore's tenants `= ANY` (0.3%), bind, 80 probes: 0.821 in 20.8 ms; proven
+  0.939 in 24.9 ms.
+- LlamaIndex's tenant `IN` (0.2%), 80 probes: 0.697 in 52 ms; proven 0.871 in 60 ms.
+- LangChain's category `IN` (2%), generic, 80 probes: 0.910 in 9.1 ms; proven 0.966 in 12.9 ms.
+
+In all but the first, VectorChord trades share for time at 80 probes, below the lowest share
+proven gives at 0.8. The first is a real loss: VectorChord at 320 probes finds 0.925 in 62 ms, and
+proven needs 84 ms at any target.
+
+**Why.** EXPLAIN (ANALYZE, BUFFERS), 30 queries, no statistics, medians:
+
+| index | rows the filter removed | query |
+|---|---|---|
+| proven 0.85 / 0.9 / 0.95 | 4,037 / 4,030 / 4,127 | 87 / 88 / 102 ms |
+| VectorChord 80 / 320 probes | 0 / 0 (checked inside the index) | 60 / 77 ms |
+| HNSW, `ef_search` 200 | 3,955 | 108 ms |
+
+VectorChord's prefilter checks the filter on each candidate before it ranks it, so the executor
+removes nothing. proven and HNSW hand out about 4,000 rows to find the 4 that pass.
+
+The rows themselves are not the cost. proven at 0.9, 20 queries, medians: handing out 4,000 rows
+from the index with no filter, 15.7 ms; with the filter applied above, 17.8 ms; the same 4,000
+rows fetched by id with the filter, 14.9 ms. The real query took 96 ms (minimum 27 ms).
+
+The search log (`client_min_messages = debug1`) shows where the rest goes. Postgres has no
+estimate for `jsonb_path_match` and guesses that it keeps 30%. proven's first search prepares 44
+rows from 221 of 15,622 lists. The share test (`64d3c57`) sees that the rows pass far less often,
+and each later search hands out four times the rows: 176 rows from 707 lists, 704 from 1,322,
+2,816 from 2,473, then 11,264 from 4,624. Four or five searches; each reads the lists the one
+before read, and the last one is sized for nearly three times the rows the LIMIT needs.
+
+**What one search costs.** An unfiltered query that makes one search of the sizes the tenant query
+used, 20 queries each, medians (`fwcost.py`):
+
+| rows prepared | lists read | one search, one row handed out | all rows handed out, with meta |
+|---:|---:|---:|---:|
+| 44 | 221 | 1.4 ms | 2.0 ms |
+| 320 | 926 | 3.7 ms | 8.3 ms |
+| 1,259 | 1,719 | 9.2 ms | 25.2 ms |
+| 2,816 | 2,473 | 16.8 ms | 45.9 ms |
+| 3,488 | 2,723 | 19.4 ms | 50.5 ms |
+| 6,976 | 3,725 | 33.3 ms | 101.9 ms |
+| 11,264 | 4,624 | 50.2 ms | 167.0 ms |
+
+About 0.6 ms, plus 3.2 µs for each row prepared, plus 3.1 µs for each list read; each row handed
+out with its meta adds about 10 µs. A later search prepares its rows again and reads again the
+lists the one before read. At four times each, the searches before the last cost a third of the
+last, and the last can be sized for up to four times the rows it needs.
+
+**The change (pg_proven `1410630`, `7dee46b`).** Where fewer rows than the LIMIT came through and
+they kept less than half the share the last search was sized for, the next search is sized for the
+share they kept: 1.5 times the LIMIT at that share (half a row counted where none came), from twice
+to 16 times the rows of the last search. After a first search through which no row came, the share
+test shows only that the share is below about a third of the plan's; then the next search grows to
+at most four times the rows, or 1,024. A first form with twice the LIMIT and no such cap
+(`1410630`) sized LlamaIndex's tenant `IN` (0.2%, guessed at 1%) from 2,478 rows to 27,480 in a
+quarter of its queries (172 ms), and made that case 9 to 16% slower; the cap removed the loss.
+
+LangChain's tenant query at 0.9, eight queries: before, 44 rows, then 176, 704, 2,816 and 11,264;
+now 44 rows, then 240 to 264, 648 to 2,268, and 2,216 to 6,017 (four searches in seven queries,
+five in one), 52 to 89 ms after the first query.
+
+**Results.** 200 queries a case, no statistics, medians; before = `956cb379`, after = `5c9e81a4`
+(`7dee46b`; run 1 on `cce0b7e3`, the same code), two runs with the settings in opposite order (share
+found / ms). vecs's share differs between runs: Postgres estimates its `@>` from the column's
+statistics, which each `ANALYZE` samples anew.
+
+| case | mode | target | before | after, run 1 | after, run 2 | after / before |
+|---|---|---|---|---|---|---|
+| LangChain tenant, `jsonb_path_match` (0.1%) | bind | 0.8 | 0.956 / 86.5 | 0.953 / 66.2 | 0.953 / 64.1 | 0.75 |
+| LangChain tenant, `jsonb_path_match` (0.1%) | bind | 0.9 | 0.985 / 92.1 | 0.974 / 71.1 | 0.974 / 72.2 | 0.78 |
+| LangChain tenant, `jsonb_path_match` (0.1%) | bind | 0.95 | 0.995 / 113.0 | 0.996 / 84.3 | 0.996 / 84.5 | 0.75 |
+| LangChain tenant, `jsonb_path_match` (0.1%) | bind | 0.99 | 0.998 / 126.2 | 0.996 / 94.7 | 0.996 / 97.8 | 0.76 |
+| LangChain tenant, `jsonb_path_match` (0.1%) | generic | 0.8 | 0.963 / 83.9 | 0.940 / 61.2 | 0.940 / 62.2 | 0.74 |
+| LangChain tenant, `jsonb_path_match` (0.1%) | generic | 0.9 | 0.985 / 93.1 | 0.971 / 66.0 | 0.971 / 68.9 | 0.72 |
+| LangChain tenant, `jsonb_path_match` (0.1%) | generic | 0.95 | 0.995 / 112.0 | 0.989 / 80.8 | 0.989 / 80.6 | 0.72 |
+| LangChain tenant, `jsonb_path_match` (0.1%) | generic | 0.99 | 0.998 / 129.0 | 0.994 / 91.7 | 0.994 / 91.3 | 0.71 |
+| LangChain PGVectorStore tenants `= ANY` (0.3%) | bind | 0.8 | 0.907 / 30.3 | 0.906 / 26.1 | 0.906 / 26.9 | 0.87 |
+| LangChain PGVectorStore tenants `= ANY` (0.3%) | bind | 0.9 | 0.959 / 36.1 | 0.956 / 31.1 | 0.956 / 29.9 | 0.85 |
+| LangChain PGVectorStore tenants `= ANY` (0.3%) | bind | 0.95 | 0.986 / 41.5 | 0.985 / 37.7 | 0.985 / 35.8 | 0.89 |
+| LangChain PGVectorStore tenants `= ANY` (0.3%) | bind | 0.99 | 0.998 / 47.4 | 0.998 / 45.2 | 0.998 / 42.6 | 0.93 |
+| LangChain PGVectorStore tenants `= ANY` (0.3%) | generic | 0.8 | 0.938 / 36.6 | 0.926 / 30.5 | 0.926 / 31.4 | 0.84 |
+| LangChain PGVectorStore tenants `= ANY` (0.3%) | generic | 0.9 | 0.974 / 42.2 | 0.963 / 34.5 | 0.963 / 35.9 | 0.83 |
+| LangChain PGVectorStore tenants `= ANY` (0.3%) | generic | 0.95 | 0.995 / 49.6 | 0.988 / 42.0 | 0.988 / 39.8 | 0.82 |
+| LangChain PGVectorStore tenants `= ANY` (0.3%) | generic | 0.99 | 0.999 / 59.1 | 0.993 / 51.1 | 0.993 / 48.8 | 0.85 |
+| LlamaIndex tenant `IN` (0.2%) | literal | 0.8 | 0.878 / 66.7 | 0.863 / 73.2 | 0.863 / 68.0 | 1.06 |
+| LlamaIndex tenant `IN` (0.2%) | literal | 0.9 | 0.940 / 77.2 | 0.934 / 77.3 | 0.934 / 76.2 | 0.99 |
+| LlamaIndex tenant `IN` (0.2%) | literal | 0.95 | 0.988 / 87.5 | 0.984 / 88.3 | 0.984 / 88.0 | 1.01 |
+| LlamaIndex tenant `IN` (0.2%) | literal | 0.99 | 0.997 / 100.2 | 0.997 / 99.3 | 0.997 / 100.6 | 1.00 |
+| vecs language `@>` (25%) | literal | 0.9 | 0.964 / 4.5 | 0.951 / 3.9 | 0.960 / 4.2 | 0.89 |
+| vecs language `@>` (25%) | literal | 0.95 | 0.980 / 5.4 | 0.975 / 4.4 | 0.979 / 5.0 | 0.87 |
+| vecs language `@>` (25%) | literal | 0.99 | 0.996 / 7.5 | 0.993 / 5.5 | 0.995 / 6.2 | 0.78 |
+
+The cases that do not search again (category, year and language filters) took 0 to 15% longer
+in the runs after than in the runs before, most at 0.8. The two libraries back to back, twice each,
+at 0.8 on those cases took the same time (old 9.8 to 26.8 ms, new 10.8 to 24.6 ms, the order
+changing from case to case); the rows before came from an earlier index build. In the same back to
+back runs, LangChain's tenant query took 89.8 and 97.4 ms on the old library and 71.5 and 72.5 ms on
+the new one (bind), 88.1 and 95.1 against 62.4 and 62.9 ms (generic).
+
+With statistics (`frameworks.py stats`; each run samples anew, so a share found can differ by
+0.01 to 0.02 between runs), LangChain's tenant query takes 0.71 to 0.83 times its time before at
+every target; the other five tenant and category cases change by -9 to +23%, with the share each
+finds.
+
+**VectorChord again, back to back.** One server start: VectorChord's index built anew and run at
+80 and 320 probes, then proven's index built anew and run (`5c9e81a4`), on the six cases where
+VectorChord came closest, no statistics, 200 queries a case (share found / median ms):
+
+| case | mode | proven 0.8 | 0.9 | 0.95 | 0.99 | VectorChord 80 | 320 |
+|---|---|---|---|---|---|---|---|
+| lc1 c0 tenant (jsonpath, 0.1%) | bind | 0.953 / 61.9 | 0.974 / 68.4 | 0.996 / 81.0 | 0.996 / 92.9 | 0.724 / 45.4 | 0.929 / 67.0 |
+| lc1 c0 tenant (jsonpath, 0.1%) | generic | 0.940 / 57.8 | 0.971 / 65.3 | 0.989 / 78.6 | 0.994 / 90.4 | 0.724 / 44.0 | 0.929 / 68.0 |
+| li tenant IN (0.2%) | literal | 0.863 / 69.3 | 0.934 / 74.7 | 0.984 / 87.4 | 0.997 / 98.7 | 0.695 / 55.9 | 0.924 / 82.2 |
+| lc2 tenants ANY (0.3%) | bind | 0.906 / 25.2 | 0.956 / 28.4 | 0.985 / 35.0 | 0.998 / 40.3 | 0.812 / 22.6 | 0.971 / 32.8 |
+| lc2 tenants ANY (0.3%) | generic | 0.926 / 27.9 | 0.963 / 32.3 | 0.988 / 37.4 | 0.993 / 45.5 | 0.812 / 22.5 | 0.971 / 32.4 |
+| lc1 c0 cat IN (2%) | bind | 0.948 / 9.2 | 0.981 / 10.8 | 0.994 / 14.0 | 1.000 / 16.9 | 0.914 / 10.2 | 0.985 / 21.3 |
+| lc1 c0 cat IN (2%) | generic | 0.983 / 22.4 | 0.993 / 26.4 | 1.000 / 32.8 | 1.000 / 38.6 | 0.914 / 9.3 | 0.985 / 19.9 |
+| hs cat (1%) | bind | 0.914 / 23.9 | 0.966 / 27.4 | 0.991 / 31.3 | 0.998 / 38.0 | 0.859 / 27.1 | 0.974 / 39.8 |
+| li cat float (1%) | literal | 0.914 / 21.3 | 0.966 / 24.8 | 0.991 / 30.2 | 0.998 / 35.1 | 0.859 / 25.9 | 0.974 / 37.7 |
+
+- LangChain's tenant query, the loss above: proven at 0.8 finds 0.953 in 61.9 ms (bind) and 0.940
+  in 57.8 ms (generic); VectorChord at 320 probes finds 0.929 in 67.0 and 68.0 ms. By P94's rule
+  proven wins both: a share 0.024 higher (bind), and 0.011 higher in 0.85 times the time
+  (generic).
+- LlamaIndex's tenant `IN`: proven at 0.9 finds 0.934 in 74.7 ms, VectorChord at 320 probes 0.924
+  in 82.2 ms (0.91 times the time, so not a win by the rule, but no Pareto point for VectorChord).
+- LangChain PGVectorStore's tenants `= ANY`: no win either way. VectorChord at 320 probes finds 0.971
+  in 32.8 ms (bind); proven finds 0.985 in 35.0 ms at 0.95 and 0.956 in 28.4 ms at 0.9.
+- At 80 probes VectorChord finds 0.70 to 0.91 of the rows, less than proven finds at its lowest
+  target here (0.86 to 0.98 at 0.8). proven offers no point that low, so none of those is matched.
+- LangChain's category filter under a forced generic plan: VectorChord wins (0.914 in 9.3 ms and
+  0.985 in 19.9 ms, against proven's 0.983 in 22.4 ms). Its cause is below.
+- VectorChord's shares moved by up to 0.029 between its two builds (LangChain tenant at 320 probes:
+  0.944, then 0.929); proven's were the same to three places after its rebuild.
+
+**A forced generic plan of a common collection.** LangChain's category filter under a forced
+generic plan took 1.7 to 2.5 times the time of the plans made for the values, and found more
+(0.983 at 0.8, against 0.948). The search log shows why: the plan for the values prepares 1,770
+rows from 1,075 lists (a share of 0.009), the generic plan 6,420 rows from 1,919 lists (0.0025).
+Postgres guesses `collection_id = $2` keeps a quarter of the rows (one of four collections); the
+collection holds 90%. The plan cache in auto mode, the default, keeps the plans for the values for
+this statement: with its LIMIT a parameter, the generic plan costs 200 times more (102,326 against
+510). README says so.
+
+## P98. 1,000 partitions of 1,000 rows (2026-12-13)
+
+**The question.** P95 left 1,000 partitions unmeasured. With 1,000 rows in a partition an index
+has little to save, and a fixed cost for each scan shows across all tenants, where the Merge Append
+starts 1,000 scans.
+
+**Method.** `lab/vec/partitions.py` with 1,000 partitions (the tenant is the row's id mod 1,000, so
+1,000 rows a partition), the pg-sb cluster (Postgres 18.7) at shared_buffers 3 GB, pg_proven
+library 956cb379, 20 queries a case. First HNSW on each partition (m 16, `ef_construction` 64), at
+`ef_search` 40 twice and 200 once; then proven on each partition, at `proven.recall` 0.95 twice,
+0.99, and exact. The first run of each, which builds the 1,000 indexes, took 4.0 minutes (HNSW) and
+4.3 minutes (proven), against 1.1 minutes for a run with the indexes built.
+
+**Postgres never uses HNSW here.** At both `ef_search` settings it reads each 1,000-row partition
+by a sequential scan and sorts (the harness flags each such plan). So the HNSW column is the plan
+with no index.
+
+Medians in ms (share found in parentheses where it is below 1.000):
+
+| case | no index (HNSW not chosen) | proven 0.95 | proven 0.99 | proven exact |
+|---|---|---|---|---|
+| one tenant, literal | 0.66 to 0.82 | 0.67 to 0.77 (0.985) | 0.67 | 0.60 |
+| one tenant, bind | 0.96 to 1.07 | 0.77 to 0.78 (0.985) | 0.88 | 0.79 |
+| one tenant, generic | 20.4 to 22.1 | 0.97 to 1.08 (0.985) | 1.28 | 1.10 |
+| three tenants, `IN` | 1.68 to 1.83 | 1.19 to 1.41 (0.985) | 1.11 | 1.11 |
+| all tenants | 378 to 381 | 324 to 333 | 348 | 348 |
+| all tenants, LIMIT 100 | 373 to 385 | 467 to 468 (0.998) | 450 | 457 |
+
+**What it shows.** For one or three tenants, proven took no longer than the scan of the
+partitions, and less under binds and generic plans: under a forced generic plan, 1.0 to 1.3 ms
+against 20 to 22 ms. Across all 1,000 partitions, proven's 1,000 scans took 324 to 348 ms against
+378 to 381 ms. The loss: all tenants at LIMIT 100 took 450 to 468 ms against 373 to 385 ms, 1.2
+times as long, as each of the 1,000 scans prepares for 100 rows from a partition of 1,000. At this
+size a tenant's partition gains little from any vector index: the sequential scan of one partition
+takes under 1 ms.
