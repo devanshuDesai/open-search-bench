@@ -19,7 +19,8 @@ filter columns), each filterable. The object's UUID is the row id (UUID(int=id))
 object, and to every shard's vector queue empty with its index ready.
 
 run: for each setting, the query set once untimed and three timed passes; the row logged is the middle pass, as
-pgbench.py logs. Settings: ef 16 to 1024, given with each query (vector_index_params); with --keep N, the filter
+pgbench.py logs. Settings: ef 16 to 1024, set on the collection (a schema update, read back; 1.41.3 ignored
+vector_index_params sent with each query); with --keep N, the filter
 m{N} = pgbench.residue(N), scored against the exact nearest of the rows that pass (pgbench.filtered_truth), with the
 server's default filter strategy and with ACORN, sweeping and PathSeer named. With --clients C, each setting runs again from C
 processes at once, each with its own channel; the row also gives the Weaviate process's CPU per query (srv_cpu_ms) and
@@ -207,18 +208,49 @@ def throughput(reqs, clients):
     return clients * len(reqs) / wall
 
 
+def configure(name, ef=None, strategy=None, cutoff=None):
+    """Set the collection's search settings (ef, filter strategy, flat-search cutoff) with a schema update, and read
+    them back: Weaviate 1.41.3 took no notice of vector_index_params sent with each query (a first run's recall was the
+    same at every ef), so each setting is the collection's own."""
+    import weaviate.classes.config as wc
+    client = connect()
+    try:
+        kw = {}
+        if ef is not None:
+            kw["ef"] = ef
+        if strategy:
+            kw["filter_strategy"] = getattr(wc.VectorFilterStrategy, strategy)
+        if cutoff is not None:
+            kw["flat_search_cutoff"] = cutoff
+        client.collections.get(name).config.update(
+            vector_config=wc.Reconfigure.Vectors.update(name="default", vector_index_config=wc.Reconfigure.VectorIndex.hnsw(**kw)))
+    finally:
+        client.close()
+    for _ in range(50):
+        cfg = http(f"/v1/schema/{name}")
+        vic = cfg.get("vectorConfig", {}).get("default", {}).get("vectorIndexConfig") or cfg.get("vectorIndexConfig") or {}
+        if (ef is None or vic.get("ef") == ef) and (cutoff is None or vic.get("flatSearchCutoff") == cutoff) and \
+                (not strategy or str(vic.get("filterStrategy", "")).lower() == strategy.lower()):
+            return vic
+        time.sleep(0.2)
+    sys.exit(f"the collection did not take ef={ef} strategy={strategy} cutoff={cutoff}: {json.dumps(vic)[:300]}")
+
+
 def run(ds, name, nq, clients, keep):
     ch, st = stub()
     Q = ds.queries[:nq]
     gt = pgbench.filtered_truth(ds, Q, keep, 10) if keep else ds.gt
     settings = [(f"ef={ef}", dict(ef=ef)) for ef in EFS]
     if keep:
-        settings += [(f"ef={ef},{s.lower()}", dict(ef=ef, strategy=s)) for s in ("FILTER_STRATEGY_ACORN", "FILTER_STRATEGY_SWEEPING", "FILTER_STRATEGY_PATHSEER")
-                     for ef in (64, 128, 256)]
+        # The default first (flat-search cutoff 40,000: a filter that keeps fewer objects is searched by brute force),
+        # then the graph under the filter (cutoff 1,000), with each strategy.
+        settings = [("default,flat_cutoff=40000", dict(ef=-1, cutoff=40000, strategy="ACORN"))]
+        settings += [(f"ef={ef},{s.lower()},flat_cutoff=1000", dict(ef=ef, strategy=s, cutoff=1000)) for s in ("ACORN", "SWEEPING", "PATHSEER")
+                     for ef in (32, 64, 128, 256, 512)]
     ver = version()
     for label, kw in settings:
-        label = label.replace("filter_strategy_", "")
-        reqs = [request(name, Q[i], keep=keep, **kw) for i in range(nq)]
+        vic = configure(name, **kw)
+        reqs = [request(name, Q[i], keep=keep) for i in range(nq)]
         passes = []
         for timed in (False, True, True, True):
             ids, ms, srv = [], np.empty(nq), np.empty(nq)
@@ -232,7 +264,8 @@ def run(ds, name, nq, clients, keep):
                 passes.append((ms, srv, ids))
         passes.sort(key=lambda p: np.median(p[0]))
         ms, srv, ids = passes[len(passes) // 2]
-        log("weaviate_run", ds.name, collection=name, version=ver, setting=label, keep_one_in=keep or 1, k=10,
+        log("weaviate_run", ds.name, collection=name, version=ver, setting=label, ef_config=vic.get("ef"), strategy_config=vic.get("filterStrategy"),
+            flat_cutoff_config=vic.get("flatSearchCutoff"), keep_one_in=keep or 1, k=10,
             recall=f"{recall(ids, gt[:nq], 10):.4f}", ms_median=f"{np.median(ms):.3f}", ms_mean=f"{ms.mean():.3f}",
             ms_p95=f"{np.quantile(ms, .95):.3f}", srv_ms_median=f"{np.median(srv):.3f}",
             pass_medians="/".join(f"{np.median(p[0]):.2f}" for p in passes), nq=nq)
@@ -240,6 +273,7 @@ def run(ds, name, nq, clients, keep):
             qps = throughput(reqs, clients)
             log("weaviate_clients", ds.name, collection=name, version=ver, setting=label, keep_one_in=keep or 1, clients=clients,
                 qps=f"{qps:.0f}", **pgbench.cpu_fields())
+    configure(name, ef=-1, strategy="ACORN", cutoff=40000)  # (the defaults again)
     ch.close()
 
 
