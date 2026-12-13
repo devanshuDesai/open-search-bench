@@ -1355,7 +1355,7 @@ def t_clean(ds):
     bouncer_stop()
     for node, b in ((RESTORED, None), (SUB2, None), (SUB1, None), (PRIMARY, None), (NEW18, None), (OLD17, BIN17)):
         drop(node, b)
-    for p in OPS.glob("bb*"):
+    for p in [*OPS.glob("bb*"), *OPS.glob("fc*")]:  # (restored backups: t_backup's and t_filecopy's)
         if running((p, RESTORED[1])):
             stop((p, RESTORED[1]), "immediate")
     shutil.rmtree(OPS, ignore_errors=True)
