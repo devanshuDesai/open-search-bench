@@ -13197,3 +13197,5 @@ levels=128,128,256,256	clip=4	k=10	probe=316/316	recall=1.0000	identical=20/20	m
 2026-12-13T19:17:14	scale10m	cohere-10m[:1000000]/halfvec	engine=hnsw	setting=hnsw.ef_search=1000	rows=1000000	lists=default	recall=0.9910	ms_median=32.022	ms_p95=41.463	pass_medians=31.24/32.02/35.45	index_mb=1953	build_s=714.2	build=8e9affdf
 2026-12-13T19:20:34	scale10m_build	cohere-10m[:2000000]/halfvec	engine=proven	rows=2000000	lists=default	seconds=198.2	index_mb=38	cache_mb=0	machine_mb_above_idle_peak=3517	build=8e9affdf
 2026-12-13T19:21:04	scale10m_truth	cohere-10m[:2000000]/halfvec	rows=2000000	queries=200	checked=5	mismatched=1	rows_scanned=1970823	build=8e9affdf
+2026-12-13T19:25:28	scale10m_build	cohere-10m[:1000000]/halfvec	engine=proven	rows=1000000	lists=default	seconds=81.8	index_mb=20	cache_mb=901	machine_mb_above_idle_peak=2145	build=8e9affdf
+2026-12-13T19:25:45	scale10m_truth	cohere-10m[:1000000]/halfvec	rows=1000000	queries=200	checked=5	mismatched=0	rows_scanned=1000000	outside_span=10302	build=8e9affdf
