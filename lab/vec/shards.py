@@ -12,7 +12,8 @@ builds the index it needs and drops the other. Two ways to query them:
              partitions are the shards' tables. Checked for exactness (proven's default search is
              exact, so the merged answer must equal the exact global top 10) and timed, both as a
              plain query on the partitioned table and through nearest(q, k), which sends the
-             LIMIT to every shard (see NEAREST).
+             LIMIT to every shard (see NEAREST), and through nearest_par(q, k), which sends the
+             query to the four shards at once with dblink's asynchronous calls (see NEAREST_PAR).
 
 Latency is the median over the queries, after one untimed pass; throughput runs C client threads,
 each doing scatter-gather. Recall is against the global exact top 10 (data/vec/cohere-1m/gt.i32).
@@ -32,7 +33,7 @@ sys.path.insert(0, __file__.rsplit("/", 1)[0])
 from common import Dataset, log, recall
 
 BIN = Path(os.environ.get("VECBENCH_PG", "~/vecbench/pg-bench")).expanduser().resolve() / "18.7" / "bin"
-DIR = Path("~/vecbench/shards").expanduser().resolve()
+DIR = Path(os.environ.get("SHARDS_DIR", "~/vecbench/shards")).expanduser().resolve()
 AS = ["runuser", "-u", "vecbench", "--"] if os.geteuid() == 0 else []
 SHARDS = [(DIR / f"shard{s}", 28941 + s) for s in range(4)]
 COORD = (DIR / "coord", 28940)
@@ -114,6 +115,7 @@ def setup(ds):
     with connect(COORD) as c:
         c.execute("CREATE EXTENSION vector")
         c.execute("CREATE EXTENSION postgres_fdw")
+        c.execute("CREATE EXTENSION dblink")
         c.execute(f"CREATE TABLE items (id int, embedding vector({ds.d})) PARTITION BY LIST ((id % 4))")
         for s, node in enumerate(SHARDS):
             c.execute(f"CREATE SERVER shard{s} FOREIGN DATA WRAPPER postgres_fdw OPTIONS (host 'localhost', port '{node[1]}', dbname 'postgres', "
@@ -217,6 +219,33 @@ LANGUAGE sql STABLE PARALLEL SAFE AS $$
 $$"""
 
 
+# postgres_fdw runs the four branches of nearest() one after another. This function sends the query to
+# the four shards at once, each on a dblink connection kept for the session (with a prepared statement,
+# so the vector's text crosses once), then reads the four results. Each dblink_get_result call waits for
+# its own shard only; the empty result after each is read to free the connection for the next call.
+NEAREST_PAR = """CREATE OR REPLACE FUNCTION nearest_par(q vector, k int) RETURNS TABLE (id int, distance float8)
+LANGUAGE plpgsql AS $f$
+#variable_conflict use_column
+DECLARE
+  s int;
+  conns text[] := coalesce(dblink_get_connections(), '{{}}');
+BEGIN
+  FOR s IN 0..{last} LOOP
+    IF NOT ('s' || s) = ANY (conns) THEN
+      PERFORM dblink_connect('s' || s, format('host=localhost port=%s user=bench dbname=postgres', {port0} + s));
+      PERFORM dblink_exec('s' || s, 'PREPARE nn(vector, int) AS SELECT id, embedding <=> $1 FROM items ORDER BY embedding <=> $1 LIMIT $2');
+    END IF;
+    PERFORM dblink_send_query('s' || s, format('EXECUTE nn(%L, %s)', q, k));
+  END LOOP;
+  RETURN QUERY SELECT r.id, r.d FROM (
+    {gets}
+  ) r ORDER BY r.d, r.id LIMIT k;
+  FOR s IN 0..{last} LOOP
+    PERFORM * FROM dblink_get_result('s' || s) AS t(id int, d float8);
+  END LOOP;
+END $f$"""
+
+
 def fdw(ds, nq=100):
     """Through the coordinator, proven at its default (exact) setting: the merged answer must equal
     the global exact top 10. Both ways: the plain query on the partitioned table, and nearest()."""
@@ -226,11 +255,14 @@ def fdw(ds, nq=100):
     with connect(COORD) as c:
         branches = "\n    UNION ALL ".join(f"(SELECT id, embedding <=> q AS distance FROM items_{s} ORDER BY embedding <=> q LIMIT k)" for s in range(len(SHARDS)))
         c.execute(NEAREST.format(branches=branches))
+        gets = "\n    UNION ALL ".join(f"SELECT * FROM dblink_get_result('s{s}') AS t(id int, d float8)" for s in range(len(SHARDS)))
+        c.execute(NEAREST_PAR.format(last=len(SHARDS) - 1, port0=SHARDS[0][1], gets=gets))
         q = ds.queries[0]
         ways = {"partitioned_table": "SELECT id FROM items ORDER BY embedding <=> %s LIMIT 10",
-                "nearest_function": "SELECT id FROM nearest(%s, 10)"}
+                "nearest_function": "SELECT id FROM nearest(%s, 10)",
+                "nearest_par_dblink": "SELECT id FROM nearest_par(%s, 10)"}
         for way, sql in ways.items():
-            plan = "\n".join(r[0] for r in c.execute("EXPLAIN (VERBOSE) " + sql, (q,)).fetchall())
+            plan = "\n".join(r[0] for r in c.execute("EXPLAIN (VERBOSE) " + sql, (q,)).fetchall()) if "dblink" not in way else ""
             print(plan)
             remote = [l for l in plan.splitlines() if "Remote SQL" in l]
             bad, ms = 0, []
