@@ -25,6 +25,9 @@ checked. One client; per setting, 200 queries once untimed and three timed passe
 Settings: proven.recall 0.85 to 0.995 (scaling.py's); HNSW ef_search 20 to 1,000.
 
     VECBENCH_PG=/root/vecbench/pg-sb python -I lab/vec/scale10m.py proven:1000000 proven_sqrt:1000000 hnsw:1000000
+
+With CALIBRATE=500, a proven index is calibrated (proven_calibrate) on 500 queries other than the 200 timed ones
+before its sweep, and logged as engine proven_cal or proven_sqrt_cal.
 """
 import os, subprocess, sys, threading, time
 from pathlib import Path
@@ -37,6 +40,7 @@ import pg10m
 from pg10m import connect, start, stop, used_mb
 
 NQ = 200
+CALIBRATE = int(os.environ.get("CALIBRATE", "0"))  # >0: proven_calibrate on that many other queries before the sweep
 SHM = Path("/dev/shm/scale10m_tmp")
 SETTINGS = {
     "proven": [f"proven.recall={r}" for r in (0.85, 0.9, 0.95, 0.97, 0.98, 0.99, 0.995)],
@@ -222,7 +226,7 @@ def heap_range(c, n, blocks, step=5000):
 
 
 def run(c, engine, n, name, lists, seconds, texts, gt):  # (the table's blocks for n prewarmed by main)
-    kind = "hnsw" if engine == "hnsw" else "proven"
+    kind = "hnsw" if engine == "hnsw" else "proven"  # (proven, proven_sqrt, and either with _cal)
     allidx = [r[0] for r in c.execute("SELECT indexrelid::regclass::text FROM pg_index WHERE indrelid = 'items'::regclass").fetchall()]
     flip = "UPDATE pg_index SET indisvalid = %s WHERE indexrelid = ANY(%s::regclass[])"
     sql = f"SELECT id FROM items WHERE id < {n} ORDER BY embedding <=> %s::halfvec LIMIT 10"
@@ -287,7 +291,15 @@ def main():
                               f"{share:.1%} of sampled blocks hold some)", flush=True)
                     c.execute("SELECT pg_prewarm('items', 'read', 'main', %s, %s)", spans[n][:2])
                     gt = truth(c, n, texts, name, spans[n], where, force=only) if engine != "hnsw" else np.fromfile(ROOT / pg10m.DS / f"gt-{n}.i32", dtype=np.int32).reshape(-1, 10)
-                    if not only:
+                    if not only and engine != "hnsw" and CALIBRATE:
+                        # proven_calibrate on queries other than the timed ones (Q[NQ:NQ+CALIBRATE]), then the sweep
+                        cal = "{" + ",".join(f'"{text(q)}"' for q in Q[NQ:NQ + CALIBRATE]) + "}"
+                        t0 = time.perf_counter()
+                        rows = c.execute("SELECT lists, recall FROM proven_calibrate(%s::regclass, %s::halfvec[], 10)", (name, cal)).fetchall()
+                        print(f"calibrated {name} on {CALIBRATE} queries in {time.perf_counter() - t0:.1f} s: "
+                              + " ".join(f"{l}:{float(r):.4f}" for l, r in rows), flush=True)
+                        run(c, engine + "_cal", n, name, lists, seconds, texts, gt)
+                    elif not only:
                         run(c, engine, n, name, lists, seconds, texts, gt)
                 finally:
                     if not os.environ.get("KEEP"):
