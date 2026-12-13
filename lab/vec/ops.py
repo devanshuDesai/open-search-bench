@@ -1,6 +1,6 @@
 """Does pg_proven stay correct in the multi-node and recovery setups enterprises run: point-in-time recovery from a
-base backup and a WAL archive, a base backup taken while folds rewrite the cache file, logical replication, a
-transaction-pooling connection pooler (pgbouncer), and pg_upgrade from 17?
+base backup and a WAL archive, a base backup or a file-level backup taken while folds rewrite the cache file,
+logical replication, a transaction-pooling connection pooler (pgbouncer), and pg_upgrade from 17?
 
 The checks are robust.py's: pg_proven's default search is exact, so in one snapshot (REPEATABLE READ) the index scan's
 ten distances must equal a sequential scan's, position by position. A restored node is also checked row by row: its
@@ -13,7 +13,7 @@ Throwaway clusters of the benchmark's Postgres build ($VECBENCH_PG) run as the O
 stopped and removed at the end. Data: Cohere 100k (768 d, cosine). Results go to the log as `ops` rows.
 
 Usage: python -I lab/vec/ops.py [test ...]    (default: all, in order, then clean)
-Tests: pitr backup logical pooler upgrade clean
+Tests: pitr backup filecopy logical pooler upgrade clean
 """
 import multiprocessing, os, re, shutil, signal, subprocess, sys, threading, time
 from pathlib import Path
@@ -822,6 +822,149 @@ def t_backup(ds):
     drop(PRIMARY)
 
 
+# ---------------------------------------------------------------- 2b. a file-level backup of a cache being written
+
+def file_copy(src, dst, rate=None):
+    """Copy a running cluster's directory as a file-level backup tool does between pg_backup_start and pg_backup_stop
+    (rsync, pgBackRest, a copy of a storage volume): every file as it is found, at `rate` bytes a second if given; a file
+    that vanishes after it was listed is skipped (rsync's "vanished file"). pg_wal's files, the replication slots,
+    postmaster.pid and .opts and the server's log are left out, as the Postgres documentation advises. Temporary files are copied: such tools do not skip them. Returns (files, vanished)."""
+    files = vanished = 0
+    for root, dirs, names in os.walk(src):
+        rel = Path(root).relative_to(src)
+        (dst / rel).mkdir(parents=True, exist_ok=True)
+        if rel in (Path("pg_wal"), Path("pg_replslot")):  # (the WAL is copied after pg_backup_stop)
+            dirs[:] = []
+            continue
+        for n in names:
+            if rel == Path(".") and n in ("postmaster.pid", "postmaster.opts", "server.log", "backup_label", "tablespace_map"):
+                continue
+            try:
+                with open(Path(root) / n, "rb") as f, open(dst / rel / n, "wb") as g:
+                    t0 = time.time()
+                    done = 0
+                    while chunk := f.read(4 << 20):
+                        g.write(chunk)
+                        done += len(chunk)
+                        if rate:
+                            ahead = done / rate - (time.time() - t0)
+                            if ahead > 0:
+                                time.sleep(ahead)
+                shutil.copymode(Path(root) / n, dst / rel / n)
+                files += 1
+            except FileNotFoundError:
+                vanished += 1
+                (dst / rel / n).unlink(missing_ok=True)
+    return files, vanished
+
+
+def t_filecopy(ds):
+    """A file-level backup (pg_backup_start, a copy of the files, pg_backup_stop, then the WAL) while a 300k-row
+    table's 190 MB cache is folded again and again: the copy can catch a cache file half written, a temporary file, or
+    a new file and not the old one. Does the restored node ever use a cache that does not match its WAL? Four copies at
+    different rates, the last with proven.cache_in_backups = off; each restored node is checked against a sequential
+    scan. A replication slot holds the WAL from the backup's start until it is copied, and the copy takes every segment
+    up to the current insert point, so the restored node replays past the backup's end."""
+    for node in (RESTORED, PRIMARY):
+        drop(node)
+    init(PRIMARY, "max_wal_size = 256MB\nmin_wal_size = 32MB\n")  # (little WAL: the disk is shared)
+    n = 300_000
+    with connect(PRIMARY) as c:
+        c.execute(f"CREATE TABLE big (id int PRIMARY KEY, embedding halfvec({ds.d}))")
+        c.execute("ALTER TABLE big ALTER COLUMN embedding SET STORAGE PLAIN")
+        rng = np.random.default_rng(3)
+        for s in range(0, n, 50_000):
+            ids = np.arange(s, s + 50_000)
+            v = np.asarray(ds.base[ids % ds.n]) + (ids >= ds.n)[:, None] * rng.normal(0, 0.02, (len(ids), ds.d))
+            copy_rows(c, ids.astype(np.int32), v.astype(np.float32), "big", half=True)
+        t0 = time.time()
+        c.execute("CREATE INDEX big_proven ON big USING proven (embedding halfvec_cosine_ops)")
+        build = time.time() - t0
+        c.execute("VACUUM ANALYZE big")
+    q = ds.queries
+    bad0 = exact(PRIMARY, q[:50], table="big", cast="::halfvec")
+    print(f"big: {n} rows, build {build:.1f} s, cache {cache_files(PRIMARY[0])}", flush=True)
+    out, stop_evt = SPAWN.Queue(), SPAWN.Event()
+    rp = SPAWN.Process(target=racer, args=(PRIMARY, 3600, out, stop_evt))
+    rp.start()
+    time.sleep(5)
+    runs = [(None, ""), (80 << 20, ""), (25 << 20, ""), (40 << 20, "off")]
+    spans = []
+    for i, (rate, in_backups) in enumerate(runs):
+        bdir = OPS / f"fc{i}"
+        shutil.rmtree(bdir, ignore_errors=True)
+        bdir.mkdir(parents=True)
+        if in_backups:
+            with connect(PRIMARY) as c:
+                c.execute(f"ALTER SYSTEM SET proven.cache_in_backups = {in_backups}")
+                c.execute("SELECT pg_reload_conf()")
+            time.sleep(8)
+        t_b0 = time.time()
+        with connect(PRIMARY) as c:
+            c.execute("SELECT pg_create_physical_replication_slot(%s, true)", (f"fc{i}",))  # (a checkpoint keeps this WAL)
+            first_seg = c.execute("SELECT pg_walfile_name(pg_backup_start(%s, true))", (f"fc{i}",)).fetchone()[0]
+            copied, vanished = file_copy(PRIMARY[0], bdir, rate)
+            files = cache_files(bdir)
+            lsn, label, spcmap = c.execute("SELECT * FROM pg_backup_stop(false)").fetchone()
+            last_seg = c.execute("SELECT pg_walfile_name(pg_current_wal_insert_lsn())").fetchone()[0]
+            segs = 0
+            for p in sorted((PRIMARY[0] / "pg_wal").iterdir()):
+                if re.fullmatch(r"[0-9A-F]{24}", p.name) and first_seg <= p.name <= last_seg:
+                    shutil.copy2(p, bdir / "pg_wal" / p.name)
+                    segs += 1
+            c.execute("SELECT pg_drop_replication_slot(%s)", (f"fc{i}",))
+        (bdir / "pg_wal" / "archive_status").mkdir(exist_ok=True)
+        (bdir / "backup_label").write_text(label)
+        if spcmap:
+            (bdir / "tablespace_map").write_text(spcmap)
+        t_b1 = time.time()
+        spans.append((t_b0, t_b1))
+        if AS:
+            subprocess.run(["chown", "-R", "vecbench:vecbench", str(bdir)], check=True)
+        os.chmod(bdir, 0o700)
+        node = (bdir, RESTORED[1])
+        with open(bdir / "postgresql.auto.conf", "a") as f:
+            f.write(f"port = {RESTORED[1]}\nautovacuum = off\n")
+        t0 = time.time()
+        start(node)
+        up_s = time.time() - t0
+        with connect(node) as c:
+            meta = info(c, "big_proven")
+            first_plan = plan_of(c, "big", "::halfvec")[0]
+        named = [f for f in files if f[2] == meta["fold"] and f[3] == meta["nonce"] and not f[4]]
+        newer = [f for f in files if f[2] is not None and f[2] > meta["fold"] and not f[4]]
+        older = [f for f in files if f[2] is not None and f[2] < meta["fold"] and not f[4]]
+        temps = [f for f in files if f[4]]
+        first_s, first_heap = first_query(node, q[0], "big", "::halfvec")
+        took = 0.0 if first_plan == "index" else rebuilt(node, table="big", cast="::halfvec")
+        bad = exact(node, q[:100], table="big", cast="::halfvec")
+        lines = proven_log(node)
+        stop(node)
+        print(f"--- file copy {i} (rate {rate >> 20 if rate else 'unlimited'} MiB/s, cache_in_backups {in_backups or 'on'}): "
+              f"{t_b1 - t_b0:.1f} s, {copied} files, {vanished} vanished, {segs} WAL segments; cache files {files}\n"
+              f"    restored metapage fold {meta['fold']} nonce {meta['nonce']}; named {len(named)} newer {len(newer)} older {len(older)} "
+              f"temp {len(temps)}; first plan {first_plan}\n    log:\n      " + "\n      ".join(lines[-12:]), flush=True)
+        record(f"filecopy_{i}", bad is not None and not bad and not [l for l in lines if re.search(r"\b(ERROR|PANIC)\b", l)],
+               rate=f"{rate >> 20}MiB/s" if rate else "unlimited", cache_in_backups=in_backups or "on", backup_s=f"{t_b1 - t_b0:.1f}",
+               start_s=f"{up_s:.1f}", files=copied, vanished=vanished, wal_segments=segs, cache_files=len(files), named=len(named),
+               newer_than_wal=len(newer), older=len(older), temp_files=len(temps), temp_mib=sum(f[1] for f in temps),
+               restored_fold=meta["fold"], first_plan=first_plan, first_query_s=f"{first_s:.2f}", first_query_heap_blocks=first_heap,
+               index_ready_s=f"{took:.1f}" if took is not None else "never",
+               folded_forward=len([l for l in lines if "folded the cache" in l]), rebuilt_from_table=len([l for l in lines if "again from the table" in l]),
+               damaged=len([l for l in lines if "fails its checksum" in l]), mismatched=len(bad) if bad is not None else "no index",
+               warnings=len([l for l in lines if "WARNING" in l]))
+        shutil.rmtree(bdir, ignore_errors=True)
+    stop_evt.set()
+    events = out.get()
+    rp.join()
+    at = lambda t: max([f for (_, e, _, f) in events if e <= t] or [0])
+    during = [at(b) - at(a) for a, b in spans]
+    bad1 = exact(PRIMARY, q[:50], table="big", cast="::halfvec")
+    record("filecopy_primary", bad0 == [] and bad1 == [], rows=n, build_s=f"{build:.1f}", racer_rounds=len(events),
+           folds_during_copies=",".join(map(str, during)),
+           mismatched_before=len(bad0) if bad0 is not None else "no index", mismatched_after=len(bad1) if bad1 is not None else "no index")
+    drop(PRIMARY)
+
 # ---------------------------------------------------------------- 3. logical replication
 
 def lag(sub, pub_lsn, name):
@@ -1218,7 +1361,7 @@ def t_clean(ds):
     shutil.rmtree(OPS, ignore_errors=True)
 
 
-TESTS = {"pitr": t_pitr, "backup": t_backup, "logical": t_logical, "pooler": t_pooler, "upgrade": t_upgrade, "clean": t_clean}
+TESTS = {"pitr": t_pitr, "backup": t_backup, "filecopy": t_filecopy, "logical": t_logical, "pooler": t_pooler, "upgrade": t_upgrade, "clean": t_clean}
 
 
 def main():
