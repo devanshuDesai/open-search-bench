@@ -206,7 +206,9 @@ def run(ds, nq, clients):
 # postgres_fdw sends ORDER BY ... LIMIT to a foreign table that is queried alone, but not below the
 # Merge Append of a partitioned table: each shard then streams its rows in order, 100 at a time,
 # until the coordinator has its 10. This function queries each partition alone, so each shard gets
-# the LIMIT and returns k rows, and the four run at once (async_capable). It is inlined by the planner.
+# the LIMIT and returns k rows. The shards are still queried one after another: async_capable is set, but
+# the Limit node above each foreign scan rules out an async Append (the plan shows no Async Foreign Scan;
+# the log's async_append field). It is inlined by the planner.
 NEAREST = """CREATE OR REPLACE FUNCTION nearest(q vector, k int) RETURNS TABLE (id int, distance float8)
 LANGUAGE sql STABLE PARALLEL SAFE AS $$
   SELECT id, distance FROM (

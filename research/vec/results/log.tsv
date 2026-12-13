@@ -13501,3 +13501,5 @@ levels=128,128,256,256	clip=4	k=10	probe=316/316	recall=1.0000	identical=20/20	m
 2026-12-13T22:42:33	masks	cohere-1m	step=search	table=m25b	side=whole	share=25	round=3	setting=0.95	build=pg-sb	nq=300	median_ms=1.073	p95_ms=1.523	mean_ms=1.127	recall=0.9740
 2026-12-13T22:42:33	masks	cohere-1m	step=search	table=m25b	side=whole	share=25	round=3	setting=0.99	build=pg-sb	nq=300	median_ms=1.250	p95_ms=1.774	mean_ms=1.317	recall=0.9910
 2026-12-13T22:42:35	masks	cohere-1m	step=search	table=m25b	side=whole	share=25	round=3	setting=1	build=pg-sb	nq=300	median_ms=5.933	p95_ms=12.913	mean_ms=6.791	recall=1.0000
+2026-12-13T22:45:18	scale10m_build	cohere-10m[:2000000]/halfvec	engine=proven	rows=2000000	lists=default	seconds=161.2	index_mb=38	cache_mb=1801	machine_mb_above_idle_peak=3567	build=bdf461ec
+2026-12-13T22:50:18	oltp	pgbench-s20	rebuild=proven	index=cohere_1m_proven	clients=4	rebuild_s=143.4	before_tps=5815	during_tps=6066	after_tps=6610	before_lat_ms=0.70	during_lat_ms=0.67	after_lat_ms=0.60	during_vs_before=1.04	build=bdf461ec
