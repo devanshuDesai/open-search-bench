@@ -111,9 +111,10 @@ def text(q):
     return "[" + ",".join(f"{x:.6g}" for x in q) + "]"
 
 
-def truth(c, n, texts, name):
-    """The exact 10 nearest of the first n rows (halfvec values): proven's exact search, checked against a
-    sequential scan on 5 queries."""
+def truth(c, n, texts, name, span):
+    """The exact 10 nearest of the first n rows (halfvec values): proven's exact search, checked against a scan of
+    the table's blocks that hold those rows (`span`, from heap_range) on 5 queries at once. (A sequential scan a
+    query reads 15.6 GB at about 25 MB/s here.) A row with id < n outside the span would show as a mismatch."""
     p = ROOT / pg10m.DS / f"gt-{n}.i32"
     if p.exists():
         return np.fromfile(p, dtype=np.int32).reshape(-1, 10)
@@ -128,16 +129,28 @@ def truth(c, n, texts, name):
         gt[i] = [r[0] for r in rows]
         dist.append([r[1] for r in rows])
     c.execute("RESET proven.probes")
-    bad = 0
-    for i in range(5):
-        with c.transaction():
-            c.execute("SET LOCAL enable_indexscan = off")
-            c.execute("SET LOCAL enable_bitmapscan = off")
-            c.execute("SET LOCAL max_parallel_workers_per_gather = 3")
-            want = [r[1] for r in c.execute(sql, (texts[i], texts[i])).fetchall()]
-        bad += not np.allclose(dist[i], want, rtol=0, atol=1e-6)
-    log("scale10m_truth", f"cohere-10m[:{n}]/halfvec", rows=n, queries=len(texts), checked=5, mismatched=bad)
-    assert bad == 0, "proven's exact search differs from a sequential scan"
+    k = 5
+    cols = ", ".join(f"embedding <=> %s::halfvec" for _ in range(k))
+    scan = f"SELECT id, {cols} FROM items WHERE ctid >= %s::tid AND ctid < %s::tid AND id < {n}"
+    best = [np.full(10, np.inf) for _ in range(k)]
+    with c.transaction():
+        c.execute("SET LOCAL enable_indexscan = off")
+        c.execute("SET LOCAL enable_bitmapscan = off")
+        cur = c.cursor(name="check")
+        cur.itersize = 50_000
+        cur.execute(scan, (*texts[:k], f"({span[0]},0)", f"({span[1] + 1},0)"))
+        seen = 0
+        while rows := cur.fetchmany(50_000):
+            seen += len(rows)
+            d = np.array([r[1:] for r in rows], dtype=np.float64)
+            for i in range(k):
+                best[i] = np.sort(np.concatenate([best[i], np.partition(d[:, i], min(9, len(d) - 1))[:10]]))[:10]
+        cur.close()
+    bad = sum(not np.allclose(dist[i], best[i], rtol=0, atol=1e-6) for i in range(k))
+    log("scale10m_truth", f"cohere-10m[:{n}]/halfvec", rows=n, queries=len(texts), checked=k, mismatched=bad, rows_scanned=seen)
+    if seen != n:
+        print(f"warning: the span holds {seen} of the {n} rows", flush=True)
+    assert bad == 0, "proven's exact search differs from a scan of the table"
     gt.tofile(p)
     return gt
 
@@ -158,18 +171,13 @@ def heap_range(c, n, blocks, step=5000):
     return max(0, hits[0] - step), min(blocks - 1, hits[-1] + step), len(hits) / seen
 
 
-def run(c, engine, n, name, lists, seconds, texts, gt):
+def run(c, engine, n, name, lists, seconds, texts, gt):  # (the table's blocks for n prewarmed by main)
     kind = "hnsw" if engine == "hnsw" else "proven"
     allidx = [r[0] for r in c.execute("SELECT indexrelid::regclass::text FROM pg_index WHERE indrelid = 'items'::regclass").fetchall()]
     flip = "UPDATE pg_index SET indisvalid = %s WHERE indexrelid = ANY(%s::regclass[])"
     sql = f"SELECT id FROM items WHERE id < {n} ORDER BY embedding <=> %s::halfvec LIMIT 10"
-    blocks = c.execute("SELECT pg_relation_size('items') / current_setting('block_size')::int").fetchone()[0]
     c.execute(flip, (False, [x for x in allidx if x != name]))
     try:
-        # the blocks that hold the rows with id < n into the OS cache, then the index
-        first, last, share = heap_range(c, n, blocks)
-        print(f"{name}: table blocks {first} to {last} of {blocks} ({(last - first + 1) / blocks:.1%}; {share:.1%} of sampled blocks hold id < {n})", flush=True)
-        c.execute("SELECT pg_prewarm('items', 'read', 'main', %s, %s)", (first, last))
         c.execute(f"SELECT {'proven_prewarm' if kind == 'proven' else 'pg_prewarm'}(%s::regclass)", (name,))
         size = c.execute("SELECT pg_relation_size(%s::regclass)", (name,)).fetchone()[0] >> 20
         for setting in SETTINGS[kind]:
@@ -214,10 +222,19 @@ def main():
             if have != want:
                 c.execute("ALTER EXTENSION pg_proven UPDATE")
                 print(f"pg_proven {have} -> {want}", flush=True)
+            blocks = c.execute("SELECT pg_relation_size('items') / current_setting('block_size')::int").fetchone()[0]
+            spans = {}
             for engine, n in steps:
                 name, lists, seconds = build(c, engine, n)
                 try:
-                    gt = truth(c, n, texts, name) if engine != "hnsw" else np.fromfile(ROOT / pg10m.DS / f"gt-{n}.i32", dtype=np.int32).reshape(-1, 10)
+                    # the table's blocks that hold the rows with id < n, into the OS cache
+                    if n not in spans:
+                        spans[n] = heap_range(c, n, blocks)
+                        first, last, share = spans[n]
+                        print(f"rows < {n}: table blocks {first} to {last} of {blocks} ({(last - first + 1) / blocks:.1%}; "
+                              f"{share:.1%} of sampled blocks hold some)", flush=True)
+                    c.execute("SELECT pg_prewarm('items', 'read', 'main', %s, %s)", spans[n][:2])
+                    gt = truth(c, n, texts, name, spans[n]) if engine != "hnsw" else np.fromfile(ROOT / pg10m.DS / f"gt-{n}.i32", dtype=np.int32).reshape(-1, 10)
                     run(c, engine, n, name, lists, seconds, texts, gt)
                 finally:
                     if not os.environ.get("KEEP"):
