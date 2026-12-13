@@ -19,7 +19,8 @@ bytes a value (6 GB at 4M), more than the disk has free, so proven builds spool 
 (temp_tablespaces); the spool goes when the build ends, and the tablespace when the script ends.
 
 For each index: the other indexes on `items` are marked invalid for the run (as pg10m.py does), the index and
-the first N rows of the table are prewarmed (the table into the OS cache, `read`), and each setting's plan is
+the table's blocks that hold the first N rows are prewarmed (the table into the OS cache, `read`; the heap is
+not in id order, so the blocks are found by sampling, see heap_range), and each setting's plan is
 checked. One client; per setting, 200 queries once untimed and three timed passes, the middle pass logged.
 Settings: proven.recall 0.85 to 0.995 (scaling.py's); HNSW ef_search 20 to 1,000.
 
@@ -141,6 +142,22 @@ def truth(c, n, texts, name):
     return gt
 
 
+def heap_range(c, n, blocks, step=5000):
+    """The table's blocks that hold the rows with id < n: (first, last, share of sampled blocks that hold some).
+    The heap is not in id order (pg10m's HNSW build in steps re-inserted the rows, the highest ids first), so the
+    smallest id of every step-th block is read by its ctids (a TID range scan reads one block) and the range runs
+    from a step before the first block with one to a step past the last."""
+    hits, seen = [], 0
+    for b in range(0, blocks, step):
+        lo = c.execute("SELECT min(id) FROM items WHERE ctid >= %s::tid AND ctid < %s::tid", (f"({b},0)", f"({b + 1},0)")).fetchone()[0]
+        seen += 1
+        if lo is not None and lo < n:
+            hits.append(b)
+    if not hits:
+        return 0, blocks - 1, 0.0
+    return max(0, hits[0] - step), min(blocks - 1, hits[-1] + step), len(hits) / seen
+
+
 def run(c, engine, n, name, lists, seconds, texts, gt):
     kind = "hnsw" if engine == "hnsw" else "proven"
     allidx = [r[0] for r in c.execute("SELECT indexrelid::regclass::text FROM pg_index WHERE indrelid = 'items'::regclass").fetchall()]
@@ -149,8 +166,10 @@ def run(c, engine, n, name, lists, seconds, texts, gt):
     blocks = c.execute("SELECT pg_relation_size('items') / current_setting('block_size')::int").fetchone()[0]
     c.execute(flip, (False, [x for x in allidx if x != name]))
     try:
-        # the first n rows of the table (loaded in id order) into the OS cache, then the index
-        c.execute("SELECT pg_prewarm('items', 'read', 'main', 0, %s)", (int(blocks * n / pg10m.N) + 1,))
+        # the blocks that hold the rows with id < n into the OS cache, then the index
+        first, last, share = heap_range(c, n, blocks)
+        print(f"{name}: table blocks {first} to {last} of {blocks} ({(last - first + 1) / blocks:.1%}; {share:.1%} of sampled blocks hold id < {n})", flush=True)
+        c.execute("SELECT pg_prewarm('items', 'read', 'main', %s, %s)", (first, last))
         c.execute(f"SELECT {'proven_prewarm' if kind == 'proven' else 'pg_prewarm'}(%s::regclass)", (name,))
         size = c.execute("SELECT pg_relation_size(%s::regclass)", (name,)).fetchone()[0] >> 20
         for setting in SETTINGS[kind]:
