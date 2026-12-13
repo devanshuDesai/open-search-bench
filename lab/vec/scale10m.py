@@ -189,6 +189,12 @@ def main():
         with connect() as c:
             c.execute("SET max_parallel_workers_per_gather = 0")
             c.execute("SET statement_timeout = '3h'")
+            # the cluster's catalog may hold an older pg_proven than the library's (pg10m was made with pg-bench's)
+            have, want = c.execute("SELECT extversion, default_version FROM pg_extension JOIN pg_available_extensions ON name = extname "
+                                   "WHERE extname = 'pg_proven'").fetchone()
+            if have != want:
+                c.execute("ALTER EXTENSION pg_proven UPDATE")
+                print(f"pg_proven {have} -> {want}", flush=True)
             for engine, n in steps:
                 name, lists, seconds = build(c, engine, n)
                 try:
