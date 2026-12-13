@@ -60,6 +60,12 @@ ENGINES = {
         "vchordrq (embedding vector_cosine_ops) WITH (options = $$\nresidual_quantization = true\n[build.internal]\nlists = [{lists}]\nspherical_centroids = true\nbuild_threads = 8\n$$)",
         [(f"probes={p},epsilon={e}", [f"SET vchordrq.probes = '{p}'", f"SET vchordrq.epsilon = {e}"]) for p in (10, 20, 40, 80, 160, 320) for e in (1.9,)],
     ),
+    # the same with `rerank_in_table` (as pg10m.py, writes.py, churn.py and drift.py ran it): the
+    # rerank reads full vectors from the table, not from the index (the red team's objection to them)
+    "vchordrq_rit": (
+        "vchordrq (embedding vector_cosine_ops) WITH (options = $$\nresidual_quantization = true\nrerank_in_table = true\n[build.internal]\nlists = [{lists}]\nspherical_centroids = true\nbuild_threads = 8\n$$)",
+        [(f"probes={p},epsilon={e}", [f"SET vchordrq.probes = '{p}'", f"SET vchordrq.epsilon = {e}"]) for p in (10, 20, 40, 80, 160, 320) for e in (1.9,)],
+    ),
     # pgvector's list index: every probed list's vectors are scored in full.
     "ivfflat": ("ivfflat (embedding vector_cosine_ops) WITH (lists = {lists})", [(f"probes={p}", [f"SET ivfflat.probes = {p}"]) for p in (4, 8, 16, 32, 64, 128)]),
     # pg_pinecone's native engine. It picks its own probe count and rescore pool at build (target recall 0.95).
@@ -172,7 +178,9 @@ def load(ds):
 
 def index_name(ds, engine, keep=0):
     # pg_pinecone takes one filter column and a b-tree indexes one expression, so those are per filter
-    return f"{table(ds)}_{engine}" + (f"_{keep}" if keep and engine in ("pinecone", "btree", "hnsw_partial") else "")
+    # (--lists names its own index: one built with another list count is not reused)
+    return (f"{table(ds)}_{engine}" + (f"_{keep}" if keep and engine in ("pinecone", "btree", "hnsw_partial") else "")
+            + (f"_l{LISTS}" if LISTS and "{lists}" in (ENGINES.get(engine, ("",))[0] or "") else ""))
 
 
 def index_names(c, ds):
