@@ -9,6 +9,11 @@ rebuild ends. A control run has no rebuild. Logged per run: the rebuild's second
 second and latency (5 s progress reports) before the rebuild (from 10 s, after the warm-up), during it, and after it.
 
     VECBENCH_PG=/root/vecbench/pg-fold python -I lab/vec/oltp.py   (the server running on port 28900)
+
+max_wal_size is set to MAX_WAL (default 1GB, Postgres's default) for the run with ALTER SYSTEM, and reset after:
+at the server's 16 GB, with checkpoint_timeout 30 min, pgbench's WAL beside an HNSW rebuild filled this machine's
+disk (round 14's first run, and round 15's second round). Each run starts after a CHECKPOINT, so no run inherits
+another's checkpoint debt.
 """
 import os, re, subprocess, sys, time
 from pathlib import Path
@@ -25,6 +30,7 @@ DSN = f"host=localhost port={PORT} user=bench dbname=postgres"
 BIN = f"{PG}/18.7/bin"
 LEAD, TAIL, CONTROL = 60, 60, 180
 CLIENTS = int(os.environ.get("CLIENTS", "4"))
+MAX_WAL = os.environ.get("MAX_WAL", "1GB")
 
 
 def text(v):
@@ -62,6 +68,16 @@ def phases(stderr, start, t_on, t_off):
 
 def main():
     c = connect()
+    c.execute(f"ALTER SYSTEM SET max_wal_size = '{MAX_WAL}'")
+    c.execute("SELECT pg_reload_conf()")
+    try:
+        runs_(c)
+    finally:
+        c.execute("ALTER SYSTEM RESET max_wal_size")
+        c.execute("SELECT pg_reload_conf()")
+
+
+def runs_(c):
     if not c.execute("SELECT 1 FROM pg_database WHERE datname = 'oltp'").fetchone():
         c.execute("CREATE DATABASE oltp")
         subprocess.run([f"{BIN}/pgbench", "-h", "localhost", "-p", str(PORT), "-U", "bench", "-i", "-s", "20", "-q", "oltp"], check=True)
@@ -70,6 +86,7 @@ def main():
     for name, target in runs:
         if only and name not in only.split(","):
             continue
+        c.execute("CHECKPOINT")
         if target is None:
             start = time.time()
             p = pgbench(CONTROL)
@@ -94,7 +111,7 @@ def main():
             sys.exit(f"pgbench gave no progress: {err[-500:]}")
         ph = phases(err, start, t_on, t_off)
         print(name, {k: f"{v[0]:.0f} tps, {v[1]:.2f} ms ({v[2]} reports)" for k, v in ph.items()}, flush=True)
-        log("oltp", "pgbench-s20", rebuild=name, index=idx, clients=CLIENTS, rebuild_s=f"{took:.1f}",
+        log("oltp", "pgbench-s20", rebuild=name, index=idx, clients=CLIENTS, max_wal_size=MAX_WAL, rebuild_s=f"{took:.1f}",
             **{f"{k}_tps": f"{v[0]:.0f}" for k, v in ph.items()}, **{f"{k}_lat_ms": f"{v[1]:.2f}" for k, v in ph.items()},
             during_vs_before=f"{ph['during'][0] / ph['before'][0]:.2f}" if target else "-")
 
