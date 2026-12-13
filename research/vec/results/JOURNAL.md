@@ -8920,3 +8920,216 @@ old; each value is the mean of two blocks:
 
 The two blocks of one library differ by up to 0.06 ms at 1 in 100, probes 0, so only the cuts at
 1 in 1,000 are clearly larger than the noise. once.py passed 156 of 156 on this build.
+
+## P102. Round 13: recall targets at LIMIT 100, file-copy backups, a standby at 500k, contention, near-duplicates and a rollback drill (2026-12-13)
+
+A red-team round (13) gave eight objections. This entry tests six of them on x86. P103 gives the
+cause and the fix for the two faults this entry found.
+
+### 1. `proven.recall` at LIMIT 20, 50 and 100
+
+`proven.recall` picks the smallest list count whose build-time recall reaches the target. The
+build measured recall of the true 10 only. Under a larger LIMIT, the same list count finds a smaller
+share of the true k. pgbench on cohere_1m (pg-fold, 1M rows, 15,627 lists, the plan forced to
+cohere_1m_proven, 200 queries), library 80d68612:
+
+| LIMIT | Target 0.9 | Target 0.95 | Target 0.99 |
+|---|---|---|---|
+| 10 | 0.945 | 0.9715 | 0.998 |
+| 20 | 0.926 | 0.9597 | 0.995 |
+| 50 | **0.8977** | **0.9423** | **0.9893** |
+| 100 | **0.8672** | **0.9239** | **0.9849** |
+
+Bold values miss the target. At LIMIT 100, 128 lists find 0.867 of the true 100, 256 find 0.924
+and 1,024 find 0.985.
+
+pg_proven now measures a second table at build: the share of the true 100 that each list count
+finds, from the same up to 200 query rows, when the index has 1,000 rows or more. When the plan
+knows a LIMIT above 10, the scan reads a table between the two, linear in ln(LIMIT): the top-10
+table at 10, the top-100 table at 100, and the same slope up to 1,000. A LIMIT of 10 or less, a
+LIMIT the plan does not know, and an index built before this change use the top-10 table. A
+calibrated table (`proven_calibrate`) is used as measured. The metapage stores the build
+generation beside the new table, so an older library that rewrites the metapage cannot leave a
+stale table.
+
+On library 70e983b2 (cohere_1m_proven rebuilt in 85.0 s), recall and median latency:
+
+| LIMIT | Target 0.9 | Target 0.95 | Target 0.99 | Exact |
+|---|---|---|---|---|
+| 10 | 0.945, 1.03 ms | 0.9715, 1.07 ms | 0.998, 1.47 ms | 23.9 ms |
+| 20 | 0.926, 1.21 ms | 0.9828, 1.58 ms | 0.995, 1.78 ms | 26.2 ms |
+| 50 | 0.9423, 1.97 ms | 0.9733, 2.23 ms | 0.997, 2.99 ms | 31.0 ms |
+| 100 | 0.9239, 2.95 ms | 0.9624, 3.37 ms | 0.9956, 4.42 ms | 35.9 ms |
+
+Every target holds at every LIMIT. LIMIT 10 is unchanged. At LIMIT 20 the target 0.95 now
+overshoots: 0.983 in 1.58 ms, against 0.960 in 1.27 ms before. The interpolation steps up to the
+next list count at LIMIT 20, and a list count is a power of two.
+
+GloVe 1M (200 d, cosine, `halfvec`, 15,625 lists), the set where a large LIMIT is hardest, with
+`glove_1m_h_proven` rebuilt under 70e983b2 (64.9 s) and the exact top 1,000 from widetruth.py
+(200 queries):
+
+| LIMIT | Target 0.9 | Target 0.95 | Target 0.99 | Exact |
+|---|---|---|---|---|
+| 10 | 0.908, 2.48 ms | **0.947**, 4.91 ms | **0.985**, 7.57 ms | 113 ms |
+| 100 | 0.913, 8.13 ms | 0.976, 13.4 ms | 0.9995, 120 ms | 122 ms |
+| 1000 | 0.948, 36.6 ms | **0.948**, 35.9 ms | 0.9997, 131 ms | 142 ms |
+
+On c42c831 (P52) the targets 0.95 and 0.99 found 0.913 and 0.977 of the true 100, and 0.843 and
+0.948 of the true 1,000. Now LIMIT 100 meets each target, and LIMIT 1000 misses 0.95 by 0.002 (the
+reading past 100 is an extrapolation). At LIMIT 10 the misses are as before (0.9470 and 0.9855 on
+2026-12-08): GloVe's build-time table is made with rows of the index as queries, and GloVe's
+queries are harder than its rows. At 0.99 under LIMIT 100 and 1000 the table has no list count
+below every list that reaches the target, so the scan reads every list: 120 ms against 122 ms for
+the exact search.
+
+**These GloVe times are slower than on c42c831**, by 1.4 times for the exact search (113 ms against
+79) and 1.6 to 2.1 times at a fixed list count (512 lists at LIMIT 10: 1.76 ms against 0.83 on
+2026-12-08 and 1.11 on 4cf1a30). Cohere 1M did not slow down over the same builds (512 lists: 1.21
+ms today, 1.06 to 1.22 ms on 2026-12-11). JOURNAL P103 section 3 gives the cause.
+
+### 2. File-copy backups (pg_basebackup is not the only backup tool)
+
+ops.py `filecopy` (pg-sb, library 80d68612, 300,000 rows, build 20.2 s) copies the data directory
+by hand between `pg_backup_start` and `pg_backup_stop`, as pgBackRest and Barman do, while a racer
+process inserts and folds. Four copies, at no limit and at 80, 25 and 40 MiB/s; the last with
+`proven.cache_in_backups = off`. Folds ran during the copies (2, 7, 26 and 18 of them). Each copy
+started, replayed its WAL and gave the same rows for every query as the table (mismatched 0). The
+primary had mismatched 0 before and after.
+
+| Copy | Rate | Cache files in the copy | First plan | Index ready |
+|---|---|---|---|---|
+| 0 | unlimited | 2, older than the WAL | index (first query 1.61 s) | 0.0 s |
+| 1 | 80 MiB/s | 0 | seq scan | 8.0 s |
+| 2 | 25 MiB/s | 0 | seq scan | 8.2 s |
+| 3 | 40 MiB/s, cache_in_backups off | 0 | seq scan | 7.5 s |
+
+A copy without a usable cache file rebuilds it from the table (2 rebuilds) and plans a seq scan
+until then. The first query is never wrong.
+
+### 3. Standby REINDEX at 500,000 rows
+
+standby_reindex.py (library 80d68612): REINDEX on the primary while 4 clients send 100 queries a
+second to a streaming standby. A bad second has a p99 over 50 ms.
+
+| Variant | REINDEX | New cache ready | Bad seconds | Timeouts | Queries over 50 ms |
+|---|---|---|---|---|---|
+| preload, rebuild_wait 0 | 31.7 s | 79.3 s | 50 | 0 | 4,901 |
+| preload, rebuild_wait 30s | 35.0 s | 41.6 s | 9 | 28 (1 s timeout) | 728 |
+| codes_in_pages | 32.0 s | 33.7 s | 2 | 0 | 91 |
+
+At 300,000 rows (P74) the same variants gave 31, 5 and 1 bad seconds. The window grows with the
+row count when the standby rebuilds its cache from the table. With `codes_in_pages` the standby
+builds its cache from WAL and the window stays at 1 to 2 seconds.
+
+### 4. Every index warm in shared_buffers, and a load on memory bandwidth
+
+Two objections. First, the scorecard's HNSW and VectorChord indexes did not fit in
+shared_buffers, so they read pages from the page cache. Second, a scan of codes is bound by memory
+bandwidth, so in a busy server it slows down more than a graph does.
+
+contend.py (`lab/vec/contend.py`) uses one table, `cohere_1m_s` (Cohere 1M as halfvec(768) in the
+row), with HNSW (m 16, ef_construction 200, 1.9 GB), VectorChord (2,000 lists, 1.7 GB) and proven.
+All three fit in pg-fold's 4 GB of shared_buffers. For each engine the others are marked invalid,
+the table and index are prewarmed, and EXPLAIN (ANALYZE, BUFFERS) over 20 queries must show no
+shared block read from outside shared_buffers. Two clients send queries for 20 s alone, then
+beside two processes that copy a 512 MB array into another without end, then alone again.
+
+| Engine, setting | Recall | Alone, median (ms) | Loaded, median (ms) | Growth | p95 growth |
+|---|---|---|---|---|---|
+| proven, probes 512 | 0.9885 | 1.13 | 0.99 | 0.87 | 0.88 |
+| proven, exact | 0.9995 | 37.7 | 37.8 | 1.00 | 0.97 |
+| HNSW, ef_search 160 | 0.9850 | 5.54 | 5.47 | 0.99 | 0.99 |
+| HNSW, ef_search 320 | 0.9925 | 9.95 | 9.93 | 1.00 | 1.02 |
+| VectorChord, probes 160 | 0.9845 | 9.46 | 9.11 | 0.96 | 0.93 |
+
+"Alone" is the mean of the two alone phases. With every page in shared_buffers (HNSW read 68,693
+shared blocks for 20 queries at ef_search 160, all hits), HNSW at 0.985 takes 4.9 times proven's
+time at 0.9885. The copy load slowed no engine. proven became faster under it (0.87); we do not
+know why, and do not claim it as a gain.
+
+How much load was that? `lab/vec/bw.py` runs 1 to 4 of the same copy processes at once, alone
+on the machine, for 8 s each, and reports the bytes each reads and writes a second:
+
+| Copy processes | Each (GB/s) | Together (GB/s) |
+|---|---|---|
+| 1 | 19.9 | 19.9 |
+| 2 | 19.7, 19.1 | 38.8 |
+| 3 | 18.8, 19.3, 18.1 | 56.2 |
+| 4 | 17.7, 18.0, 17.6, 17.8 | 71.2 |
+
+So the two copy processes of contend.py drew about 39 GB/s, about half of the 71 GB/s that this
+VM's 4 cores can draw. That load slowed no engine. We cannot saturate the memory bus here without
+taking the cores the queries need, so a server whose bus is saturated by other work is not
+measured.
+
+### 5. Near-duplicates at 768 d
+
+The objection: real corpora hold many near-copies of one text (boilerplate, quoted mail, versions
+of one page), and an index built on cleaner data breaks on them. `lab/vec/neardup.py` (pg-fold,
+library 70e983b2) makes a table `nd` of 138,000 rows: the first 100,000 rows of Cohere 1M, and
+2,000 groups of 19 copies of base rows picked at random, each copy the row plus Gaussian noise of
+0.01 times its length over sqrt(768) (cosine distance between copies about 5e-5). One proven index (defaults; built in 9.7 s) and one HNSW (m 16, ef_construction
+200; built in 276.7 s). Two sets of 200 queries: Cohere's queries ("random"), and rows of the groups plus noise of 0.05
+("group"; their true 10 are 10 of one group's 20 rows, with a median spread from the 1st to the
+10th distance of 4.75e-05). The truth is a sequential scan's top 10 in the same database, with
+pgvector's arithmetic. "With ties" counts a returned row as right when its distance is at most
+1e-6 past the true 10th's (float4 rounding of a 768-term sum is of that order). "Differ" counts
+the queries whose 10 rows are not the scan's 10 in its order.
+
+| Engine, setting | Random: recall, median | Group: recall (with ties), median | Differ (random / group) |
+|---|---|---|---|
+| proven, exact | 1.0000, 4.13 ms | 1.0000, 2.38 ms | 0 / 0 |
+| proven, recall 0.9 | 1.0000, 2.93 ms | 1.0000, 5.22 ms | 0 / 0 |
+| proven, recall 0.95 | 1.0000, 3.10 ms | 1.0000, 6.12 ms | 0 / 0 |
+| proven, recall 0.99 | 1.0000, 3.31 ms | 1.0000, 6.31 ms | 0 / 0 |
+| HNSW, ef_search 40 | 0.9085, 2.22 ms | 0.9930 (0.9950), 1.52 ms | 79 / 19 |
+| HNSW, ef_search 100 | 0.9715, 3.36 ms | 0.9980 (1.0000), 2.90 ms | 37 / 18 |
+| HNSW, ef_search 200 | 0.9900, 5.55 ms | 0.9985 (1.0000), 5.55 ms | 18 / 17 |
+| HNSW, ef_search 400 | 0.9960, 10.6 ms | 0.9980 (1.0000), 10.1 ms | 7 / 17 |
+
+proven's exact search gave the true 10 for every query, in 4.13 ms (random) and 2.38 ms (group).
+HNSW did not reach 1.0 on random queries at any setting; at its 0.990 it took 5.55 ms. On group
+queries it found the true rows up to ties (1.0000 with ties from ef_search 100), but 17 to 19 of
+200 queries differ from the sequential scan at every setting: among near-equal distances it
+returns a different row than the scan's order. proven's index is 4 MiB of pages (its codes are in
+the cache file) against HNSW's 539 MiB, and built in 9.7 s against 276.7 s.
+
+**A fault.** On group queries proven's approximate settings took 5.22 to 6.31 ms, against 2.38 ms
+for its exact search. An approximate search should not cost more than the exact one. JOURNAL P103
+section 2 gives the cause and the fix.
+
+### 6. Rolling back the library under writes
+
+The objection: "If an upgrade goes wrong, we cannot go back without downtime." `lab/vec/rollback.py`
+(pg-sb, 50,000 rows a table) swaps pg_proven libraries in one cluster while a writer runs:
+70e983b2 (this round's), 80d68612 (d96aeae, the build before), 70e983b2, dedec913 (46d43f0, 36
+commits earlier), 70e983b2; 30 s of writes under each. Each swap is a fast stop and a start. The
+writer inserts, updates (vector and filter column) and deletes, one statement a transaction, on
+`w5` (vector, format 5) and `w4` (halfvec, format 4) in turn. After each phase, for each table
+in one REPEATABLE READ snapshot, 40 queries with and without a filter compare the index's top 10
+at `proven.recall = 1` with a sequential scan's, and measure recall at 0.95.
+
+Two runs (the first one's gap measure was wrong, see below):
+
+| | Run 1 | Run 2 |
+|---|---|---|
+| checks (5 phases x 2 tables) with a row that differs | 0 of 10 | 0 of 10 |
+| searches planned without the index | 0 | 0 |
+| server crashes | 0 | 0 |
+| recall at 0.95 | 0.9625 to 0.9825 | 0.9625 to 0.9850 |
+| writes / failed | 148,138 / 17 | 153,303 / 16 |
+| failures not about the connection | 0 | 0 |
+| restart per swap | 0.42 to 0.52 s | 0.42 to 0.52 s |
+| longest time with no write succeeding, per swap | (not valid) | 0.38 to 0.57 s |
+
+All four builds share one cache layout, so no step is needed between them. The first run's gap
+measure was wrong: it read 0.00 s, less than the restart itself. Its error windows (120 s after
+each start) also overlapped, so each swap's error count included the next swap's. `rollback.py`
+now gives each swap a window from 1 s before its stop to 30 s after its start (or to the next
+stop), and takes the longest gap between successful writes in it, with the window's ends as
+bounds.
+
+To roll back past a change of layout (762872f, P86), REINDEX each proven index under the older
+build. A plain REINDEX blocks writes to its table (85 s on Cohere 1M here). To keep writes going,
+drop the index before the swap and make it again with CREATE INDEX CONCURRENTLY after it.
