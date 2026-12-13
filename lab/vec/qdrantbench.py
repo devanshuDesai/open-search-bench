@@ -7,7 +7,7 @@ adds as little as it can. pgbench.py times each query through psycopg in the sam
 statement, binary results); both include the round trip on loopback. Qdrant also reports the time
 it spent on each query (`time` in its reply), logged as srv_ms_median.
 
-  python -I lab/vec/qdrantbench.py load cohere-1m [--collection C] [--quant int8] [--segments N] [--fields m100,m10]
+  python -I lab/vec/qdrantbench.py load cohere-1m [--collection C] [--quant int8] [--segments N] [--fields m100,m10] [--tenant]
   python -I lab/vec/qdrantbench.py run cohere-1m [--collection C] [--nq 500] [--clients 8] [--keep 100]
 
 load: a collection with cosine distance and Qdrant's defaults for the graph (m 16, ef_construct 100)
@@ -18,7 +18,11 @@ point is loaded, so the graph is built with them (Qdrant's filterable HNSW); --f
 those (P87 used m100 and m10). Logged: the seconds to load every point, and to the collection's
 status green with every vector indexed. By default Qdrant chooses the number of segments from the
 cores (4 here), its setting for low latency; --segments 2 sets default_segment_number 2 and
-max_segment_size 5,000,000 KB, the setting its documentation gives for throughput.
+max_segment_size 5,000,000 KB, the setting its documentation gives for throughput. --tenant, with one field
+(--fields m100), sets up the collection as Qdrant's guide to multitenancy does: the field is a keyword index with
+`is_tenant` (Qdrant keeps each tenant's points together), and the graph is built per tenant (`payload_m` 16) with no
+graph over all points (`m` 0). Searches under that field then match its value as a keyword; searches without a filter
+are not run on such a collection.
 
 run: for each setting, the query set once untimed and three timed passes; the row logged is the
 middle pass, as pgbench.py logs. Settings: hnsw_ef 16 to 1024; with quantization, rescoring at
@@ -53,25 +57,28 @@ def version():
         return json.load(r).get("version", "?")
 
 
-def load(ds, name, quant, segments=0, fields=None):
+def load(ds, name, quant, segments=0, fields=None, tenant=False):
     from qdrant_client import models as m
     q = connect()
     if q.collection_exists(name):
         sys.exit(f"collection {name} exists; delete it first")
     qc = m.ScalarQuantization(scalar=m.ScalarQuantizationConfig(type=m.ScalarType.INT8, quantile=0.99, always_ram=True)) if quant else None
     oc = m.OptimizersConfigDiff(default_segment_number=segments, max_segment_size=5_000_000) if segments else None
+    hc = m.HnswConfigDiff(m=0, payload_m=16) if tenant else None
     q.create_collection(name, vectors_config=m.VectorParams(size=ds.d, distance=m.Distance.COSINE), quantization_config=qc,
-                        optimizers_config=oc)
+                        optimizers_config=oc, hnsw_config=hc)
     fields = fields or FIELDS
     for f in fields:
-        q.create_payload_index(name, f, field_schema=m.PayloadSchemaType.INTEGER, wait=True)
+        schema = m.KeywordIndexParams(type=m.KeywordIndexType.KEYWORD, is_tenant=True) if tenant else m.PayloadSchemaType.INTEGER
+        q.create_payload_index(name, f, field_schema=schema, wait=True)
     start = time.perf_counter()
     batch = 1000
     for lo in range(0, ds.n, batch):
         hi = min(lo + batch, ds.n)
         ids = list(range(lo, hi))
         q.upload_collection(name, vectors=np.asarray(ds.base[lo:hi]), ids=ids,
-                            payload=[{f: i % int(f[1:]) for f in fields} for i in ids], batch_size=batch, wait=False)
+                            payload=[{f: str(i % int(f[1:])) if tenant else i % int(f[1:]) for f in fields} for i in ids],
+                            batch_size=batch, wait=False)
     loaded = time.perf_counter() - start
     quiet = None
     while True:
@@ -81,7 +88,10 @@ def load(ds, name, quant, segments=0, fields=None):
             break
         # Qdrant keeps an optimization's error in the collection's status (red) after a retry has
         # succeeded: then ready means every point indexed and no optimization running for 60 s.
-        if done and info.status == m.CollectionStatus.RED and not optimizing(name):
+        # (with no graph over all points, Qdrant may not count every vector as indexed: then ready means
+        # every point loaded, status green, and no optimization running for 60 s)
+        settled = info.points_count == ds.n and (done or (tenant and info.status == m.CollectionStatus.GREEN))
+        if settled and info.status in (m.CollectionStatus.RED, m.CollectionStatus.GREEN) and not optimizing(name):
             quiet = quiet or time.perf_counter()
             if time.perf_counter() - quiet >= 60:
                 break
@@ -90,7 +100,8 @@ def load(ds, name, quant, segments=0, fields=None):
         time.sleep(2)
     indexed = (quiet or time.perf_counter()) - start
     info = q.get_collection(name)
-    log("qdrant_load", ds.name, collection=name, version=version(), quant=quant or "none", segments_asked=segments or "auto", fields="+".join(fields), points=info.points_count,
+    log("qdrant_load", ds.name, collection=name, version=version(), quant=quant or "none", segments_asked=segments or "auto", fields="+".join(fields),
+        **({"tenant": "is_tenant,m=0,payload_m=16"} if tenant else {}), points=info.points_count,
         indexed_vectors=info.indexed_vectors_count, segments=info.segments_count, load_s=f"{loaded:.1f}", ready_s=f"{indexed:.1f}",
         status=str(info.status.value), optimizer=str(info.optimizer_status).replace("\t", " ")[:200])
 
@@ -113,12 +124,13 @@ def optimizing(name):
 FIELDS = ("m10000", "m1000", "m100", "m10")  # the payload: id % 10000 and so on, each indexed
 
 
-def request(name, v, ef=None, exact=False, oversampling=None, keep=0, acorn=False):
+def request(name, v, ef=None, exact=False, oversampling=None, keep=0, acorn=False, keyword=False):
     from qdrant_client import grpc as g
     quant = g.QuantizationSearchParams(rescore=True, oversampling=oversampling) if oversampling else None
     params = g.SearchParams(exact=exact, **({"hnsw_ef": ef} if ef else {}), **({"quantization": quant} if quant else {}),
                             **({"acorn": g.AcornSearchParams(enable=True)} if acorn else {}))
-    flt = g.Filter(must=[g.Condition(field=g.FieldCondition(key=f"m{keep}", match=g.Match(integer=pgbench.residue(keep))))]) if keep else None
+    match = g.Match(keyword=str(pgbench.residue(keep))) if keyword else g.Match(integer=pgbench.residue(keep))
+    flt = g.Filter(must=[g.Condition(field=g.FieldCondition(key=f"m{keep}", match=match))]) if keep else None
     return g.QueryPoints(collection_name=name, query=g.Query(nearest=g.VectorInput(dense=g.DenseVector(data=v.tolist()))),
                          limit=10, params=params, with_payload=g.WithPayloadSelector(enable=False), **({"filter": flt} if flt else {}))
 
@@ -178,6 +190,10 @@ def run(ds, name, nq, clients, keep):
     q = connect()
     info = q.get_collection(name)
     quant = info.config.quantization_config is not None
+    schema = info.payload_schema.get(f"m{keep}") if keep else None
+    keyword = schema is not None and str(getattr(schema.data_type, "value", schema.data_type)) == "keyword"
+    if not keep and (info.config.hnsw_config.m or 0) == 0:
+        sys.exit("a collection with no graph over all points (--tenant) runs only with --keep")
     stub = q.grpc_points
     Q = ds.queries[:nq]
     gt = pgbench.filtered_truth(ds, Q, keep, 10) if keep else ds.gt
@@ -191,7 +207,7 @@ def run(ds, name, nq, clients, keep):
     for label, kw in settings:
         slow = kw.get("exact") and not keep
         n = min(nq, 20) if slow else nq
-        reqs = [request(name, Q[i], keep=keep, **kw) for i in range(n)]
+        reqs = [request(name, Q[i], keep=keep, keyword=keyword, **kw) for i in range(n)]
         passes = []
         for timed in ([True] if slow else [False, True, True, True]):
             ids, ms, srv = [], np.empty(n), np.empty(n)
@@ -226,6 +242,7 @@ def main():
     ap.add_argument("--keep", type=int, default=0)
     ap.add_argument("--segments", type=int, default=0)
     ap.add_argument("--fields", help="payload fields to load and index, e.g. m100,m10 (default: all four)")
+    ap.add_argument("--tenant", action="store_true", help="with one field: a keyword tenant index, a graph per tenant (payload_m 16, m 0)")
     a = ap.parse_args()
     ds = Dataset(a.dataset)
     if ds.meta.get("metric", "cos") != "cos":
@@ -235,7 +252,9 @@ def main():
         fields = tuple(a.fields.split(",")) if a.fields else None
         if fields and not set(fields) <= set(FIELDS):
             sys.exit(f"--fields: each of {FIELDS}")
-        load(ds, name, a.quant, a.segments, fields)
+        if a.tenant and (not fields or len(fields) != 1):
+            sys.exit("--tenant takes one field (--fields m100)")
+        load(ds, name, a.quant, a.segments, fields, a.tenant)
     else:
         run(ds, name, a.nq, a.clients, a.keep)
 
