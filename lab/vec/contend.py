@@ -43,6 +43,10 @@ SETTINGS = [
 SQL = f"SELECT id FROM {T} ORDER BY embedding <=> %s::halfvec LIMIT 10"
 
 
+def text(v):
+    return v.decode() if isinstance(v, bytes) else v  # (pg-fold's database is SQL_ASCII: some text comes back as bytes)
+
+
 def connect():
     c = psycopg.connect(DSN, autocommit=True, prepare_threshold=None)
     c.execute("SET client_encoding = 'UTF8'")
@@ -107,11 +111,11 @@ def main():
     gt = np.asarray(ds.gt)[:, :10]
     c = connect()
     n = c.execute(f"SELECT count(*) FROM {T}").fetchone()[0]
-    print(f"{T}: {n} rows; shared_buffers {c.execute('SHOW shared_buffers').fetchone()[0]}", flush=True)
-    idx = {am: name for name, am in c.execute(
+    print(f"{T}: {n} rows; shared_buffers {text(c.execute('SHOW shared_buffers').fetchone()[0])}", flush=True)
+    idx = {text(am): text(name) for name, am in c.execute(
         "SELECT x.relname, a.amname FROM pg_index i JOIN pg_class x ON x.oid = i.indexrelid JOIN pg_am a ON a.oid = x.relam "
         "WHERE i.indrelid = %s::regclass AND a.amname IN ('proven', 'hnsw', 'vchordrq')", (T,)).fetchall()}
-    allidx = [r[0] for r in c.execute("SELECT indexrelid::regclass::text FROM pg_index WHERE indrelid = %s::regclass", (T,)).fetchall()]
+    allidx = [text(r[0]) for r in c.execute("SELECT indexrelid::regclass::text FROM pg_index WHERE indrelid = %s::regclass", (T,)).fetchall()]
     flip = "UPDATE pg_index SET indisvalid = %s WHERE indexrelid = ANY(%s::regclass[])"
     c.execute(f"SELECT pg_prewarm('{T}', 'read')")
     try:
@@ -125,14 +129,14 @@ def main():
             else:
                 c.execute("SELECT pg_prewarm(%s::regclass)", (own,))
             apply(c, setting)
-            plan = " ".join(r[0] for r in c.execute("EXPLAIN " + SQL, (texts[0],)).fetchall())
+            plan = " ".join(text(r[0]) for r in c.execute("EXPLAIN " + SQL, (texts[0],)).fetchall())
             assert own in plan, plan
             # warm, then the buffers 20 queries read
             for i in range(30):
                 c.execute(SQL, (texts[i],)).fetchall()
             hit = read = 0
             for i in range(20):
-                rows = [r[0] for r in c.execute("EXPLAIN (ANALYZE, BUFFERS, TIMING OFF, COSTS OFF) " + SQL, (texts[500 + i],)).fetchall()]
+                rows = [text(r[0]) for r in c.execute("EXPLAIN (ANALYZE, BUFFERS, TIMING OFF, COSTS OFF) " + SQL, (texts[500 + i],)).fetchall()]
                 top = next((r for r in rows if "Buffers:" in r), "")
                 m = re.search(r"shared hit=(\d+)", top)
                 hit += int(m[1]) if m else 0
