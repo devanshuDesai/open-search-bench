@@ -57,13 +57,15 @@ def version():
         return json.load(r).get("version", "?")
 
 
-def load(ds, name, quant, segments=0, fields=None, tenant=False):
+def load(ds, name, quant, segments=0, fields=None, tenant=False, bulk=False):
     from qdrant_client import models as m
     q = connect()
     if q.collection_exists(name):
         sys.exit(f"collection {name} exists; delete it first")
     qc = m.ScalarQuantization(scalar=m.ScalarQuantizationConfig(type=m.ScalarType.INT8, quantile=0.99, always_ram=True)) if quant else None
     oc = m.OptimizersConfigDiff(default_segment_number=segments, max_segment_size=5_000_000) if segments else None
+    if bulk:  # Qdrant's advice for a bulk load: no indexing during the upload, then index once
+        oc = m.OptimizersConfigDiff(**(oc.model_dump(exclude_none=True) if oc else {}), indexing_threshold=0)
     hc = m.HnswConfigDiff(m=0, payload_m=16) if tenant else None
     q.create_collection(name, vectors_config=m.VectorParams(size=ds.d, distance=m.Distance.COSINE), quantization_config=qc,
                         optimizers_config=oc, hnsw_config=hc)
@@ -79,6 +81,8 @@ def load(ds, name, quant, segments=0, fields=None, tenant=False):
         q.upload_collection(name, vectors=np.asarray(ds.base[lo:hi]), ids=ids,
                             payload=[{f: str(i % int(f[1:])) if tenant else i % int(f[1:]) for f in fields} for i in ids],
                             batch_size=batch, wait=False)
+    if bulk:  # (back to the server's default, config.yaml indexing_threshold_kb)
+        q.update_collection(name, optimizers_config=m.OptimizersConfigDiff(indexing_threshold=10000))
     loaded = time.perf_counter() - start
     quiet = None
     while True:
@@ -101,7 +105,8 @@ def load(ds, name, quant, segments=0, fields=None, tenant=False):
     indexed = (quiet or time.perf_counter()) - start
     info = q.get_collection(name)
     log("qdrant_load", ds.name, collection=name, version=version(), quant=quant or "none", segments_asked=segments or "auto", fields="+".join(fields),
-        **({"tenant": "is_tenant,m=0,payload_m=16"} if tenant else {}), points=info.points_count,
+        **({"tenant": "is_tenant,m=0,payload_m=16"} if tenant else {}), **({"bulk": "indexing_off_during_upload"} if bulk else {}),
+        points=info.points_count,
         indexed_vectors=info.indexed_vectors_count, segments=info.segments_count, load_s=f"{loaded:.1f}", ready_s=f"{indexed:.1f}",
         status=str(info.status.value), optimizer=str(info.optimizer_status).replace("\t", " ")[:200])
 
@@ -243,6 +248,7 @@ def main():
     ap.add_argument("--segments", type=int, default=0)
     ap.add_argument("--fields", help="payload fields to load and index, e.g. m100,m10 (default: all four)")
     ap.add_argument("--tenant", action="store_true", help="with one field: a keyword tenant index, a graph per tenant (payload_m 16, m 0)")
+    ap.add_argument("--bulk", action="store_true", help="no indexing during the upload, then index once (less memory at the peak)")
     a = ap.parse_args()
     ds = Dataset(a.dataset)
     if ds.meta.get("metric", "cos") != "cos":
@@ -254,7 +260,7 @@ def main():
             sys.exit(f"--fields: each of {FIELDS}")
         if a.tenant and (not fields or len(fields) != 1):
             sys.exit("--tenant takes one field (--fields m100)")
-        load(ds, name, a.quant, a.segments, fields, a.tenant)
+        load(ds, name, a.quant, a.segments, fields, a.tenant, a.bulk)
     else:
         run(ds, name, a.nq, a.clients, a.keep)
 
