@@ -9133,3 +9133,372 @@ bounds.
 To roll back past a change of layout (762872f, P86), REINDEX each proven index under the older
 build. A plain REINDEX blocks writes to its table (85 s on Cohere 1M here). To keep writes going,
 drop the index before the swap and make it again with CREATE INDEX CONCURRENTLY after it.
+
+## P103. Round 14: Weaviate, row count, OLTP and bytes written; the near-copy fault fixed and the GloVe slowdown explained (2026-12-13)
+
+### 1. Weaviate 1.41.3 on Cohere 1M
+
+The objection: "You compared against Qdrant only. Weaviate is the other dedicated database our
+buyers run." `lab/vec/weaviatebench.py` loads Cohere 1M into Weaviate 1.41.3 (the release binary,
+telemetry off, no modules; `lab/vec/weaviate.sh`) through the official client's gRPC batch, with
+Weaviate's defaults: HNSW with maxConnections 32 and efConstruction 128, no compression, cosine
+distance. Each object has the filter properties m100 and m10, as pgbench.py's tables. Weaviate
+binds its gRPC port and its cluster port on every interface and no setting changes that, so the
+server and the client ran together in a network namespace with only loopback
+(`lab/vec/loonly.sh`). Queries go to the server's gRPC stub with each request built before the
+clock starts. Weaviate also reports the time it spent on each query (`took`), logged as the
+server median. 500 queries, an untimed pass, the middle of three timed passes, then 8 client
+processes at once.
+
+**A fault in our harness.** The first run sent ef with each query (`vector_index_params`).
+Weaviate 1.41.3 ignored it: recall was 0.9808 at every ef from 16 to 1,024, and latency was flat.
+Those rows (build `weaviate-1.41.3`, settings `ef=16` to `ef=1024`) measured Weaviate's dynamic ef
+(about 100), not the ef in their label. The second run sets ef, the filter strategy and the flat
+search cutoff on the collection (a schema update), reads them back from `/v1/schema`, and stops if
+they do not match (build `weaviate-1.41.3-cfg`).
+
+The load took 634.5 s (674.7 s in the first run). Weaviate's resident memory after the load was
+6,573 MiB, with a high-water mark of 9,270 MiB, and 3,843 MiB of data on disk (first run: 6,540,
+8,982 and 3,846).
+
+proven ran in turn on the same machine the same day (pg-fold, cohere_1m_proven, library 70e983b2,
+`pgbench.py --nq 500 --clients 8`).
+
+**No filter** (recall of the true 10; median ms from one client; queries a second and server CPU
+per query from 8 clients):
+
+| recall | proven | Weaviate |
+|---|---|---|
+| ~0.86 | 0.8620 in 0.91 (32 lists); 4,384/s, 0.69 ms CPU | 0.8664 in 1.72 (server 0.99; ef 16); 2,727/s, 0.94 ms |
+| ~0.93 to 0.945 | 0.9450 in 1.06 (128); 3,719/s, 0.83 ms | 0.9314 in 2.05 (1.28; ef 32); 2,654/s, 1.06 ms |
+| ~0.97 | 0.9696 in 1.16 (256); 3,668/s, 0.89 ms | 0.9716 in 2.66 (1.87; ef 64); 1,918/s, 1.60 ms |
+| ~0.985 | 0.9860 in 1.34 (512); 3,350/s, 0.97 ms | 0.9838 in 3.94 (3.07; ef 128); 1,110/s, 3.00 ms |
+| ~0.994 | 0.9948 in 1.51 (1,024); 2,773/s, 1.25 ms | 0.9934 in 6.51 (5.51; ef 256); 631/s, 5.54 ms |
+| ~0.998 to 1 | 1.0000 in 23.6 (exact); 232/s, 16.5 ms | 0.9978 in 11.4 (10.2; ef 512); 392/s, 9.27 ms; 0.9994 in 20.7 (19.3; ef 1,024); 199/s, 18.3 ms |
+
+From 0.86 to 0.994 recall proven is faster at each point: 1.9 to 4.3 times by the client's clock,
+and below Weaviate's own server time at each. With 8 clients it serves 1.4 to 4.4 times the
+queries a second, and uses 1.3 to 4.4 times less server CPU a query. The Weaviate client used
+0.39 to 0.79 ms of CPU a query on the same four cores against psycopg's 0.12 to 0.13, which lowers
+Weaviate's throughput here; the server CPU per query does not depend on it.
+
+**Where Weaviate wins.** proven's sweep has no point between 0.9948 (1.51 ms) and its exact search
+(23.6 ms). Weaviate's 0.9978 in 11.4 ms and 0.9994 in 20.7 ms lie in that gap, and are faster than
+proven's exact search. On library 70e983b2, `proven.recall = 0.99` found 0.998 in 1.47 ms in the
+LIMIT run (P102 section 1), but that run was not in turn with Weaviate.
+
+**A filter that keeps 1 row in 100** (m100, 10,000 objects; recall against the exact nearest of the
+rows that pass):
+
+| setting | recall | median ms (server) | queries a second, 8 clients | server CPU ms |
+|---|---|---|---|---|
+| proven exact (`proven.recall = 1`) | 1.0000 | 1.77 | 2,493 | 1.39 |
+| proven, 2,048 lists | 0.9748 | 1.21 | 3,606 | 0.88 |
+| proven, 4,096 lists | 0.9946 | 1.47 | 3,279 | 1.02 |
+| Weaviate default (flat search: fewer than 40,000 objects pass) | 1.0000 | 10.5 (9.38) | 497 | 7.07 |
+| Weaviate ACORN, ef 32 to 512, cutoff 1,000 | 0.4694 to 0.7482 | 6.34 to 40.6 | 719 to 101 | 4.83 to 37.3 |
+| Weaviate sweeping, ef 32 to 512, cutoff 1,000 | 0.9898 to 1.0000 | 46.4 to 397 | 86 to 10 | 44.1 to 378 |
+| Weaviate PathSeer, ef 32 / 64 / 128 / 256 / 512, cutoff 1,000 | 0.8602 / 0.9416 / 0.9748 / 0.9924 / 0.9988 | 7.38 / 14.3 / 27.9 / 55.8 / 115 | 567 / 284 / 144 / 67 / 36 | 6.24 to 106 |
+
+With its defaults Weaviate searches such a filter by brute force over the objects that pass, and
+returns the exact answer in 10.5 ms. proven's exact answer takes 1.77 ms (5.9 times less), and with
+8 clients it serves 5.0 times the queries a second. With the cutoff lowered so that the graph is
+searched, ACORN missed a quarter to a half of the true 10 at every ef, sweeping reached 0.99 only at 46
+ms or more, and PathSeer, the best of the three, took 27.9 ms for the 0.9748 that proven finds in
+1.21 ms (23 times), and 55.8 ms for 0.9924 against proven's 0.9946 in 1.47 ms (38 times).
+
+### 2. Approximate search slower than exact near groups of near-copies (P102 section 5)
+
+In P102's near-duplicate set (138,000 rows: Cohere's first 100,000, then 2,000 groups of 19 noisy
+copies), proven's approximate settings took 5.2 to 6.3 ms on queries near a group, against 2.4 ms
+for its exact search. `nddiag.py` (scratch, not logged) rebuilt the set and timed 60 queries of
+each kind per setting (library 70e983b2):
+
+| setting | random queries | group queries |
+|---|---|---|
+| exact | 4.66 ms | 2.08 ms |
+| recall 0.9 / 0.95 / 0.99 | 2.81 / 2.98 / 3.15 ms | 6.27 / 6.45 / 7.16 ms |
+| the same at `proven.tail = 1` | 3.12 / 3.08 / 3.02 ms | 5.75 / 6.52 / 6.80 ms |
+| recall 0.95, `proven.k = 40` | 4.12 ms | 3.14 ms |
+
+The scan handed out the same rows in each setting (19.1 a query for random queries, 21.0 for group
+queries). `proven.tail = 1`, where every row dropped is dropped with proof, did not help; a first
+search sized for 40 rows did. The cause: a search of some lists closes its result with a row ruled
+out with proof that it met on the way, at its first level or later. Near a group the sketches
+dismiss every other row of the lists read, and a row dismissed by its sketch was never offered as
+the closing row. With no closing row the executor cannot release the rows it holds (it needs a
+bound past the 10th distance), so pg_proven searches again, with four times the rows and wider
+lists. A search of every list needs no closing row: pg_proven then knows it has every row. With
+40 rows asked, the first search meets rows outside the group, and one of them closes it.
+
+The fix (kernel, `scan_checked_in`): when a search of some lists ends with no closing row, it
+checks up to 16 rows that it did not return, from the lists it read (the farthest first, and not
+a list whose centre leans), each whole, and closes with the first whose lower bound from every
+level is past the k-th upper bound. A test of 30 groups of 19 copies (160 d, 6,000 rows) searched
+at 1, 2, 4 and 8 lists: before the fix, 48 of 120 searches at `proven.tail` 0.5 returned no
+closing row; with the first level alone as the test, 6 of 120; with the full bound, 0 of 240 (at `proven.tail`
+0.5 and 1). The kernel's 41 library tests pass (proven cb7afa8).
+
+In Postgres (pg_proven 8e9affdf, the same code on kernel cb7afa8), `neardup.py` again, against
+P102's run on 70e983b2. Median ms, 200 queries each; recall 1.0000 and no query that differs
+from the sequential scan, in every row:
+
+| proven setting | random, before | random, after | group, before | group, after |
+|---|---|---|---|---|
+| exact | 4.13 | 6.35 | 2.38 | 2.63 |
+| recall 0.9 | 2.93 | 4.10 | 5.22 | 1.71 |
+| recall 0.95 | 3.10 | 3.54 | 6.12 | 1.93 |
+| recall 0.99 | 3.31 | 3.45 | 6.31 | 1.78 |
+
+Queries near a group now take less time at each recall target than the exact search, and a
+third of their time before. The machine ran slower in the second run than in the first: HNSW,
+which the change does not touch, took 14 to 23% longer at each `ef_search` (2.54 against 2.22
+ms at 40, 6.82 against 5.55 at 200) and 325 s against 277 s to build, and proven's exact search,
+which the change does not reach (a search of every list needs no closing row), took 10% and 54%
+longer. So the random queries' times in the two runs do not compare; against the exact search
+of their own run they took 0.54 to 0.65 of its time after the change, and 0.71 to 0.80 before.
+`nddiag.py` on 8e9affdf gave the same picture: group queries 1.65 to 2.15 ms at the targets
+(with and without `proven.tail = 1`), exact 2.84 ms; rows handed out the same as before (19.1
+and 21.0 a query).
+
+`tests/once.py` on pg-F with 8e9affdf: 156 checks pass, none fail. The first run filled the disk
+in W2 (its two clusters grew to 3.8 GB, with 3.9 GB free), after 85 checks before W2 had passed;
+the 49 tests from W2 on ran again with 4.4 GB free, and their 71 checks pass. pg_proven baa6c55
+pins kernel cb7afa8.
+
+### 3. GloVe 1M slower than on c42c831 (P102 section 1)
+
+P102 found GloVe 1M 1.4 times slower for the exact search than on c42c831 (2026-12-08), and 1.6
+to 2.1 times slower at a fixed list count. Cohere 1M did not slow down. `globab.sh` (scratch)
+measured GloVe 1M in Postgres (pg-fold, LIMIT 10, 200 queries, three passes a setting): the
+current index with `read_checks` off (the PROVEN06 layout, P84) and then on (each a REINDEX), then the libraries 46d43f0
+(dedec913, 36 commits earlier) and 70e983b2 (this round's), each with a REINDEX. Median ms:
+
+| setting | 70e983b2, checks off | checks on | 46d43f0 | 70e983b2 again | c42c831 (2026-12-08) |
+|---|---|---|---|---|---|
+| exact | 89.6 | 119.0 | 116.4 | 130.9 | 79 |
+| 32 lists | 0.78 | 0.85 | 0.81 | 0.95 | |
+| 256 lists | 1.05 | 1.25 | 1.41 | 1.39 | |
+| 512 lists | 1.27 | 1.62 | 1.73 | 1.51 | 0.83 |
+| 1,024 lists | 1.51 | 2.18 | 2.62 | 2.00 | |
+| recall 0.9 | 2.08 | 2.85 | 2.91 | 2.55 | |
+| recall 0.95 | 3.17 | 4.46 | 4.15 | 3.90 | |
+| recall 0.99 | 5.36 | 7.71 | 7.92 | 7.83 | |
+
+Recall is the same in every column (0.9995 exact; 0.9080, 0.9470 and 0.9850 at the targets).
+The two runs of 70e983b2 with checks on differ by up to 15% (the exact search's three passes
+were 117.9, 130.9 and 132.5 ms), so differences below that are noise. Two results:
+
+1. No pg_proven commit of the last 36 caused the slowdown: 46d43f0 is as slow as 70e983b2.
+2. The read checks of P84 (each cache unit checked on every read) cost 25 to 44% on GloVe: 89.6
+   against 119.0 ms exact, 1.27 against 1.62 ms at 512 lists, 5.36 against 7.71 ms at 0.99.
+   With checks off, 1.27 against c42c831's 0.83 ms at 512 lists is still left.
+
+A sub-agent then timed the kernel's commits in one process: GloVe 1M, each commit's binary on a
+segment built by that commit's code, k 10, one pass. "Off" is the same bytes read without checks.
+Median ms:
+
+| kernel | bytes a row | exact, checks on/off | 512 lists | 1,024 lists | 2,048 lists |
+|---|---|---|---|---|---|
+| 3113c4e | 318.6 | 87.0 (no checks) | 0.68 | 0.98 | 1.44 |
+| baa9a2c | the same bytes | 90.1 | 0.68 | 1.05 | 1.54 |
+| 893f6de | 351.6 | 123.5/99.5 | 0.95/0.78 | 1.28/1.00 | 2.14/1.51 |
+| 762872f | 399.6 | 117.0/83.4 | 1.21/0.83 | 1.39/1.00 | 2.30/1.61 |
+| 57751f3 | the same bytes | 124.1/92.5 | 1.02/0.73 | 1.44/1.04 | 2.04/1.54 |
+| 57751f3 + 589d8cb | the same bytes | 102.1 | 0.81 | 1.22 | 1.92 |
+
+3. In the kernel, only the read checks slowed GloVe down. They start at 893f6de. With checks
+   off, 57751f3 is within about 6% of 3113c4e (3113c4e and baa9a2c build the same bytes, checked
+   with `cmp`). The step from 79 to 99 ms exact that P102 put at baa9a2c does not show in one
+   process, and neither does most of the gap that Postgres shows with checks off (1.27 against
+   0.83 ms at 512 lists). That part is not found; it is probably in pg_proven or in the state of
+   the machine, which ran slower this round (section 2).
+4. GloVe slowed down and Cohere did not because of the first level. GloVe's has 32 coordinates,
+   and 95% of its rows get past it (9% on Cohere). Those rows went on through the third and
+   fourth levels one at a time, and the kernel checked each row's level by itself: a whole sum,
+   a horizontal add and a compare, and at the last level a random read of the row's id only for
+   the check. Without those checks alone (a build for measurement only), exact search took 87.9
+   against 101.6 ms; with all checks off, 77.9.
+
+A change tried, and not kept: kernel 589d8cb (on push-rc as 247aabc). With sums and a bar, it
+read the levels past the second ahead, a level at a time, for every row that may read them at the
+bar as it stands (the bar only rises). The kernel added each row's sums as it read it (at the last
+level the id as one more vector) and checked each level as one stream before anything was computed
+from it. The loop then kept and dropped rows from the same numbers with the same arithmetic, so it
+returned the same rows; rows read ahead that the loop then skipped were checked too.
+
+In one process on the same segment, timed in turns, against 57751f3: exact search 13% less time,
+512 lists 14%, 1,024 lists 3% (k 10) and 17% (k 100), 2,048 lists 8%, with the same ids and bounds
+in every case; Cohere (a 250,000-row subset) did not change (ratios 0.997 to 1.05). The kernel
+suite on 247aabc passed (109 tests, 1 ignored), with a new test that the read-ahead gives the same
+dot products and sums as the plain code at every level width.
+
+In Postgres it gave no gain. `r18b.sh` (scratch) ran library 7b21e947 (pg_proven 80401a5, kernel
+247aabc) and 8e9affdf (kernel cb7afa8) in turn, three rounds each, on pg-fold: GloVe 1M at LIMIT
+10 and 100 (200 queries) and Cohere 1M at LIMIT 10 (500 queries), plans checked. Recall was the
+same for both builds in every row. Median of the three rounds' medians, ms:
+
+| set, LIMIT | setting | 8e9affdf | 7b21e947 | new/old |
+|---|---|---|---|---|
+| GloVe, 10 | exact | 106 (103 to 114) | 102 (101 to 115) | 0.97 |
+| GloVe, 10 | 32 lists | 0.677 | 0.743 | 1.10 |
+| GloVe, 10 | 128 lists | 0.928 | 0.992 | 1.07 |
+| GloVe, 10 | 512 lists | 1.34 | 1.38 | 1.03 |
+| GloVe, 10 | 1,024 lists | 1.76 | 1.86 | 1.05 |
+| GloVe, 10 | recall 0.9 / 0.95 / 0.99 | 2.30 / 3.64 / 6.57 | 2.50 / 3.64 / 6.84 | 1.09 / 1.00 / 1.04 |
+| GloVe, 100 | exact | 118 | 119 | 1.01 |
+| GloVe, 100 | 512 lists | 2.71 | 2.97 | 1.09 |
+| GloVe, 100 | recall 0.9 / 0.95 | 7.01 / 11.9 | 7.63 / 12.5 | 1.09 / 1.05 |
+| Cohere, 10 | exact | 27.0 | 28.1 | 1.04 |
+| Cohere, 10 | 32 to 1,024 lists, targets | | | 0.88 to 1.08 |
+
+The rounds of one build differ by up to 35% at 32 lists and 10% for the exact search, so no
+single row here is a clear change; but no GloVe row is faster, as in one process. We did not find
+why. The kernel branch reverts the change (49d17c4), and pg_proven 5158923 pins cb7afa8 again,
+which builds library 8e9affdf.
+
+So the state of GloVe 1M on the current build: with read checks on (the default) proven takes
+102 to 106 ms for the exact search, 1.34 ms at 512 lists (0.819) and 3.64 ms at 0.95 (0.9465);
+on c42c831 (2026-12-08, no checks) it took 81.5 ms, 0.89 ms and 2.13 ms. `read_checks = false`
+(the layout of P84's PROVEN06, which checks only the file's checksum at load) takes 89.6 ms, 1.27
+ms and 3.17 ms (the first table). The REPORT's GloVe rows were measured on c42c831 and now say so
+with these times.
+
+### 4. Time against row count, with both indexes in memory (125,000 to 1M rows)
+
+The objection: "An IVF index reads more lists as rows grow; a graph's search grows about with the
+logarithm of the rows. Past 10M a graph wins. Your 10M HNSW was read from disk, so that
+comparison does not count." `lab/vec/scaling.py` (pg-fold, pg_proven 8e9affdf) measures both in
+memory on the first 125,000, 250,000, 500,000 and 1,000,000 rows of Cohere 1M (`halfvec(768)`,
+in the row): HNSW with m 16 and ef_construction 200, proven with default options, the other
+indexes of each table marked invalid, the table and index prewarmed, plans checked. One client,
+200 queries, three timed passes a setting; recall against the exact 10 of the table's own rows.
+
+Builds:
+
+| rows | HNSW build | HNSW index | proven build | proven index (pages) |
+|---|---|---|---|---|
+| 125,000 | 60.2 s | 244 MB | 8.5 s | 4 MB |
+| 250,000 | 161.8 s | 488 MB | 15.9 s | 6 MB |
+| 500,000 | 327.1 s | 977 MB | 26.6 s | 11 MB |
+| 1,000,000 | (built earlier) | 1,953 MB | (built earlier) | 35 MB |
+
+Median ms at a fixed recall, interpolated on each engine's curve (log of time, linear in recall,
+between the two settings that bracket the target, on the fastest-for-its-recall points):
+
+| recall | engine | 125k | 250k | 500k | 1M | 1M / 125k | exponent b in time = a·rows^b |
+|---|---|---|---|---|---|---|---|
+| 0.95 | HNSW | 2.43 | 3.02 | 2.44 | 2.57 | 1.06 | −0.01 |
+| 0.95 | proven | 1.15 | 1.09 | 1.14 | 1.09 | 0.95 | −0.01 |
+| 0.98 | HNSW | 4.25 | 5.06 | 4.49 | 5.02 | 1.18 | 0.06 |
+| 0.98 | proven | 1.25 | 1.19 | 1.29 | 1.13 | 0.90 | −0.03 |
+| 0.99 | HNSW | 6.53 | 7.82 | 7.38 | 8.87 | 1.36 | 0.12 |
+| 0.99 | proven | 1.25 | 1.27 | 1.39 | 1.27 | 1.01 | 0.02 |
+
+proven was 2.1 to 2.8 times faster at 0.95, 3.4 to 4.4 times at 0.98, and 5.2 to 7.0 times at
+0.99, at every size. Between 125,000 and 1M rows the gap at 0.98 and 0.99 widened. The measured
+settings (with no interpolation) agree: at 1M, HNSW reached 0.9925 at `ef_search` 320 in 10.85 ms
+and 0.9955 at 640 in 19.45 ms; proven reached 0.9955 at `proven.recall = 0.99` in 1.45 ms and
+0.9990 at 0.995 in 1.91 ms. At each size HNSW's best was 0.9955 to 0.9970 at `ef_search` 640, and
+proven's 0.9970 to 0.9990.
+
+Why proven's time stays flat here: at these sizes most of its time is a fixed cost a query (its
+lowest setting, `proven.recall = 0.85`, took 0.98 to 1.10 ms at every size), and the work that
+grows with the lists read is small beside it. Two limits: the curve
+stops at 1M (the 10M HNSW in REPORT did not fit in memory, and we did not build one that does,
+on a larger machine), and the recall grid is coarse (HNSW's `ef_search` doubles; proven's targets
+overshoot), so the interpolated times carry an error of a few tenths of a ms. The fit's exponent
+is a summary of four points, not a law.
+
+### 5. OLTP on the same server while an index rebuilds
+
+The objection: "The vector index shares the server with the system of record, and its rebuilds
+have no cost limit." `lab/vec/oltp.py` (pg-fold, pg_proven 8e9affdf) runs pgbench's TPC-B-like
+load (scale 20, in a database of its own, 4 clients and 2 threads on the 4 cores, 5 s progress
+reports). 60 s into the load it rebuilds one index with REINDEX INDEX CONCURRENTLY, as pg_proven's
+automatic rebuild does, and the load runs on for 60 s after the rebuild. A control run has no
+rebuild (180 s). Both builds use the server's max_parallel_maintenance_workers (6) and
+maintenance_work_mem (2 GB); pg_proven sizes its build threads from the same setting, at most the
+4 cores.
+
+The first run filled the disk: pgbench's WAL grew under max_wal_size = 16 GB beside the rebuild's
+copy of the index, and the run was stopped by hand with 450 MB free (its control row is in the
+log). The second run set max_wal_size to 1 GB for the run (ALTER SYSTEM, reset after) and dropped
+`cohere_1m_c` (corrfilters.py makes it again).
+
+| run | rebuild | before | during | after | latency before / during |
+|---|---|---|---|---|---|
+| no rebuild (control) | — | 5,309 | 5,702 | 5,911 | 0.75 / 0.70 ms |
+| proven, `cohere_1m_proven` (51 MB of pages) | 178.9 s | 6,116 | 4,939 (−19%) | 5,108 | 0.65 / 0.85 ms |
+| HNSW, `cohere_1m_s_hnsw` (1,953 MB) | 1,058.7 s | 5,934 | 2,084 (−65%) | 6,683 | 0.68 / 2.11 ms |
+
+(transactions a second; "before" from 10 s to the rebuild's start, "after" the 60 s after its end.)
+Counted as transactions not done while the rebuild ran, against the rate before: HNSW about 4.1
+million, proven about 0.2 million. The first run's proven rebuild, under max_wal_size 16 GB, took
+252.5 s.
+
+Limits. One run each, and with no rebuild the rate varied by up to 11% over the same windows; after
+proven's rebuild it stayed 16% below its rate before, and we did not find why (the HNSW run's
+"after" was 13% above its "before"). A build held to fewer workers would slow the load less and
+take longer: not measured.
+
+### 6. Bytes written under steady writes: HNSW, VectorChord and proven again (P92 continued)
+
+The objection (red team, round 9): "Each fold writes the whole cache again, so under steady writes
+proven wears out SSDs and floods WAL archives." P92 measured proven and the table alone. This
+section adds HNSW and VectorChord under the same load, and proven again on this round's build.
+`lab/vec/wear.py` (pg-sb, one cluster on /dev/shm): 800,000 rows of Cohere 1M as `halfvec`, 4
+writers that insert 100 rows and delete 100 random live rows a second for 30 minutes, one row a
+transaction; `VACUUM w` every 10 minutes and once at the end, then a CHECKPOINT. `fsync`,
+`synchronous_commit` and `full_page_writes` on, `checkpoint_timeout` 5 min, `max_wal_size` 4 GB,
+`shared_buffers` 1 GB, autovacuum off for the table. HNSW has m 16 and ef_construction 64;
+VectorChord has 2,000 lists, residual quantization and `rerank_in_table`. The same seeds give
+each engine the same rows inserted and deleted.
+
+| | proven (P92, fc0f5af6) | proven (8e9affdf) | HNSW | VectorChord | table alone (P92) |
+|---|---|---|---|---|---|
+| index build | 40.6 s | 48.8 s | 209.4 s | 133.5 s | |
+| VACUUMs | 3: 3.0, 3.7, 2.9 s | 3: 5.0, 5.1, 5.3 s | 2: 1,968 s, 3,463 s | 3: 2.4, 2.2, 2.8 s | 3: 1.0, 1.2, 1.8 s |
+| WAL (full-page images) | 3,655 MB (468,889) | 3,654 MB (468,695) | 50,296 MB (6,910,063) | 4,418 MB (599,161) | 3,424 MB (441,247) |
+| relation pages written | 3,097 MB | 3,097 MB | 79,351 MB | 3,476 MB | 2,787 MB |
+| relations extended | 206 MB | 206 MB | 637 MB | 98 MB | 98 MB |
+| cache files written (folds) | 4,856 MB (8) | 4,856 MB (8) | | | |
+| total | 11,608 MB | 11,607 MB | 129,647 MB | 7,894 MB | 6,211 MB |
+| bytes a row changed (360,000) | 33,811 | 33,809 | 377,624 | 22,994 | 18,092 |
+| above the table alone | 5,397 MB | 5,396 MB | 123,436 MB | 1,683 MB | |
+| table, before and after | 1,250, 1,345 MB | 1,250, 1,345 MB | 1,250, 1,532 MB | 1,250, 1,344 MB | 1,250, 1,344 MB |
+| index, before and after | 33, 145 MB of pages; 593 MB cache | the same | 1,580, 1,935 MB | 183, 187 MB | |
+| first write to last VACUUM | 1,805 s | 1,808 s | 6,034 s | 1,805 s | 1,804 s |
+
+HNSW's VACUUMs could not keep up. The first, due at 10 minutes, took 1,968 s (33 minutes) at 100%
+of one core, in the HNSW index's phase; so the second did not start before the writes ended, and
+the last took 3,463 s (58 minutes) for 120,000 dead rows. pgvector repairs the graph around each
+deleted row. Meanwhile dead rows piled up: the table grew from 1,250 to 1,532 MB and the index from
+1,580 to 1,935 MB. The writers kept their rate (no second behind, no error). The bytes: 50 GB of
+WAL, 6.9 million of them full-page images, as each repair touches pages again after each
+checkpoint, and 79 GB of relation pages written. The index is larger than shared_buffers (1 GB),
+so part of those page writes are evictions; a server with more shared_buffers would write fewer
+pages, but not less WAL. The WAL alone is 4.3 times all that proven wrote in P92.
+
+VectorChord writes the least of the three indexes: 1,683 MB above the table alone, against
+proven's 5,396 MB. proven's WAL and page writes together (6,957 MB) are less than VectorChord's
+(7,992 MB). The difference is the cache files: each of proven's 8 folds writes the whole cache
+anew (607 MB on average; the cache was 593 MB at the start and the end). Three of them are the VACUUMs': a VACUUM that removes rows writes a new cache,
+because once it ends, the ctid of a removed row may be given to a new row while the old cache
+still names it. The other five came when the unfolded rows reached the fold line (a sixteenth
+of the cache's rows: 50,000 here). So, under this load, proven writes 1.47 times VectorChord's
+bytes and an eleventh of HNSW's. Per row changed: proven 33.8 KB, VectorChord
+23.0 KB, HNSW 377.6 KB, the table alone 18.1 KB.
+
+proven on this round's build wrote the same bytes as on fc0f5af6, to within 1 MB. Its VACUUMs
+took 5.0 to 5.3 s against 3.0 to 3.7 s. We think the cause is the read checks (P84), which check
+each cache unit as a fold reads the old cache; we did not profile it.
+
+What would narrow the gap, not done: a VACUUM could leave the cache as it is and
+mark the removed rows in the pages (it writes a bit a row there already), with every search
+skipping marked rows until the next fold drops them. That would have saved the three VACUUM
+folds here (about 1.8 GB, which would bring proven to about 9.8 GB, still above VectorChord). Each
+search would then read the marks, and a ctid given to a new row while the cache still names
+it, the case the rewrite exists for, would rest on that read. The five folds for inserts are
+the cost of keeping one cache in list order; writing only the new rows would need a second
+segment that searches also read.
