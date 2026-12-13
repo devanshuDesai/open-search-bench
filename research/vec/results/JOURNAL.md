@@ -9704,3 +9704,83 @@ What remains:
   costs more as they grow; with room, a vacuum writes a whole cache once a quarter of the rows are
   gone. With no room, nothing bounds that share but the 126 masks. We did not time searches
   under masks in this round.
+
+## P106. Round 15: Qdrant with a larger graph, in turn with proven (2026-12-13)
+
+The objection: "You beat Qdrant at its defaults (m 16, `ef_construct` 100). Teams that run Qdrant
+in production raise both." So we built Qdrant's graph at m 32 and `ef_construct` 256, and ran it in
+turn with proven on the same machine, rows and queries.
+
+**Method.** Scratch script `qrunK.sh`; rows in log.tsv from 2026-12-13T22:03 to 22:40.
+- Qdrant 1.20.3 (P87's build), storage on /dev/shm, loopback only, telemetry off. Collection
+  `cohere_1m_int8_m32`: cosine, m 32, `ef_construct` 256, int8 scalar quantization (`always_ram`),
+  2 segments (its throughput setting), the `m100` payload field indexed before the load. Searched
+  at `hnsw_ef` 16 to 1,024, with no rescoring and with rescoring at oversampling 1 and 2, and
+  with ACORN under the filter.
+- proven: pg-fold (Postgres 18.7, vectors in TOAST, pgvector's default), library bdf461ec
+  (pg_proven 83ba0cd, the mask build), the same index as P99. Settings: 32 to 1,024 lists and
+  `proven.recall` 0.9, 0.95 and 0.99 with no filter; 1,024 to 4,096 lists under 1 in 100.
+- 500 queries, LIMIT 10. One client for the latency (three timed passes, the middle one logged),
+  then 8 clients for queries a second and the server's CPU a query. Order: Qdrant, proven,
+  proven, Qdrant. Postgres was stopped while Qdrant ran. Qdrant's CPU time did not move while
+  proven ran (4359 to 4360 s, then 4360 to 4360 s).
+
+**Load.** The upload took 51.5 s. Every point was indexed 1,131 s after the upload began (19
+minutes; P87's int8 collection on the default graph took 392 to 632 s, and proven's build of its
+index takes 48 to 150 s). After the load, Qdrant held 11.7 GB resident and 8.1 GB of storage on
+the tmpfs, with 4.9 GB of memory left on the machine; after the runs, 7.0 GB and 4.1 GB.
+
+**Results.** Ranges are over the two passes of each system. CPU is the server's CPU a query with
+8 clients. Qdrant's rows use oversampling 2 unless the row says otherwise.
+
+| filter, recall | proven | Qdrant, m 32, `ef_construct` 256 |
+|---|---|---|
+| none, ~0.85 | 0.8620 (32 lists): CPU 0.64 to 0.70 ms; 0.77 to 0.82 ms; 4,415 to 4,862 q/s | 0.8408 (ef 16, no rescoring): CPU 0.64 to 0.66 ms; 1.52 to 1.64 ms; 3,168 to 3,294 q/s |
+| none, ~0.98 | 0.9860 (512 lists): CPU 0.94 to 0.98 ms; 1.14 to 1.22 ms; 3,416 to 3,540 q/s | 0.9772 (ef 64): CPU 1.19 to 1.28 ms; 2.42 to 2.80 ms; 2,005 to 2,078 q/s |
+| none, ~0.99 | 0.9948 (1,024 lists): CPU 1.15 to 1.21 ms; 1.43 to 1.45 ms; 2,865 to 3,047 q/s | 0.9910 (ef 128): CPU 1.91 to 2.01 ms; 3.33 to 3.66 ms; 1,411 to 1,512 q/s |
+| none, ~0.995 | 0.9948 (1,024 lists, as above) | 0.9954 (ef 256): CPU 3.30 to 3.59 ms; 5.01 to 5.74 ms; 908 to 1,002 q/s |
+| none, above 0.995 | not run | 0.9966 (ef 512): CPU 6.12 to 6.78 ms; 8.84 to 9.53 ms; 512 to 585 q/s |
+| none, exact | 1.0: CPU 15.0 to 17.2 ms; 20.9 to 22.0 ms; 226 to 257 q/s | 1.0: 304 to 308 ms (one client) |
+| 1 in 100, ~0.87 to 0.93 | 0.9320 (1,024 lists): CPU 0.75 to 0.76 ms; 0.97 ms; 4,140 to 4,468 q/s | 0.8676 (ef 16, no rescoring): CPU 0.59 to 0.62 ms; 1.34 to 1.39 ms; 3,385 to 3,511 q/s |
+| 1 in 100, ~0.975 | 0.9748 (2,048 lists): CPU 0.84 ms; 1.08 to 1.09 ms; 3,925 to 4,005 q/s | none: no setting gave between 0.911 and 0.995 |
+| 1 in 100, ~0.995 | 0.9946 (4,096 lists): CPU 1.00 to 1.04 ms; 1.21 to 1.25 ms; 3,197 to 3,315 q/s | 0.9952 (ef 64): CPU 0.99 to 1.00 ms; 1.90 to 1.93 ms; 2,365 to 2,377 q/s |
+| 1 in 100, ~0.998 | not run | 0.9978 (ef 128): CPU 1.43 to 1.50 ms; 2.39 to 2.50 ms; 1,709 to 1,870 q/s |
+
+`proven.recall` 0.9, 0.95 and 0.99 gave 0.9450, 0.9696 and 0.9948 with no filter: each met its
+target. Without rescoring, Qdrant's int8 scores stopped at 0.9196 with no filter (ef 1,024, 15.7
+to 16.7 ms) and at 0.9108 under 1 in 100, at every `ef`; rescoring at oversampling 1 only
+reorders the same 10 points, so it gave the same recall. ACORN under 1 in 100 gave 0.9106 to
+0.9108 at 20 to 53 ms. Qdrant's exact search under 1 in 100 gave 0.9998 at 3.93 to 4.10 ms; we
+did not run proven's exact search under that filter in this run.
+
+**What it shows.**
+- **With no filter, proven still costs less server CPU from about 0.98 up, at higher recall.**
+  Near 0.98, 18% to 27% less (0.9860 against 0.9772). Near 0.99, 1.6 to 1.7 times less (0.9948
+  against 0.9910). Against Qdrant's 0.9954, 2.7 to 3.1 times less. Near 0.85 the two cost the
+  same (0.64 to 0.70 ms against 0.64 to 0.66), with proven at 0.862 against 0.841. One client
+  waits 2.3 to 2.5 times less near 0.99, and 8 clients get 1.9 to 2.2 times the queries a second.
+- **The larger graph helped Qdrant.** Against its default graph in P90 (different runs, so
+  compare with care), near 0.995 its CPU fell by about a fifth: 3.30 to 3.59 ms at 0.9954,
+  against 4.27 to 4.65 ms at 0.9958. So proven's lead there fell from 3.3 to 4.2 times to 2.7 to
+  3.1 times.
+- **Under 1 in 100 near 0.995, the two cost the same server CPU.** Qdrant used 0.99 to 1.00 ms at
+  0.9952, proven 1.00 to 1.04 ms at 0.9946: Qdrant costs 1% to 5% less. Against Qdrant's tenant
+  setup in P99 (0.9926 at 1.14 to 1.31 ms), the larger graph gives more recall for less CPU. One
+  client still waits 35% less with proven (1.21 to 1.25 ms against 1.90 to 1.93), and 8 clients
+  get 35% to 40% more queries a second; on this machine that lead comes from the client side
+  (below).
+- **Loss: under 1 in 100, Qdrant reached 0.9978 at 1.43 to 1.50 ms of CPU, and we did not run
+  proven above 0.9946 in this run.** Under 1 in 100 below 0.93, Qdrant without rescoring costs
+  less (0.8676 at 0.59 to 0.62 ms, against proven's lowest setting here, 0.9320 at 0.75 to 0.76),
+  as in P90 and P91.
+- **The client.** The 8 clients share the server's 4 cores. Qdrant's Python gRPC client used 0.39
+  to 0.73 ms of CPU a query, psycopg 0.12 to 0.17. On a separate client machine, the server CPU
+  above is what would bound each system's queries a second. A compiled Qdrant client was not
+  tested.
+- **Build and memory.** Qdrant took 19 minutes to index the larger graph, 8 to 24 times proven's
+  build. Qdrant's resident memory varies by GBs between runs of the same collection (P87), so we
+  do not compare memory more closely than that.
+
+**Not done.** proven under 1 in 100 above 4,096 lists, and its exact search there, in turn with
+this collection. Qdrant at m 48 or 64, with its vectors on disk, in distributed mode, or with a
+compiled client. More cores, other data.
