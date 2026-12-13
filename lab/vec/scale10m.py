@@ -111,12 +111,43 @@ def text(q):
     return "[" + ",".join(f"{x:.6g}" for x in q) + "]"
 
 
-def truth(c, n, texts, name, span):
-    """The exact 10 nearest of the first n rows (halfvec values): proven's exact search, checked against a scan of
-    the table's blocks that hold those rows (`span`, from heap_range) on 5 queries at once. (A sequential scan a
-    query reads 15.6 GB at about 25 MB/s here.) A row with id < n outside the span would show as a mismatch."""
-    p = ROOT / pg10m.DS / f"gt-{n}.i32"
+MAP_MAX = 4_000_000
+
+
+def id_map(c):
+    """The ctid (block, offset) of every row with id < MAP_MAX: one sequential pass over the table (15.6 GB, about
+    10 minutes here), kept in a file. With it the truth check reads every row with id < n, not only the block range
+    that holds most of them: 1.0% of the rows with id < 1M and 1.5% of those < 2M lie outside that range."""
+    p = ROOT / pg10m.DS / f"ctid-lt-{MAP_MAX}.npy"
     if p.exists():
+        return np.load(p)
+    out, count = np.full((MAP_MAX, 2), -1, dtype=np.int64), 0
+    t0 = time.time()
+    with c.transaction():
+        c.execute("SET LOCAL enable_indexscan = off")
+        c.execute("SET LOCAL enable_bitmapscan = off")
+        cur = c.cursor(name="idmap")
+        cur.itersize = 100_000
+        cur.execute(f"SELECT id, ctid::text FROM items WHERE id < {MAP_MAX}")
+        while rows := cur.fetchmany(100_000):
+            for i, t in rows:
+                b, o = t[1:-1].split(",")
+                out[i] = (int(b), int(o))
+            count += len(rows)
+        cur.close()
+    assert count == MAP_MAX and (out[:, 0] >= 0).all(), (count, int((out[:, 0] < 0).sum()))
+    np.save(p, out)
+    print(f"id map: {count} rows with id < {MAP_MAX} in {time.time() - t0:.0f} s", flush=True)
+    return out
+
+
+def truth(c, n, texts, name, span, where, force=False):
+    """The exact 10 nearest of the first n rows (halfvec values): proven's exact search, checked on 5 queries at once
+    against every row with id < n: a TID range scan of the blocks that hold most of them (`span`, from heap_range),
+    and a TID scan of the others, whose ctids `where` (id_map) gives. (A sequential scan reads 15.6 GB at about
+    25 MB/s here.) `force`: check again where the answers are on file, and replace them."""
+    p = ROOT / pg10m.DS / f"gt-{n}.i32"
+    if p.exists() and not force:
         return np.fromfile(p, dtype=np.int32).reshape(-1, 10)
     sql = f"SELECT id, embedding <=> %s::halfvec FROM items WHERE id < {n} ORDER BY embedding <=> %s::halfvec LIMIT 10"
     c.execute("SET proven.probes = 0")
@@ -146,11 +177,30 @@ def truth(c, n, texts, name, span):
             for i in range(k):
                 best[i] = np.sort(np.concatenate([best[i], np.partition(d[:, i], min(9, len(d) - 1))[:10]]))[:10]
         cur.close()
+        # the rows outside the span, by their ctids
+        m = where[:n]
+        out = m[(m[:, 0] < span[0]) | (m[:, 0] > span[1])]
+        tids = [f"({b},{o})" for b, o in out]
+        scan2 = f"SELECT id, {cols} FROM items WHERE ctid = ANY(%s::tid[]) AND id < {n}"
+        outside = 0
+        for i0 in range(0, len(tids), 5000):
+            rows = c.execute(scan2, (*texts[:k], tids[i0:i0 + 5000])).fetchall()
+            outside += len(rows)
+            if rows:
+                d = np.array([r[1:] for r in rows], dtype=np.float64)
+                for i in range(k):
+                    best[i] = np.sort(np.concatenate([best[i], np.partition(d[:, i], min(9, len(d) - 1))[:10]]))[:10]
+        seen += outside
     bad = sum(not np.allclose(dist[i], best[i], rtol=0, atol=1e-6) for i in range(k))
-    log("scale10m_truth", f"cohere-10m[:{n}]/halfvec", rows=n, queries=len(texts), checked=k, mismatched=bad, rows_scanned=seen)
-    if seen != n:
-        print(f"warning: the span holds {seen} of the {n} rows", flush=True)
+    log("scale10m_truth", f"cohere-10m[:{n}]/halfvec", rows=n, queries=len(texts), checked=k, mismatched=bad, rows_scanned=seen,
+        outside_span=outside)
+    for i in range(k):
+        if not np.allclose(dist[i], best[i], rtol=0, atol=1e-6):
+            print(f"query {i}: proven {np.round(dist[i], 6).tolist()}\n         scan   {np.round(best[i], 6).tolist()}", flush=True)
+    assert seen == n, f"the check read {seen} of the {n} rows"
     assert bad == 0, "proven's exact search differs from a scan of the table"
+    if p.exists() and not np.array_equal(np.fromfile(p, dtype=np.int32).reshape(-1, 10), gt):
+        print(f"note: the answers on file for {n} differ from these (ties?): replaced", flush=True)
     gt.tofile(p)
     return gt
 
@@ -223,6 +273,8 @@ def main():
                 c.execute("ALTER EXTENSION pg_proven UPDATE")
                 print(f"pg_proven {have} -> {want}", flush=True)
             blocks = c.execute("SELECT pg_relation_size('items') / current_setting('block_size')::int").fetchone()[0]
+            where = id_map(c)
+            only = bool(os.environ.get("TRUTH_ONLY"))  # build, check proven's exact answers again, drop: no sweep
             spans = {}
             for engine, n in steps:
                 name, lists, seconds = build(c, engine, n)
@@ -234,8 +286,9 @@ def main():
                         print(f"rows < {n}: table blocks {first} to {last} of {blocks} ({(last - first + 1) / blocks:.1%}; "
                               f"{share:.1%} of sampled blocks hold some)", flush=True)
                     c.execute("SELECT pg_prewarm('items', 'read', 'main', %s, %s)", spans[n][:2])
-                    gt = truth(c, n, texts, name, spans[n]) if engine != "hnsw" else np.fromfile(ROOT / pg10m.DS / f"gt-{n}.i32", dtype=np.int32).reshape(-1, 10)
-                    run(c, engine, n, name, lists, seconds, texts, gt)
+                    gt = truth(c, n, texts, name, spans[n], where, force=only) if engine != "hnsw" else np.fromfile(ROOT / pg10m.DS / f"gt-{n}.i32", dtype=np.int32).reshape(-1, 10)
+                    if not only:
+                        run(c, engine, n, name, lists, seconds, texts, gt)
                 finally:
                     if not os.environ.get("KEEP"):
                         c.execute(f"DROP INDEX IF EXISTS {name}")
