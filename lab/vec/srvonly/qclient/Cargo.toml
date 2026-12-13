@@ -1,0 +1,16 @@
+[package]
+name = "qclient"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# A compiled client for Qdrant's gRPC API, the counterpart of ../pgclient.c (see its header).
+
+[dependencies]
+qdrant-client = { version = "1", default-features = false }
+tokio = { version = "1", features = ["rt", "macros"] }
+libc = "0.2"
+
+[profile.release]
+lto = "thin"
+codegen-units = 4
