@@ -2238,6 +2238,15 @@ What a competitor can still say:
   automatic REINDEX, when an index outgrows its build, makes the same gap on each standby. HNSW
   and VectorChord keep their whole index in WAL-logged pages, so a standby has it when the swap
   replays.
+
+  The gap grows with the rows. At 500,000 rows (pg_proven d96aeae, JOURNAL P102) the same three
+  variants (preload; `rebuild_wait = 30s`; `codes_in_pages`) gave 50, 9 and 2 bad seconds,
+  against 31, 5 and 1 at 300,000. The new cache was ready 79.3 s, 41.6 s and 33.7 s after the
+  REINDEX started. If the default gap grows in proportion to the rows, a 10M table would give
+  about 16 minutes of slow queries on each standby (not measured). With `codes_in_pages` the
+  standby takes the codes from WAL, and the gap stayed at 1 to 2 s at both sizes. So, for a large
+  table whose standbys serve reads, set `codes_in_pages = true` (twice the disk) or
+  `proven.rebuild_wait`.
 - A plan made before the cache was lost (a prepared statement's generic plan) answers exactly but
   slowly until the rebuild ends. On 44ae8bd it took 22 to 24 s a query at 10M, against 9.0 s for a
   new plan's sequential scan in one process. Since d17c0b2 it takes 11.9 to 13.9 s, against 11.1
