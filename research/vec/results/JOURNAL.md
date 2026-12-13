@@ -9571,3 +9571,136 @@ What this shows:
 - **Not measured.** HNSW past 1M (memory and disk), and proven at 10M on this build. REPORT's
   10M row (build once-cf0b5e8, fixed lists, not `proven.recall`) found 0.9883 in 3.47 ms at 512
   of 12,649 lists; it is not comparable with the rows above.
+
+## P105. Round 15: a vacuum writes a mask, not a whole cache (2026-12-13)
+
+The objection (red team, round 15, objection 5): "Each vacuum that removes rows writes the whole
+cache again. Under steady writes, that is a large part of proven's extra bytes (P103: 3 of the 8
+folds). And on a disk with less room than one cache, VACUUM fails with SQLSTATE 53100, so
+autovacuum fails again at each run, and the table's dead rows stay until someone runs
+`VACUUM (INDEX_CLEANUP OFF)` by hand."
+
+P103 named the remedy and did not build it. pg_proven now has it (commits 169348f, d2aa3cb,
+4d99f5a and 83ba0cd; kernel 4f63c61).
+
+### What changed
+
+- A vacuum that removed rows writes a mask in place of a cache file: one bit for each row of the
+  cache file, set for the rows that stay (125 KB at 1M rows, 1.25 MB at 10M). It does so when the
+  rows it keeps are at least three quarters of the cache file's rows, fewer than 64 masks came in a
+  row, and the unfolded rows are under the fold line. It also writes a mask, whatever it removed,
+  when no cache directory has room for a whole cache, up to 126 masks in a row.
+- The mask has the name that the new fold's cache file would have, with `.mask` for `.seg`. Its
+  trailer holds the fold, the nonce and the row counts of the mask and of the cache file under it,
+  the checksum of that cache file, and its own checksum. A node uses a mask only over the file
+  whose checksum it holds.
+- Before it writes a mask, the vacuum checks the cache file under it (the row ids of a checked
+  cache, or the checksum of an older one). If the file is damaged, the vacuum stops with an error
+  and the cache is made again.
+- The vacuum moves the metapage to the new fold and flushes its WAL. Only then does it remove the
+  masks of earlier folds.
+- Searches pass over the rows the mask clears, and size themselves on the live rows.
+- A node that has the cache file but not the mask (a standby, or a node that lost the mask) makes
+  the mask from the index's pages.
+- Kernel 4f63c61: a filter that keeps at least one row in eight now names the lists it read, as an
+  unfiltered search does. A mask acts as such a filter, so a SERIALIZABLE search still takes its
+  predicate locks per list, not on the whole index. The commit also has four fixes from a review
+  of the kernel's unsafe code (assertions on shapes and lengths that a damaged file could break).
+- pg_proven d2aa3cb has the pg_proven fixes from the same review: damaged datums, metapage column
+  counts, a SIGBUS on the build spool, a row limit, and errors in the walk of a plan.
+
+### Tests
+
+`tests/once.py` M1 (new, 7 checks): a VACUUM that removes 5,000 of 40,000 rows writes a mask of
+2,584 bytes, and the fold moves from 0 to 1; `proven_check_cache` finds the cache file and the mask
+sound; 4,000 inserted rows take ctids of removed rows, and exact searches find them and only them;
+a SERIALIZABLE search holds no lock on the whole index before or after; a restart reads the mask; a
+node whose mask was removed makes it again; a second VACUUM writes a second mask and removes the
+first; `proven_fold` then writes a whole cache; a standby makes its own mask from the pages and
+answers as the primary does.
+
+D1 changed: on a 300 MB tmpfs with 12 MB free, VACUUM used to fail with SQLSTATE 53100. It now
+writes one mask (under 64 KB), moves the fold on, and exact searches follow.
+
+The full suite on library b2854436 (pg_proven 4d99f5a): 161 of 163 checks passed. The two that
+failed were D1 (it expected the old error) and X11 (a debug message counted the cache file's rows,
+removed rows included, in place of the live rows). Both are fixed in pg_proven 83ba0cd (library
+bdf461ec), where X11, D1 and M1 pass (15 of 15 checks).
+
+### Bytes written under steady writes
+
+`lab/vec/wear.py` with P103's settings (pg-sb, one cluster on /dev/shm): 800,000 rows of Cohere
+1M as `halfvec`; 4 writers insert 100 rows and delete 100 random live rows a second for 30
+minutes, one row a transaction; `VACUUM w` every 10 minutes and once at the end, then a
+CHECKPOINT. `fsync`, `synchronous_commit` and `full_page_writes` on. The same seeds give each run
+the same rows inserted and deleted. The other columns are P103's.
+
+| | proven (library 8e9affdf, P103) | proven with masks (library bdf461ec) | VectorChord (P103) | HNSW (P103) | table alone (P92) |
+|---|---|---|---|---|---|
+| VACUUMs | 3: 5.0, 5.1, 5.3 s | 3: 1.4, 1.5, 1.9 s | 3: 2.4, 2.2, 2.8 s | 2: 1,968 s, 3,463 s | 3: 1.0, 1.2, 1.8 s |
+| WAL (full-page images) | 3,654 MB (468,695) | 3,653 MB (468,564) | 4,418 MB (599,161) | 50,296 MB (6,910,063) | 3,424 MB (441,247) |
+| relation pages written | 3,097 MB | 3,096 MB | 3,476 MB | 79,351 MB | 2,787 MB |
+| relations extended | 206 MB | 205 MB | 98 MB | 637 MB | 98 MB |
+| cache files written | 4,856 MB (8 whole caches) | 1,874 MB (3 whole caches, 3 masks) | | | |
+| total | 11,607 MB | 8,624 MB | 7,894 MB | 129,647 MB | 6,211 MB |
+| bytes a row changed (360,000) | 33,809 | 25,119 | 22,994 | 377,624 | 18,092 |
+| above the table alone | 5,396 MB | 2,413 MB | 1,683 MB | 123,436 MB | |
+| cache at the start and the end | 593, 593 MB | 593, 619 MB | | | |
+
+Each VACUUM wrote a mask in place of a whole cache. The run also wrote fewer whole caches for
+inserts: 3, where P103 counted 5. 180,000 inserts at a fold line of 50,000 rows explain 3. We did
+not log the cause of each fold in either run, so we cannot say why P103 had 2 more. The cluster with proven now writes 8.6 GB, 26% less than
+before, and 1.09 times VectorChord's 7.9 GB (it was 1.47 times). Above the table alone, proven
+writes 2.4 GB against VectorChord's 1.7 GB. proven's WAL and page writes alone (6.7 GB) are still
+less than VectorChord's (8.0 GB); the difference is the 3 folds for inserts. The VACUUMs took 1.4
+to 1.9 s, against 5.0 to 5.3 s: a mask is a pass over the dead rows and a 100 KB file, not a 600
+MB file.
+
+The cache at the end is 619 MB, not 593: the cache file under a mask still holds the rows it
+clears until the next whole fold, which drops them.
+
+The index build took 63.0 s against 48.8 s in P103. Other work ran on the machine during this
+build (a search through a large file), so we do not count this as a change. In the disk test
+below, the same build made 200,000 rows' index in 9.2 s (13.1 s on b3a0f16).
+
+### Autovacuum on a disk with less room than one cache
+
+`lab/vec/limits.py disk` (P61's setup): the data directory on a tmpfs of 1,100 MB, the WAL on the
+real disk, 200,000 rows of Cohere 1M, then 100,000 rows inserted with 60 MB kept free, then
+5,000 rows deleted and `VACUUM` with 60 MB free. A new step follows: three rounds, each a DELETE
+of 5,000 other rows, then autovacuum turned on for the table (naptime 5 s, threshold 1,000 rows)
+for up to 120 s, still with 60 MB free. Then the room is given back. After each step, 20 queries
+that search every list are compared with a sequential scan. The same script ran on round 14's library
+(8e9affdf, the md5 of the .so) and on that of pg_proven 83ba0cd (bdf461ec), one after the other.
+
+| Step | library 8e9affdf (round 14, before) | library bdf461ec (pg_proven 83ba0cd, masks) |
+|---|---|---|
+| Build with 150 MB free | fails at once, leaves nothing | the same |
+| Build with room | 9.3 s, 442 MB at its peak, 155 MB kept | 9.2 s, the same room |
+| Insert batches that failed, of 100 | 0 | 0 |
+| `VACUUM` after the deletes | fails at once: SQLSTATE 53100, "needs about 238 MB, and the disk has 60 MB free"; `VACUUM (INDEX_CLEANUP OFF)` then succeeds | succeeds in 0.4 s, with a mask |
+| Autovacuum, round 1 | 24 runs in 120 s, each fails with the same error; 10,000 dead rows left | runs once, succeeds; no dead rows left after 6 s |
+| Autovacuum, round 2 | 24 failures; 15,000 dead rows | succeeds after 7 s; no dead rows |
+| Autovacuum, round 3 | 24 failures; 20,000 dead rows | succeeds after 8 s; no dead rows |
+| Masks on the disk after each round | none | one (each vacuum removes the one before) |
+| With room again | `VACUUM` succeeds | `VACUUM` succeeds; the next fold writes a whole cache |
+| Exact answers that differ from the scan, of 20, at each step | 0 | 0 |
+
+Before the mask, autovacuum could not vacuum the table while the disk had less room than one
+cache. It failed every 5 s, and the dead rows grew by 5,000 a round. A server in that state needs
+someone to run `VACUUM (INDEX_CLEANUP OFF)` by hand, or Postgres's failsafe near wraparound. With
+the mask, the vacuum needs a 25 KB file at 200,000 rows, so autovacuum works as it does on a table
+with no proven index.
+
+What remains:
+- A build still needs room for its spool and its cache (442 MB at its peak here).
+- Inserts still do not fold while the disk has no room for a whole cache: searches read every
+  unfolded row (59 MB of them here) until room comes back.
+- With no room for a whole cache, a vacuum writes masks over the same cache file whatever it
+  removed, up to 126 in a row (the metapage's history must still name the file). The vacuum
+  after that needs room for a whole cache, as before, and fails with SQLSTATE 53100 without it.
+  At one VACUUM an hour, that is about 5 days on a full disk.
+- While masks clear rows, the cache file keeps those rows, and searches pass over them. A search
+  costs more as they grow; with room, a vacuum writes a whole cache once a quarter of the rows are
+  gone. With no room, nothing bounds that share but the 126 masks. We did not time searches
+  under masks in this round.
