@@ -8824,3 +8824,69 @@ benchmark's query in a loop; samples that waited for the client left out), on th
 
 **Not done.** Qdrant with its vectors on disk (here int8 in RAM, float vectors for rescoring on
 mmap in a tmpfs), a compiled Qdrant client, more cores, other data.
+
+## P100. VectorChord with `rerank_in_table`, at 2,000 and 4,000 lists, in turn with proven (2026-12-13)
+
+**The question.** Round 12's review (objection 12) noted that four of our runs (writes.py,
+churn.py, drift.py and pg10m.py) built VectorChord with `rerank_in_table = true`. With this
+option, VectorChord keeps only codes in its index, and it reads each candidate's full vector from
+the table to rerank it. The scorecard's VectorChord keeps the full vectors in its index. Did the
+option make VectorChord slower than its best? Do 4,000 lists (twice the scorecard's) close the gap
+to proven?
+
+**Method.** pg-fold: Postgres 18.7, pg_proven library 5c9e81a4, Cohere 1M as `vector(768)` in
+TOAST. 200 queries, one client, three timed passes a setting; each cell is a median of the pass
+medians. Pass 1: proven, then VectorChord at 2,000 lists. Pass 2: the reverse order. Pass 3:
+VectorChord at 4,000 lists, then proven. VectorChord: residual quantization, spherical centroids,
+epsilon 1.9, probes 10 to 320. The 2,000-list build took 156 s (198 MB), the 4,000-list build
+263 s (260 MB).
+
+We did not run VectorChord without `rerank_in_table` in turn. No such index remained, and its
+build needs about 3 GB more disk than the 5.5 GB that was free. Its rows from 2026-12-03 stand in
+for it: the same machine and table, 2,000 lists, 500 queries, a different day.
+
+| proven `proven.probes` | Recall | Median ms, passes 1 / 2 / 3 |
+|---|---|---|
+| 32 | 0.8590 | 0.85 / 0.92 / 0.82 |
+| 64 | 0.9040 | 0.91 / 0.90 / 0.90 |
+| 128 | 0.9450 | 1.04 / 0.98 / 0.95 |
+| 256 | 0.9715 | 1.13 / 1.07 / 1.02 |
+| 512 | 0.9895 | 1.27 / 1.21 / 1.16 |
+| 1,024 | 0.9980 | 1.70 / 1.46 / 1.45 |
+| exact (0) | 1.0000 | 23.6 / 22.8 / 22.2 |
+
+`proven.recall` 0.9, 0.95 and 0.99 picked 128, 256 and 1,024 lists (0.9450, 0.9715, 0.9980).
+
+| VectorChord probes | 2,000 lists, `rerank_in_table`: recall, ms (passes 1 / 2) | 4,000 lists, `rerank_in_table` | 2,000 lists, vectors in the index (2026-12-03) |
+|---|---|---|---|
+| 10 | 0.8140, 1.26 / 1.38 | 0.8075, 1.14 | 0.8154, 0.90 |
+| 20 | 0.8845, 1.79 / 1.91 | 0.8685, 1.64 | 0.8856, 1.60 |
+| 40 | 0.9360, 2.88 / 2.88 | 0.9220, 2.24 | 0.9342, 2.23 |
+| 80 | 0.9670, 4.74 / 4.73 | 0.9520, 3.49 | 0.9684, 3.28 |
+| 160 | 0.9895, 9.01 / 8.81 | 0.9845, 5.62 | 0.9862, 7.31 (6.0 to 8.2 in three reruns) |
+| 320 | 0.9970, 17.1 / 16.6 | 0.9945, 10.2 | 0.9932, 11.4 |
+
+What it shows:
+- `rerank_in_table` costs VectorChord time. At the same probes, it took 1.1 to 1.5 times as long
+  as the index that holds the vectors (not in turn, so the ratio is approximate).
+- 4,000 lists help VectorChord above 0.95. Each list holds half as many rows, so a probe count
+  gives lower recall in less time: 0.9845 in 5.6 ms, against 0.9895 in 8.8 to 9.0 ms at 2,000
+  lists; 0.9945 in 10.2 ms, against 0.997 in 16.6 to 17.1 ms.
+- proven is faster at every recall, against every VectorChord index here:
+  - near 0.99: 0.9895 in 1.16 to 1.27 ms, against 8.8 to 9.0 ms at 2,000 lists (6.9 to 7.8
+    times), and against 0.9845 in 5.6 ms at 4,000 lists (4.4 to 4.9 times, at lower recall);
+  - near 0.97: 0.9715 in 1.02 to 1.13 ms, against 0.967 in 4.7 ms (4.2 to 4.7 times);
+  - near 0.94: 0.9450 in 0.95 to 1.04 ms, against 0.936 in 2.9 ms (2.8 to 3.1 times);
+  - at the bottom of both sweeps: proven's 0.859 in 0.82 to 0.92 ms, against VectorChord's 0.8075
+    to 0.814 in 1.14 to 1.38 ms.
+- The four runs that used `rerank_in_table`: if VectorChord's reads were 1.5 times faster in them,
+  no comparison changes sides. Drift, side B: proven 0.983 in 1.03 ms, VectorChord 0.935 in
+  3.75 ms. Churn, random deletes, p95: proven 2.3 to 3.8 ms, VectorChord 7.6 to 10.8 ms
+  (VectorChord already had the better p95 in the region case: 8.5 to 9.4 ms against 29 to 77).
+  Writes: query median 0.90 to 1.11 ms against 2.57 to 4.07. Cohere 10M: proven was 2.7 to 17
+  times faster.
+- The option also makes VectorChord's index smaller (198 MB at 2,000 lists), and each insert
+  writes less to it. Its insert rates in writes.py may be higher with the option than without.
+
+**Not done.** VectorChord without `rerank_in_table` in turn with proven (disk), more lists than
+4,000, a smaller epsilon, and more clients.
