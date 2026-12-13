@@ -28,10 +28,12 @@ three of them with no embedding (a document Haystack stored before it was embedd
 drops the plain one. Logged per case and mode (bind: psycopg's server-side binds; literal: values in the SQL text;
 generic: a prepared statement under plan_cache_mode = force_generic_plan): median and max ms with proven's plan,
 median ms of the reference plan (enable_indexscan off, which is exact), mean rows of each, the queries whose rows
-differ from the reference's, the mean recall against the reference (`recall`), and both plans. `--set` runs a SET
-statement on the index's connections only.
+differ from the reference's, the mean recall against the reference (`recall`) with a 95% bootstrap interval over the
+queries (`recall_ci`), and both plans. `--set` runs a SET statement on the index's connections only; repeated, it runs
+each case at each setting against one run of the reference. `--refs FILE` keeps the reference's rows for runs on other
+indexes (the data must not change between them).
 """
-import argparse, re, statistics, sys, time, uuid
+import argparse, json, os, re, statistics, sys, time, uuid
 
 import numpy as np
 import psycopg
@@ -276,6 +278,15 @@ def recall(c, q, got, ref):
     return min(1.0, sum(1 for g in set(got) if d.get(g) is not None and d[g] <= edge) / len(want))
 
 
+def interval(xs, n=2000):
+    """A 95% bootstrap interval of the mean of xs (2,000 resamples of the queries, a fixed seed)."""
+    xs = np.asarray(xs, dtype=float)
+    if len(xs) < 2:
+        return float("nan"), float("nan")
+    means = np.random.default_rng(0).choice(xs, (n, len(xs))).mean(axis=1)
+    return float(np.percentile(means, 2.5)), float(np.percentile(means, 97.5))
+
+
 def equivalent(c, q, got, ref):
     """Same rows in an order the reference's distances allow: at each place the same distance (ties in any order)."""
     if got == ref:
@@ -295,7 +306,10 @@ def main():
     ap.add_argument("--cases", default="", help="comma-separated prefixes of case names")
     ap.add_argument("--index", default="plain", choices=list(INDEXES))
     ap.add_argument("--cap", type=float, default=90.0)
-    ap.add_argument("--set", default="", help="a SET statement for the index's connections (not the reference's), e.g. 'SET proven.recall = 0.95'")
+    ap.add_argument("--set", action="append", default=[], help="a SET statement for the index's connections (not the reference's), e.g. 'SET proven.recall = 0.95'; "
+                    "repeat it to run each case at each setting against one reference run")
+    ap.add_argument("--refs", default="", help="a JSON file that keeps each case's reference rows (by case, mode and --nq), so that "
+                    "runs on other indexes reuse them")
     a = ap.parse_args()
     if a.what == "setup":
         return setup(a)
@@ -318,24 +332,38 @@ def main():
     summary = []
     with psycopg.connect(a.dsn, autocommit=True) as check:
         check.execute("SET client_encoding = 'UTF8'")
+        sets = a.set or [""]
+        cache = json.load(open(a.refs)) if a.refs and os.path.exists(a.refs) else {}
         for case in cases:
-            ref, ref_ms, ref_plan = run_cell(a, case, case.mode, True, qs)
-            # (a statement whose text holds the vector is never run twice, so it has no generic plan)
-            for mode in [case.mode] + (["generic"] if case.mode == "bind" and "$Q" not in case.sql else []):
-                got, ms, plan = run_cell(a, case, mode, False, qs)
-                n = min(len(got), len(ref))
-                differ = sum(not equivalent(check, qs[i], got[i], ref[i]) for i in range(n))
-                rec = np.mean([recall(check, qs[i], got[i], ref[i]) for i in range(n)]) if n else float("nan")
-                row = dict(case=case.name, mode=mode, index=a.index, set=a.set.replace("SET ", "") or "-", queries=n, ms=f"{statistics.median(ms):.2f}", max_ms=f"{max(ms):.1f}",
-                           ref_ms=f"{statistics.median(ref_ms):.1f}", rows=f"{np.mean([len(x) for x in got]):.1f}",
-                           ref_rows=f"{np.mean([len(x) for x in ref]):.1f}", differ=differ, recall=f"{rec:.4f}", plan=plan, ref_plan=ref_plan,
-                           **({"stats": n_stats} if n_stats else {}))
-                log("frameworks", "cohere-1m/halfvec", **row)
-                summary.append(row)
+            key = f"{case.name}|{case.mode}|{a.nq}"
+            if key in cache:
+                ref, ref_ms, ref_plan = cache[key]
+            else:
+                ref, ref_ms, ref_plan = run_cell(a, case, case.mode, True, qs)
+                if a.refs:
+                    cache[key] = [ref, ref_ms, ref_plan]
+                    with open(a.refs + ".tmp", "w") as f:
+                        json.dump(cache, f)
+                    os.replace(a.refs + ".tmp", a.refs)
+            for a.set in sets:
+                # (a statement whose text holds the vector is never run twice, so it has no generic plan)
+                for mode in [case.mode] + (["generic"] if case.mode == "bind" and "$Q" not in case.sql else []):
+                    got, ms, plan = run_cell(a, case, mode, False, qs)
+                    n = min(len(got), len(ref))
+                    differ = sum(not equivalent(check, qs[i], got[i], ref[i]) for i in range(n))
+                    recs = [recall(check, qs[i], got[i], ref[i]) for i in range(n)]
+                    rec = np.mean(recs) if n else float("nan")
+                    lo, hi = interval(recs)
+                    row = dict(case=case.name, mode=mode, index=a.index, set=a.set.replace("SET ", "") or "-", queries=n, ms=f"{statistics.median(ms):.2f}", max_ms=f"{max(ms):.1f}",
+                               ref_ms=f"{statistics.median(ref_ms):.1f}", rows=f"{np.mean([len(x) for x in got]):.1f}",
+                               ref_rows=f"{np.mean([len(x) for x in ref]):.1f}", differ=differ, recall=f"{rec:.4f}", recall_ci=f"{lo:.4f}-{hi:.4f}", plan=plan, ref_plan=ref_plan,
+                               **({"stats": n_stats} if n_stats else {}))
+                    log("frameworks", "cohere-1m/halfvec", **row)
+                    summary.append(row)
     print()
     for r in summary:
         print(f"{r['case']:34} {r['mode']:8} {r['ms']:>9} ms (max {r['max_ms']:>7})  ref {r['ref_ms']:>8} ms  rows {r['rows']:>5}/{r['ref_rows']:<5} "
-              f"differ {r['differ']} recall {r['recall']}  | {r['plan'][:80]}")
+              f"differ {r['differ']} recall {r['recall']} ({r['recall_ci']}) {r['set'][:24]} | {r['plan'][:60]}")
 
 
 if __name__ == "__main__":
