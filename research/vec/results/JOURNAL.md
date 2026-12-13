@@ -9502,3 +9502,72 @@ search would then read the marks, and a ctid given to a new row while the cache 
 it, the case the rewrite exists for, would rest on that read. The five folds for inserts are
 the cost of keeping one cache in list order; writing only the new rows would need a second
 segment that searches also read.
+
+## P104. Round 15: 1M, 2M and 4M rows of Cohere 10M (2026-12-13)
+
+The objection: "Past 1M rows you are an IVF index: your cost grows like the square root of the
+rows, and a graph's like their logarithm. P103 stops at 1M." `lab/vec/scale10m.py` builds a
+partial index on the first N rows of pg10m's `items` (Cohere 10M as `halfvec(768)`; `WHERE id < N`,
+and each query carries the same predicate) for N = 1M, 2M and 4M, one index at a time, on
+library 8e9affdf. Two proven settings: its default lists (one per 64 rows) and 4·√N lists (the
+setting of REPORT's 10M table). HNSW (m 16, ef_construction 200) ran at 1M only: its 2M index
+(about 3.9 GB) does not fit shared_buffers (2 GB) on this machine, and its 4M index does not fit
+the disk. The index and the table blocks of the first N rows were prewarmed, plans checked; one
+client, 200 queries, three timed passes a setting, the middle one logged.
+
+**The truth, and a fault in the first check.** The truth for N is proven's exact search, checked
+against a scan of every row with id < N on 5 queries. The heap of `items` is not in id order:
+1.0% of the rows with id < 1M and 1.5% of those < 2M lie outside the block range that holds the
+rest. The first check scanned only that range, and at 2M it reported 1 query of 5 that differed:
+the scan had missed the true neighbour, not proven. The script now keeps a map of the ctid of each
+row with id < 4M (one sequential pass) and reads the rows outside the range by TID. With it, every
+check read all N rows and found 0 queries that differ at 1M, 2M and 4M.
+
+Builds (proven with its spool on /dev/shm, see the script's header):
+
+| rows | engine | lists | build | index pages | cache file | memory above idle, peak |
+|---|---|---|---|---|---|---|
+| 1M | proven | 15,625 | 81.8 s | 20 MB | 901 MB | 2,145 MB |
+| 1M | proven 4·√N | 4,000 | 71.3 s | 18 MB | (not logged) | 1,797 MB |
+| 1M | HNSW | — | 714.2 s | 1,953 MB | — | 6,865 MB |
+| 2M | proven | 31,250 | 197.9 s | 38 MB | 1,801 MB | 3,422 MB |
+| 2M | proven 4·√N | 5,657 | 161.1 s | 33 MB | 1,789 MB | 3,446 MB |
+| 4M | proven | 62,500 | 532.5 s | 74 MB | 3,600 MB | 6,908 MB |
+| 4M | proven 4·√N | 8,000 | 359.8 s | 65 MB | 3,576 MB | 6,853 MB |
+
+The cache takes about 900 MB a million rows, on the disk and in memory.
+
+Recall and median ms at each `proven.recall` target (p95 in brackets for 0.99):
+
+| target | proven 1M | proven 2M | proven 4M | 4·√N 1M | 4·√N 2M | 4·√N 4M |
+|---|---|---|---|---|---|---|
+| 0.85 | 0.8440, 1.89 | 0.8015, 2.21 | 0.7930, 1.94 | 0.8550, 1.68 | 0.8505, 2.03 | 0.8445, 2.09 |
+| 0.9 | 0.9115, 2.19 | 0.8840, 2.22 | 0.8630, 2.34 | 0.8550, 1.76 | 0.9245, 2.65 | 0.9115, 2.90 |
+| 0.95 | 0.9575, 2.78 | 0.9405, 2.97 | 0.9215, 3.01 | 0.9310, 2.11 | 0.9245, 2.55 | 0.9115, 2.95 |
+| 0.97 | 0.9575, 2.55 | 0.9770, 3.86 | 0.9675, 3.81 | 0.9740, 2.95 | 0.9675, 3.76 | 0.9575, 4.01 |
+| 0.99 | 0.9870, 3.54 (5.44) | 0.9770, 4.31 (7.03) | 0.9885, 5.45 (8.57) | 0.9930, 4.09 (6.31) | 0.9890, 5.45 (9.20) | 0.9865, 5.60 (10.6) |
+| 0.995 | 0.9965, 5.28 | 0.9940, 5.30 | 0.9885, 5.32 | 0.9930, 4.11 | 0.9890, 5.28 | 0.9865, 5.45 |
+
+HNSW at 1M: 0.8205 in 1.79 ms (`ef_search` 20), 0.9410 in 4.57 (80), 0.9670 in 7.50 (160),
+0.9825 in 12.0 (320), 0.9900 in 22.0 (640), 0.9910 in 32.0 (1,000). The queries of this set are
+harder than Cohere 1M's: at the same `ef_search` HNSW took about the same time as in P103 section
+4 (12.0 against 10.85 ms at 320) but found less (0.9825 against 0.9925).
+
+What this shows:
+
+- **Time against rows.** At about 0.99, proven's default index took 3.54 ms at 1M and 5.45 ms at
+  4M: 1.5 times the time for 4 times the rows (a square root would be 2 times). The 4·√N index
+  took 4.09 and 5.60 ms (1.4 times). At 1M, HNSW took 22.0 ms for 0.990, 6.2 times proven's 3.54
+  ms for 0.987.
+- **Where proven loses.** `proven.recall` undershoots more as the rows grow. Its table of
+  recall against lists is measured at build time; at 1M the target 0.99 found 0.987, at 2M 0.977,
+  at 4M 0.9885; the target 0.85 found 0.844, 0.802 and 0.793. Several targets give the same
+  lists (the same recall in two rows of a column), because the table is coarse. A user who needs
+  0.99 at 2M rows must set 0.995. This is a fault to fix, not a property of IVF; it is open.
+- **Fixed cost on this set.** proven's lowest setting took 1.7 to 2.2 ms here, against 0.98 to
+  1.10 ms on Cohere 1M (P103 section 4); HNSW's lowest took the same on both. We did not find the
+  cause. Two things differ: the queries, and the table (10M rows, its blocks prewarmed into the OS
+  cache, not into shared_buffers).
+- **Not measured.** HNSW past 1M (memory and disk), and proven at 10M on this build. REPORT's
+  10M row (build once-cf0b5e8, fixed lists, not `proven.recall`) found 0.9883 in 3.47 ms at 512
+  of 12,649 lists; it is not comparable with the rows above.
