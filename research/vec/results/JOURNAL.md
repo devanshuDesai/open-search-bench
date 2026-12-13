@@ -8331,3 +8331,136 @@ LIMIT on its own, so each searches more than one table's scan would. We did not 
 
 **Not measured.** 1,000 partitions (tenants of 1,000 rows), skewed tenant sizes on partitions,
 concurrent clients, and VectorChord on partitions.
+
+## P96. Round 12: a review's faults, a differential fuzzer, and what both found (2026-12-13)
+
+**The question.** Round 12's code (pg_proven `4dfc39c`, then `250adba`) changed four things: the table pass of an
+exact scan rolls back on errors and reads the table for array filters whose signatures pass almost
+every row (X19); a plan forced generic keeps the price of one row where a B-tree serves the filter
+(X20); the share test counts each partition's rows on its own (X21); and a failed read under a
+cache file's map (SIGBUS) no longer ends every session (X22). Two checks ran against it: an
+independent code review of the diff, and a differential fuzzer (`tests/fuzz.py`, new) written by
+a sub-agent, which compares each query on the proven index with the same query planned with no
+index scans, in the same snapshot.
+
+**The review** found 13 faults. Fixed:
+
+- A fold that read zeros under a failed map could seal them into the new cache file; the fold now
+  checks the map before it seals, and gives up as for damage.
+- A map that failed while it was checked at load raised an ERROR on every later use; it is now
+  taken for damaged and made again.
+- The worker threads of a build or fold blocked SIGBUS, so a failed read there killed the
+  process; they now leave SIGBUS, SIGSEGV and SIGILL unblocked (not SIGFPE: Postgres's handler
+  for it raises an ERROR, which from a worker thread would jump into the backend's stack; a second
+  review found this).
+- An error code that pgrx does not know (a custom `RAISE ... USING ERRCODE`) arrived as XX000,
+  which the pass took to end the query. The rule is now PL/pgSQL's: a cancel or statement timeout,
+  a shutdown, a lock timeout and a failed ASSERT end the query; every other error rolls back the
+  pass.
+- A lock timeout inside the pass could hide a cancel; it now ends the query.
+- The second read of the matching rows did not check the map.
+- The handler marked a map failed after it mapped the zero page, so a read in between could see
+  zeros on a map not yet marked; it now marks first. A machine check's notice for a page no access
+  waits on (BUS_MCEERR_AO) outside every map is now raised again, as before pg_proven handled
+  SIGBUS.
+- The B-tree rule fired for range quals, BRIN and bloom indexes, and columns with few even
+  tenants, where the plan through the other index can cost more than the proven scan for every
+  value; and it ignored collation, commutators and `ALL`. It now fires only for a B-tree or hash
+  equality (`=`, `= ANY`) with the qual's collation, and only where the column's statistics hold
+  values far rarer than the planner's guess (the rarest share known under a tenth of it) and no
+  value holds more than a tenth of the rows (a second review: four large tenants and many tiny ones
+  met the first rule, and the large ones cost more through the B-tree). X20 still takes the B-tree
+  for its value of 10 rows in 20,000.
+- `proven.inject_fault` worked in any server; it now needs `PG_PROVEN_FAULTS=1` in the server's
+  environment.
+
+Documented, not changed: on a standby, a recovery conflict during the pass ends the session
+(Postgres raises it as FATAL inside a subtransaction). Not changed: `model_of_cache` (format 4).
+
+**The fuzzer.** Tables made from a seed: L2, cosine and inner product; `vector` and `halfvec`
+(also through an expression index); 3 to 96 dimensions; 2,000 to 30,000 rows in 1 to 40
+clusters; NULL, zero, repeated and scaled vectors; filter columns of each type the index holds
+(`int`, `bigint`, `text`, `uuid`, `int[]`) and some it does not (`jsonb`, `text` with `LIKE`);
+partial indexes; deletes and updates not yet vacuumed. Queries in 12 forms (plain, OFFSET, a bound
+on the distance, ORDER BY distance and id, WITH TIES, LATERAL, subqueries, windows, cursors,
+prepared statements in auto and forced generic mode, ids only) at three isolation levels, in exact mode and in approximate modes (`proven.recall` 0.5 and
+0.9; `proven.probes` 1 to 8 with or without `proven.tail`, `proven.hedge` and `proven.k`). Exact
+mode must give the same rows (distances compared rank by rank, ties allowed). Approximate mode
+must give visible rows that pass the WHERE clause, once each, in ascending distance, and as many as
+the reference.
+
+Seed 3 (195 cases, 9.5 min) on library cf20d3bb: exact mode gave no wrong row and no wrong count.
+Four faults:
+
+| | fault | cases | now |
+|---|---|---|---|
+| K3 | "index returned tuples in wrong order" (an ERROR) under `proven.probes` at `proven.tail` 1 | 16 checks, 8 query forms, all three metrics | fixed |
+| K4 | an approximate scan under a LIMIT returned fewer rows than pass: 85 of 300 (every row tied), 3 of 20, 204 of 207, 297 of 300 | 10 | fixed for rows at least as far as the last row handed out |
+| K1 | a cursor read to its end at `proven.probes` 1 returned 1,745 of 2,000 rows | 2 | 1,930 of 2,000 |
+| K2 | a cosine query vector longer than 1e15 or shorter than 1e-15 raises an error where a sequential scan answers | 2 | documented |
+
+*K3.* A search of some lists drops the rows of the lists it does not read without proof, but at
+`proven.tail` 1 the scan took its rows as proven. A later, wider search (after dead rows, or for a
+LIMIT the first search did not cover) then handed out rows nearer than the last value handed out,
+under that value, and the executor's recheck raised the error. A search of some lists now counts
+as one that drops rows without proof, whatever the tail.
+
+*K4.* A row new to a later search whose lower bound lay below the last value handed out was always
+left out, though most such rows lie farther: the bounds are loose. Now a row whose upper bound is
+below that value is left out (it is nearer: a row the earlier searches missed), and any other is
+checked against the distance the executor computes, read from the table under the scan's snapshot;
+a row at least as far goes out. The distance is the plan's own ORDER BY expression, evaluated on
+the row as the executor's recheck evaluates it, so the check holds for an index on an expression
+and over sets of vectors too. (The first version called the operator through the scan key; that
+cannot compute an expression, and a second review found that it read a `halfvec` query against a
+set index as a `vector` and raised an error. X24 holds both.) Rows the earlier searches
+missed still cannot come back in order, so an approximate scan can still return fewer rows than
+its LIMIT where a later search finds rows nearer than those handed out: that is a loss of recall.
+
+*K1.* A later search under `proven.probes` (or without a filter, or with no LIMIT in reach) read the
+same lists for four times the rows, and handed out their farther rows first. It now reads four
+times the lists for four times the rows (not where most rows handed out were dead: those searches
+widen for the dead rows already, and the second review found that both widenings together read 16
+times the lists).
+
+*K2.* pgvector computes cosine distance from float4 sums of squares; near those lengths they lose
+their accuracy, and the index's bounds would not hold against them. The limit is now in the README.
+An insert of such a vector is refused, as before.
+
+once.py X23 (new) holds the three fixes: 40 queries of K3's case raise no error (4 of 40 before);
+a LIMIT 300 of tied rows returns 300 at `proven.probes` 5 and at `proven.recall` 0.5 (85 and 215
+before); a cursor read to its end at `proven.probes` 1 returns 1,930 of 2,000 rows, all distinct.
+
+once.py X24 (new): later searches over an index of `halfvec(8)[]` sets under a filter the index
+does not hold raise no error and return 10 rows in order; and X23's tied rows on an index on an
+expression (`(embedding::halfvec(16))`) return 300 of 300.
+
+**The fuzzer's own faults.** Four classes it saved were the index working as the README states,
+or the fuzzer's own error.
+
+- K2 is now an allowance (A2: counted, not saved).
+- Under a zero query every cosine distance is NaN, so the rows the index holds come out at NaN.
+  The fuzzer took them for rows it may leave out (NULL or zero vectors) and failed the count. It
+  now counts them against the reference's NaN rows.
+- A serializable cursor over an index created empty failed with 40001 when a fold gave the index
+  its first segment while the cursor read it (seed 5). That is a serialization failure, and a retry
+  passes. It is now in the README and an allowance (A3).
+- A statement prepared in auto mode shows its plan at the plan cache's fifth call and runs at the
+  sixth, where Postgres first weighs the generic plan. Seed 6 judged two such runs by the exact rule
+  because their EXPLAIN showed a proven bitmap scan, but they ran as ordered approximate scans. The
+  fuzzer now judges such a run by its mode (pg_proven `3a96942`).
+
+**Checks on library 956cb379 (pg_proven `250adba`).** `sql/check.sql` exit 0 in 189 s, no false line; `tests/once.py`, all tests, 156 of 156 checks in one run (2,016 s), X23 and X24 included. On 5d5fb9dc (before the second review's fixes) 154 of 154. On 5d5fb9dc, X24's expression case returned 201 rows at `proven.probes` 5 and 173 at `proven.recall` 0.5, of 300; its sets case passed. Fuzzer: seeds 4 and 5 on 5d5fb9dc and seed 6 on 956cb379: 588 tables and 23,124 exact checks, with no
+wrong row and no wrong count beyond the allowances. Over seeds 3 to 6: 783 tables and 31,165 exact
+checks. Seed 6 alone: 193 tables; 7,672 exact checks, 0 fails (2 allowed); 6,110 approximate
+checks, 14 fails: 12 short counts of the known classes (K1 4, K4 8) and the 2 prep_auto runs
+above.
+
+**What it shows.** Exact mode gave the reference's rows in every check the fuzzer made: 31,165
+checks over 783 tables, at three isolation levels and in 12 query forms. The faults it found were in
+approximate mode: an ERROR (K3, fixed) and short results (K4 and K1, made rarer). A short result
+that remains is a loss of recall. pgvector's HNSW under `hnsw.iterative_scan = strict_order` has the
+same limit: it skips a row nearer than the last row it returned (`hnswscan.c`), so it too can
+return fewer rows than its LIMIT. The review and the fuzzer each found faults the other missed, and
+the second review found faults in the first round's fixes. X23 and X24 now hold those fixes in the
+suite.
