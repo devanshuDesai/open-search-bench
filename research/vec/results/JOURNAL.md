@@ -8924,7 +8924,7 @@ The two blocks of one library differ by up to 0.06 ms at 1 in 100, probes 0, so 
 ## P102. Round 13: recall targets at LIMIT 100, file-copy backups, a standby at 500k, contention, near-duplicates and a rollback drill (2026-12-13)
 
 A red-team round (13) gave eight objections. This entry tests six of them on x86. P103 gives the
-cause and the fix for the two faults this entry found.
+cause of the two faults this entry found, and the fix for one of them (the near-copies).
 
 ### 1. `proven.recall` at LIMIT 20, 50 and 100
 
