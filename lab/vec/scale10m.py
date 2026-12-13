@@ -71,8 +71,8 @@ def drop_tablespace(c):
 
 def cache_mb():
     """The size of proven's cache files (pg_proven/ in the data directory), in MB."""
-    d = pg10m.DIR / "pg_proven"
-    return sum(f.stat().st_size for f in d.iterdir()) >> 20 if d.exists() else 0
+    d = pg10m.DIR / "pg_proven"  # (a directory a database)
+    return sum(f.stat().st_size for f in d.rglob("*") if f.is_file()) >> 20 if d.exists() else 0
 
 
 def build(c, engine, n):
