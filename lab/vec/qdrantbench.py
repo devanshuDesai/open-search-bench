@@ -7,10 +7,11 @@ adds as little as it can. pgbench.py times each query through psycopg in the sam
 statement, binary results); both include the round trip on loopback. Qdrant also reports the time
 it spent on each query (`time` in its reply), logged as srv_ms_median.
 
-  python -I lab/vec/qdrantbench.py load cohere-1m [--collection C] [--quant int8] [--segments N] [--fields m100,m10] [--tenant]
+  python -I lab/vec/qdrantbench.py load cohere-1m [--collection C] [--quant int8] [--segments N] [--fields m100,m10] [--tenant] [--m 32 --ef-construct 256]
   python -I lab/vec/qdrantbench.py run cohere-1m [--collection C] [--nq 500] [--clients 8] [--keep 100]
 
-load: a collection with cosine distance and Qdrant's defaults for the graph (m 16, ef_construct 100)
+load: a collection with cosine distance and Qdrant's defaults for the graph (m 16, ef_construct 100; --m and
+--ef-construct set others)
 and for the optimizer; with --quant int8, scalar quantization (quantile 0.99, kept in memory), the
 setting Qdrant's documentation gives for speed. Each point has the payload m10000, m1000, m100 and
 m10 (id % 10000 and so on, as pgbench.py's filter columns), each indexed as an integer before any
@@ -57,7 +58,7 @@ def version():
         return json.load(r).get("version", "?")
 
 
-def load(ds, name, quant, segments=0, fields=None, tenant=False, bulk=False):
+def load(ds, name, quant, segments=0, fields=None, tenant=False, bulk=False, graph_m=0, ef_construct=0):
     from qdrant_client import models as m
     q = connect()
     if q.collection_exists(name):
@@ -67,6 +68,10 @@ def load(ds, name, quant, segments=0, fields=None, tenant=False, bulk=False):
     if bulk:  # Qdrant's advice for a bulk load: no indexing during the upload, then index once
         oc = m.OptimizersConfigDiff(**(oc.model_dump(exclude_none=True) if oc else {}), indexing_threshold=0)
     hc = m.HnswConfigDiff(m=0, payload_m=16) if tenant else None
+    if graph_m or ef_construct:  # (a graph over all points, tuned: --m, --ef-construct)
+        if tenant:
+            sys.exit("--m and --ef-construct are for a graph over all points, not --tenant")
+        hc = m.HnswConfigDiff(**({"m": graph_m} if graph_m else {}), **({"ef_construct": ef_construct} if ef_construct else {}))
     q.create_collection(name, vectors_config=m.VectorParams(size=ds.d, distance=m.Distance.COSINE), quantization_config=qc,
                         optimizers_config=oc, hnsw_config=hc)
     fields = fields or FIELDS
@@ -106,7 +111,7 @@ def load(ds, name, quant, segments=0, fields=None, tenant=False, bulk=False):
     info = q.get_collection(name)
     log("qdrant_load", ds.name, collection=name, version=version(), quant=quant or "none", segments_asked=segments or "auto", fields="+".join(fields),
         **({"tenant": "is_tenant,m=0,payload_m=16"} if tenant else {}), **({"bulk": "indexing_off_during_upload"} if bulk else {}),
-        points=info.points_count,
+        hnsw=f"m={info.config.hnsw_config.m},ef_construct={info.config.hnsw_config.ef_construct}", points=info.points_count,
         indexed_vectors=info.indexed_vectors_count, segments=info.segments_count, load_s=f"{loaded:.1f}", ready_s=f"{indexed:.1f}",
         status=str(info.status.value), optimizer=str(info.optimizer_status).replace("\t", " ")[:200])
 
@@ -249,6 +254,8 @@ def main():
     ap.add_argument("--fields", help="payload fields to load and index, e.g. m100,m10 (default: all four)")
     ap.add_argument("--tenant", action="store_true", help="with one field: a keyword tenant index, a graph per tenant (payload_m 16, m 0)")
     ap.add_argument("--bulk", action="store_true", help="no indexing during the upload, then index once (less memory at the peak)")
+    ap.add_argument("--m", type=int, default=0, help="the graph's m (Qdrant's default 16)")
+    ap.add_argument("--ef-construct", type=int, default=0, help="the graph's ef_construct (Qdrant's default 100)")
     a = ap.parse_args()
     ds = Dataset(a.dataset)
     if ds.meta.get("metric", "cos") != "cos":
@@ -260,7 +267,7 @@ def main():
             sys.exit(f"--fields: each of {FIELDS}")
         if a.tenant and (not fields or len(fields) != 1):
             sys.exit("--tenant takes one field (--fields m100)")
-        load(ds, name, a.quant, a.segments, fields, a.tenant, a.bulk)
+        load(ds, name, a.quant, a.segments, fields, a.tenant, a.bulk, a.m, a.ef_construct)
     else:
         run(ds, name, a.nq, a.clients, a.keep)
 
