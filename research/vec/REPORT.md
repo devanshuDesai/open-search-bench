@@ -2899,7 +2899,12 @@ neither gave a wrong exact answer:
   cursor read in batches or a LIMIT above a sort, prepares its first search for 10 rows. A later
   search of the same lists can find rows nearer than those already handed out, and drops them to
   keep the order: on Cohere 1M at 1,024 lists, recall of the first 60 rows fell to 0.77, against
-  0.9925 with the LIMIT seen (JOURNAL P93). Exact scans, the default, are not affected.
+  0.9925 with the LIMIT seen (JOURNAL P93). Exact scans, the default, are not affected. For the
+  same reason, an approximate scan can return fewer rows than its LIMIT: the fuzzer found 12 short
+  results in 6,110 approximate checks (seed 6; ties, `proven.probes` 1 and cursors read to their
+  end), and 0 in 7,672 exact checks (JOURNAL P96). pgvector's HNSW under
+  `hnsw.iterative_scan = strict_order` has the same limit; under `relaxed_order` it returns rows
+  out of order instead.
 - A standby removes a dropped index's cache file only when a backend there next uses the
   extension, or at its next rebuild.
 - If a cache sweep runs in the same transaction as `SAVEPOINT; REINDEX`, a later `ROLLBACK TO`
