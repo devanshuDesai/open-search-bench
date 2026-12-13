@@ -19,6 +19,10 @@ a table of ROWS rows of Cohere 1M. A file on the volume (the filler) sets the ro
                = 1) against a sequential scan;
   vacuum       DELETE of DELETES rows, then VACUUM, still with ROOM_MB free: its error, if any; then
                VACUUM (INDEX_CLEANUP OFF);
+  autovacuum   AV_ROUNDS rounds, still with ROOM_MB free: DELETE of DELETES other rows, then autovacuum
+               turned on for the table (naptime 5 s, threshold 1,000 rows) for up to AV_WAIT_S
+               seconds, until it has run and left no dead rows. Counted: its runs, the dead rows
+               left, the errors in the server's log, the masks (proven), the exact queries;
   room again   the filler gone: a batch of inserts, the folds waited for, VACUUM, and the exact
                queries again.
 
@@ -58,6 +62,8 @@ ROOM_MB = int(os.environ.get("ROOM_MB", "60"))
 BATCH = int(os.environ.get("BATCH", "1000"))
 INSERTS = int(os.environ.get("INSERTS", "100000"))
 DELETES = int(os.environ.get("DELETES", "5000"))
+AV_ROUNDS = int(os.environ.get("AV_ROUNDS", "3"))
+AV_WAIT_S = float(os.environ.get("AV_WAIT_S", "120"))
 LIMITS = [int(x) for x in os.environ.get("LIMITS", "0,2048,1024,512,384").split(",")]
 SB = os.environ.get("SB", "128MB")
 NQ = 100
@@ -282,6 +288,33 @@ def disk(engine):
             index_cleanup_off_ok=(e2 is None) if e is not None else "", error2=err(e2),
             dead=c.execute("SELECT n_dead_tup FROM pg_stat_user_tables WHERE relname = 'g'").fetchone()[0],
             exact_differ=exact(c, engine), **info(c, engine))
+
+        # autovacuum with ROOM_MB free: AV_ROUNDS rounds of DELETES deletes, each left to autovacuum
+        c.execute("ALTER SYSTEM SET autovacuum_naptime = '5s'")
+        c.execute("SELECT pg_reload_conf()")
+        for r in range(AV_ROUNDS):
+            c.execute("DELETE FROM g WHERE id %% 40 = %s AND id < %s", (1 + r, DELETES * 40))
+            fill(ROOM_MB)
+            av0 = c.execute("SELECT autovacuum_count FROM pg_stat_user_tables WHERE relname = 'g'").fetchone()[0]
+            at = len(PGLOG.read_bytes())
+            c.execute("ALTER TABLE g SET (autovacuum_enabled = on, autovacuum_vacuum_threshold = 1000, autovacuum_vacuum_scale_factor = 0)")
+            t = time.perf_counter()
+            while time.perf_counter() - t < AV_WAIT_S:
+                time.sleep(1)
+                av, dead = c.execute("SELECT autovacuum_count, n_dead_tup FROM pg_stat_user_tables WHERE relname = 'g'").fetchone()
+                if av > av0 and dead == 0:
+                    break
+            s = time.perf_counter() - t
+            c.execute("ALTER TABLE g SET (autovacuum_enabled = off)")
+            new = PGLOG.read_bytes()[at:].decode(errors="replace").splitlines()
+            errors = [ln.split("ERROR:", 1)[1].strip() for ln in new if "ERROR:" in ln]
+            log("limits", W.DS, step="autovacuum", **base, round=r + 1, room_mb=ROOM_MB, free_mb=f"{free_mb():.0f}",
+                waited_s=f"{s:.0f}", autovacuums=av - av0, dead=dead, ok=av > av0 and dead == 0 and not errors,
+                errors=len(errors), error=errors[0][:160].replace("\t", " ") if errors else "",
+                masks=len(list((DATA / "pg_proven").rglob("*.mask"))) if (DATA / "pg_proven").exists() else 0,
+                exact_differ=exact(c, engine), **info(c, engine))
+        c.execute("ALTER SYSTEM RESET autovacuum_naptime")
+        c.execute("SELECT pg_reload_conf()")
 
         # room again
         fill(0)
