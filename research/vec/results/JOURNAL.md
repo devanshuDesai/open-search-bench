@@ -10977,3 +10977,197 @@ Not run, or not like for like:
   Qdrant 1.7 to 1.8 GB. proven's table also holds the rows' other columns.
 - One client, one machine (4 cores, a virtual disk), one data set. The cgroup counts Postgres's
   shared buffers (huge pages off) and the page cache, and Qdrant's anonymous memory and page cache.
+
+## P124. Round 18: the red team's last objections, eleven corrections, and a limit on the unfolded rows a backend keeps (2026-12-14)
+
+**The review.** A sub-agent read REPORT, this journal and pg_proven's README as an engineer at a
+buyer would, and listed overclaims and the strongest objections left. I checked each finding
+against the entries it cites. All held. Commit `8daa229` corrected REPORT:
+
+| Row | Correction |
+|---|---|
+| 84 (crash safety) | The power cuts ran before the files of unfolded rows existed (P122); the cache pages were dropped in 15 of the 40 cycles, not in each. |
+| 86 (operations) | A cancel of CREATE INDEX does not apply during the eigendecomposition. Format 5 stores the codes once by default. |
+| 89 (recall) | The timed queries were harder than the calibration sample: 0.884 and 0.9405 (P112). |
+| 91 (memory) | PRISM is no longer called the only rival measured under a limit. The Qdrant grid's bounds are stated; Qdrant's int8 codes were not run; Qdrant's wins at 256 and 384 MiB and its 136.6 ms row are listed. |
+| 92 (standby) | P117's cases stated exactly (16 and 6 MB; one at `temp_file_limit`; 38 MB of 90). The standby gap rewritten for `rebuild_wait = -1`: 8.3 s, 10 bad seconds; `codes_in_pages` 2 s and 92 of 6,128 timeouts; about 3 minutes at 10M, not measured. |
+| 93 (rebuilds) | The counts are per rebuild; proven rebuilds at 4 times growth. |
+| 101 (per-query recall) | Which HNSW graph met each mean; the counts are small. |
+| Gap section | 8.3 s was measured on library fb1eb542, before pg_proven `07d0ad0`; gaptest was not run again. |
+
+**Objections left, as the reviewer ranked them.**
+1. Replicas start cold after a failover (P117, P118).
+2. No run past 10M rows.
+3. The headline numbers come from older builds. A scorecard on the release build, proven and
+   HNSW in turn at 1 and 8 clients, is still to run (the release gate, below).
+4. RAM per vector: Qdrant with int8 codes in RAM and the originals on disk was not run.
+5. Small tenants in partitions created empty: each backend held every index's unfolded vectors,
+   with no limit. **Fixed below.**
+6. No float, numeric or JSON number filter columns. (Fixed in P125.)
+7. Recall targets need a calibration for each data set.
+8. No sharding or failover tooling of its own.
+
+It could not test two more: managed Postgres services cannot install pg_proven, and the code is
+young.
+
+**The fix for objection 5: `proven.delta_memory`.** Before its first segment (fewer rows than the
+fold line, 10,000), an index keeps its rows as vectors, and each backend reads its own copy of
+them: 3,096 bytes a row at 768 dimensions, up to about 30 MB an index. A backend kept every
+index's copy until it ended. A backend that searched 100 partitions created empty could so hold
+3 GB. Now a backend keeps at most `proven.delta_memory` (default 64 MB) of the copies of the
+indexes it is not searching. Past the limit it lets go of those it searched least lately; it reads
+them again from the index's pages at their next search. The index searched last always stays. A
+scan holds what it reads until it ends, so a query over many partitions at once (a MergeAppend of
+their index scans) still holds each one's rows while it runs, and the limit does not let go of a
+delta that a scan open in the backend holds. At the end of each transaction the backend lets go of
+what passes the limit, and gives its free heap back to the system. Between queries, the same limit
+keeps a backend's maps of files of unfolded rows (P122) to 16,384, half of what the SIGBUS handler
+watches.
+
+once.py X28: 40 range partitions of 2,000 Cohere rows each, the index created on the empty parent.
+Each backend runs one ordered search on each partition (two passes where stated); growth is of
+its anonymous memory (RssAnon) after a first search.
+
+| Case | Result |
+|---|---|
+| (a) the partitions' indexes | 0 built rows each; 6,192,000 bytes unfolded each |
+| (b) growth, no limit (`'1GB'`) | 230.8 MB after one pass |
+| (b) growth, default (64 MB) | 65.3 MB, then 59.4 MB after a second pass |
+| (b) growth, `'16MB'` | 18.0 MB, then 18.0 MB |
+| (c) at `'16MB'`, 6 partitions, 5 queries each, before and after 100 rows refiled in 3 of them by another backend | 0 differ from a sequential scan |
+| (d) a cursor on one partition, open while the same backend searches the other 39 | the sequential scan's 50 rows |
+| (e) an ordered query over the parent (40 index scans open at once) at `'16MB'` | 0 of 5 differ |
+| (f) a LATERAL join of 4 queries over the parent (each of the 40 scans rescanned for each query): pages read, first and second run | `'1GB'`: 30,995 and 518; `'16MB'`: 30,233 and 30,989; exact |
+| (f) growth at `'16MB'` after the two runs | 7.1 MB |
+
+The rows are from the final library, 8adacf50 (X28 and X29: 10 of 10 checks). The first version
+(f338b16a) grew 12.1 MB at `'16MB'` in (b), and 59.4 then 65.3 MB at the default. On f338b16a, X25,
+X26 and X27 pass (18 of 18 checks); on 46272333 (the review's fixes, before `malloc_trim`) too,
+with 23 of 24 checks in all: the failure was (f)'s growth, below. The first run's X28 (a) failed on the test, not the code: an index
+created empty names a cache file in its metapage before it has a segment. The check now reads the
+built rows.
+
+**A review of the limit.** A sub-agent reviewed the first version (with P125's change). It found
+no wrong answer and no memory-safety fault, and these faults in the limit:
+- The limit could let go of a delta that a scan open in the same backend held. That freed nothing
+  until the scan ended, and the scan's next rescan read the whole delta again from the index's
+  pages: a LATERAL join over 40 partitions would read each partition's rows again for each outer
+  row. The limit now skips a delta that an open scan holds. In (f), a backend at `'16MB'` read
+  30,233 pages for 4 outer rows, about what one at `'1GB'` read (30,995); with the fault it would
+  have read each delta four times.
+- Each search added up the size of every delta kept: the cost grew with the square of the
+  partitions searched. The sums are now kept as each delta is put back. Its table of when each
+  index was searched only grew; it now holds only the indexes kept.
+- An idle backend held what passed the limit until its next search. It now lets go of it at the
+  end of each transaction.
+- Smaller: the README's sentence on maps holds only between queries; the setting had no comment;
+  the lists of an IN list's elements stayed in the query's memory at each rescan (now freed).
+
+The first run of (f) found one more fault: after the transaction the backend's memory stayed 235
+MB above its start, though it had let go of 39 of the 40 deltas (the second run read them again).
+glibc kept the freed blocks: once it has freed a block of a few MB that it mapped, it takes later
+blocks of that size from its heap, and a freed block in the middle of the heap stays. Now a
+transaction's end that lets go of 4 MB or more calls `malloc_trim`: on 8adacf50 the backend was
+7.1 MB larger after the two runs.
+
+**What this does not fix.**
+- A query over many partitions at once holds all their rows while it runs (240 MB for the 40
+  above). `proven.delta_memory` limits only what a backend keeps between queries.
+- `malloc_trim` is glibc's; on another C library the free heap may stay with the backend.
+- A backend with 64 MB kept and many partitions reads an evicted index's rows again at its next
+  search: about 6 MB from the index's pages for 2,000 rows. Raise the limit where one backend
+  serves many small tenants in turn.
+
+**Hardware CRC-32C (P122's open point).** Postgres's own CRC-32C (`pg_comp_crc32c`, AVX-512 on
+this machine) checksums 41.9 GB/s at 200 KB, 38.0 at 1.75 MB, 24.6 at 17.5 MB and 9.2 at 175 MB;
+the 4-lane mix the run files use, 10.5, 10.4, 8.5 and 4.4 GB/s. It would save about 0.2 ms a
+filtered scan at 1M rows' fold line and about 1.8 ms at 10M's, for a 32-bit checksum in place of a
+64-bit one. Not changed.
+
+Commits: pg_proven `b06025b` (with P125's change).
+
+## P125. Round 18: float, numeric and JSON number filter columns (P124 objection 6) (2026-12-14)
+
+**The gap.** A filter column had to be an integer, a boolean, a date, a timestamp, uuid, text or
+an array. A float or numeric column had no operator class for proven, so `WHERE price < 50` or
+`WHERE score >= 0.8` could not go in the index: the scan read rows in distance order and left the
+filter to the executor. That is exact, but under a selective filter it reads many rows the filter
+drops, and an approximate search does not know the filter's share when it picks its lists.
+Qdrant and Weaviate filter float payloads in the index.
+
+**The change (pg_proven, `float_ops` and `numeric_ops`).**
+- `float4` and `float8` are kept as an int8 in the order Postgres compares them. A positive
+  value's bits already order as the value; a negative value's bits, with all but the sign
+  flipped, order as the value and below every positive one. -0 is kept as 0, which Postgres
+  takes as equal; every NaN as one value above Infinity, as Postgres takes NaNs as equal to each
+  other and greater than every other value. All six comparisons, IN lists and `= ANY(array)` are
+  answered in the index, across float4 and float8 too (one operator family). The keys are exact,
+  so nothing changes in how the index answers.
+- `numeric` is kept as the int8 of its nearest float8 (Postgres's own conversion for its
+  statistics, which rounds correctly and gives an infinity past float8's range). That keeps the
+  order, but two values that differ past about 15 significant digits can share a key. So the
+  index answers `<` as `<=` and `>` as `>=` on the keys, and the executor's check, which reads
+  every row the scan returns under quals, drops the rows that only tied. On `numeric(p, s)` with
+  p at most 15 and s from 0 to p, two values share a key only if they are equal, and a bound that
+  prints back as itself from its nearest float8 with 15 digits is such a value: there `<` and `>`
+  are answered as asked. `<>` on numeric is left to the executor (the index would drop unseen a
+  row that matches but shares the bound's key).
+- A JSONB number becomes a filter column through an expression: `((doc->>'price')::float8)`.
+- The fresh install and the 0.2.0 to 0.3.0 update add the same operator classes.
+
+**Tests (library 3d145fde; X29 again on 8adacf50, the commit's).** once.py X29: 20,000 Cohere rows with a float8 column (NaN, -0, 0,
+both infinities, NULL, 5e-324 and 1.7e308 among them), a float4 column, a plain numeric column (a
+third of the rows at 1.00000000000000000003, values 1e-20 apart, NaN and both infinities), a
+numeric(10,2) column (a third at 50.00) and a JSONB number, each a filter column (the last by
+an expression).
+
+| Case | Result |
+|---|---|
+| (a) the comparisons on each of the five columns | index conditions, no executor filter |
+| (b) 30 filters (among them `x8 = 0` for -0 and 0, `x8 = 'NaN'`, `x8 < 'NaN'`, float4 against float8 constants, `n < 1.00000000000000000003` with a third of the rows tied by key, `n2 < 50` with a third at the bound, IN lists, two columns at once), 5 queries each | every top 10 by index plans is the sequential scan's |
+| (c) the same after 2,000 rows more inserted and folded | the same |
+| (d) mean recall at `proven.recall = 0.95` | 0.9525 under a float8 range, 0.9825 under `n2 < 50`, 0.985 under `n <` the tied bound |
+
+The SQL fuzzer (tests/fuzz.py) now has a float8, a numeric(10,2) and a plain numeric column,
+as filter columns and in WHERE, prepared statements and updates. Seed 190, 12 minutes, on
+3d145fde: 181 tables, 78 of them with a new column in the index (the float8 column in 39, the
+numeric(10,2) in 39, the plain numeric in 33).
+
+| Mode | Checks | Wrong | Notes |
+|---|---|---|---|
+| exact (the defaults) | 6,526 | 0 | 6 allowed (A2, A3) |
+| `proven.recall` below 1 | 3,021 | 0 | mean recall measured, not judged |
+| exact (`proven.recall = 1` set) | 597 | 0 | |
+| `proven.probes` 1 to 5 | 2,791 | 15 short | 14 of the known classes K1 and K4 (P96); 1 `LIMIT 10 WITH TIES` |
+
+All 15 are short results at a fixed number of lists: a row that a narrow search did not read is
+left out. Each row returned was right and in order. The `WITH TIES` case (`proven.probes` 1, no
+new column in it) returned 8 rows of 9. That is K4 again; the fuzzer's classifier only matched
+K4's "row count" message, and it now matches this one too. Two checks raised the same error on
+both sides: the fuzzer wrote a distance bound past float8's range as `inf`, which is not SQL. It
+now writes `'Infinity'::float8`.
+
+P3 (an index of 0.2.0 read after `ALTER EXTENSION pg_proven UPDATE`), V9 (damaged filter values),
+Z6 (serializable locks on filter values) and X25 pass on the same build. A second fuzz run (seed
+191, 6 minutes, on 46272333, with P124's review fixes): 97 tables, 41 with a new column in the
+index; 3,862 exact checks, 0 wrong; 11 short results, all K1 or K4, in `proven.probes` and
+`proven.recall` 0.5 modes. Over both runs, 10,985 exact checks, 0 wrong (the commit message says
+10,388: an error of addition).
+
+**Review.** The sub-agent that reviewed P124's limit read this change too. It found no wrong
+answer. It checked: the key's order, NaN and -0 against Postgres's float comparisons; the
+cross-type operators; that a numeric key never orders two values the wrong way, and the typmod
+decoding; that every path that reads a filter value (the cache's sums, the delta's records, the
+table pass) uses the loosened comparison; that the executor rechecks on each path; IN and ANY lists
+with NULLs; the serializable lock on each value; and that the fresh install and the update script
+make the same classes. Its one point here, a leak of an IN list's element lists at each rescan, is
+fixed (P124).
+
+**What this does not do.**
+- An approximate search counts a numeric row that only tied the bound as kept when it picks its
+  lists (a plain numeric column, or a bound of more than 15 digits); in (d), with a third of the
+  rows tied, recall stayed at 0.985.
+- `char(n)`, `interval` and `money` columns still cannot be filter columns.
+- NaN is one value: `x8 = 'NaN'` finds every NaN, as Postgres does.
+
+Commits: pg_proven `b06025b` (with P124's limit).
