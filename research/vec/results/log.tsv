@@ -13518,3 +13518,73 @@ levels=128,128,256,256	clip=4	k=10	probe=316/316	recall=1.0000	identical=20/20	m
 2026-12-14T00:50:40	masks	cohere-1m	step=setup	table=m10b	build=pg-sb	rows=300000	share=10	live=270001	build_s=12.8	vacuum_s=0.15	fold_s=0.3	fold=2	cache_file=16926-0-16926-f09e2d4642b644c3-2.290054123085c904.seg	masks=0	mask_bytes=0	exact_vs_scan_differ=0
 2026-12-14T00:50:40	masks	cohere-1m	step=check	share=10	build=pg-sb	exact_differ_a_b=0	nq=300
 2026-12-14T00:51:04	masks	cohere-1m	step=setup	table=m25a	build=pg-sb	rows=300000	share=25	live=225001	build_s=13.5	vacuum_s=0.17	fold_s=	fold=1	cache_file=16935-0-16935-0733a4cae4559157-1.8de15e7ed275600d.mask	masks=1	mask_bytes=37584	exact_vs_scan_differ=0
+2026-12-14T00:51:30	masks	cohere-1m	step=setup	table=m25b	build=pg-sb	rows=300000	share=25	live=225001	build_s=14.4	vacuum_s=0.13	fold_s=0.3	fold=2	cache_file=16944-0-16944-7f0a41f8cbb66096-2.210eb46797b8263f.seg	masks=0	mask_bytes=0	exact_vs_scan_differ=0
+2026-12-14T00:51:30	masks	cohere-1m	step=check	share=25	build=pg-sb	exact_differ_a_b=0	nq=300
+2026-12-14T00:51:30	masks	cohere-1m	step=search	table=m10a	side=mask	share=10	round=1	setting=0.9	build=pg-sb	nq=300	median_ms=1.200	p95_ms=2.197	mean_ms=1.329	recall=0.9487
+2026-12-14T00:51:31	masks	cohere-1m	step=search	table=m10a	side=mask	share=10	round=1	setting=0.95	build=pg-sb	nq=300	median_ms=1.030	p95_ms=1.631	mean_ms=1.106	recall=0.9777
+2026-12-14T00:51:31	masks	cohere-1m	step=search	table=m10a	side=mask	share=10	round=1	setting=0.99	build=pg-sb	nq=300	median_ms=1.199	p95_ms=1.793	mean_ms=1.236	recall=0.9920
+2026-12-14T00:51:33	masks	cohere-1m	step=search	table=m10a	side=mask	share=10	round=1	setting=1	build=pg-sb	nq=300	median_ms=5.883	p95_ms=11.894	mean_ms=6.570	recall=1.0000
+2026-12-14T00:51:34	masks	cohere-1m	step=search	table=m10b	side=whole	share=10	round=1	setting=0.9	build=pg-sb	nq=300	median_ms=1.163	p95_ms=2.409	mean_ms=1.325	recall=0.9480
+2026-12-14T00:51:34	masks	cohere-1m	step=search	table=m10b	side=whole	share=10	round=1	setting=0.95	build=pg-sb	nq=300	median_ms=1.032	p95_ms=1.455	mean_ms=1.060	recall=0.9777
+2026-12-14T00:51:34	masks	cohere-1m	step=search	table=m10b	side=whole	share=10	round=1	setting=0.99	build=pg-sb	nq=300	median_ms=1.095	p95_ms=1.651	mean_ms=1.147	recall=0.9920
+2026-12-14T00:51:36	masks	cohere-1m	step=search	table=m10b	side=whole	share=10	round=1	setting=1	build=pg-sb	nq=300	median_ms=5.033	p95_ms=10.672	mean_ms=5.747	recall=1.0000
+2026-12-14T00:51:36	masks	cohere-1m	step=search	table=m25a	side=mask	share=25	round=1	setting=0.9	build=pg-sb	nq=300	median_ms=1.042	p95_ms=1.581	mean_ms=1.089	recall=0.9443
+2026-12-14T00:51:37	masks	cohere-1m	step=search	table=m25a	side=mask	share=25	round=1	setting=0.95	build=pg-sb	nq=300	median_ms=0.987	p95_ms=1.421	mean_ms=1.028	recall=0.9740
+2026-12-14T00:51:37	masks	cohere-1m	step=search	table=m25a	side=mask	share=25	round=1	setting=0.99	build=pg-sb	nq=300	median_ms=1.213	p95_ms=1.841	mean_ms=1.289	recall=0.9910
+2026-12-14T00:51:39	masks	cohere-1m	step=search	table=m25a	side=mask	share=25	round=1	setting=1	build=pg-sb	nq=300	median_ms=5.776	p95_ms=11.742	mean_ms=6.570	recall=1.0000
+2026-12-14T00:51:39	masks	cohere-1m	step=search	table=m25b	side=whole	share=25	round=1	setting=0.9	build=pg-sb	nq=300	median_ms=1.032	p95_ms=1.510	mean_ms=1.105	recall=0.9440
+2026-12-14T00:51:40	masks	cohere-1m	step=search	table=m25b	side=whole	share=25	round=1	setting=0.95	build=pg-sb	nq=300	median_ms=1.034	p95_ms=1.561	mean_ms=1.073	recall=0.9740
+2026-12-14T00:51:40	masks	cohere-1m	step=search	table=m25b	side=whole	share=25	round=1	setting=0.99	build=pg-sb	nq=300	median_ms=1.136	p95_ms=1.745	mean_ms=1.217	recall=0.9910
+2026-12-14T00:51:42	masks	cohere-1m	step=search	table=m25b	side=whole	share=25	round=1	setting=1	build=pg-sb	nq=300	median_ms=4.686	p95_ms=9.784	mean_ms=5.368	recall=1.0000
+2026-12-14T00:51:42	masks	cohere-1m	step=search	table=m10b	side=whole	share=10	round=2	setting=0.9	build=pg-sb	nq=300	median_ms=1.047	p95_ms=1.504	mean_ms=1.077	recall=0.9480
+2026-12-14T00:51:42	masks	cohere-1m	step=search	table=m10b	side=whole	share=10	round=2	setting=0.95	build=pg-sb	nq=300	median_ms=0.975	p95_ms=1.380	mean_ms=1.016	recall=0.9777
+2026-12-14T00:51:43	masks	cohere-1m	step=search	table=m10b	side=whole	share=10	round=2	setting=0.99	build=pg-sb	nq=300	median_ms=1.144	p95_ms=1.570	mean_ms=1.180	recall=0.9920
+2026-12-14T00:51:44	masks	cohere-1m	step=search	table=m10b	side=whole	share=10	round=2	setting=1	build=pg-sb	nq=300	median_ms=5.011	p95_ms=10.774	mean_ms=5.784	recall=1.0000
+2026-12-14T00:51:45	masks	cohere-1m	step=search	table=m10a	side=mask	share=10	round=2	setting=0.9	build=pg-sb	nq=300	median_ms=0.994	p95_ms=1.505	mean_ms=1.047	recall=0.9487
+2026-12-14T00:51:45	masks	cohere-1m	step=search	table=m10a	side=mask	share=10	round=2	setting=0.95	build=pg-sb	nq=300	median_ms=1.000	p95_ms=1.427	mean_ms=1.044	recall=0.9777
+2026-12-14T00:51:45	masks	cohere-1m	step=search	table=m10a	side=mask	share=10	round=2	setting=0.99	build=pg-sb	nq=300	median_ms=1.194	p95_ms=1.731	mean_ms=1.230	recall=0.9920
+2026-12-14T00:51:47	masks	cohere-1m	step=search	table=m10a	side=mask	share=10	round=2	setting=1	build=pg-sb	nq=300	median_ms=5.714	p95_ms=12.144	mean_ms=6.516	recall=1.0000
+2026-12-14T00:51:48	masks	cohere-1m	step=search	table=m25b	side=whole	share=25	round=2	setting=0.9	build=pg-sb	nq=300	median_ms=0.994	p95_ms=1.494	mean_ms=1.068	recall=0.9440
+2026-12-14T00:51:48	masks	cohere-1m	step=search	table=m25b	side=whole	share=25	round=2	setting=0.95	build=pg-sb	nq=300	median_ms=1.050	p95_ms=1.521	mean_ms=1.084	recall=0.9740
+2026-12-14T00:51:48	masks	cohere-1m	step=search	table=m25b	side=whole	share=25	round=2	setting=0.99	build=pg-sb	nq=300	median_ms=1.132	p95_ms=1.698	mean_ms=1.187	recall=0.9910
+2026-12-14T00:51:50	masks	cohere-1m	step=search	table=m25b	side=whole	share=25	round=2	setting=1	build=pg-sb	nq=300	median_ms=4.681	p95_ms=10.457	mean_ms=5.477	recall=1.0000
+2026-12-14T00:51:50	masks	cohere-1m	step=search	table=m25a	side=mask	share=25	round=2	setting=0.9	build=pg-sb	nq=300	median_ms=1.050	p95_ms=1.570	mean_ms=1.107	recall=0.9443
+2026-12-14T00:51:51	masks	cohere-1m	step=search	table=m25a	side=mask	share=25	round=2	setting=0.95	build=pg-sb	nq=300	median_ms=1.070	p95_ms=1.496	mean_ms=1.086	recall=0.9740
+2026-12-14T00:51:51	masks	cohere-1m	step=search	table=m25a	side=mask	share=25	round=2	setting=0.99	build=pg-sb	nq=300	median_ms=1.294	p95_ms=1.849	mean_ms=1.341	recall=0.9910
+2026-12-14T00:51:53	masks	cohere-1m	step=search	table=m25a	side=mask	share=25	round=2	setting=1	build=pg-sb	nq=300	median_ms=6.117	p95_ms=12.085	mean_ms=6.900	recall=1.0000
+2026-12-14T00:51:53	masks	cohere-1m	step=search	table=m10a	side=mask	share=10	round=3	setting=0.9	build=pg-sb	nq=300	median_ms=1.056	p95_ms=1.568	mean_ms=1.094	recall=0.9487
+2026-12-14T00:51:54	masks	cohere-1m	step=search	table=m10a	side=mask	share=10	round=3	setting=0.95	build=pg-sb	nq=300	median_ms=1.116	p95_ms=1.619	mean_ms=1.174	recall=0.9777
+2026-12-14T00:51:54	masks	cohere-1m	step=search	table=m10a	side=mask	share=10	round=3	setting=0.99	build=pg-sb	nq=300	median_ms=1.236	p95_ms=1.869	mean_ms=1.298	recall=0.9920
+2026-12-14T00:51:56	masks	cohere-1m	step=search	table=m10a	side=mask	share=10	round=3	setting=1	build=pg-sb	nq=300	median_ms=5.841	p95_ms=12.040	mean_ms=6.597	recall=1.0000
+2026-12-14T00:51:56	masks	cohere-1m	step=search	table=m10b	side=whole	share=10	round=3	setting=0.9	build=pg-sb	nq=300	median_ms=0.980	p95_ms=1.601	mean_ms=1.042	recall=0.9480
+2026-12-14T00:51:57	masks	cohere-1m	step=search	table=m10b	side=whole	share=10	round=3	setting=0.95	build=pg-sb	nq=300	median_ms=0.941	p95_ms=1.379	mean_ms=0.985	recall=0.9777
+2026-12-14T00:51:57	masks	cohere-1m	step=search	table=m10b	side=whole	share=10	round=3	setting=0.99	build=pg-sb	nq=300	median_ms=1.124	p95_ms=1.714	mean_ms=1.199	recall=0.9920
+2026-12-14T00:51:59	masks	cohere-1m	step=search	table=m10b	side=whole	share=10	round=3	setting=1	build=pg-sb	nq=300	median_ms=5.262	p95_ms=11.239	mean_ms=5.958	recall=1.0000
+2026-12-14T00:51:59	masks	cohere-1m	step=search	table=m25a	side=mask	share=25	round=3	setting=0.9	build=pg-sb	nq=300	median_ms=0.954	p95_ms=1.278	mean_ms=0.970	recall=0.9443
+2026-12-14T00:52:00	masks	cohere-1m	step=search	table=m25a	side=mask	share=25	round=3	setting=0.95	build=pg-sb	nq=300	median_ms=1.072	p95_ms=1.421	mean_ms=1.087	recall=0.9740
+2026-12-14T00:52:00	masks	cohere-1m	step=search	table=m25a	side=mask	share=25	round=3	setting=0.99	build=pg-sb	nq=300	median_ms=1.257	p95_ms=1.863	mean_ms=1.318	recall=0.9910
+2026-12-14T00:52:02	masks	cohere-1m	step=search	table=m25a	side=mask	share=25	round=3	setting=1	build=pg-sb	nq=300	median_ms=6.057	p95_ms=12.053	mean_ms=6.771	recall=1.0000
+2026-12-14T00:52:02	masks	cohere-1m	step=search	table=m25b	side=whole	share=25	round=3	setting=0.9	build=pg-sb	nq=300	median_ms=0.901	p95_ms=1.208	mean_ms=0.928	recall=0.9440
+2026-12-14T00:52:03	masks	cohere-1m	step=search	table=m25b	side=whole	share=25	round=3	setting=0.95	build=pg-sb	nq=300	median_ms=1.117	p95_ms=1.546	mean_ms=1.146	recall=0.9740
+2026-12-14T00:52:03	masks	cohere-1m	step=search	table=m25b	side=whole	share=25	round=3	setting=0.99	build=pg-sb	nq=300	median_ms=1.184	p95_ms=1.697	mean_ms=1.220	recall=0.9910
+2026-12-14T00:52:05	masks	cohere-1m	step=search	table=m25b	side=whole	share=25	round=3	setting=1	build=pg-sb	nq=300	median_ms=5.077	p95_ms=10.506	mean_ms=5.803	recall=1.0000
+2026-12-14T00:53:30	pg_run	cohere-1m	engine=proven	setting=probes=4096	keep_one_in=100	k=10	recall=0.9946	ms_median=1.268	ms_mean=1.292	ms_p95=1.614	qps=774	pass_medians=1.27/1.27/1.29	nq=500	build=toastbdf461ec
+2026-12-14T00:53:34	pg_run	cohere-1m	engine=proven	setting=probes=6144	keep_one_in=100	k=10	recall=1.0000	ms_median=1.432	ms_mean=1.488	ms_p95=1.934	qps=672	pass_medians=1.40/1.43/1.44	nq=500	build=toastbdf461ec
+2026-12-14T00:53:40	pg_run	cohere-1m	engine=proven	setting=probes=8192	keep_one_in=100	k=10	recall=1.0000	ms_median=1.476	ms_mean=1.515	ms_p95=1.988	qps=660	pass_medians=1.47/1.48/1.48	nq=500	build=toastbdf461ec
+2026-12-14T00:53:45	pg_run	cohere-1m	engine=proven	setting=probes=0	keep_one_in=100	k=10	recall=1.0000	ms_median=1.748	ms_mean=1.792	ms_p95=2.476	qps=558	pass_medians=1.69/1.75/1.75	nq=500	build=toastbdf461ec
+2026-12-14T00:53:47	pg_run	cohere-1m	engine=proven	setting=recall=0.99	keep_one_in=100	k=10	recall=0.9946	ms_median=1.231	ms_mean=1.253	ms_p95=1.537	qps=798	pass_medians=1.22/1.23/1.26	nq=500	build=toastbdf461ec
+2026-12-14T00:53:50	pg_clients	cohere-1m	engine=proven	setting=probes=4096	keep_one_in=100	k=10	clients=8	qps=3407	cli_cpu_ms=0.113	busy_cores=4.04	srv_cpu_ms=0.975	build=toastbdf461ec
+2026-12-14T00:53:53	pg_clients	cohere-1m	engine=proven	setting=probes=6144	keep_one_in=100	k=10	clients=8	qps=2841	cli_cpu_ms=0.124	busy_cores=4.03	srv_cpu_ms=1.232	build=toastbdf461ec
+2026-12-14T00:53:56	pg_clients	cohere-1m	engine=proven	setting=probes=8192	keep_one_in=100	k=10	clients=8	qps=2847	cli_cpu_ms=0.119	busy_cores=4.02	srv_cpu_ms=1.205	build=toastbdf461ec
+2026-12-14T00:54:00	pg_clients	cohere-1m	engine=proven	setting=probes=0	keep_one_in=100	k=10	clients=8	qps=2435	cli_cpu_ms=0.120	busy_cores=3.98	srv_cpu_ms=1.400	build=toastbdf461ec
+2026-12-14T00:54:03	pg_clients	cohere-1m	engine=proven	setting=recall=0.99	keep_one_in=100	k=10	clients=8	qps=3217	cli_cpu_ms=0.125	busy_cores=4.02	srv_cpu_ms=1.028	build=toastbdf461ec
+2026-12-14T00:54:06	pg_run	cohere-1m	engine=proven	setting=probes=4096	keep_one_in=100	k=10	recall=0.9946	ms_median=1.183	ms_mean=1.217	ms_p95=1.516	qps=822	pass_medians=1.16/1.18/1.18	nq=500	build=toastbdf461ec
+2026-12-14T00:54:09	pg_run	cohere-1m	engine=proven	setting=probes=6144	keep_one_in=100	k=10	recall=1.0000	ms_median=1.438	ms_mean=1.451	ms_p95=1.796	qps=689	pass_medians=1.39/1.44/1.45	nq=500	build=toastbdf461ec
+2026-12-14T00:54:12	pg_run	cohere-1m	engine=proven	setting=probes=8192	keep_one_in=100	k=10	recall=1.0000	ms_median=1.426	ms_mean=1.483	ms_p95=1.893	qps=674	pass_medians=1.40/1.43/1.44	nq=500	build=toastbdf461ec
+2026-12-14T00:54:16	pg_run	cohere-1m	engine=proven	setting=probes=0	keep_one_in=100	k=10	recall=1.0000	ms_median=1.676	ms_mean=1.710	ms_p95=2.361	qps=585	pass_medians=1.61/1.68/1.69	nq=500	build=toastbdf461ec
+2026-12-14T00:54:18	pg_run	cohere-1m	engine=proven	setting=recall=0.99	keep_one_in=100	k=10	recall=0.9946	ms_median=1.250	ms_mean=1.265	ms_p95=1.550	qps=791	pass_medians=1.22/1.25/1.25	nq=500	build=toastbdf461ec
+2026-12-14T00:54:21	pg_clients	cohere-1m	engine=proven	setting=probes=4096	keep_one_in=100	k=10	clients=8	qps=3375	cli_cpu_ms=0.119	busy_cores=4.03	srv_cpu_ms=0.980	build=toastbdf461ec
+2026-12-14T00:54:24	pg_clients	cohere-1m	engine=proven	setting=probes=6144	keep_one_in=100	k=10	clients=8	qps=2678	cli_cpu_ms=0.123	busy_cores=4.00	srv_cpu_ms=1.235	build=toastbdf461ec
+2026-12-14T00:54:27	pg_clients	cohere-1m	engine=proven	setting=probes=8192	keep_one_in=100	k=10	clients=8	qps=2928	cli_cpu_ms=0.116	busy_cores=4.03	srv_cpu_ms=1.198	build=toastbdf461ec
+2026-12-14T00:54:31	pg_clients	cohere-1m	engine=proven	setting=probes=0	keep_one_in=100	k=10	clients=8	qps=2444	cli_cpu_ms=0.122	busy_cores=4.01	srv_cpu_ms=1.417	build=toastbdf461ec
+2026-12-14T00:54:33	pg_clients	cohere-1m	engine=proven	setting=recall=0.99	keep_one_in=100	k=10	clients=8	qps=3254	cli_cpu_ms=0.124	busy_cores=4.01	srv_cpu_ms=1.020	build=toastbdf461ec
