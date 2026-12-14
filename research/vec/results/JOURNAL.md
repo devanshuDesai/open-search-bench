@@ -10706,3 +10706,54 @@ kernel does not return one. For a query that must be right, exact search (`prove
 the default) is the answer, and REPORT's scorecard times it.
 
 Commits: open-search-bench 37b076f and a6f91ca (the scripts), bcc1baf (the log rows).
+
+## P121. Round 18: rows of any width in an index created empty, and its first segment built by a worker (2026-12-14)
+
+An index with no segment yet (created empty, after TRUNCATE, or a partition created empty) keeps
+its rows as 4-byte floats in its delta pages. Each delta record had to fit in the three pages that
+one generic WAL record may change beside the metapage. So such an index refused rows of more than
+4,078 dimensions, although a built index takes them. And the insert that brought the index to
+10,000 rows built the first segment itself: about 20 s at 4,096 dimensions, inside one user's
+INSERT.
+
+pg_proven `a23c8f2` changes three things:
+
+1. **Wide records.** `store::append` writes a record longer than three pages in several WAL
+   records, four pages each. The last WAL record also writes the metapage's new length, so a row
+   counts only when all of its pages are written. Two fault points sit between the WAL records:
+   `append_before_metapage` (an ERROR) and `append_crash_before_metapage` (a PANIC).
+2. **The first segment in a worker.** The insert that brings an index with no segment to 10,000
+   rows asks a fold worker to build the segment, as inserts already ask for folds. With no free
+   worker, a backend builds the segment itself only up to 2,048 dimensions; a wider index waits
+   for VACUUM. A build that fails (the kernel refuses the rows) or that an ERROR or a cancel stops
+   waits for twice the rows, and the worker's slot rests for 60 s.
+3. **A naming race.** The new test found it. The worker wrote the metapage before it named the
+   segment's cache file. A backend that read the metapage in that window found no cache file, so
+   the planner priced the index out and a rebuild started. The worker now names the file first.
+
+once.py X12 (library 3fd91a9f) checks this. 9 of 9 cases pass (X12's six, A1 and P6):
+
+| Case | Result |
+|---|---|
+| halfvec(4096), built on 10,000 rows | CREATE INDEX 21.4 s; 0 differ after the build, inserts and VACUUM |
+| vector(4096), built on 10,000 rows | CREATE INDEX 22.0 s; 0 differ at each step |
+| halfvec(4096), created empty | no segment at 2,000 rows; the 10,000th row's insert took 0.00 s; the worker's segment was there 23 s after the load; 0 differ; rows taken after TRUNCATE |
+| vector(4096), created empty | the 10,000th row's insert took 0.00 s; the worker's segment after 22 s; 0 differ |
+| vector(16000) with a filter column, format 5, created empty | record 64,032 bytes; 0 differ on the primary and on a standby; after the injected ERROR and PANIC, the delta grew by exactly the 100 records that committed |
+| the same, `codes_in_pages` (format 4) | record 64,024 bytes; the same results |
+| A1, P6 | pass (a worker's rebuild while three writers load; an empty index adopts a segment) |
+
+In each case no plan used a sequential scan, and no rebuild found the cache file already there.
+Before the naming fix (library 9b638a79), both created-empty cases failed on plans only: their
+answers were exact.
+
+**What this does not fix.**
+- Until the first segment exists, every backend that searches the index holds its own copy of
+  the delta: up to 10,000 rows × 64 KB = 640 MB a backend at 16,000 dimensions. P122 bounds the
+  copies of rows filed after a segment, not these.
+- A row the kernel refuses (for example, a width it does not take) stays in the delta, and the
+  next build waits for twice the rows. Nothing bounds how many such rows can collect.
+- The build time at 16,000 dimensions was not measured.
+- sparsevec above 16,000 dimensions is still refused.
+
+Commit: pg_proven a23c8f2.
