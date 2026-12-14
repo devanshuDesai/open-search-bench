@@ -15,7 +15,8 @@ another:
      pgBackRest, tar) does, and as fast as the disk gives them: the data files of the stopped pg10m cluster (Cohere
      10M), dropped from the page cache first (posix_fadvise DONTNEED), so that each read brings in new pages;
   3. after the read, with no prewarm: two windows of SECONDS.
-Logged per phase: median, p95, p99, queries a second, and the major page faults of the client backends per query
+Logged per phase: median, p95, p99, p99.9, the slowest query, the queries over 100 ms, queries a second, and the
+major page faults of the client backends per query
 (from /proc/PID/stat). Also logged: the share of proven's cache file in the page cache before and after the read
 (mincore), and the read's rate. Linux since 6.3 ignores the accessed bits of a map marked MADV_RANDOM when it frees
 pages (vma_has_recency), and pg_proven marks its deeper levels so: they are expected to leave memory first.
@@ -48,6 +49,8 @@ SETTINGS = [
     ("vchordrq", "vchordrq.probes=160;vchordrq.epsilon=1.9"),
     ("proven", "proven.probes=0;proven.recall=1"),
 ]
+if os.environ.get("SETTINGS"):  # engine|setting pairs, comma-separated, as SETTINGS above
+    SETTINGS = [tuple(x.split("|", 1)) for x in os.environ["SETTINGS"].split(",")]
 SETTINGS = [s for s in SETTINGS if not os.environ.get("ENGINES") or s[0] in os.environ["ENGINES"].split(",")]
 SQL = f"SELECT id FROM {T} ORDER BY embedding <=> %s::halfvec LIMIT 10"
 
@@ -163,6 +166,7 @@ def gather(procs, out, seconds):
         p.join()
     a = np.array(lat) * 1000
     return {"median": float(np.median(a)), "p95": float(np.percentile(a, 95)), "p99": float(np.percentile(a, 99)),
+            "p999": float(np.percentile(a, 99.9)), "max": float(a.max()), "over100": int((a > 100).sum()),
             "qps": len(a) / seconds, "n": len(a), "majflt_per_query": faults / max(len(a), 1)}
 
 
@@ -245,13 +249,15 @@ def main():
             rd = res["reading"]
             print(f"{engine} {setting}: recall {recall:.4f}; read {rd['read_gb']:.1f} GB in {rd['read_seconds']:.1f} s; "
                   + (f"cache resident {before:.3f} -> {after:.3f} -> {later:.3f}; " if cache else "")
-                  + "; ".join(f"{k} median {v['median']:.3f} p95 {v['p95']:.3f} p99 {v['p99']:.3f} q/s {v['qps']:.0f} "
+                  + "; ".join(f"{k} median {v['median']:.3f} p95 {v['p95']:.3f} p99 {v['p99']:.3f} p99.9 {v['p999']:.1f} "
+                              f"max {v['max']:.1f} over 100 ms {v['over100']} of {v['n']} q/s {v['qps']:.0f} "
                               f"majflt/q {v['majflt_per_query']:.2f}" for k, v in res.items()), flush=True)
             log("neighbor", f"cohere-1m/{T}", engine=engine, setting=setting, recall=f"{recall:.4f}", clients=CLIENTS,
                 seconds=SECONDS, read_gb=f"{rd['read_gb']:.1f}", read_seconds=f"{rd['read_seconds']:.1f}",
                 **({"cache_resident_before": f"{before:.3f}", "cache_resident_after": f"{after:.3f}",
                     "cache_resident_later": f"{later:.3f}"} if cache else {}),
-                **{f"{k}_{m}": f"{v[m]:.3f}" for k, v in res.items() for m in ("median", "p95", "p99", "majflt_per_query")},
+                **{f"{k}_{m}": f"{v[m]:.3f}" for k, v in res.items() for m in ("median", "p95", "p99", "p999", "max", "majflt_per_query")},
+                **{f"{k}_{m}": f"{v[m]}" for k, v in res.items() for m in ("n", "over100")},
                 **{f"{k}_qps": f"{v['qps']:.0f}" for k, v in res.items()}, build=os.environ.get("RUN_LABEL", ""))
     finally:
         c.execute("RESET ALL")
