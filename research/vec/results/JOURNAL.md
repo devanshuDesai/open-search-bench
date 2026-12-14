@@ -9822,7 +9822,7 @@ claim against the journal before changing anything.
    then a finer build-time table if calibration is the only fix. (Done: P110.)
 5. "Your headline rows come from builds you no longer ship." The scorecard and the 10M tables
    predate the read checks. Plan: one pinned build, one session, in turn.
-6. "The cache and mask files are outside the WAL: show a power cut." Every crash test kept the page
+6. "The cache and mask files are outside the WAL: show a power cut." (Done: P116.) Every crash test kept the page
    cache. Plan: only if a write-dropping layer (FUSE or dm-log-writes) works in this container.
 7. "You never timed the keyword half of hybrid search." Plan: reciprocal rank fusion in one SQL
    statement against Weaviate's hybrid search on the same text and vectors.
@@ -10313,7 +10313,7 @@ The ranked objections, and what this round did with each:
 
 | # | objection | done |
 |---|---|---|
-| 1 | The automatic REINDEX checks room for 1.25 caches, not for the build's temporary file of every row (15.4 GB at 10M halfvec rows), so it can fill the disk | Fixed in pg_proven (the worker counts the file, on its own file system or the cache's, and `temp_file_limit`); test `lab/vec/roomtest.py` queued (P116) |
+| 1 | The automatic REINDEX checks room for 1.25 caches, not for the build's temporary file of every row (15.4 GB at 10M halfvec rows), so it can fill the disk | Fixed in pg_proven (the worker counts the file, on its own file system or the cache's, and `temp_file_limit`); test `lab/vec/roomtest.py` queued (P117) |
 | 2 | After a failover, restore or automatic REINDEX at defaults, queries run as full scans for minutes | Test script being written (`gaptest.py`) |
 | 3 | The build one would ship never ran at 10M with default lists | Not testable here: see below |
 | 4 | Recall is a mean; nothing shows which queries find 5 of 10 | `lab/vec/recalldist.py` queued (per-query spread); a per-scan certificate needs the kernel to return a bound for the lists it did not read, which it does not |
@@ -10358,3 +10358,50 @@ rows passed it returned none of them (P94). Pricing proven's scan by the share i
 would change the planner's choice in the cases that P94 tuned (generic plans, B-tree plans), so it is left for a round
 with time to rerun those. The README's advice stands: give the column to the index as a filter
 column, or turn the index scan off for such a query.
+
+## P116. Round 17: power cuts, 40 of them, under writes, folds and REINDEX (P107 item 6) (2026-12-14)
+
+The objection: proven's cache and mask files are outside the WAL, and every crash test kept the
+OS page cache, so none showed what a power cut does. `lab/vec/cutfs.py` is a FUSE file system that
+holds each written page in memory until its file is synced; at a cut it drops every held page, or
+keeps each with probability 0.5 (torn writes), and in strict mode it also undoes each create,
+rename and unlink that no fsync of its directory made durable. `lab/vec/powercut.py` puts a
+cluster's data directory on it (Postgres 18.7, pg_proven bdf461ec, data checksums, `fsync`,
+`synchronous_commit` and `full_page_writes` on) with 20,000 rows of Cohere 1M as halfvec(768) and
+a proven index. In each cycle two writers insert, delete and re-embed rows, a reader searches at
+`proven.recall` 0.9, and a maintainer runs VACUUM (which writes masks), `proven_fold`, CHECKPOINT,
+ANALYZE and REINDEX INDEX CONCURRENTLY. After 2 to 20 s the test kills every server process and
+cuts, mounts the layer again with nothing held, starts the server, and checks the result.
+
+| arm (kept pages, mode) | cycles | transactions | pages dropped | torn files | directory changes undone | cache pages dropped | recovered, exact, verified |
+|---|---|---|---|---|---|---|---|
+| none, lenient | 10 | 6,533 | 68,291 | 0 | 0 | 8,784 | 10 of 10 |
+| half, lenient | 10 | 8,027 | 38,926 | 68 | 0 | 9,200 | 10 of 10 |
+| none, strict | 10 | 5,832 | 99,401 | 0 | 89 | 7,578 | 10 of 10 |
+| half, strict | 10 | 7,419 | 67,121 | 78 | 101 | 9,112 | 10 of 10 |
+| control: `fsync = off` | 1 | 810 | 73,894 | 0 | 0 | 0 | did not recover |
+
+Over the 40 cycles with `fsync` on: 27,811 transactions changed 1,390,550 rows, and 83,538
+searches ran. The cuts dropped 273,739 pages: 238,941 of relation files, 34,674 of cache files (in
+15 cycles) and 32 of WAL. The maintainer finished 55 VACUUMs, 47 folds, 26 checkpoints, 11
+ANALYZEs and 4 REINDEXes; 23 cycles were cut while a REINDEX CONCURRENTLY ran.
+
+- Every cycle recovered from the WAL in at most 5.8 s, with no ERROR or PANIC in the server log.
+- No committed change was lost: 0 rows missing, 0 rows with the wrong source vector, 0 deleted
+  rows back, 0 rows that were never committed. (A row whose COMMIT got no answer before the kill is
+  not checked either way; 250 rows were in that state by the end.)
+- 30 exact searches by the index (`proven.recall` = 1) gave the same 10 distances as a sequential
+  scan in the same snapshot, in every cycle: 0 differences. The plan used the index in every cycle.
+- `proven_verify` found the cache file sound and its exact answers right in every cycle.
+- A cut REINDEX CONCURRENTLY left an invalid index in 23 cycles, as it does for any index type in
+  Postgres; the test dropped it (`DROP INDEX CONCURRENTLY`), and the valid index stayed in use.
+- The control turned `fsync` off: the cut lost 45,632 WAL pages and the server did not start
+  (PANIC). This shows that the layer does drop what Postgres does not sync, so the 40 clean cycles
+  are not a layer that keeps everything.
+
+**What the test does not cover.** The layer treats an fsync as durable at once: it does not model
+a disk that acknowledges a flush and then loses it (a volatile write cache without flushes). It
+applies a truncation at once, so it never loses one. Its pages are 4 KB. The table is 20,000 rows,
+so each cache file is small; no test cut a 1M-row index, whose rebuild writes for about a minute. The checks ran on one library, bdf461ec; the
+build with the room check and the rebuild-slot fix (07fb115d) does not change how files are written
+or synced.
