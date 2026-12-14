@@ -26,6 +26,8 @@ COPY --from=engine examples /src/examples
 COPY --from=engine fixtures /src/fixtures
 COPY --from=engine pg/Cargo.toml pg/Cargo.lock pg/pg_bitbm25.control /src/pg/
 COPY --from=engine pg/src /src/pg/src
+# the error pages pg/src/inspect.rs includes (include_str!("../docs/errors/..."))
+COPY --from=engine pg/docs /src/pg/docs
 WORKDIR /src/pg
 RUN --mount=type=cache,target=/opt/cargo/registry --mount=type=cache,target=/src/pg/target \
     cargo pgrx package --pg-config /usr/lib/postgresql/18/bin/pg_config \
