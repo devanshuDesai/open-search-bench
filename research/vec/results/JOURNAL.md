@@ -10853,7 +10853,7 @@ X26 and X27, new:
 | X26 (a) 500 rows deleted, the fold's first VACUUM fails after its marks (`proven.inject_fault = 'fold_before_metapage'`), no cache file on the node | the retry moves the fold (0, 0, then 1); on 7eaaa40a it did not (0, 0, 0) |
 | X26 (b) 60 new rows in the deleted rows' places, searched by the deleted rows' vectors | 0 of 20 differ, for a backend that searched before and for a new one; the same on 7eaaa40a |
 | X27 (a) a VACUUM on the primary removes 1,000 of 20,000 built rows, with 2,000 unfolded | the fold moves by a mask; the cache file stays |
-| X27 (b) the standby's files of unfolded rows | before, 5 files of the old fold; after, 5 files of the new fold and none of the old |
+| X27 (b) the standby's files of unfolded rows | before, 5 files of the old fold; after, 5 files of the new fold and none of the old. On the library before this fix (4861c48e), 10 files of the two folds: (b) fails there, (a) and (c) pass |
 | X27 (c) the standby's exact answers by index plans | 0 differ before and after |
 
 The kernel's tests pass: 115 run, 1 ignored (as before). Kernel timing (x86, 50,000 rows, best
