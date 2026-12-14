@@ -128,9 +128,12 @@ def load(c, rng):
 
 
 def sizes(c, data):
-    info = ops.info(c, IDX)
-    path = info["cache_file"] and Path(data, info["cache_file"])
-    cache = os.path.getsize(path) if path and path.exists() else 0
+    # (proven_index_info's cache_file is the file's name only; the file is under pg_proven/<db>/)
+    name = ops.info(c, IDX)["cache_file"]
+    files = [p for p in (Path(data) / "pg_proven").rglob(name) if p.is_file()] if name else []
+    cache = sum(p.stat().st_size for p in files)
+    if cache == 0:
+        sys.exit(f"no cache file {name!r} under {data}/pg_proven: the room arithmetic needs its size")
     rel = c.execute(f"SELECT pg_relation_size('{IDX}')").fetchone()[0]
     rows = c.execute(f"SELECT count(*) FROM {T}").fetchone()[0]
     return cache, rel, rows
