@@ -9827,3 +9827,73 @@ claim against the journal before changing anything.
 8. "Your harness has set competitors up wrong before." Weaviate's ACORN found 0.47 to 0.75 under an
    uncorrelated 1% filter and we did not find why (P103). Plan: compare its results with its own flat
    search on the same filter, query by query.
+
+## P108. Round 16: OLTP beside a rebuild, three rounds, and a disk that filled (2026-12-14)
+
+P103 section 5 ran pgbench's TPC-B-like load beside one REINDEX INDEX CONCURRENTLY of each index,
+one run each. With no rebuild, its rate varied by up to 11%, and after proven's rebuild the rate
+stayed 16% below its rate before. This round runs the same test three times on the masks build
+(pg_proven bdf461ec, pg-fold), in turn: rounds 1 and 3 run proven, then HNSW, then the control;
+round 2 runs HNSW first. Each run is as in P103: scale 20, 4 clients and 2 threads on the 4 cores,
+the rebuild 60 s into the load, and 60 s of load after it.
+
+**The disk filled on the first try.** `oltp.py` did not set max_wal_size itself; round 14 set it to
+1 GB by hand. pg-fold's postgresql.conf has max_wal_size = 16 GB and checkpoint_timeout = 30 min,
+and round 1 ran at those settings (the rows have no `max_wal_size` field). In round 2, 17 minutes
+into HNSW's rebuild, pg_wal held 5.5 GB and the disk filled:
+
+1. The REINDEX failed with "could not extend file". It left an invalid index,
+   `cohere_1m_s_hnsw_ccnew`, of 787 MB.
+2. The WAL writer could not write a new segment, and the server stopped with a PANIC.
+3. The first crash recovery failed in the same way, so round 2's proven run and round 3 could not
+   connect.
+
+To recover, we deleted two build directories of our own (2.8 GB), started the server (redo took
+57 s), and dropped the invalid index with DROP INDEX CONCURRENTLY. pg_wal still held 351 segments
+recycled for later use. With max_wal_size at 1 GB, 380 WAL switches with a CHECKPOINT every 40 made
+Postgres remove them: pg_wal went from 5.5 GB to 1.1 GB, and the disk had 8.0 GB free. Every index
+on `cohere_1m` was valid after the recovery. `oltp.py` now sets max_wal_size for the run (1 GB, or
+`MAX_WAL`) with ALTER SYSTEM, resets it after, and runs a CHECKPOINT before each run (open-search-bench
+3766b33). The log rows now carry `max_wal_size`.
+
+A failed REINDEX CONCURRENTLY of HNSW leaves its partial copy behind, and the disk keeps it until
+someone drops it. pg_proven's automatic rebuild drops such a copy with DROP INDEX CONCURRENTLY,
+and before each try it checks that the file system holds room for a second cache (pg_proven
+`src/reindex.rs`). HNSW has no automatic rebuild, so for HNSW this is a step for the operator.
+
+**Results at max_wal_size = 1 GB** (transactions a second; "before" is from 10 s to the rebuild's
+start, "after" the 60 s after its end):
+
+| round | run | rebuild | before | during | after | during / before | latency before / during |
+|---|---|---|---|---|---|---|---|
+| 1 | proven | 140.4 s | 6,486 | 5,860 | 6,477 | 0.90 | 0.61 / 0.70 ms |
+| 1 | HNSW | 991.7 s | 6,612 | 2,375 | 6,470 | 0.36 | 0.60 / 1.86 ms |
+| 1 | control | — | 6,668 | 6,663 | 6,766 | 1.00 | 0.60 / 0.60 ms |
+| 2 | HNSW | 956.3 s | 6,726 | 2,316 | 6,817 | 0.34 | 0.59 / 1.90 ms |
+| 2 | proven | 132.8 s | 6,745 | 5,980 | 6,845 | 0.89 | 0.59 / 0.69 ms |
+| 2 | control | — | 6,599 | 6,515 | 6,391 | 0.99 | 0.60 / 0.61 ms |
+| 3 | proven | 143.2 s | 6,427 | 6,131 | 6,813 | 0.95 | 0.62 / 0.68 ms |
+| 3 | HNSW | 951.9 s | 6,824 | 2,422 | 6,718 | 0.35 | 0.58 / 1.86 ms |
+| 3 | control | — | 6,790 | 6,787 | 6,785 | 1.00 | 0.59 / 0.59 ms |
+
+- proven's rebuild took 133 to 143 s, and the load kept 89% to 95% of its rate during it.
+- HNSW's rebuild took 952 to 992 s, and the load kept 34% to 36% of its rate. Its latency was
+  three times as high.
+- Counted as transactions not done during the rebuild, against the rate before it: proven 42,000 to
+  102,000, HNSW 4.19 to 4.22 million. HNSW's rebuild cost 41 to 99 times as many transactions.
+- With no rebuild, the rate varied by at most 3.2% over the same windows (round 2: "after" 6,391
+  against 6,599).
+- After proven's rebuild the rate was 0.999, 1.015 and 1.060 of its rate before. Round 14's 16% drop
+  after the rebuild did not occur again.
+
+Round 1 at max_wal_size = 16 GB, before the disk filled: proven rebuilt in 143.4 s, and the load ran
+at 6,066 transactions a second during the rebuild against 5,815 before (1.04). HNSW rebuilt in
+1,006.3 s at 2,305 against 6,340 (0.36). The control kept 0.97.
+
+Against round 14 (pg_proven 8e9affdf, one run): proven's rebuild took 178.9 s and kept 0.81 of the
+rate, and HNSW kept 0.35. HNSW's figure repeats. proven's rebuild is 20% to 26% shorter and slows
+the load less on bdf461ec. We did not find why: the builds differ, and round 14 had one run.
+
+Limits. One machine with 4 cores, which the load and the build share. Both builds used
+max_parallel_maintenance_workers (6) and maintenance_work_mem (2 GB). A build held to fewer workers
+would slow the load less and take longer: not measured.
