@@ -10818,10 +10818,13 @@ Results that went against proven, or that we cannot explain:
 - proven's first setting at 2,048 MiB (`proven.recall` 0.9, recall 0.9353) took 136.6 ms in
   median (p95 852), against 2.10 ms at 1,024 MiB. A repeat at 2,048 MiB ran each setting twice.
   The same setting took 7.17 ms (p95 56.5) on the first pass and 2.22 ms (p95 4.9) on the second.
-  The first setting timed after a run starts is slow; we did not find why. The repeat's other
-  settings took 9% to 28% more than the first run's: 2.44 and 2.72 ms at 0.9690, 2.91 and
-  3.04 ms at 0.9943, 3.42 and 3.74 ms at 0.9980. Against these, proven is 2.7 to 3.1 times faster
-  than Qdrant near 0.97 at 2,048 MiB.
+  The first-pass row is not clean: a second qmem.py run, queued earlier and forgotten, started
+  at the same time. It emptied the same cgroup and dropped the page cache, then failed to start
+  its own Postgres (16:56:34, before the repeat's first row at 16:57:15). The cause of the 136.6
+  ms is open, and a clean repeat is queued. The repeat's later settings started after that run
+  had stopped. They took 9% to 28% more than the first run's: 2.44 and 2.72 ms at 0.9690, 2.91
+  and 3.04 ms at 0.9943, 3.42 and 3.74 ms at 0.9980. Against these, proven is 2.7 to 3.1 times
+  faster than Qdrant near 0.97 at 2,048 MiB.
 - Qdrant's io_uring reads were slower at 2,048 MiB than at 1,024 MiB and below: the 2-bit
   collection took 11.5 to 43.1 ms at 2,048 MiB against 3.9 to 13.9 ms at 1,024. We did not find
   why. The table uses the faster read mode at each budget.
