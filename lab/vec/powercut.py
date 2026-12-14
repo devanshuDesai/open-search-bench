@@ -68,10 +68,11 @@ def pg(*args, check=True):
     return r
 
 
-def connect(autocommit=True):
+def connect(autocommit=True, vector=True):
     c = psycopg.connect(f"host=127.0.0.1 port={PORT} user=bench dbname=postgres connect_timeout=10",
                         autocommit=autocommit, prepare_threshold=None)
-    register_vector(c)
+    if vector:
+        register_vector(c)
     return c
 
 
@@ -378,9 +379,10 @@ def setup():
 
 
 def load():
-    with connect() as c:
+    with connect(vector=False) as c:
         c.execute("CREATE EXTENSION IF NOT EXISTS vector")
         c.execute("CREATE EXTENSION IF NOT EXISTS pg_proven")
+    with connect() as c:
         c.execute(f"CREATE TABLE t (id bigint PRIMARY KEY, src int NOT NULL, embedding halfvec({ds.d}) NOT NULL)")
         with c.cursor().copy("COPY t (id, src, embedding) FROM STDIN") as cp:
             for i in range(ROWS):
@@ -436,6 +438,19 @@ LAYER = [None]
 def main():
     setup()
     LAYER[0] = Layer(*MODES[0], seed=0)
+    try:
+        run()
+    finally:  # (whatever happens: no server and no mount left behind)
+        kill_server()
+        if LAYER[0] is not None and os.path.ismount(MNT):
+            try:
+                LAYER[0].cut()
+            except OSError:
+                pass
+            LAYER[0].unmount()
+
+
+def run():
     ok, _, _ = start_server()
     if not ok:
         sys.exit("the first start failed: " + log_since(0)[-2000:])
@@ -465,6 +480,7 @@ def main():
     kill_server()
     LAYER[0].cut()
     LAYER[0].unmount()
+    LAYER[0] = None
     if not bad and not os.environ.get("CUT_KEEP_FILES"):
         subprocess.run(["rm", "-rf", "--", str(BACK)], check=True)
     print("failed cycles:", bad, flush=True)
