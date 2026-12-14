@@ -11,6 +11,12 @@ argument is one variant:
   by WAL.
 - restore_nocache: proven.cache_in_backups = off on the primary. A base backup is taken after the
   automatic REINDEX. The primary is stopped, and the backup is started as the new primary.
+- steady: no REINDEX (proven.reindex_growth = 0). The standby has only replayed the inserts and
+  their folds when it is promoted: a failover in normal running, with a standby that served no
+  queries.
+- steady_preload: steady with proven.preload = on on both nodes.
+- steady_hnsw: steady with a pgvector HNSW index (m 16, ef_construction 64, ef_search 40, the
+  defaults) in place of proven's, for comparison.
 pg_upgrade is not tested.
 
 Each variant starts from nothing. A primary loads the first half of the rows (250,000 of Cohere
@@ -87,7 +93,7 @@ SECONDS = float(os.environ.get("GAP_SECONDS", "300"))
 AFTER = float(os.environ.get("GAP_AFTER", "60"))
 CLIENTS = int(os.environ.get("GAP_CLIENTS", str(max(8, round(RATE)))))
 TIMEOUT = os.environ.get("GAP_TIMEOUT", "500ms")
-VARIANTS = ("default", "preload", "wait30", "codes_in_pages", "restore_nocache")
+VARIANTS = ("default", "preload", "wait30", "codes_in_pages", "restore_nocache", "steady", "steady_preload", "steady_hnsw")
 SQL = f"SELECT id FROM {T} ORDER BY embedding <=> %s::halfvec LIMIT 10"
 REBUILT = re.compile(r"rebuilt it with REINDEX CONCURRENTLY in ([\d.]+) s")
 NOT_REBUILT = re.compile(r"proven: .*(: not rebuilt|stopped \(|is tried again in|was not rebuilt)|\bPANIC\b")
@@ -109,7 +115,9 @@ def ci(node):
 
 def conf(port, variant):
     extra = {"preload": "proven.preload = on\n", "wait30": "proven.rebuild_wait = '30s'\n",
-             "restore_nocache": "proven.cache_in_backups = off\n"}.get(variant, "")
+             "restore_nocache": "proven.cache_in_backups = off\n", "steady_preload": "proven.preload = on\n"}.get(variant, "")
+    if variant.startswith("steady"):
+        extra += "proven.reindex_growth = 0\n"  # (after the line that sets 2: the last one counts)
     return (f"listen_addresses = '127.0.0.1'\nunix_socket_directories = ''\nport = {port}\nshared_buffers = 256MB\n"
             f"maintenance_work_mem = 1GB\nmax_connections = {CLIENTS + 30}\njit = off\nwal_level = replica\n"
             "max_wal_senders = 4\nmax_replication_slots = 4\nmax_wal_size = 256MB\nmin_wal_size = 64MB\n"
@@ -302,8 +310,9 @@ def lsn_after_rebuild(variant, ds, f):
         ops.copy_rows(c, np.arange(FIRST, dtype=np.int32), np.asarray(ds.base[:FIRST]), table=T, half=True)
         f["copy_s"] = f"{time.time() - t0:.1f}"
         opts = " WITH (codes_in_pages = true)" if variant == "codes_in_pages" else ""
+        am = "hnsw" if variant == "steady_hnsw" else "proven"
         t0 = time.time()
-        c.execute(f"CREATE INDEX {IDX} ON {T} USING proven (embedding halfvec_cosine_ops){opts}")
+        c.execute(f"CREATE INDEX {IDX} ON {T} USING {am} (embedding halfvec_cosine_ops){opts}")
         f["build_s"] = f"{time.time() - t0:.1f}"
         c.execute(f"VACUUM ANALYZE {T}")
         c.execute("CHECKPOINT")
@@ -322,17 +331,22 @@ def lsn_after_rebuild(variant, ds, f):
             e = min(ROWS, s + batch)
             ops.copy_rows(c, np.arange(s, e, dtype=np.int32), np.asarray(ds.base[s:e]), table=T, half=True)
         f["insert_s"] = f"{time.time() - t0:.1f}"
-        wait_folds(c)
-        c.execute(f"SELECT proven_fold('{IDX}'::regclass)")
-    say(f"[{variant}] inserted rows {FIRST} to {ROWS - 1} in {f['insert_s']} s; waiting for the automatic REINDEX")
-    t0 = time.time()
-    f["reindex_s"] = f"{wait_rebuilt(P, since):.1f}"
-    say(f"[{variant}] automatic REINDEX done ({f['reindex_s']} s by its log line; waited {time.time() - t0:.1f} s)")
+        if am == "proven":
+            wait_folds(c)
+            c.execute(f"SELECT proven_fold('{IDX}'::regclass)")
+    if variant.startswith("steady"):
+        f["reindex_s"] = "-"
+        say(f"[{variant}] inserted rows {FIRST} to {ROWS - 1} in {f['insert_s']} s; no REINDEX")
+    else:
+        say(f"[{variant}] inserted rows {FIRST} to {ROWS - 1} in {f['insert_s']} s; waiting for the automatic REINDEX")
+        t0 = time.time()
+        f["reindex_s"] = f"{wait_rebuilt(P, since):.1f}"
+        say(f"[{variant}] automatic REINDEX done ({f['reindex_s']} s by its log line; waited {time.time() - t0:.1f} s)")
     with mn.connect(ci(P)) as c:
-        m = ops.info(c, IDX)
+        m = ops.info(c, IDX) if am == "proven" else {"format": "-", "built_rows": FIRST, "fold": "-"}
         oid = c.execute(f"SELECT '{IDX}'::regclass::oid").fetchone()[0]
         lsn = ops.lsn_int(c.execute("SELECT pg_current_wal_lsn()::text").fetchone()[0])
-    f["format"], f["index_rows"] = m["format"], m["built_rows"]
+    f["format"], f["index_rows"], f["fold"] = m["format"], m["built_rows"], m["fold"]
     return oid, lsn
 
 
@@ -350,7 +364,7 @@ def run(variant, ds, lits):
     else:
         replay = mn.wait_replay(ci(S), lsn)
         if replay is None:
-            sys.exit("the standby did not replay the REINDEX within 600 s")
+            sys.exit("the standby did not replay the primary's WAL within 600 s")
         f["replay_wait_s"] = f"{replay:.1f}"
         node, verb = S, "promote"
     plog = log_text(P)
@@ -425,8 +439,8 @@ def run(variant, ds, lits):
              idx_samples=samples, idx_samples_over_250ms=slow_samples, connect_failures=load.connect_failures,
              log_issues=len(issues(text)) + len(issues(plog)))
     # a short account
-    say(f"[{variant}] {ROWS} rows ({FIRST} built, then {ROWS - FIRST} inserted); format {f['format']}; automatic REINDEX "
-        f"{f['reindex_s']} s; {verb} {f[f'{verb}_s']} s")
+    say(f"[{variant}] {ROWS} rows ({FIRST} built, then {ROWS - FIRST} inserted); format {f['format']}; fold {f['fold']}; "
+        f"automatic REINDEX {f['reindex_s']} s; {verb} {f[f'{verb}_s']} s")
     say(f"[{variant}] first index scan {f['first_index_scan_s']} s after the {verb}; cache rebuild from the table: start "
         f"{f['rebuild_start_s']} s, ready {f['cache_ready_s']} s, took {f['rebuild_s']} s")
     say(f"[{variant}] before it: {b[0]} queries, p50 {b[1]} ms, p99 {b[2]} ms, {b[3]} timeouts; "
@@ -495,12 +509,12 @@ def main():
                 DIR.mkdir(parents=True)
                 ops.own(DIR)
                 f = run(v, ds, lits)
-                log("gap", dataset, engine="proven", build=LABEL, variant=v, rows=ROWS, built=FIRST, rate=f"{RATE:g}",
+                log("gap", dataset, engine="hnsw" if v == "steady_hnsw" else "proven", build=LABEL, variant=v, rows=ROWS, built=FIRST, rate=f"{RATE:g}",
                     clients=CLIENTS, timeout=TIMEOUT, **f)
             except (SystemExit, Exception) as e:
                 msg = re.sub(r"\s+", " ", str(e.code if isinstance(e, SystemExit) else f"{type(e).__name__}: {e}")).strip()[:300]
                 say(f"[{v}] failed: {msg}")
-                log("gap", dataset, engine="proven", build=LABEL, variant=v, rows=ROWS, built=FIRST, rate=f"{RATE:g}",
+                log("gap", dataset, engine="hnsw" if v == "steady_hnsw" else "proven", build=LABEL, variant=v, rows=ROWS, built=FIRST, rate=f"{RATE:g}",
                     clients=CLIENTS, timeout=TIMEOUT, error=msg)
             finally:
                 clean()
