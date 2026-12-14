@@ -14146,3 +14146,12 @@ levels=128,128,256,256	clip=4	k=10	probe=316/316	recall=1.0000	identical=20/20	m
 2026-12-14T20:33:52	pg_run	cohere-500k	engine=proven	setting=recall=0.95	keep_one_in=1	k=10	recall=0.9770	ms_median=1.358	ms_mean=1.428	ms_p95=2.014	qps=700	pass_medians=1.30/1.36/1.39	nq=200	build=toastbdf461ec
 2026-12-14T20:33:54	pg_run	cohere-500k	engine=proven	setting=recall=0.99	keep_one_in=1	k=10	recall=0.9965	ms_median=2.011	ms_mean=2.116	ms_p95=2.899	qps=472	pass_medians=2.01/2.01/2.06	nq=200	build=toastbdf461ec
 2026-12-14T20:34:29	pg_run	cohere-500k	engine=seqscan	setting=exact	keep_one_in=1	k=10	recall=1.0000	ms_median=1708.226	ms_mean=1744.550	ms_p95=1956.763	qps=1	pass_medians=1708.23	nq=20	build=toastbdf461ec
+2026-12-14T20:56:51	pg_build	cohere-500k	engine=hnsw	seconds=431.3	index_mb=1953	lists=	build=toastbdf461ec
+2026-12-14T20:56:53	pg_run	cohere-500k	engine=hnsw	setting=ef_search=10	keep_one_in=1	k=10	recall=0.8285	ms_median=1.648	ms_mean=1.740	ms_p95=2.476	qps=575	pass_medians=1.59/1.65/1.93	nq=200	build=toastbdf461ec
+2026-12-14T20:56:55	pg_run	cohere-500k	engine=hnsw	setting=ef_search=20	keep_one_in=1	k=10	recall=0.8960	ms_median=2.183	ms_mean=2.303	ms_p95=3.122	qps=434	pass_medians=2.06/2.18/2.49	nq=200	build=toastbdf461ec
+2026-12-14T20:56:58	pg_run	cohere-500k	engine=hnsw	setting=ef_search=40	keep_one_in=1	k=10	recall=0.9440	ms_median=3.003	ms_mean=3.100	ms_p95=4.192	qps=323	pass_medians=2.91/3.00/3.20	nq=200	build=toastbdf461ec
+2026-12-14T20:57:02	pg_run	cohere-500k	engine=hnsw	setting=ef_search=80	keep_one_in=1	k=10	recall=0.9745	ms_median=4.736	ms_mean=4.855	ms_p95=6.381	qps=206	pass_medians=4.68/4.74/4.94	nq=200	build=toastbdf461ec
+2026-12-14T20:57:08	pg_run	cohere-500k	engine=hnsw	setting=ef_search=160	keep_one_in=1	k=10	recall=0.9875	ms_median=8.442	ms_mean=8.546	ms_p95=10.792	qps=117	pass_medians=8.35/8.44/8.45	nq=200	build=toastbdf461ec
+2026-12-14T20:57:20	pg_run	cohere-500k	engine=hnsw	setting=ef_search=320	keep_one_in=1	k=10	recall=0.9955	ms_median=14.428	ms_mean=14.630	ms_p95=19.158	qps=68	pass_medians=14.09/14.43/14.92	nq=200	build=toastbdf461ec
+2026-12-14T20:57:41	pg_run	cohere-500k	engine=hnsw	setting=ef_search=640	keep_one_in=1	k=10	recall=0.9970	ms_median=26.193	ms_mean=26.135	ms_p95=32.804	qps=38	pass_medians=25.71/26.19/26.70	nq=200	build=toastbdf461ec
+2026-12-14T20:58:14	pg_run	cohere-500k	engine=hnsw	setting=ef_search=1000	keep_one_in=1	k=10	recall=0.9975	ms_median=41.074	ms_mean=40.784	ms_p95=51.857	qps=25	pass_medians=40.19/41.07/41.46	nq=200	build=toastbdf461ec
