@@ -202,7 +202,7 @@ def kernel(run, specs, when):
                 label = f"kernel t{tail}" + (" (last)" if when == "last" else "")
                 record(run, label, "proven-kernel", f"tail={tail},probes={f['probes']}", float(f["recall"]),
                        float(f["ms_median"]), float(f["ms_p95"]), build_s, rss, bin=Path(PROVENLAB).name, lists=lists,
-                       seg_mb=f"{seg_mb:.0f}", run=when)
+                       seg_mb=f"{seg_mb:.0f}", when=when)
             elif not line.startswith("rotation_"):
                 print("# provenlab:", line.rstrip(), flush=True)
         if p.wait():
