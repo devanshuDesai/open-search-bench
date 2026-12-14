@@ -10302,3 +10302,59 @@ partition answers exactly throughout and after. Limits: one run of each; 100k ro
 userspace proxy, not real machines; loss is random and independent per packet (no bursts); nft
 policing for bandwidth limits, a cache directory outside PGDATA, shards over 20 ms links and 10M rows
 across machines were not tested.
+
+## P115. Round 17: a red team's review, four corrections, and a build without the spool (design) (2026-12-14)
+
+A sub-agent read REPORT, README and the code as a buyer's engineer would, and ranked what is left.
+Two objections outrank the rest, and no test settles them: managed services cannot install the
+extension (REPORT, "It runs only on the newest Postgres" and "managed" rows), and maturity (the
+history starts on 2026-12-02, the builds are on draft branches, and every review was in-house).
+The ranked objections, and what this round did with each:
+
+| # | objection | done |
+|---|---|---|
+| 1 | The automatic REINDEX checks room for 1.25 caches, not for the build's temporary file of every row (15.4 GB at 10M halfvec rows), so it can fill the disk | Fixed in pg_proven (the worker counts the file, on its own file system or the cache's, and `temp_file_limit`); test `lab/vec/roomtest.py` queued (P116) |
+| 2 | After a failover, restore or automatic REINDEX at defaults, queries run as full scans for minutes | Test script being written (`gaptest.py`) |
+| 3 | The build one would ship never ran at 10M with default lists | Not testable here: see below |
+| 4 | Recall is a mean; nothing shows which queries find 5 of 10 | `lab/vec/recalldist.py` queued (per-query spread); a per-scan certificate needs the kernel to return a bound for the lists it did not read, which it does not |
+| 5 | Zero-match JSONB filters take 1.8 to 1.9 s; Postgres picks proven over GIN at 1% | Not changed: see below |
+| 6 | Hundreds of partitions under writes: folds, workers, DSM slots | Test script being written (`partwrites.py`) |
+| 7 | Fold write volume at 2M rows | Not run: it needs 1.8M rows of the kept 10M table rewritten, or a 2M copy (about 5 GB with its WAL) on a disk with 7.9 GB free |
+| 8 | faiss IVF with refine and ScaNN at kernel level | Test script being written (`ivfbench.py`) |
+
+**Corrections.** REPORT's x86 row said exact search reads at "this machine's memory bandwidth
+for one thread"; P102 measured about 10 GB/s for one thread, so it now says 70% of that, as the
+section text already did. The "created empty" row said a rebuild holds two caches; it also holds
+the temporary file. The Postgres 17 row called 56e6926 "the current build"; it is from
+2026-12-09, and no later build was compiled on 17. The assertions row did not say which builds ran
+with assertions on: only P70's and 0c826cf. pg_proven's README recall paragraph quoted 10M figures
+from an older build as evidence that the margin holds; it now gives P104's misses at 1M to 4M and
+P110 and P112's account of them.
+
+**Objection 3: a build without the spool** (a sub-agent's reading of am.rs, rebuild.rs and kernel
+4f63c61; nothing run). A build scans the table once into the spool, then reads the spool 7 times
+in full (three passes of checks before the kernel runs, the mean, the leading coordinates, the
+encoding, and the true neighbours for the recall table), plus about 100,000 strided rows and up to
+about 400,000 random rows (the recall ladder scores every row each search returns). The kernel
+reads rows from its own threads, and only the backend's thread may read the heap, so a build from
+the table needs a feeder: the kernel posts row requests and the backend reads them by TID, as the
+rebuild worker already does (`rebuild::read_chunk`: a read stream, `heap_hot_search_buffer`, and
+the row's vector hash to pick the right member of a HOT chain). Rows that were recently dead at the
+scan can be pruned between passes, so those few would still be spooled; expression and set indexes
+would keep the spool. Its guess at 10M: 15.4 GB of disk saved, the reading time 380 to 730 s
+down to 230 to 330 s; at 1M, where the spool sits in page cache, 8 to 15 s slower on a 60 s build.
+Two smaller cuts help the spool path as well: take the checks from statistics gathered during the
+scan (three passes fewer), and count a recall step as the truths among the rows returned rather
+than rescoring each returned row (we checked this against `measure_recall`: every truth among
+the rows returned outranks every other row there, so the count is the same apart from exact ties).
+Not built: the gain we could measure here is 1 to 2 s at 1M, and a default build at 10M does not
+fit this disk with or without the spool (7.1 GB of cache and 158 MB of pages, P35, against 7.9 GB
+free).
+
+**Objection 5.** An exact index cannot stop early when no row passes; it proves the answer is empty
+by reading every candidate, and the table pass of the drain (P94) runs in the scan's one process.
+Postgres's parallel plan took 0.39 to 0.51 s; HNSW returned no rows in about 0.2 s, and where 3
+rows passed it returned none of them (P94). Pricing proven's scan by the share its post-filter keeps
+would change the planner's choice in the cases that P94 tuned (generic plans, B-tree plans), so it is left for a round
+with time to rerun those. The README's advice stands: give the column to the index as a filter
+column, or turn the index scan off for such a query.
