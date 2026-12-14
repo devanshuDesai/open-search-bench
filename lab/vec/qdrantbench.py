@@ -97,9 +97,11 @@ def load(ds, name, quant, segments=0, fields=None, tenant=False, bulk=False, gra
             break
         # Qdrant keeps an optimization's error in the collection's status (red) after a retry has
         # succeeded: then ready means every point indexed and no optimization running for 60 s.
-        # (with no graph over all points, Qdrant may not count every vector as indexed: then ready means
-        # every point loaded, status green, and no optimization running for 60 s)
-        settled = info.points_count == ds.n and (done or (tenant and info.status == m.CollectionStatus.GREEN))
+        # (Qdrant may not count every vector as indexed: with no graph over all points (tenant mode), or
+        # with a last small segment under indexing_threshold, which it searches without a graph. Then
+        # ready means every point loaded, status green, and no optimization running for 60 s. Before
+        # this, the second case waited for ever: srvonly's second run, cohere_1m_int8_m32_lowlat.)
+        settled = info.points_count == ds.n and (done or info.status == m.CollectionStatus.GREEN)
         if settled and info.status in (m.CollectionStatus.RED, m.CollectionStatus.GREEN) and not optimizing(name):
             quiet = quiet or time.perf_counter()
             if time.perf_counter() - quiet >= 60:
