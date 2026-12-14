@@ -10257,3 +10257,47 @@ The weaviatebench `--quant none` fault fixed in 9993713 changed no row: Weaviate
 nothing by default, and the collection's config again showed no compression. Limits: one load,
 one client, 200 queries, Weaviate's default graph settings; maxConnections or efConstruction above
 its defaults may connect the allowed objects better, and we did not try them.
+
+## P114. Round 16: packet loss, a silent partition, and a standby 227 folds behind (2026-12-14)
+
+REPORT's "Several machines" section listed what its tests left out: packet loss, links that drop
+packets without a reset, 20 ms links for failover and partition, and a standby more than 128 folds
+behind. multinode.py's proxy (P47) adds delay and cuts a link by closing its connections, so each
+end hears of the cut at once. `lab/vec/netfault.py` runs multinode's tests inside `loonly.sh` (a
+network namespace with only loopback; Postgres still on 127.0.0.1) and adds nft rules at the input
+hook on the proxies' ports, so that the sending side never learns of a drop. It refuses to run
+where any device other than loopback exists. Cohere 100k, pg_proven library bdf461ec (the mask
+build) on pg-sb, fsync on, `proven.preload` on, one run.
+
+**1% packet loss in each direction on every proxied link** (clients, replication, pg_basebackup
+and pg_rewind): 5,064 of 501,322 packets dropped (1.01%). Rows `test=lossy_*`.
+
+| test | links | result |
+|---|---|---|
+| synchronous standby (remote_apply), each write read back on the standby through the index | 2 ms one way | 1,586 writes, 0 read-back failures; 317 exactness checks during, 0 mismatched; 100 after, 0; same rows |
+| the same | 20 ms one way | 409 writes, 0 failures; 291 checks, 0 mismatched; same rows. Write median 86.6 ms, read p95 256 ms |
+| failover A to B under two writers, then A rewound (cache files copied by pg_rewind) | 20 ms | 0 of the acknowledged writes lost (1,128 transactions; 2 unsure, neither committed); rows as expected; 100 checks, 0 mismatched; rewind 2.9 s; same rows after more writes |
+| failover B to A, `cache_in_backups = off` | 20 ms | 0 lost (1,181 transactions); rows as expected; 0 mismatched; the rewound node made its cache from the table (2) and answered exactly |
+| partition: standby cut (reset) for 81 s while the primary folded and ran REINDEX CONCURRENTLY; then a cascading standby cut for 20 s | 20 ms | 531 checks on the standby during, 0 mismatched; after: 0 of 100 on each standby; same rows; 0 acknowledged writes lost (921 transactions) |
+
+**A silent partition** (`blackhole`; 2 ms links, no loss): the asynchronous standby's replication
+link dropped every packet in both directions for 75 s, with no reset, while a writer on the primary
+folded about 3 times a second. The primary went from fold 37 to fold 264: 227 folds, past the 128 in
+the metapage's history, so the standby's cache (fold 37) could not be folded forward from the
+history alone. TCP backed off and sent only 29 packets into the drop. The standby's WAL receiver
+ended at wal_receiver_timeout (1 min); at the heal no receiver was running. Its log has one network
+line, and no ERROR or WARNING besides it.
+
+- During the cut: 540 exactness checks on the standby, 0 mismatched (8 planned no index scan and
+  were not counted).
+- After the heal: the standby replayed to the primary's position in 4.3 s, held the same 100,588
+  rows, and gave 0 mismatched answers of 100. It made its cache from the table once and folded it
+  forward 66 times as the rest of the WAL came in (each 0.2 to 0.6 s, without reading the table).
+- The primary held every acknowledged write: 1,560 transactions, 0 lost, rows as expected.
+
+What this adds: the multi-machine results of P47 and P79 hold with 1% of the packets lost and with
+20 ms links for failover and partition, and a standby that misses more than 128 folds behind a silent
+partition answers exactly throughout and after. Limits: one run of each; 100k rows; loopback with a
+userspace proxy, not real machines; loss is random and independent per packet (no bursts); nft
+policing for bandwidth limits, a cache directory outside PGDATA, shards over 20 ms links and 10M rows
+across machines were not tested.
