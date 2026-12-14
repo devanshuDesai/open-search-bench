@@ -9702,8 +9702,8 @@ What remains:
   At one VACUUM an hour, that is about 5 days on a full disk.
 - While masks clear rows, the cache file keeps those rows, and searches pass over them. A search
   costs more as they grow; with room, a vacuum writes a whole cache once a quarter of the rows are
-  gone. With no room, nothing bounds that share but the 126 masks. We did not time searches
-  under masks in this round.
+  gone. With no room, nothing bounds that share but the 126 masks. P109 times searches under
+  masks: with 25% of the rows cleared, exact searches took 29% longer than after a whole fold.
 
 ## P106. Round 15: Qdrant with a larger graph, in turn with proven (2026-12-13)
 
@@ -9782,7 +9782,7 @@ did not run proven's exact search under that filter in this run.
   do not compare memory more closely than that.
 
 **Not done.** proven under 1 in 100 above 4,096 lists, and its exact search there, in turn with
-this collection. Qdrant at m 48 or 64, with its vectors on disk, in distributed mode, or with a
+this collection (P109 ran them the next night, not in turn: 1.0000 at 1.20 to 1.24 ms of CPU). Qdrant at m 48 or 64, with its vectors on disk, in distributed mode, or with a
 compiled client. More cores, other data.
 
 ## P107. Round 16: a review of what is left, and six claims checked (2026-12-13)
@@ -9897,3 +9897,79 @@ the load less on bdf461ec. We did not find why: the builds differ, and round 14 
 Limits. One machine with 4 cores, which the load and the build share. Both builds used
 max_parallel_maintenance_workers (6) and maintenance_work_mem (2 GB). A build held to fewer workers
 would slow the load less and take longer: not measured.
+
+## P109. Round 16: searches under a mask, and proven under 1 in 100 above 4,096 lists (2026-12-14)
+
+### 1. Searches under a mask against a whole fold (P105 continued)
+
+The objection: "A vacuum that writes a mask leaves the removed rows in the cache file, and every
+search passes over them until a whole fold drops them." P105 did not time this. `lab/vec/masks.py`
+(pg-sb, library bdf461ec, a throwaway cluster on /dev/shm) builds two tables of the first 300,000
+rows of Cohere 1M as halfvec, each with a proven index. It deletes the same rows from both (10% or
+25%), then runs VACUUM, which writes a mask on each. One new row then goes into both. `proven_fold`
+on the "b" table folds it, which writes a whole cache of the live rows. The "a" table keeps its
+mask and holds the new row unfolded. Both tables' exact searches give the same ids for all 300
+queries. Three rounds, in turn (a then b, then b then a), 300 queries, one client.
+
+The first run of this script (2026-12-13 22:40) had no new row, so `proven_fold` folded nothing and
+both tables kept a mask. Its rows in log.tsv compare a mask with a mask and do not answer the
+question. The script now inserts the row first (open-search-bench 851c4e8), and this run's setup
+rows show a `.mask` file on "a" and a `.seg` file on "b".
+
+Median ms over the three rounds (lowest / middle / highest), recall:
+
+| rows cleared | setting | under a mask | after a whole fold | mask / whole (middle) |
+|---|---|---|---|---|
+| 10% | `proven.recall` 0.9 | 0.99 / 1.06 / 1.20 (0.9487) | 0.98 / 1.05 / 1.16 (0.9480) | 1.01 |
+| 10% | 0.95 | 1.00 / 1.03 / 1.12 (0.9777) | 0.94 / 0.97 / 1.03 (0.9777) | 1.06 |
+| 10% | 0.99 | 1.19 / 1.20 / 1.24 (0.9920) | 1.09 / 1.12 / 1.14 (0.9920) | 1.07 |
+| 10% | exact | 5.71 / 5.84 / 5.88 | 5.01 / 5.03 / 5.26 | 1.16 |
+| 25% | 0.9 | 0.95 / 1.04 / 1.05 (0.9443) | 0.90 / 0.99 / 1.03 (0.9440) | 1.05 |
+| 25% | 0.95 | 0.99 / 1.07 / 1.07 (0.9740) | 1.03 / 1.05 / 1.12 (0.9740) | 1.02 |
+| 25% | 0.99 | 1.21 / 1.26 / 1.29 (0.9910) | 1.13 / 1.14 / 1.18 (0.9910) | 1.11 |
+| 25% | exact | 5.78 / 6.06 / 6.12 | 4.68 / 4.69 / 5.08 | 1.29 |
+
+- Approximate searches under a mask find the same recall as after a whole fold, and cost 1% to 11%
+  more time. The ranges of the two sides overlap at 0.9 and 0.95.
+- Exact searches cost 16% more with 10% of the rows cleared, and 29% more with 25%. An exact
+  search reads every row of the cache file, and the cleared rows are still in it: 300,000 rows
+  against 270,000 or 225,000. The ratio of rows is 1.11 and 1.33; the time ratio is close to it.
+- With room on the disk, a vacuum writes a whole cache once a quarter of the rows are cleared
+  (P105), so 25% is near the most that a mask clears in normal use. With no room, masks go on up
+  to 126 in a row, and nothing else bounds the share.
+- The "a" side also holds one unfolded row, which each search reads from the index pages. That
+  adds a little to its time; we did not separate it.
+
+Limits. 300,000 rows; one client; one machine. Searches under a filter were not timed under a
+mask.
+
+### 2. proven under 1 in 100 above 4,096 lists (P106 continued)
+
+P106 left two rows "not run": proven under the filter 1 in 100 above 0.9946, and its exact search
+there. Scratch script `qrunK2.sh` ran them on the same table, index and library as P106 (pg-fold,
+vectors in TOAST, bdf461ec): 500 queries, one client for latency (three timed passes, the middle
+one logged), then 8 clients for queries a second and the server's CPU a query. Two passes.
+Qdrant's collection from P106 was gone, so this did not run in turn with Qdrant. Its figures below
+are P106's, from the night before on the same machine.
+
+| setting (1 in 100) | recall | server CPU a query (8 clients) | one client, median | q/s (8 clients) |
+|---|---|---|---|---|
+| 4,096 lists | 0.9946 | 0.975 to 0.980 ms | 1.18 to 1.27 ms | 3,375 to 3,407 |
+| 6,144 lists | 1.0000 | 1.232 to 1.235 ms | 1.43 to 1.44 ms | 2,678 to 2,841 |
+| 8,192 lists | 1.0000 | 1.198 to 1.205 ms | 1.43 to 1.48 ms | 2,847 to 2,928 |
+| exact (`proven.probes = 0`) | 1.0000 | 1.400 to 1.417 ms | 1.68 to 1.75 ms | 2,435 to 2,444 |
+| `proven.recall = 0.99` | 0.9946 | 1.020 to 1.028 ms | 1.23 to 1.25 ms | 3,217 to 3,254 |
+| Qdrant m 32, ef 128 (P106) | 0.9978 | 1.43 to 1.50 ms | 2.39 to 2.50 ms | 1,709 to 1,870 |
+| Qdrant exact (P106) | 0.9998 | — | 3.93 to 4.10 ms | — |
+
+- **P106's loss is closed.** Under 1 in 100, proven finds all of the true 10 (1.0000) at 1.20 to
+  1.24 ms of server CPU, against Qdrant's 0.9978 at 1.43 to 1.50 ms: 14% to 20% less CPU, at
+  higher recall.
+- proven's exact search under the filter costs 1.40 to 1.42 ms of CPU, about what Qdrant's ef 128
+  costs at 0.9978. One client waits 1.68 to 1.75 ms, against 3.93 to 4.10 ms for Qdrant's exact
+  search (0.9998).
+- At 4,096 lists the CPU was 0.975 to 0.980 ms, against 1.00 to 1.04 in P106: runs of one setting
+  differ by a few per cent on this machine.
+
+Limits. Not in turn with Qdrant. The clients share the server's 4 cores, and Qdrant's Python
+client costs more CPU than psycopg (P106); the server CPU figures do not include the clients.
