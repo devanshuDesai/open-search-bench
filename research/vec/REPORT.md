@@ -2322,8 +2322,8 @@ What a competitor can still say:
   Without the wait, each sequential scan took 0.2 to 0.3 s, but four clients could not keep up
   with 100 queries a second, and later queries waited behind them, up to 26 s. The rebuild took
   29.5 to 31.7 s under that load (9.7 s reading the table, 19 to 20 s waiting for the encoding),
-  against 3.3 to 3.6 s with the queries waiting. `rebuild_wait` is 0 by default: on a lightly
-  loaded node a sequential scan answers sooner than a rebuild of minutes at 10M. proven's
+  against 3.3 to 3.6 s with the queries waiting. `rebuild_wait` was then 0 by default: on a
+  lightly loaded node a sequential scan answers sooner than a rebuild of minutes at 10M. proven's
   automatic REINDEX, when an index outgrows its build, makes the same gap on each standby. HNSW
   and VectorChord keep their whole index in WAL-logged pages, so a standby has it when the swap
   replays.
@@ -2333,9 +2333,19 @@ What a competitor can still say:
   against 31, 5 and 1 at 300,000. The new cache was ready 79.3 s, 41.6 s and 33.7 s after the
   REINDEX started. If the default gap grows in proportion to the rows, a 10M table would give
   about 16 minutes of slow queries on each standby (not measured). With `codes_in_pages` the
-  standby takes the codes from WAL, and the gap stayed at 1 to 2 s at both sizes. So, for a large
-  table whose standbys serve reads, set `codes_in_pages = true` (twice the disk) or
-  `proven.rebuild_wait`.
+  standby takes the codes from WAL, and the gap stayed at 1 to 2 s at both sizes.
+
+  Since pg_proven c39e4ef (JOURNAL P119) `proven.rebuild_wait` defaults to -1: the planner keeps
+  the index while the cache is rebuilt, one scan at a time (`proven.rebuild_passes`) reads the
+  table, and the others wait for the cache. `lab/vec/gaptest.py` measures a failover at 500,000
+  rows: 100 clients at 100 queries a second, each with a 500 ms `statement_timeout`. The rebuild
+  took 8.3 s instead of 104.4 s, and the seconds with a timeout or a p99 over 50 ms fell from 111
+  to 10 (93 to 9 with `proven.preload`, 90 to 10 for a restore without cache files). The queries
+  due in those 8 s still timed out: they wait for the cache instead of reading the table. A
+  `codes_in_pages` index gave 2 such seconds; on the old library its scans made the cache
+  themselves, each timeout ended the work, and it answered no query in 61 s. So, for a large
+  table whose standbys must answer at once after a failover, set `codes_in_pages = true` (twice
+  the disk): at the default, queries wait as long as the rebuild takes, about 3 minutes at 10M.
 - A plan made before the cache was lost (a prepared statement's generic plan) answers exactly but
   slowly until the rebuild ends. On 44ae8bd it took 22 to 24 s a query at 10M, against 9.0 s for a
   new plan's sequential scan in one process. Since d17c0b2 it takes 11.9 to 13.9 s, against 11.1
@@ -2967,9 +2977,9 @@ neither gave a wrong exact answer:
   of a table not in memory twice as fast), but was not measured at 10M: the disk here has no room
   for a second 10M index. Most of the time is the encoding, which must give the build's bytes.
   Under load the sequential scans slow the rebuild itself (30 s instead of 3.5 s at 300,000 rows
-  and 100 queries a second); `proven.rebuild_wait` above 0 has queries wait for the cache
-  instead (P74: the cache 3.2 to 3.6 s after a standby replays a REINDEX), but is off by default,
-  and was not measured at 10M.
+  and 100 queries a second); a waiting `proven.rebuild_wait` has queries wait for the cache
+  instead (P74: the cache 3.2 to 3.6 s after a standby replays a REINDEX). It is the default since
+  c39e4ef (-1, P119), and was not measured at 10M.
 - Read checks cost time. Each unit of a cache a search reads is checked as it is read (P84),
   as Postgres checks a page read into shared_buffers. On Cohere 1M, in the cache layout since
   kernel 762872f (P86), exact and approximate searches showed no cost in runs in turn, and a
