@@ -60,6 +60,12 @@ ENGINES = {
         "vchordrq (embedding vector_cosine_ops) WITH (options = $$\nresidual_quantization = true\n[build.internal]\nlists = [{lists}]\nspherical_centroids = true\nbuild_threads = 8\n$$)",
         [(f"probes={p},epsilon={e}", [f"SET vchordrq.probes = '{p}'", f"SET vchordrq.epsilon = {e}"]) for p in (10, 20, 40, 80, 160, 320) for e in (1.9,)],
     ),
+    # the same index with the sweep taken on to every list (2,000 from 400k rows), for data on which a list
+    # search needs far more lists than usual (flat.sh's whitened sets): proven's own sweep reaches every list
+    "vchordrq_deep": (
+        "vchordrq (embedding vector_cosine_ops) WITH (options = $$\nresidual_quantization = true\n[build.internal]\nlists = [{lists}]\nspherical_centroids = true\nbuild_threads = 8\n$$)",
+        [(f"probes={p},epsilon={e}", [f"SET vchordrq.probes = '{p}'", f"SET vchordrq.epsilon = {e}"]) for p in (10, 20, 40, 80, 160, 320, 640, 1000, 2000) for e in (1.9,)],
+    ),
     # the same with `rerank_in_table` (as pg10m.py, writes.py, churn.py and drift.py ran it): the
     # rerank reads full vectors from the table, not from the index (the red team's objection to them)
     "vchordrq_rit": (

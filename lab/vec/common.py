@@ -6,7 +6,7 @@ import numpy as np
 
 REPO = Path(__file__).resolve().parents[2]
 ROOT = REPO / "data" / "vec"
-LOG = REPO / "research" / "vec" / "results" / "log.tsv"
+LOG = Path(os.environ["VECBENCH_LOG"]) if os.environ.get("VECBENCH_LOG") else REPO / "research" / "vec" / "results" / "log.tsv"  # (VECBENCH_LOG: smoke tests)
 
 
 class Dataset:
