@@ -10757,3 +10757,83 @@ answers were exact.
 - sparsevec above 16,000 dimensions is still refused.
 
 Commit: pg_proven a23c8f2.
+
+## P123. Round 16: memory per vector, proven against Qdrant with its vectors on disk and binary quantization (P107 objection 2) (2026-12-14)
+
+P107's second objection: "Your index wants about 0.9 GB of RAM per million vectors; Qdrant with
+binary quantization keeps a tenth." Every earlier Qdrant run kept its storage in memory.
+`lab/vec/qmem.py` puts each server in a memory cgroup of the same size and times it there.
+
+- **Rows and queries.** Cohere 1M (768 d), LIMIT 10, 300 untimed queries to warm the server and
+  300 timed queries from one client outside the cgroup. Recall is against the data set's true 10.
+- **The budget.** The cgroup limit holds the server's processes, their shared memory and the page
+  cache they read in. The machine has no swap. Before each start, the script empties the cgroup
+  and drops the page cache.
+- **proven.** pg-fold, table `cohere_1m_s` (halfvec in the row, 1,562 MB), its proven index
+  (a 595 MB cache file and 35 MB of index pages), library bdf461ec, shared_buffers 128 MB. The
+  table's other indexes are marked invalid for the run.
+- **Qdrant 1.20.3.** Qdrant's settings for low memory: vectors on disk as float16, the graph on
+  disk (m 16, `ef_construct` 100), binary quantization kept in memory (`always_ram`), two
+  segments, rescoring from the vectors on disk, `hnsw_ef` 64 to 512 and oversampling 2 to 16.
+  Two collections: 2-bit codes (`two_bits`, 192 bytes a vector; 1,780 MB on disk) and 1-bit codes
+  (`one_bit`, 96 bytes a vector; 1,693 MB), each with the query as 8-bit scalars
+  (`query_encoding scalar8bits`). The 2-bit collection ran with memory-mapped reads and with
+  io_uring (`async_scorer`); the 1-bit collection with io_uring only.
+
+At each budget: proven at three settings, and Qdrant's fastest setting from about 0.964 up (any
+collection, either read mode) and its highest recall. Median ms, p95 in brackets:
+
+| Budget | proven 0.9690 | proven 0.9943 | proven 0.9980 | Qdrant fastest from 0.964 | Qdrant 0.9767 (1-bit, ef 512, os 16) |
+|---|---|---|---|---|---|
+| 2,048 MiB | 2.24 (3.5) | 2.37 (3.7) | 2.89 (4.2) | 7.47 (12.0), 0.9677, 2-bit, mmap | 13.5 (19.3) |
+| 1,024 MiB | 2.10 (3.3) | 3.39 (5.5) | 3.10 (4.6) | 7.00 (10.7), 0.9643, 2-bit, mmap | 17.1 (31.5) |
+| 512 MiB | 3.69 (7.3) | 5.04 (15.2) | 5.53 (19.6) | 8.46 (12.9), 0.9717, 1-bit | 11.0 (16.8) |
+| 384 MiB | 4.66 (9.4) | 5.86 (16.9) | 6.31 (21.8) | 7.71 (12.3), 0.9717, 1-bit | 9.65 (14.0) |
+| 256 MiB | 9.32 (31.5) | 19.3 (67.1) | 24.5 (105) | 10.2 (17.7), 0.9717, 1-bit | 13.1 (20.2) |
+
+The proven columns are `proven.recall` 0.95 and 0.99 and 2,048 lists set by hand. At 256 MiB,
+about 268 bytes a vector, proven found 0.969 in 9.3 ms and 0.994 in 19.3 ms.
+
+What the table shows:
+
+- **Near 0.97.** From 384 MiB up, proven is faster: 3.3 times at 2,048 and 1,024 MiB (2.7 to
+  3.1 times at 2,048 MiB in the repeat below), 2.3 times at 512 and 1.65 times at 384. At 256 MiB the medians are even (9.32 ms at 0.9690 against 10.2 at
+  0.9717), and Qdrant's p95 is lower (17.7 ms against 31.5).
+- **Above 0.977.** No Qdrant setting in the grid found more than 0.9767. proven found 0.9943 at
+  every budget, in less time than Qdrant's 0.9767 from 384 MiB up. At 256 MiB, proven's 0.9943
+  took 19.3 ms (p95 67), against Qdrant's 0.9767 in 13.1 (p95 20.2).
+- **2-bit codes at 256 MiB.** Qdrant did not start: the OOM killer stopped it each time while it
+  loaded the collection (12 tries, both read modes).
+- **Reads.** With the cache in memory (1,024 MiB up), proven read 0.11 MiB a query from storage.
+  At 256 MiB it read 0.87 to 1.6 MiB. Qdrant read 0.11 to 0.7 MiB at 1,024 MiB up and 0.4 to
+  1.1 MiB at 256 MiB.
+- **Exact search** (proven's default) needs its cache in memory. At 2,048 and 1,024 MiB it took
+  40 to 41 ms; at 512 MiB and below, 2.3 to 5.9 s (each row stopped at the time cap). Qdrant's
+  exact mode reads every vector and was not run here.
+
+Results that went against proven, or that we cannot explain:
+
+- At 256 MiB, Qdrant's 1-bit collection had the lower p95 at every recall the two share, and it
+  was faster below about 0.95: 0.9480 in 7.90 ms against proven's 0.9353 in 12.6.
+- proven's first setting at 2,048 MiB (`proven.recall` 0.9, recall 0.9353) took 136.6 ms in
+  median (p95 852), against 2.10 ms at 1,024 MiB. A repeat at 2,048 MiB ran each setting twice.
+  The same setting took 7.17 ms (p95 56.5) on the first pass and 2.22 ms (p95 4.9) on the second.
+  The first setting timed after a run starts is slow; we did not find why. The repeat's other
+  settings took 9% to 28% more than the first run's: 2.44 and 2.72 ms at 0.9690, 2.91 and
+  3.04 ms at 0.9943, 3.42 and 3.74 ms at 0.9980. Against these, proven is 2.7 to 3.1 times faster
+  than Qdrant near 0.97 at 2,048 MiB.
+- Qdrant's io_uring reads were slower at 2,048 MiB than at 1,024 MiB and below: the 2-bit
+  collection took 11.5 to 43.1 ms at 2,048 MiB against 3.9 to 13.9 ms at 1,024. We did not find
+  why. The table uses the faster read mode at each budget.
+
+Not run, or not like for like:
+
+- Qdrant's `inline_storage` (copies of the vectors and codes in the graph file, for fewer random
+  reads). Its optimizer needs 7.59 GiB of free disk for this collection, and the machine had
+  1.87 GiB. We stopped the load by hand and dropped the collection.
+- The grid stops at `hnsw_ef` 512 and oversampling 16. A larger oversampling may find more than
+  0.9767 at a higher cost.
+- Disk: proven needs its table (1,562 MB with the vectors in the row) and its index (630 MB);
+  Qdrant 1.7 to 1.8 GB. proven's table also holds the rows' other columns.
+- One client, one machine (4 cores, a virtual disk), one data set. The cgroup counts Postgres's
+  shared buffers (huge pages off) and the page cache, and Qdrant's anonymous memory and page cache.
