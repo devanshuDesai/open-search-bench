@@ -14,15 +14,19 @@ For SOAK_S seconds:
   writers  WRITERS threads, each a transaction at a time: INSERT of BATCH new rows, DELETE of BATCH
            rows at random, UPDATE of BATCH/2 rows at random to a new vector, then a pause so that
            the writers together change about RATE rows a second. New vectors come from the rows
-           of Cohere 1M past ROWS, each used once (no two rows alike, so no ties).
+           of Cohere 1M past ROWS, each used once (no two rows alike, so no ties). A soak that uses
+           them all goes on with those rows again, each with its own noise added (a normal draw of
+           standard deviation NOISE a coordinate, seeded by the new row's id; a coordinate of a unit
+           vector here is about 0.036), so that no two rows are alike then either.
   readers  one a node: the 10 nearest rows to a query at proven.recall = 0.95, one after another;
            each latency kept.
   checker  every CHECK_S seconds, on each node in one REPEATABLE READ snapshot: 10 queries by the
            index searching every list (proven.recall = 1) and by a sequential scan; a query
            differs if its 10 distances differ. Then the same 10 at 0.95, scored against the exact
            top 10. Logged with the readers' latencies since the last check, the rows changed, the
-           standby's replay lag, the index's size, the cache files on each node, the folds and
-           rebuilds and autovacuums the logs show, every ERROR, and each backend's memory.
+           standby's replay lag, the index's size, the cache files and mask files on each node,
+           the index's fold number (proven_index_info: each fold and each vacuum's mask moves it
+           on), the rebuilds and autovacuums the logs show, every ERROR, and each backend's memory.
 At the end, 100 queries on each node, the row counts of both, and invalid indexes left.
 
 Usage: python -I lab/vec/soak.py
@@ -47,6 +51,7 @@ CHECK_S = float(os.environ.get("CHECK_S", "60"))
 WRITERS = int(os.environ.get("WRITERS", "2"))
 BATCH = int(os.environ.get("BATCH", "50"))
 RATE = float(os.environ.get("RATE", "300"))  # rows changed a second, all writers together (an hour uses 650k new vectors)
+NOISE = float(os.environ.get("NOISE", "0.004"))  # noise a coordinate on new vectors once the rows past ROWS are used up
 SB = os.environ.get("SB", "1GB")
 WAL_KEEP = os.environ.get("WAL_KEEP", "2GB")  # wal_keep_size and max_wal_size: lower them on a small disk
 MAX_WAL = os.environ.get("MAX_WAL", "2GB")
@@ -109,7 +114,7 @@ def setup():
 
 
 class Pool:
-    """New vectors, each used once: the rows of Cohere 1M past ROWS."""
+    """New row ids, each used once, from ROWS on; vec(j) is row j's vector."""
     def __init__(self):
         self.next, self.lock = ROWS, threading.Lock()
 
@@ -117,9 +122,16 @@ class Pool:
         with self.lock:
             a = self.next
             self.next += n
-        if self.next > ds.n:
-            raise RuntimeError("out of new vectors")
         return a
+
+
+def vec(j):
+    """The vector of new row j: Cohere 1M's row j while there is one, then the rows past ROWS again, each with
+    noise seeded by j (no two alike)."""
+    if j < ds.n:
+        return HalfVector(ds.base[j])
+    v = np.asarray(ds.base[ROWS + (j - ROWS) % (ds.n - ROWS)], dtype=np.float32)
+    return HalfVector(v + np.random.default_rng(j).normal(0.0, NOISE, v.shape).astype(np.float32))
 
 
 def writer(k, pool, stop, counts, errors):
@@ -132,10 +144,10 @@ def writer(k, pool, stop, counts, errors):
             a = pool.take(BATCH + BATCH // 2)
             hi = pool.next
             with c.cursor() as cur:
-                cur.executemany("INSERT INTO s VALUES (%s, %s)", [(a + i, HalfVector(ds.base[a + i])) for i in range(BATCH)])
+                cur.executemany("INSERT INTO s VALUES (%s, %s)", [(a + i, vec(a + i)) for i in range(BATCH)])
                 cur.execute("DELETE FROM s WHERE id = ANY(%s)", ([rng.randrange(hi) for _ in range(BATCH)],))
                 ids = [rng.randrange(hi) for _ in range(BATCH // 2)]
-                cur.executemany("UPDATE s SET embedding = %s WHERE id = %s", [(HalfVector(ds.base[a + BATCH + i]), ids[i]) for i in range(BATCH // 2)])
+                cur.executemany("UPDATE s SET embedding = %s WHERE id = %s", [(vec(a + BATCH + i), ids[i]) for i in range(BATCH // 2)])
             c.commit()
             counts[k] += 2 * BATCH + BATCH // 2
         except psycopg.Error as e:
@@ -199,7 +211,8 @@ def node_state(node):
     d = NODES[node][0]
     text = (d / "log").read_text(errors="replace")
     caches = [p for p in (d / "pg_proven").rglob("*.seg")] if (d / "pg_proven").exists() else []
-    return dict(text=text, caches=len(caches), cache_mb=sum(p.stat().st_size for p in caches) >> 20)
+    masks = [p for p in (d / "pg_proven").rglob("*.mask")] if (d / "pg_proven").exists() else []
+    return dict(text=text, caches=len(caches), cache_mb=sum(p.stat().st_size for p in caches) >> 20, masks=len(masks))
 
 
 def backend_mem(node):
@@ -239,7 +252,8 @@ def main():
                 lsn = c.execute("SELECT pg_current_wal_lsn()").fetchone()[0]
                 row.update(rows=c.execute("SELECT count(*) FROM s").fetchone()[0],
                            index_mb=c.execute("SELECT pg_relation_size('s_ix') >> 20").fetchone()[0],
-                           table_mb=c.execute("SELECT pg_table_size('s') >> 20").fetchone()[0])
+                           table_mb=c.execute("SELECT pg_table_size('s') >> 20").fetchone()[0],
+                           fold=c.execute("SELECT fold FROM proven_index_info('s_ix'::regclass)").fetchone()[0])
             with connect("standby") as c:
                 row["lag_mb"] = c.execute("SELECT greatest(0, round((%s::pg_lsn - pg_last_wal_replay_lsn()) / 1048576, 1))", (lsn,)).fetchone()[0]
             changed = sum(counts)
@@ -252,7 +266,7 @@ def main():
                 st = node_state(n)
                 row.update({f"{n[0]}_differ": diff, f"{n[0]}_recall": f"{rec:.3f}", f"{n[0]}_index_plan": planned,
                             f"{n[0]}_ms_p50": f"{np.median(l):.2f}", f"{n[0]}_ms_p99": f"{np.percentile(l, 99):.2f}",
-                            f"{n[0]}_queries": len(l), f"{n[0]}_caches": st["caches"], f"{n[0]}_cache_mb": st["cache_mb"],
+                            f"{n[0]}_queries": len(l), f"{n[0]}_caches": st["caches"], f"{n[0]}_cache_mb": st["cache_mb"], f"{n[0]}_masks": st["masks"],
                             f"{n[0]}_errors": count(st["text"], r"\bERROR:"), f"{n[0]}_panics": count(st["text"], r"PANIC|terminated by signal"),
                             f"{n[0]}_max_anon_mb": backend_mem(n)})
             ptext = (PDIR / "log").read_text(errors="replace")
