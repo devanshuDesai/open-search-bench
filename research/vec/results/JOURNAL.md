@@ -9828,7 +9828,8 @@ claim against the journal before changing anything.
    statement against Weaviate's hybrid search on the same text and vectors.
 8. "Your harness has set competitors up wrong before." Weaviate's ACORN found 0.47 to 0.75 under an
    uncorrelated 1% filter and we did not find why (P103). Plan: compare its results with its own flat
-   search on the same filter, query by query.
+   search on the same filter, query by query. (Done: P113. Our truth matches its flat search on every query; ACORN
+   reaches 0.81 at most.)
 
 ## P108. Round 16: OLTP beside a rebuild, three rounds, and a disk that filled (2026-12-14)
 
@@ -10197,3 +10198,62 @@ What this shows:
 No code changes. Advice for users, now in REPORT: calibrate on a sample that looks like the
 queries the index will serve, and expect a small set of queries to vary by about 0.02 around the
 target at few lists. Limits: one build at 2M rows, three samples from one query set.
+
+## P113. Round 16: why Weaviate's ACORN missed under a 1% filter (P107 item 8) (2026-12-14)
+
+The objection: "Your harness has set competitors up wrong before." In P103 Weaviate 1.41.3's ACORN
+found 0.47 to 0.75 of the true 10 under a filter that keeps 1 row in 100, and we did not find why.
+If our filter, our truth or our collection were wrong, that gap would be ours, not Weaviate's.
+
+`weaviatebench.py acorn` (`weavacorn.sh`, in a loopback-only namespace) loaded Cohere 1M again with
+Weaviate's defaults (HNSW, maxConnections 32, efConstruction 128, no compression; load 814 s), then
+ran 200 queries per setting under the same filters as P103: 1 in 100 (10,000 objects pass) and
+1 in 10 (100,000 pass). The truth is the exact 10 nearest of the rows that pass, from our own
+scan. Settings, in this order: Weaviate's own flat search over every object that passes (the
+cutoff set to twice their number), then ACORN, sweeping and PathSeer at ef 32, 64, 512 and 2,048
+(their order turned at each ef), then ACORN at ef 20,000. Graph settings use cutoff 1,000, as in
+P103. One run, one client; median and p95 by the client's clock.
+
+**1 in 100:**
+
+| setting | recall | queries with all 10 | queries with 5 or fewer | median ms | p95 ms |
+|---|---|---|---|---|---|
+| flat (Weaviate's exact search) | 1.0000 | 1.000 | 0.000 | 11.2 | 13.7 |
+| ACORN ef 32 / 64 / 512 / 2,048 | 0.4645 / 0.5570 / 0.7505 / 0.7945 | 0.005 to 0.135 | 0.675 to 0.085 | 6.5 / 9.5 / 39.1 / 96.9 | 8.6 to 116 |
+| ACORN ef 20,000 | 0.8055 | 0.155 | 0.070 | 156 | 179 |
+| sweeping ef 32 / 64 / 512 / 2,048 | 0.9915 / 0.9985 / 1.0000 / 1.0000 | 0.930 to 1.000 | 0.000 | 56.2 / 98.8 / 486 / 1,200 | 79 to 1,346 |
+| PathSeer ef 32 / 64 / 512 / 2,048 | 0.8655 / 0.9490 / 0.9995 / 1.0000 | 0.335 to 1.000 | 0.045 to 0.000 | 9.6 / 16.7 / 123 / 556 | 13 to 643 |
+
+**1 in 10:**
+
+| setting | recall | queries with all 10 | median ms |
+|---|---|---|---|
+| flat (Weaviate's exact search) | 1.0000 | 1.000 | 76.2 |
+| ACORN ef 32 / 64 / 512 / 2,048 / 20,000 | 0.8410 / 0.8920 / 0.9605 / 0.9735 / 0.9800 | 0.295 to 0.825 | 6.3 / 8.5 / 33.9 / 82.9 / 359 |
+| sweeping ef 32 / 64 / 512 / 2,048 | 0.9765 / 0.9880 / 0.9990 / 1.0000 | 0.825 to 1.000 | 10.9 / 15.4 / 85.1 / 255 |
+| PathSeer ef 32 / 64 / 512 / 2,048 | 0.8850 / 0.9495 / 0.9980 / 0.9995 | 0.565 to 0.995 | 3.9 / 6.1 / 31.5 / 122 |
+
+What this shows:
+
+- **Our filter and truth are right.** Weaviate's own exact search under the same filter returned
+  exactly our 10 on every one of the 200 queries, at both filters. Every setting returned 10 rows
+  for every query. So the filter that Weaviate applies is the one our truth assumes.
+- **ACORN cannot reach about a fifth of the true neighbours under 1 in 100.** At ef 20,000 the
+  result heap never fills (only 10,000 objects pass), so the search walks every allowed object it
+  can reach from where it starts. It still found 0.8055, and 7% of the queries found 5 or fewer.
+  More ef does not close that gap; it is a limit of the walk under this filter on this graph, not
+  a setting we left too low.
+- **The result repeats P103.** ACORN at ef 32 and 512 found 0.4645 and 0.7505 (P103: 0.4694 and
+  0.7482); PathSeer at ef 64 and 512 found 0.9490 and 0.9995 (P103: 0.9416 and 0.9988).
+- **The other two strategies reach 0.99, slowly.** Under 1 in 100, sweeping took 56 ms for 0.9915
+  and PathSeer 123 ms for 0.9995. In P103, proven found 0.9946 in 1.47 ms and its exact answer in
+  1.77 ms under the same filter (in turn with Weaviate that day; not rerun here).
+- **A weaker filter helps ACORN.** Under 1 in 10, ACORN found 0.96 at ef 512 (33.9 ms) and 0.98
+  at ef 20,000; PathSeer found 0.9980 at ef 512 in 31.5 ms.
+
+The P103 comparison stands as written: with its defaults Weaviate searches a 1% filter by brute
+force and is exact (10.5 ms there, 11.2 ms here), and its graph strategies trade recall or time.
+The weaviatebench `--quant none` fault fixed in 9993713 changed no row: Weaviate 1.41.3 compresses
+nothing by default, and the collection's config again showed no compression. Limits: one load,
+one client, 200 queries, Weaviate's default graph settings; maxConnections or efConstruction above
+its defaults may connect the allowed objects better, and we did not try them.
