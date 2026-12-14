@@ -10,6 +10,7 @@ spent on each query (`took` in its reply), logged as srv_ms_median.
 
   python -I lab/vec/weaviatebench.py load cohere-1m [--collection C] [--quant default|none|rq8|pq|bq]
   python -I lab/vec/weaviatebench.py run cohere-1m [--collection C] [--nq 500] [--clients 8] [--keep 100]
+  python -I lab/vec/weaviatebench.py acorn cohere-1m --keep 100|10 [--nq 200]   (ACORN query by query: see acorn())
 
 load: a collection with cosine distance, vectors given by the client (no vectorizer), and Weaviate's defaults for the
 HNSW graph (maxConnections 32, efConstruction 128) and for compression (--quant default: the server's own choice for a
@@ -277,9 +278,51 @@ def run(ds, name, nq, clients, keep):
     ch.close()
 
 
+def acorn(ds, name, nq, keep):
+    """Why ACORN found 0.47 to 0.75 under 1 in 100 (JOURNAL P103, P112): each setting once over nq queries, after 20
+    warm ones, and per query the share of the true 10 found and the rows returned. Settings: the default flat search
+    (the truth's check), ACORN at ef 64, 512, 2,048 and 10,000 (at 10,000, more than the 10,000 objects that pass 1 in
+    100, the result heap never fills, so the search walks every allowed node it can reach: a recall well below 1 then
+    means allowed nodes it cannot reach, not too small an ef), sweeping and PathSeer at ef 512. Cutoff 1,000 for the
+    graph settings, as run() uses."""
+    ch, st = stub()
+    Q = ds.queries[:nq]
+    gt = pgbench.filtered_truth(ds, Q, keep, 10)
+    ver = version()
+    settings = [("default,flat_cutoff=40000", dict(ef=-1, cutoff=40000, strategy="ACORN"))]
+    settings += [(f"ef={ef},acorn,flat_cutoff=1000", dict(ef=ef, strategy="ACORN", cutoff=1000)) for ef in (64, 512, 2048, 10000)]
+    settings += [(f"ef=512,{s.lower()},flat_cutoff=1000", dict(ef=512, strategy=s, cutoff=1000)) for s in ("SWEEPING", "PATHSEER")]
+    for label, kw in settings:
+        try:
+            vic = configure(name, **kw)
+        except SystemExit as e:
+            log("weaviate_acorn", ds.name, collection=name, version=ver, setting=label, keep_one_in=keep, status="refused", detail=str(e)[:200])
+            continue
+        reqs = [request(name, Q[i], keep=keep) for i in range(nq)]
+        for r in reqs[:20]:
+            st.Search(r)
+        per, got, ms = np.empty(nq), np.empty(nq), np.empty(nq)
+        for i, r in enumerate(reqs):
+            t = time.perf_counter()
+            resp = st.Search(r)
+            ms[i] = (time.perf_counter() - t) * 1e3
+            ids = ids_of(resp)
+            got[i] = len(ids)
+            per[i] = len(set(ids[:10]) & set(gt[i].tolist())) / 10
+        log("weaviate_acorn", ds.name, collection=name, version=ver, setting=label, ef_config=vic.get("ef"),
+            strategy_config=vic.get("filterStrategy"), flat_cutoff_config=vic.get("flatSearchCutoff"), keep_one_in=keep, nq=nq,
+            recall=f"{per.mean():.4f}", q_all10=f"{(per == 1).mean():.3f}", q_half_or_less=f"{(per <= 0.5).mean():.3f}",
+            q_none=f"{(per == 0).mean():.3f}", recall_p10=f"{np.quantile(per, .1):.2f}", returned_mean=f"{got.mean():.2f}",
+            q_short=f"{(got < 10).mean():.3f}", ms_median=f"{np.median(ms):.3f}", ms_p95=f"{np.quantile(ms, .95):.3f}", status="ok")
+        print(label, f"recall {per.mean():.4f}, all 10 {(per == 1).mean():.3f}, <=5 {(per <= 0.5).mean():.3f}, none {(per == 0).mean():.3f}, "
+              f"returned {got.mean():.2f}, {np.median(ms):.2f} ms", flush=True)
+    configure(name, ef=-1, strategy="ACORN", cutoff=40000)  # (the defaults again)
+    ch.close()
+
+
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("what", choices=["load", "run"])
+    ap.add_argument("what", choices=["load", "run", "acorn"])
     ap.add_argument("dataset")
     ap.add_argument("--collection")
     ap.add_argument("--quant", choices=["default", "none", "rq8", "pq", "bq"], default="default")
@@ -296,6 +339,10 @@ def main():
     name = a.collection or "".join(p.capitalize() for p in ds.name.split("-")) + ("" if a.quant == "default" else a.quant.capitalize())
     if a.what == "load":
         load(ds, name, a.quant)
+    elif a.what == "acorn":
+        if not a.keep:
+            sys.exit("acorn needs --keep 10 or 100")
+        acorn(ds, name, a.nq, a.keep)
     else:
         run(ds, name, a.nq, a.clients, a.keep)
 
