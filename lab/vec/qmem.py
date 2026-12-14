@@ -342,7 +342,7 @@ def run_one(engine, kind, uring, budget, label, setting, Q, texts, gt, n):
     drop_page_cache()
     prepare(budget)
     oom0 = ooms()
-    c = None
+    c = qc = None
     try:
         n0 = NQ
         if engine == "proven":
@@ -362,7 +362,8 @@ def run_one(engine, kind, uring, budget, label, setting, Q, texts, gt, n):
             q_start(uring=uring)
             name = collection(kind)
             q_ready(name, n)
-            stub = qb.connect().grpc_points
+            qc = qb.connect()  # (kept: a client that Python frees closes its channel, and the stub fails)
+            stub = qc.grpc_points
             reqs = {i: qb.request(name, Q[i], **setting) for i in range(2 * n0)}
 
             def ask(i):
@@ -397,11 +398,12 @@ def run_one(engine, kind, uring, budget, label, setting, Q, texts, gt, n):
         return dict(status=status, detail=f"{type(e).__name__}: {e}".replace("\n", " ")[:200], oom_kills=ooms() - oom0,
                     peak_mib=int(cg("memory.max_usage_in_bytes")) >> 20, failcnt=int(cg("memory.failcnt")))
     finally:
-        if c is not None:
-            try:
-                c.close()
-            except Exception:
-                pass
+        for conn in (c, qc):
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
         pg_stop() if engine == "proven" else q_stop()
         if not wait_empty():
             for pid in procs():  # (only the processes this run started are in the cgroup)
