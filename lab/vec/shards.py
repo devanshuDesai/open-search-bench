@@ -128,7 +128,8 @@ USING = {"proven": "proven (embedding vector_cosine_ops)", "hnsw": "hnsw (embedd
 
 
 def use(engine):
-    """Each shard with this engine's index only (built if missing, on all shards at once)."""
+    """Each shard with this engine's index only (built if missing, one shard at a time: with the shards in /dev/shm,
+    four builds at once went past the 16 GB memory limit, and the kernel killed two shard servers)."""
     def one(s, node):
         with connect(node) as c:
             for other in USING:
@@ -136,12 +137,12 @@ def use(engine):
                     c.execute(f"DROP INDEX IF EXISTS items_{other}")
             if not c.execute("SELECT 1 FROM pg_class WHERE relname = %s", (f"items_{engine}",)).fetchone():
                 t0 = time.time()
-                c.execute("SET max_parallel_maintenance_workers = 0")  # four shards build at once on four cores
+                c.execute("SET max_parallel_maintenance_workers = 0")  # (as when the four built at once: one core a build)
                 c.execute(f"CREATE INDEX items_{engine} ON items USING {USING[engine]}")
                 size = c.execute(f"SELECT pg_relation_size('items_{engine}')").fetchone()[0]
                 log("shard_build", DS, shard=s, engine=engine, seconds=f"{time.time() - t0:.1f}", index_mb=size >> 20)
-    with cf.ThreadPoolExecutor(len(SHARDS)) as p:
-        list(p.map(one, range(len(SHARDS)), SHARDS))
+    for s, node in enumerate(SHARDS):
+        one(s, node)
 
 
 class Shards:
