@@ -10313,7 +10313,7 @@ The ranked objections, and what this round did with each:
 
 | # | objection | done |
 |---|---|---|
-| 1 | The automatic REINDEX checks room for 1.25 caches, not for the build's temporary file of every row (15.4 GB at 10M halfvec rows), so it can fill the disk | Fixed in pg_proven (the worker counts the file, on its own file system or the cache's, and `temp_file_limit`); test `lab/vec/roomtest.py` queued (P117) |
+| 1 | The automatic REINDEX checks room for 1.25 caches, not for the build's temporary file of every row (15.4 GB at 10M halfvec rows), so it can fill the disk | Fixed in pg_proven (the worker counts the file, on its own file system or the cache's, and `temp_file_limit`); tested by `lab/vec/roomtest.py` (P117: the old library started REINDEXes that failed, the new one waited for room) |
 | 2 | After a failover, restore or automatic REINDEX at defaults, queries run as full scans for minutes | Test script being written (`gaptest.py`) |
 | 3 | The build one would ship never ran at 10M with default lists | Not testable here: see below |
 | 4 | Recall is a mean; nothing shows which queries find 5 of 10 | `lab/vec/recalldist.py` queued (per-query spread); a per-scan certificate needs the kernel to return a bound for the lists it did not read, which it does not |
@@ -10405,3 +10405,37 @@ applies a truncation at once, so it never loses one. Its pages are 4 KB. The tab
 so each cache file is small; no test cut a 1M-row index, whose rebuild writes for about a minute. The checks ran on one library, bdf461ec; the
 build with the room check and the rebuild-slot fix (07fb115d) does not change how files are written
 or synced.
+
+## P117. Round 17: the automatic REINDEX counts its temporary file (P115 objection 1) (2026-12-14)
+
+pg_proven 1ca1f71 (library 07fb115d) makes the rebuild worker check for room for everything a
+REINDEX writes: the second cache, and the temporary file of every row that the build reads from
+(2 bytes a dimension for `halfvec`, 4 for `vector`), on the file system that holds it
+(`temp_tablespaces`, or the data directory), and under `temp_file_limit`. Before, it checked for
+1.25 caches only. `lab/vec/roomtest.py` makes three cases in which the disk has room for the cache
+but not for the temporary file. It loads 10,000 rows of random 768-d `halfvec`, builds the index,
+and adds 35,000 more, so that the index outgrows its lists (cache 49 MB, temporary file 65 MB; the
+old check asks for 61 MB, the new one for 131 MB). A side session inserts a row every 20 ms
+throughout. Then the script gives the room back and waits for the worker's next try.
+
+| case | library | first try | free space at least | after room came back |
+|---|---|---|---|---|
+| shared: data on a tmpfs with 90 MB free | bdf461ec (old) | REINDEX started, failed after 2.5 s: ENOSPC writing a cache file | 16 MB | rebuilt after 66 s |
+| | 07fb115d (new) | refused: "the disk has 82 MB free, not the 133 MB a REINDEX would need" | 38 MB | rebuilt after 66 s |
+| temp: `temp_tablespaces` on a 32 MB tmpfs | old | REINDEX started, failed: ENOSPC writing the temporary file | 6 MB | rebuilt after 66 s |
+| | new | refused: "temp_tablespaces' disk has 32 MB free, not the 70 MB ..." | 32 MB | rebuilt after 66 s |
+| limit: `temp_file_limit` 32 MB | old | REINDEX started, failed: over `temp_file_limit` | (5,965 MB of 6,123) | rebuilt after 68 s |
+| | new | refused: "a REINDEX would write a 70 MB temporary file, over temp_file_limit (32 MB)" | (5,982 MB) | rebuilt after 66 s |
+
+In every case the side session's 3,000 to 3,400 inserts succeeded, no process crashed, and no
+PANIC was logged. The old library's failures here were clean: Postgres removed the temporary file
+and the half-written cache, and the worker tried again a minute later. The danger is the margin:
+the old library brought the shared disk down to 16 MB free, and the WAL shares that disk. At 10M
+`halfvec` rows the temporary file is 15.4 GB, so a disk sized for 1.25 caches would fill. The new
+library leaves the room alone and says why in the log. With it, free space on the shared disk still
+fell to 38 MB of 90 before room came back; the test does not log what took it (the side inserts'
+rows and WAL, and perhaps a fold, which writes a new cache beside the old).
+
+The first run of this test (batch at 10:59) failed in the test itself: `proven_index_info` gives the
+cache file's name only, the script read its size as 0, and the setup's own fold then hit a full disk.
+The rerun finds the file under `pg_proven/<database>/`.
