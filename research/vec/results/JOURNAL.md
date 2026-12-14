@@ -10501,3 +10501,80 @@ machine's 4 cores, so this shows the coordinator's side, not what four machines 
 two postgres_fdw ways took 106.8 and 29.6 ms on 2026-12-03 on an older library; we did not find why
 today's run is slower; the dblink pair ran in the same minute as the postgres_fdw pair, so their
 comparison stands.
+
+## P120. Round 17: how many queries find half their neighbours, at equal mean recall (P115 objection 4) (2026-12-14)
+
+P115's fourth objection: recall is a mean. A mean of 0.95 can hide queries that find 5 of their
+10 nearest rows or fewer, and a buyer's worst queries are the ones their users see. Two scripts
+measure the spread of recall@10 over Cohere 1M's first 1,000 queries, against the dataset's true
+top 10 (`gt.i32`). Nothing is timed.
+
+- `lab/vec/recalldist.py` runs proven in Postgres (the benchmark cluster, table `cohere_1m`,
+  index `cohere_1m_proven`, library bdf461ec) at its default and at `proven.recall` 0.85 to 0.995.
+  At the default, exact search, every query found 10 of 10.
+- `lab/vec/recallspread.py` builds the rivals with Faiss 1.16.1, in memory, because the
+  benchmark cluster has no HNSW index on Cohere 1M: HNSW with M 16 and efConstruction 100
+  (Qdrant's defaults; built in 269 s), HNSW with M 32 and efConstruction 200 (622 s), and plain
+  IVF with 4,000 lists and no quantization (731 s). It runs HNSW at efSearch 10 to 640 and IVF at
+  nprobe 4 to 256, and summarizes each run with the same function as recalldist.py.
+
+Both log experiment `recalldist`. Each row gives the mean, the share of queries at 0.5 or below,
+at 0.8 or below, and below 1, the 1st percentile, and the worst query. The settings below are the
+pairs nearest in mean (Faiss settings are chosen from the sweep to match proven's means):
+
+| Mean near | Engine, setting | Mean | ≤ 0.5 | ≤ 0.8 | < 1 | 1st pct | Worst |
+|---|---|---|---|---|---|---|---|
+| 0.90 | proven, `proven.recall` 0.85 | 0.9041 | 4.9% | 22.8% | 41.8% | 0.3 | 0.1 |
+| | HNSW M16, ef 48 | 0.9027 | 7.9% | 17.9% | 31.8% | 0.0 | 0.0 |
+| | IVF, nprobe 32 | 0.9092 | 4.9% | 21.5% | 39.6% | 0.3 | 0.2 |
+| 0.94 | proven 0.9 | 0.9443 | 1.5% | 13.2% | 29.5% | 0.5 | 0.2 |
+| | HNSW M16, ef 100 | 0.9401 | 3.9% | 12.1% | 23.5% | 0.3 | 0.0 |
+| | HNSW M32, ef 32 | 0.9389 | 4.0% | 11.9% | 24.9% | 0.3 | 0.0 |
+| | IVF, nprobe 48 | 0.9357 | 2.2% | 15.6% | 32.2% | 0.4 | 0.2 |
+| 0.97 | proven 0.95 | 0.9703 | 0.1% | 6.9% | 18.9% | 0.7 | 0.4 |
+| | HNSW M16, ef 256 | 0.9703 | 1.1% | 6.3% | 16.0% | 0.5 | 0.3 |
+| | HNSW M32, ef 64 | 0.9711 | 1.8% | 6.1% | 13.9% | 0.4 | 0.2 |
+| | IVF, nprobe 128 | 0.9727 | 0.4% | 6.2% | 17.4% | 0.7 | 0.4 |
+| 0.986 | proven 0.97 | 0.9864 | 0.1% | 2.2% | 10.5% | 0.8 | 0.5 |
+| | HNSW M32, ef 160 | 0.9877 | 0.7% | 2.2% | 6.3% | 0.6 | 0.3 |
+| | IVF, nprobe 256 | 0.9885 | 0 | 2.1% | 8.7% | 0.8 | 0.6 |
+| 0.995 | proven 0.99 | 0.9953 | 0 | 0.7% | 3.8% | 0.9 | 0.6 |
+| | HNSW M32, ef 400 | 0.9951 | 0.2% | 0.8% | 3.3% | 0.9 | 0.5 |
+| 0.998 | proven 0.995 | 0.9985 | 0 | 0.1% | 1.4% | 0.9 | 0.8 |
+| | HNSW M32, ef 640 | 0.9972 | 0 | 0.4% | 2.3% | 0.9 | 0.7 |
+
+What this shows:
+
+1. **Queries that find half or less.** At each mean up to 0.986, proven has fewer of them than
+   either HNSW graph: 49 queries in 1,000 against 79 at 0.90, 15 against 39 and 40 at 0.94, 1
+   against 11 and 18 at 0.97, and 1 against 7 at 0.986. Above 0.99 neither has many (0 to 2
+   queries in 1,000). Counts of 1 to 18 are small; the ratios at 0.97 and 0.986 are rough.
+2. **The worst query.** proven's worst query is never 0. HNSW's worst query found 0 of 10 at
+   every M16 setting up to ef 160 (mean 0.9610) and every M32 setting up to ef 48 (mean 0.9615).
+   proven's worst query is better than HNSW's at every matched mean in the table, by 0.1 to 0.2.
+3. **Queries that miss one row.** proven has more queries below 1 than HNSW at the same mean:
+   41.8% against 31.8% at 0.90, 18.9% against 14 to 16% at 0.97, 10.5% against 6.3% at 0.986.
+   HNSW misses fewer queries but misses them by more; proven misses more queries by one or two
+   rows. Plain IVF spreads its misses as proven does, which is what an IVF index should do: a
+   true neighbour is missed when it sits in a list next to the ones searched.
+4. **proven against plain IVF.** At 0.94 and 0.97 proven has fewer queries at 0.5 or below
+   (1.5% against 2.2%; 0.1% against 0.4%); at 0.986 IVF has none and proven has one query. Their
+   worst queries are within 0.1 of each other. proven's misses have the shape of a plain IVF
+   index's misses.
+5. **The target holds for the mean.** Each `proven.recall` target found more than it asked for on
+   this table: 0.85 found 0.904, 0.9 found 0.944, 0.95 found 0.970, 0.97 found 0.986, 0.99 found
+   0.9953, and 0.995 found 0.9985. The target is for the mean over queries; no setting bounds a
+   single query. P112's bound is the same: for the mean over queries like the sample.
+
+**Limits.** HNSW here is Faiss's, in memory, with float32 vectors; pgvector's HNSW (M 16,
+efConstruction 64 by default) and Qdrant's (M 16, efConstruction 100) are other builds of the same
+graph and can spread their misses differently. The comparison is at equal mean recall, not equal
+time. One dataset and LIMIT 10 only. The 1st percentile has a step of 0.1, so two engines with the
+same 1st percentile can still differ.
+
+**What is not done.** A per-query guarantee needs the kernel to return a bound on the distance of
+the rows in the lists it did not read, so a scan could tell when its own answer may be short. The
+kernel does not return one. For a query that must be right, exact search (`proven.recall = 1`,
+the default) is the answer, and REPORT's scorecard times it.
+
+Commits: open-search-bench 37b076f and a6f91ca (the scripts), bcc1baf (the log rows).
