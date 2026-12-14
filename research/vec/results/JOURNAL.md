@@ -10758,6 +10758,143 @@ answers were exact.
 
 Commit: pg_proven a23c8f2.
 
+## P122. Round 18: one copy of the unfolded rows for the node, not one for each backend (2026-12-14)
+
+partwrites.py (P107 objection 5) ran 100 partitions of 10,000 rows, one proven index each, on
+library fb1eb542. Phase 1 wrote 241,150 rows in 30 s (the writers stop when the disk has 1.5 GB
+free) and no partition folded, so each index had about 2,400 unfolded rows. In phase 3, 64
+connections each ran 3 queries across all tenants. The kernel's OOM killer stopped the server
+(`io worker ... was terminated by signal 9`), and all 64 connections failed.
+
+The cause: a search reads every unfolded row in the kernel's encoded layout (`Extra`). Each
+backend laid out its own copy of each index's unfolded rows, about 2,000 bytes a row at 768
+dimensions. A query across 100 partitions of 2,400 unfolded rows each held about 480 MB in each
+backend; 64 backends need about 30 GB. The fold line is 10,000 rows (rows / 16 for large indexes),
+so one index can hold 20 MB a backend, and an index of 10M rows 1.26 GB a backend.
+
+**The change.** The node now lays out each row once, in files that every backend maps.
+
+1. **Blocks.** The unfolded rows are cut into blocks of 64 rows times a power of two, each
+   aligned to its size, largest first (9,000 rows: 8,192, 512 and 256, then 40 rows). A backend
+   keeps the last 63 rows or fewer itself. As rows come, two blocks of one size give way to one of
+   twice the size, so a search reads at most about log2(rows / 64) + 2 batches.
+2. **Files.** The first backend that needs a block writes it to
+   `pg_proven/pgsql_tmp/<db>/<cache file>.t<timeline>.r<first>_<end>.run` (backups skip
+   `pgsql_tmp`). It writes a temporary file and renames it. On a primary it first flushes the WAL
+   of the block's rows. A lock file lets one backend lay out a block while the others wait for it,
+   with no time limit (a wait answers a cancel and `statement_timeout`). The next fold removes the
+   old files, DROP INDEX removes the index's, and a node removes the files of a timeline it has
+   left.
+3. **Checks.** A backend reads a file whole (CRC-32C) when it first maps it. After that, the
+   kernel checks each unit a search reads (a CRC-32C for each row at each level, and one for each
+   section it reads whole), as it does for the cache; a row's id is in its last unit. A scan that
+   reads what the kernel does not check, the rows' heads (their filter values) and their order,
+   first checks a second checksum over them: a scan under a filter, and an unordered scan, which
+   reads the ids from the heads. A plain ordered search reads neither. A failed check, or a SIGBUS from a file cut short, makes the
+   query read the table (or the file made again), with a WARNING; the file is removed and made
+   again from the index's pages.
+4. **The kernel** (proven 30cea3e) writes an `Extra` as bytes and reads it back without a copy
+   (`Extra::write_to`, `Extra::from_bytes`), and reports a failed unit check as
+   `Damage::Added` or `Damage::AddedSection`.
+
+A sub-agent reviewed the first version. Its findings and what changed:
+
+| Finding | Change |
+|---|---|
+| After the first read, nothing checked the heads, the header words or the rows' order | a checksum over them (`heads_sum`), checked on every scan |
+| The writer held a second copy of a block while it wrote | the writer streams the layout to the file |
+| Many backends laid out the same new block at once | a lock per block |
+| The unordered (bitmap) scan did not check for SIGBUS | it checks, and reads the table on a failure |
+| X25 did not damage the heads | case (i) |
+
+A second sub-agent reviewed the next version. It found no common path that returns wrong rows.
+Its findings and what changed:
+
+| Finding | Change |
+|---|---|
+| A waiter gave up after 5 s and laid out the block itself: on a loaded node, 64 waiters could each hold a copy again | waiters wait with no limit, with naps of 2 to 50 ms, and answer a cancel; a backend takes one such lock at a time and holds no server lock meanwhile, so no wait closes a cycle |
+| A fold that writes its "removed" marks and fails before the metapage leaves copies named by the old fold; on a node with no cache file the retry found nothing to remove and kept the fold. The reviewer feared wrong rows once the heap reuses the rows' places | the retry counts the marked records past the fold and moves the fold on (once.py X26 (a), which fails on the build before). No wrong rows were possible: X26 (b), with 60 new rows in the removed rows' places and the stale copies held, answers exactly on the build before too, since the executor checks each row's real distance and quals against the table and a scan returns a row once. The stale copies cost an approximate search candidates until the next fold. The gap was older than the run files: a backend's own copy had it too |
+| A backend that read the metapage before a fold could remove the new fold's files and the locks their writers held | a node removes only the files of its own or earlier folds; a block's lock file stays until the next fold |
+| A backend that found a file damaged removed it by name, which could remove a sound file that another backend had just put in its place | it removes the file only if the name still has the inode it read |
+| A failure to write a file went to the log at DEBUG1 only, and the checksum of a large file could not be cancelled | a LOG line, once a minute at most in a backend; the checksum answers a cancel; the writer notes the file sound, so the next backend does not read it whole again |
+| A process notes at most 4,096 maps for SIGBUS | 32,768 (about 3,000 partitions with ten blocks each) |
+| The heads' checksum ran on every scan: at 5.8 GB/s (timed), 0.3 ms at 1M rows' fold line and 3.3 ms at 10M's, against a query of about 1 ms at 1M | only a scan that reads the heads checks them; a plain ordered search pays nothing |
+
+A third sub-agent reviewed those changes. It found the lock wait and the file writes sound, and:
+
+| Finding | Change |
+|---|---|
+| The retry's new rule moved the fold at every VACUUM of an index with no segment (its `folded` stays 0, so every removed record counts), and of a format 4 index with damaged pages | the rule applies only where the move also moves `folded` past the records: format 5 with a segment, so once |
+| A mask fold that a standby replays (`once::mask_forward`), or one whose mask file could not be written, removed no files of unfolded rows: each such set (about 1.2 GB at the 10M fold line) stayed until a fold wrote a cache file | the first file a backend writes under a fold's name removes the earlier folds' files (once.py X27) |
+| The header word that says a block holds removed rows was read unchecked when a backend mapped a file this server had noted sound; a flip from 1 to 0 would let a plain ordered scan hand out a removed row's id (`u64::MAX`), an ERROR at the heap | the header has its own checksum, checked at every map |
+| The whole-file checksum at first map did not answer a cancel | it does |
+| Stale copies survive in other cases (dead bits on built rows; a standby's cache made before the marks) | not changed: as X26 (b) shows, they give no wrong rows |
+| The kernel hands out the closing row of a search (the nearest row left out) with an id whose unit it did not read | not changed (the segment's own closing rows are the same). At worst an ERROR ("index returned tuples in wrong order") or a row the executor checks against the table and the scan returns once |
+
+**Results.**
+
+once.py on the final build (pg_proven edd9374, library efdf5836). X25: 9 of 9 cases pass.
+
+| Case | Result |
+|---|---|
+| (a) 9,000 rows filed 1,000 at a time | files for 8,192, 512 and 256 rows, none left over |
+| (b) 8 new backends, 10 searches each | anonymous memory grew 0.4 MB each, the same as over the index folded (about 18 MB each before) |
+| (c) index plans, unfiltered and under `cat = 3` | 0 of 20 queries differ from a sequential scan |
+| (d) one byte in 4,096 of the largest file changed in place | the backend that mapped it warned, answered exactly, and a new backend made the file again |
+| (e) a file cut to half its length under a backend | SIGBUS caught, a warning, exact answers, the file made again |
+| (i) the heads of a file changed in place, twice | a count (bitmap scan) and a search each warned, made the file again and answered exactly |
+| (f), (h) a fold, DROP INDEX | the files go |
+| (g) a standby from pg_basebackup, then promoted | no files copied; the standby made its own on timeline 1 and answered exactly; promoted, it named new files by timeline 2 and removed those of timeline 1 |
+
+X26 and X27, new:
+
+| Case | Result |
+|---|---|
+| X26 (a) 500 rows deleted, the fold's first VACUUM fails after its marks (`proven.inject_fault = 'fold_before_metapage'`), no cache file on the node | the retry moves the fold (0, 0, then 1); on 7eaaa40a it did not (0, 0, 0) |
+| X26 (b) 60 new rows in the deleted rows' places, searched by the deleted rows' vectors | 0 of 20 differ, for a backend that searched before and for a new one; the same on 7eaaa40a |
+| X27 (a) a VACUUM on the primary removes 1,000 of 20,000 built rows, with 2,000 unfolded | the fold moves by a mask; the cache file stays |
+| X27 (b) the standby's files of unfolded rows | before, 5 files of the old fold; after, 5 files of the new fold and none of the old |
+| X27 (c) the standby's exact answers by index plans | 0 differ before and after |
+
+The kernel's tests pass: 115 run, 1 ignored (as before). Kernel timing (x86, 50,000 rows, best
+of 7): an `Extra` built in memory costs the same as before (201 to 210 µs a query at 16 probes,
+against 224 to 233 µs on the base commit). An `Extra` read from bytes costs more than one built in
+memory, for its unit checks: 8% at 16 probes, 16% at 64 probes, 24% when a search reads every row.
+Only the unfolded rows pay this, at most 1 row in 16 at the fold line.
+
+The whole once.py suite on 7eaaa40a (the first version, before the second and third reviews):
+182 of 183 checks. The one failure, W2's "fold workers terminated" check, ran out of disk. On the
+final build, X25, X26, X27, X22, M1, F1, F4 and W2: 31 of 32; the same W2 check ran out of disk
+again. W2 alone: 6 of 6. A sampler every 3 s found the disk at its lowest with 529 MB free; the
+test's node then held 3.46 GB, of which its files of unfolded rows were 29 MB. W2 ran out of disk
+in full runs before this change too (pg_proven `200fb4f`, `347dfe5`, `80bd2ee`).
+
+The partwrites run at the shape above (100 partitions, 241,150 rows written, 64 connections) waits
+for disk behind the runs on whitened Cohere 500k (`lab/vec/flat.sh`, not yet written up); its result will follow in its own entry.
+
+**What this does not fix.**
+- An index with no segment yet keeps its rows as vectors, and each backend still holds them (P121).
+- The backend that writes a block holds its layout once: about 2 KB a row for the largest block
+  (about 1 GB at 10M rows' fold line).
+- A file found damaged as a backend maps it gives a line in the server's log, not a WARNING.
+- The kernel checks a file's offsets, order and given only as it loads the bytes; a fold plans
+  from offsets it does not check again. pg_proven checks the order on each scan.
+- The SIGBUS handler watches 32,768 maps; past about 3,000 partitions with many blocks each, a
+  backend may hold more maps than it watches. A backend keeps its maps while idle.
+- After a mask fold, a VACUUM on a node with no cache file moves the fold when it need not (each
+  backend then reads the unfolded rows again).
+- The kernel does not check the id of a search's closing row (the nearest row left out) before it
+  hands it out, in the cache as in the files of unfolded rows; a damaged id there gives an ERROR
+  or a row the executor checks against the table, not a wrong answer.
+- A filtered scan checks the heads at 5.8 GB/s: 0.3 ms at 1M rows' fold line, 3.3 ms at 10M's.
+- A node restored to a point in time keeps its timeline number until it is promoted; with
+  `proven.cache_dir` on a disk the restore did not reset, it could meet run files of the timeline
+  before the restore. (Their names also hold the cache's generation and fold.)
+- Two nodes that share one `proven.cache_dir` and give their indexes the same names would share
+  run files. (The cache files have the same limit.)
+
+Commits: proven 30cea3e, pg_proven edd9374.
+
 ## P123. Round 16: memory per vector, proven against Qdrant with its vectors on disk and binary quantization (P107 objection 2) (2026-12-14)
 
 P107's second objection: "Your index wants about 0.9 GB of RAM per million vectors; Qdrant with
