@@ -9806,7 +9806,7 @@ claim against the journal before changing anything.
 
 **Objections still open**, ranked by the review, with what we plan:
 
-1. "Without your Python client, Qdrant ties you on filtered search." Under 1 in 100 near 0.995 the two
+1. "Without your Python client, Qdrant ties you on filtered search." (Done: P118.) Under 1 in 100 near 0.995 the two
    cost the same server CPU (P106), and Qdrant's tenant setup costs less under 1 in 1,000 (P99). Every
    queries-a-second figure had the clients on the server's 4 cores. Plan: `srvonly.sh` (written, not
    run): servers on cores 0 to 2, a compiled client on core 3 (C with libpq; Rust with Qdrant's gRPC
@@ -10439,3 +10439,65 @@ rows and WAL, and perhaps a fold, which writes a new cache beside the old).
 The first run of this test (batch at 10:59) failed in the test itself: `proven_index_info` gives the
 cache file's name only, the script read its size as 0, and the setup's own fold then hit a full disk.
 The rerun finds the file under `pg_proven/<database>/`.
+
+## P118. Round 17: server against server with compiled clients, and four shards queried at once (P107 objections 1 and 8) (2026-12-14)
+
+**Server only** (`lab/vec/srvonly.sh`, library bdf461ec on pg-fold, Qdrant 1.20.3). The objection:
+"take out your Python client and Qdrant ties you". Both servers ran on cores 0 to 2 (`taskset`),
+and the clients on core 3: a C client with libpq and pgvector's binary form, and a Rust client with
+Qdrant's gRPC crate. Each client reads the server's CPU from /proc when its clock starts and
+stops. Qdrant's collection is P106's stronger graph (m 32, ef_construct 256, int8 quantization,
+rescoring), in 2 segments (Qdrant's layout for throughput), loaded once. The order was Qdrant,
+proven, proven, Qdrant; Qdrant's server stayed up, idle, during the proven blocks (it used 0 s of
+CPU over them). proven ran at fixed `proven.probes`. 500 queries of Cohere 1M, k = 10; latency from
+1 client, throughput from 8. Each cell gives the two runs.
+
+| no filter | recall | p50 ms | p95 ms | queries a second | server CPU ms a query |
+|---|---|---|---|---|---|
+| proven, 512 lists | 0.986 | 1.19, 1.39 | 1.98, 2.28 | 2,421, 2,288 | 1.20, 1.28 |
+| Qdrant, ef 64 | 0.981 | 3.36, 2.93 | 7.92, 4.19 | 1,554, 1,536 | 1.70, 1.69 |
+| proven, 1,024 lists | 0.995 | 1.67, 1.71 | 2.79, 2.67 | 1,955, 1,933 | 1.48, 1.47 |
+| Qdrant, ef 128 | 0.993 | 4.99, 4.80 | 12.14, 6.85 | 910, 892 | 3.00, 2.99 |
+| proven, 2,048 lists | 0.998 | 2.14, 2.66 | 3.44, 4.43 | 1,429, 1,289 | 2.04, 2.24 |
+| Qdrant, ef 512 | 0.997 | 12.16, 13.32 | 16.69, 17.82 | 362, 299 | 8.09, 9.82 |
+| Qdrant, ef 16 (its fastest) | 0.845 | 1.63, 1.64 | 2.20, 2.55 | 3,146, 3,676 | 0.84, 0.71 |
+
+| 1 row in 100 passes | recall | p50 ms | p95 ms | queries a second | server CPU ms a query |
+|---|---|---|---|---|---|
+| proven, 4,096 lists | 0.995 | 1.27, 1.67 | 1.90, 2.09 | 2,284, 2,262 | 1.27, 1.29 |
+| Qdrant, ef 64 | 0.993 | 2.17, 2.29 | 3.29, 3.15 | 2,197, 1,895 | 1.18, 1.38 |
+| proven, 6,144 lists | 1.000 | 1.86, 1.69 | 2.49, 2.38 | 1,810, 2,023 | 1.59, 1.45 |
+| Qdrant, ef 128 | 0.997 | 2.96, 3.25 | 3.82, 4.27 | 1,526, 1,409 | 1.73, 1.87 |
+
+Without the Python client, proven still leads at every recall above 0.98 with no filter: 1.5 to 4.8
+times the queries a second and 1.3 to 4.8 times less server CPU a query. Under 1 in 100 near 0.995
+the two are even on server CPU (1.18 to 1.38 against 1.27 to 1.29 ms), and proven's lead is in
+latency (p50 1.27 to 1.67 against 2.17 to 2.29 ms) and 3% to 21% in queries a second. Qdrant's
+fastest setting gives more queries a second than any proven setting run here, at recall 0.845.
+
+Qdrant again in its own segment count (5 segments, its layout for low latency): with no filter it
+was slower at every recall (0.986 at 3.48 ms and 624 queries a second); under 1 in 100 it found
+0.9998 from ef 64 up at a p50 of 1.70 to 1.84 ms, 1,371 to 1,492 queries a second and 1.89 to 2.09 ms
+of server CPU a query, against proven's 1.000 at 1.69 to 1.86 ms, 1,810 to 2,023 a second and 1.45 to
+1.59 ms. This collection's load waited 70 minutes on a last small segment that Qdrant never indexed
+(below its `indexing_threshold`) until we lowered the threshold by hand, so its `ready_s` is not a
+load time; the searches ran after it was indexed. The C client spent 0.04 ms of CPU a query, the
+Rust gRPC client 0.09 to 0.28 ms.
+
+**Four shards queried at once inside Postgres** (`lab/vec/shards.py fdw`, pg-sb, library bdf461ec).
+Cohere 1M split by id % 4 over four Postgres clusters on this machine, each with a proven index, and a
+coordinator. 100 queries, exact search; every way gave the exact global top 10 (0 mismatches).
+
+| way | p50 ms | p95 ms |
+|---|---|---|
+| plain query on a partitioned table of foreign tables | 185.4 | 263.9 |
+| `nearest(q, k)`: postgres_fdw with the LIMIT sent to each shard, one shard after another | 46.3 | 68.6 |
+| `nearest_seq(q, k)`: dblink, one shard after another (the control) | 39.5 | 60.3 |
+| `nearest_par(q, k)`: dblink's asynchronous calls, the four shards at once | 10.2 | 16.3 |
+
+dblink ships with Postgres (contrib), so a coordinator can ask its shards at once with no extension
+beyond it: 3.9 times faster than the same calls one after another. The four shards share this
+machine's 4 cores, so this shows the coordinator's side, not what four machines would give. The same
+two postgres_fdw ways took 106.8 and 29.6 ms on 2026-12-03 on an older library; we did not find why
+today's run is slower; the dblink pair ran in the same minute as the postgres_fdw pair, so their
+comparison stands.
