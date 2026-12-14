@@ -11171,3 +11171,93 @@ fixed (P124).
 - NaN is one value: `x8 = 'NaN'` finds every NaN, as Postgres does.
 
 Commits: pg_proven `b06025b` (with P124's limit).
+
+## P126. Round 15: a flat spectrum, proven against HNSW and VectorChord (objection "fast only on LLM embeddings") (2026-12-14)
+
+**The objection.** proven codes each vector on the principal axes of the rows, and spends its bits on the axes
+with the most variance. Embeddings from language models put much of their variance in few axes. A reviewer
+argued that proven is fast only because of that, and that on vectors whose variance is spread evenly a graph
+index (HNSW) wins.
+
+**The data.** `lab/vec/whiten.py` makes two sets from the first 500,000 rows of Cohere 1M (the rows are
+shuffled at the source, so a prefix is a fair sample), with the same 1,000 queries put through the same map:
+- `cohere-500k-white`: each row less the mean, turned onto the principal axes, each axis scaled to the same
+  variance, then unit length again. No embedding model makes vectors like this: it is the worst case.
+- `cohere-500k-half`: the same with each axis scaled by 1 / sqrt(variance) ** 0.5, half way.
+- `cohere-500k`: the rows as they are, the control.
+
+`lab/vec/spectrum.py` measures how each set spreads its variance (100,000 rows, unit length for cosine): the
+share in the leading 64 axes, the participation ratio (the "effective number of axes", (sum of
+eigenvalues)^2 / sum of their squares), and the axes that hold 50% and 90%. Contrast is the median distance
+to the 10th nearest row over the median distance to a random row (200 queries): near 1, every row is about
+as far as any other.
+
+| Set | d | Share in 64 axes | Effective axes | Axes for 50% / 90% | Contrast |
+|---|---|---|---|---|---|
+| SIFT 500k | 128 | 0.934 | 8.4 | 5 / 51 | 0.177 |
+| Cohere 1M (and its 500k prefix) | 768 | 0.504 | 149.7 | 64 / 241 | 0.454 |
+| GloVe 1M | 200 | 0.429 | 172.8 | 79 / 172 | 0.617 |
+| Cohere 500k, half whitened | 768 | 0.288 | 370.1 | 138 / 414 | 0.609 |
+| Cohere 500k, whitened | 768 | 0.097 | (not run: the file was removed after its run) | | 0.700 |
+
+(whiten.py's own numbers for the whitened set: 0.097, 0.190 and 0.369 of the variance in the leading 64, 128
+and 256 axes.) The half-whitened set spreads its variance more evenly than any real set we ran.
+
+**The run.** `lab/vec/flat.sh` on pg-fold, library bdf461ec, one table and one index at a time, through
+bench.sh: pgbench.py's settings for proven (lists searched, `proven.probes`, from 32 to every list, and the
+targets `proven.recall` 0.9, 0.95 and 0.99), HNSW at m 16 (ef_construction 200) and m 32 (400), and
+VectorChord with probes taken up to all of its 2,000 lists (`vchordrq_deep`). 200 queries, k = 10, one client,
+median of three timed passes after a warm pass. The ground truth is exact.
+
+Half whitened (ms is the median):
+
+| Recall near | proven | HNSW m 16 | HNSW m 32 | VectorChord |
+|---|---|---|---|---|
+| 0.91 | 0.911 in 1.24 (128 lists) | 0.8945 in 2.19 | 0.918 in 2.87 | 0.9235 in 3.26 |
+| 0.945 | 0.944 in 1.39 (256) | 0.943 in 2.88 | | 0.953 in 5.34 |
+| 0.965 to 0.97 | 0.9645 in 1.75 (512) | 0.971 in 4.55 | 0.967 in 4.40 | 0.974 in 9.66 |
+| 0.986 to 0.989 | 0.9855 in 2.20 (1,024) | 0.989 in 8.52 | 0.9875 in 7.62 | 0.9865 in 17.8 |
+| 0.995 to 0.9975 | 0.9965 in 2.88 (`recall = 0.99`) | 0.9975 in 24.8 | 0.9975 in 13.0 | 0.995 in 27.8 |
+| exact | 49.6 (sequential scan 1,565) | | 1.000 in 43.7 | 0.9985 in 52.5 |
+| build | 37.9 s | 485 s | 1,572 s | 51.6 s |
+
+proven is the fastest at each recall: 2.5 times HNSW m 32 near 0.967, 3.5 times near 0.987, 4.5 times near
+0.997. Its exact search (49.6 ms) is 3.3 times its time on the plain rows (15.1 ms).
+
+Whitened:
+
+| Recall near | proven | HNSW m 16 | HNSW m 32 | VectorChord |
+|---|---|---|---|---|
+| 0.82 | 0.8225 in 4.77 (1,024 lists) | 0.857 in 2.25 | 0.84 in 2.53 | 0.8265 in 2.32 |
+| 0.92 | 0.9165 in 8.06 (`recall = 0.9`) | 0.922 in 3.00 | 0.9235 in 3.50 | 0.9245 in 7.39 |
+| 0.98 | 0.9775 in 11.4 (`recall = 0.95`) | 0.981 in 8.66 | 0.981 in 9.06 | 0.980 in 32.2 |
+| 0.99 to 1 | 1.000 in 107.6 (`recall = 0.99`: every list) | 0.9945 in 15.5 | 0.9925 in 15.6 | 0.9955 in 59.6 |
+| exact | 108.5 (sequential scan 1,739) | 0.9985 in 41.8 | 1.000 in 84.4 | |
+| build | 52.0 s | 582 s | 2,302 s | 56.5 s |
+
+Here HNSW wins: 2.7 times proven near 0.92, 1.3 times near 0.98, and from 0.99 up proven searched every
+list (its exact search, 107.6 ms) where HNSW m 16 found 0.9945 in 15.5. VectorChord is slower than HNSW
+throughout, and slower than proven near 0.98 (32.2 ms against 11.4).
+
+Plain rows (the control): proven 0.951 in 1.23 ms, 0.977 in 1.36, 0.9965 in 2.01; HNSW m 16 0.9745 in 4.74 and
+0.9955 in 14.4; HNSW m 32 0.975 in 4.27 and 0.997 in 12.7; VectorChord 0.985 in 6.02 and 0.9935 in 11.4.
+
+**What this shows.** The objection holds at the extreme and fails before it. proven's lead shrinks as the
+variance spreads: about 7 times HNSW near 0.997 on the plain rows, 4.5 times on the half-whitened rows, and a
+loss on the whitened rows, where every axis has the same variance and the rows stand out little from each
+other (contrast 0.700, against 0.454 for the plain rows). On the sets we measured, effective axes (the
+participation ratio) placed the result better than the share in the leading 64 axes did: proven won on
+SIFT (8 effective axes), Cohere (150), GloVe (173) and the half-whitened rows (370 of 768), and lost on the
+whitened rows (all 768 equal). This is five points, not a law. No real embedding set we know of is as flat
+as the whitened one; a user can run spectrum.py on their own rows to see where they fall.
+
+**The recall target missed.** On the half-whitened rows `proven.recall = 0.95` found 0.944, under its target.
+That target reads the build's recall table, measured on the index's own rows, which is not a bound for other
+queries (pg_proven README, "Recall"). The answer there is `proven_calibrate` on a sample of real queries:
+`lab/vec/flatcal.sh` calibrates each set's index on queries 200 to 699 and times queries 0 to 199 against
+the stored table. It is queued; its results go below. On the whitened rows the targets overshot (0.9 found
+0.9165, 0.95 found 0.9775) and so cost time: 0.95 searched 11.4 ms where 0.9775 by HNSW took 8.66.
+
+**Caveats.** One machine, one client, 200 queries. The three sets ran in one run of flat.sh (19:29 to
+22:24); spectrum.py and the pg_proven build that ran in that time ran between timed steps (work.sh), not
+beside them.
