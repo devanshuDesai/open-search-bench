@@ -10502,6 +10502,134 @@ two postgres_fdw ways took 106.8 and 29.6 ms on 2026-12-03 on an older library; 
 today's run is slower; the dblink pair ran in the same minute as the postgres_fdw pair, so their
 comparison stands.
 
+## P119. Round 17: the gap after a failover at defaults, and two fixes (P115 objection 2) (2026-12-14)
+
+P115's second objection: after a failover, a restore or an automatic REINDEX at default settings,
+queries run as full scans for minutes. `lab/vec/gaptest.py` measures it. A primary builds a proven
+index on 250,000 Cohere rows (halfvec(768)), streams to a standby, and takes 250,000 more rows,
+which start the automatic REINDEX (P59). Once the standby has replayed it, the test stops the
+primary and promotes the standby (or, in `restore_nocache`, starts a base backup taken without
+cache files). From the promote, 100 clients send 100 queries a second, open loop, each with
+`statement_timeout = 500ms`, until 60 s after the first index scan (at most 300 s). The test logs
+latency from the time a query was due, and "bad seconds": seconds with a timeout or a p99 over
+50 ms. 4 cores, pg-sb (Postgres 18.7).
+
+**Old library (bdf461ec).** The rebuild from the table took 9.7 s when the queries waited for it
+(`wait30`), and 86 to 104 s when every query read the table itself:
+
+| variant | first index scan (s) | rebuild (s) | answered / sent | timeouts | p50 before (ms) | p50 / p99 after (ms) | bad seconds |
+|---|---|---|---|---|---|---|---|
+| default | 104.5 | 104.4 | 6,013 / 16,452 | 10,439 | 516.9 | 20.9 / 230.7 | 111 |
+| preload | 88.6 | 90.2 | 6,037 / 14,854 | 8,817 | 519.1 | 16.6 / 223.4 | 93 |
+| wait30 | 1.3 | 9.7 | 5,067 / 6,126 | 1,059 | 501.7 | 22.4 / 979.3 | 18 |
+| codes_in_pages | 1.3 | (none) | 0 / 6,126 | 6,126 | 502.8 | 502.6 / 505.2 | 62 |
+| restore_nocache | 87.3 | 86.5 | 6,053 / 14,727 | 8,674 | 511.9 | 16.2 / 41.6 | 90 |
+
+(In `wait30` and `codes_in_pages` the first "index scan" is a scan that started to wait.
+`preload` started its rebuild 2.3 s before the promote, from the replayed REINDEX, and still took
+90 s: the queries' table passes took the CPU after the promote.)
+
+Two findings:
+
+1. **The table passes starve the rebuild.** A sequential scan of 500,000 rows takes about 0.4 s
+   of one core; 100 a second need 40 cores. The four cores went to the scans, which mostly timed
+   out, and the worker got a fraction of one. P74 listed "a limit on the number of table passes at
+   once" as not built.
+2. **`codes_in_pages` never answered.** A format 4 index makes its cache from its pages, and the
+   querying backend did that work itself, under the fold lock. Each query's 500 ms timeout ended
+   the work, and the next query started it again: 0 of 6,126 queries answered in 61 s. Any
+   `statement_timeout` shorter than the making (about a minute at 10M rows) would do the same,
+   forever. This is a defect in the layout the README recommended for standbys that serve many
+   queries.
+
+**Fixes (pg_proven 04063af, then c39e4ef after a review; library fb1eb542).**
+
+1. `proven.rebuild_wait` now defaults to -1. At -1 the planner keeps the index while the worker
+   runs, and a scan reads the table only if fewer than `proven.rebuild_passes` scans of that index
+   (new, default 1) read it on the node; the others wait for the cache or a free pass. With no
+   rebuild under way (none could start, or the last failed) a scan reads the table at once, as
+   before. 0 and above keep their meaning.
+2. A format 4 scan with no cache file asks the rebuild worker to make it and waits; a timeout ends
+   the scan's wait, not the work.
+
+A sub-agent reviewed 04063af and found faults; c39e4ef fixes them:
+
+- A scan held its pass to its end, so a cursor left open after its FETCH, or a query that went on
+  after its index scan, blocked every other scan of the index. Now a scan holds its pass only
+  while it reads the table.
+- A UNION ALL of two scans of one index waited for the pass its own backend held, until the
+  rebuild ended. Passes of one lock group (a query's leader and its parallel workers) no longer
+  count against each other.
+- A scan waited for the worker on a latch, which the deadlock detector does not see. If the
+  worker's lock queued behind the scan's own transaction (a LOCK TABLE in it, or an ALTER TABLE
+  queued behind it), the scan waited until its statement_timeout. Now a scan stops waiting once
+  the worker has waited for a lock for 1 s: it reads the table, or makes the format 4 cache
+  itself.
+- A slot left in STARTING by a worker that never ran was not reclaimed while scans waited; a
+  format 4 cache the worker could not publish (a rebuild during a standby's replay of a fold)
+  made each query start the worker again. Both are fixed.
+
+once.py on fb1eb542: Q1, Q1b, Q1c, Q1d, Q1e and Q2, 14 checks, all pass. Q1c checks one pass at a
+time (a test hook holds a scan in its read), a cursor left open that holds none, a third scan
+that ends at its statement_timeout, a pass given back when its backend is terminated, and a
+failed rebuild. Q1d: a 100 ms timeout against a cache that takes 0.2 s: one timeout, then
+answers. Q1e: a UNION ALL of two scans of one index answers in 0.21 s while the rebuild is held;
+a format 4 scan behind a queued ALTER TABLE answers in 1.83 s, and one inside `LOCK TABLE ...
+ACCESS EXCLUSIVE` in 1.30 s, each with a sequential scan's rows. On bc350bc0 (04063af) all three
+Q1e checks fail: each query ran until its statement_timeout (20 s, 30 s, 30 s).
+
+**New library (fb1eb542).** The same test, `lab/vec/gaptest.py` in pg-room-new (Postgres 18.7), one
+run of each variant (`wait30` left out: -1 is now the default):
+
+| variant | first index scan (s) | rebuild (s) | answered / sent | timeouts | p50 before (ms) | p50 / p99 after (ms) | bad seconds |
+|---|---|---|---|---|---|---|---|
+| default | 1.3 | 8.3 | 5,306 / 6,126 | 820 | 501.8 | 13.6 / 502.6 | 10 |
+| preload | 1.3 | 8.3 | 5,469 / 6,126 | 657 | 501.4 | 14.9 / 502.3 | 9 |
+| codes_in_pages | 1.3 | (none) | 6,036 / 6,128 | 92 | 501.1 | 14.0 / 33.7 | 2 |
+| restore_nocache | 1.3 | 8.9 | 5,224 / 6,126 | 902 | 501.1 | 14.4 / 502.8 | 10 |
+
+(The first "index scan" is now a scan that started to wait, in every variant. `preload` started
+its rebuild 1.7 s before the promote, from the replayed REINDEX.)
+
+- **The rebuild no longer starves.** It took 8.3 s at defaults, against 104.4 s on the old library
+  and 9.7 s for the old `wait30`. One scan at a time read the table; the others waited and left
+  the CPU to the worker. The bad seconds fell from 111 to 10 (default), from 93 to 9 (preload)
+  and from 90 to 10 (restore_nocache, a rebuild of 8.9 s against 86.5 s).
+- **The queries that waited still timed out.** Each had a 500 ms `statement_timeout` and the
+  cache took 8.3 s, so the queries due in those seconds ended at their timeout: 694 at defaults
+  after the first index scan. In 5-second bins at defaults: 4 of 499 answered in the first 5 s,
+  175 of 500 in the next, then 500 of 500 in every bin, p99 26 to 34 ms. A client with a timeout
+  longer than the rebuild gets the index's answer when the cache is there; one with a shorter
+  timeout gets an error, where the old library gave it a slow exact answer or, under this load,
+  the same error.
+- **`codes_in_pages` answers.** 6,036 of 6,128 queries, against 0 of 6,126. The format 4 cache
+  came from the worker 1.0 s after the promote (the last timeout), and the timed-out scans did
+  not start the work again.
+
+**What this does not fix.**
+
+- **A wait as long as the rebuild.** Queries due while the cache is made wait for it, or end at
+  their timeout. Here that was 8 to 9 s at 500,000 rows. At 10M rows the rebuild takes about 3
+  minutes (REPORT; not measured with this library), so clients wait that long or fail. A standby
+  that must answer at once still needs `codes_in_pages = true` (2 bad seconds here, at twice the
+  disk).
+- **One slow exact answer at a time.** With `proven.rebuild_passes` at 1, one scan reads the
+  table (0.4 s of a core at 500,000 rows, 9 to 12 s at 10M by REPORT) and the rest wait. More passes answer
+  more queries from the table and slow the rebuild.
+- **A fault the logs showed.** In every variant with a rebuild, the server log's last lines were
+  eight to sixteen rebuild workers started within 50 ms, each of which found the cache made and
+  ended. A scan that waited at -1 called the rebuild's start again each time it looked; once the
+  rebuild was done, that started a new worker instead of reading the new cache, and the scan went
+  on waiting for a table pass or its timeout. Here every query had a 500 ms timeout, which ended
+  each such wait; the workers were not counted. A client with no timeout waits for a table pass,
+  one scan at a time, after the cache is there, and starts workers all the while. Fixed in pg_proven 07d0ad0 (a waiting scan looks for the
+  cache first when the rebuild is done); once.py Q1f holds two scans behind a held table pass,
+  ends the rebuild, and checks that both return the cache's rows within 5 s while the pass is
+  still held and that no rebuild starts after. On fb1eb542 neither scan returned within 30 s, and
+  13,918 rebuild workers started after the cache was made; on the fixed build both returned at
+  once and none started.
+- Measured at 500,000 rows only, one run each, 4 cores.
+
 ## P120. Round 17: how many queries find half their neighbours, at equal mean recall (P115 objection 4) (2026-12-14)
 
 P115's fourth objection: recall is a mean. A mean of 0.95 can hide queries that find 5 of their
