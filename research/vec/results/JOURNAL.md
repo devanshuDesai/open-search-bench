@@ -9816,7 +9816,7 @@ claim against the journal before changing anything.
    quantization against proven, both under a memory limit.
 3. "The build you would ship has never run for long." The one-hour soak predates the read checks,
    the current cache layout and masks. Plan: a long soak on the mask build with a standby, autovacuum
-   writing masks, and rebuilds.
+   writing masks, and rebuilds. (Done: P111.)
 4. "The recall setting misses its target as the table grows" (P104). Plan: `proven_calibrate` at 2M
    and 4M (queued; the first try failed on a catalog made before the function joined version 0.3.0),
    then a finer build-time table if calibration is the only fix. (Done: P110.)
@@ -10048,3 +10048,102 @@ What this shows:
 Limits. One machine, one client, 200 timed queries and one sample of 500. The build's table is
 still optimistic past 1M rows on this data: a user who has no sample of real queries gets P104's
 misses. HNSW was not measured past 1M (P104).
+
+## P111. Round 16: four hours of writes on the mask build, with a hot standby (2026-12-14)
+
+The objection (P107, item 3): "The build you would ship has never run for long. The one-hour soak
+predates the read checks, the current cache layout and masks."
+
+`lab/vec/soak.py` ran for four hours on pg-sb (Postgres 18.7) with pg_proven library bdf461ec, the
+mask build (P105). Settings: `SOAK_S=14400 CHECK_S=120 RATE=150`, `wal_keep_size` and
+`max_wal_size` 1 GB, `shared_buffers` 1 GB. The other settings are the one-hour soak's (REPORT,
+"An hour of writes with a hot standby"):
+
+- A primary and a streaming standby on this machine, with `hot_standby_feedback` on, pg_proven
+  preloaded with `proven.preload`, `proven.replaced_cache_keep = 0`, and autovacuum on with a 10 s
+  naptime.
+- The table `s (id int, embedding halfvec(768))` with a proven index (`halfvec_cosine_ops`). It
+  started with 200,000 rows of Cohere 1M.
+- Two writers. Each transaction inserts 50 new rows, deletes 50 at random and gives 25 a new
+  vector, with pauses that hold the total near 150 rows a second. New vectors come from the rows
+  of Cohere 1M past 200,000, each used once. When all 800,000 were used, about 2.5 hours in, the
+  writers used the same rows again with noise added (standard deviation 0.004 a coordinate), so
+  that no two rows are alike. The run used 1,302,600 new vectors.
+- One reader on each node, at `proven.recall` 0.95, with no pause.
+- Every 2 minutes, on each node in one REPEATABLE READ snapshot: 10 queries by the index searching
+  every list, compared with a sequential scan, then the same 10 at 0.95, scored against the exact
+  10. At the end, the same on 100 other queries.
+
+| | primary | standby |
+|---|---|---|
+| checks | 116 | 116 |
+| queries where the exact index scan differed from the sequential scan | 0 of 1,160 | 0 of 1,160 |
+| final 100 queries: differed | 0 | 0 |
+| index in the plan | at every check | at every check |
+| reader queries | 10.1 million | 8.6 million |
+| recall at 0.95, mean of the checks (lowest check) | 0.954 (0.84) | 0.954 (0.84) |
+| checks below 0.95 | 37 of 116 | 38 of 116 |
+| recall at 0.95, final 100 queries | 0.966 | 0.966 |
+| largest backend memory, peak (at the end) | 144 MB (66) | 72 MB (43) |
+| cache files | 1 at every check | 1 at every check |
+
+The rows went from 200,185 to 631,798, with 2,171,000 rows changed (154 a second, median), and the
+table from 329 MB to 1,084 MB. The standby's replay lag was 0 MB at every check. There were no
+server errors, panics or client errors. Neither server log holds an ERROR, a WARNING or a PANIC.
+The only FATAL line is the standby's WAL receiver at the shutdown. Autovacuum ran 12 times. A mask
+was in place at 3 of the checks, and a later fold replaced each one with a whole cache. No invalid
+index was left at the end.
+
+The worker rebuilt the index twice, with no step by hand:
+
+- 04:24:43 (about 3,750 s in). The index held 495,315 rows, 2.5 times the 200,000 that its lists
+  were made from (vacuum had removed 218,754 of them). REINDEX CONCURRENTLY took 26.0 s.
+- 06:45:29 (about 12,200 s in). The index held 894,213 rows, 3.2 times the 275,652 (vacuum had
+  removed 342,239). REINDEX CONCURRENTLY took 72.5 s.
+
+Neither node gave a wrong answer before, during or after a rebuild. The standby replayed both.
+
+Latency by hour. Each cell gives the median, over the hour's checks, of each check's median and
+p99, then the highest p99 of the hour, in ms. Hour 4 is one check.
+
+| hour | primary: median, p99, highest p99 | standby: median, p99, highest p99 | recall (both) |
+|---|---|---|---|
+| 0 | 1.10, 3.85, 5.01 | 1.31, 4.72, 6.03 | 0.957 |
+| 1 | 1.17, 3.89, 5.27 | 1.33, 4.67, 6.61 | 0.938 |
+| 2 | 1.20, 3.68, 5.41 | 1.37, 4.58, 6.89 | 0.958 |
+| 3 | 1.46, 5.64, 7.89 | 1.73, 6.47, 8.87 | 0.963 |
+| 4 | 1.50, 4.11, 4.11 | 1.55, 4.81, 4.81 | 1.000 |
+
+What this shows:
+
+- **No wrong answers in four hours.** On each node, 1,160 exact comparisons at the checks and 100
+  at the end gave 0 differences. This includes two automatic rebuilds, 12 autovacuums, masks, and
+  folds that replaced the masks.
+- **Recall held on average, with a wide spread between checks.** The mean over 1,160 queries a node
+  was 0.954 for the target 0.95, and the final 100 queries found 0.966. A check has only 10
+  queries, so one check moves by several points: 37 and 38 of the 116 checks were below 0.95, the
+  lowest 0.84. Hour 1 averaged 0.938. The low checks are scattered through the run and do not
+  cluster at the rebuilds.
+- **Loss: the time rose as the table grew.** The primary's median went from about 1.1 ms in the
+  first hour to 1.5 ms in the last, as the live rows grew 3.2 times. Its highest p99 was 7.89 ms
+  (the standby's 8.87 ms) near the end of hour 3, before the 12th autovacuum. One reader with no
+  pause did 111,601 queries in the first 2-minute check and 77,155 in the last on the primary
+  (31% fewer). On the standby it did 105,116 and 71,687 (32% fewer).
+- **The time rose between autovacuums and fell after most of them, most on the standby.** In the
+  check where an autovacuum ran, the standby's median fell by 0.32 to 0.57 ms after 9 of the 12
+  (for example from 1.50 to 1.03 ms), and by 0.05 ms or less after the other 3. The primary's
+  median fell by 0.07 to 0.18 ms after 8 of the 12, and did not fall after the other 4.
+  One explanation is the dead rows that searches pass over until a vacuum removes them. At the
+  default `autovacuum_vacuum_scale_factor` (0.2), dead rows can grow to a fifth of the table before
+  autovacuum starts. We did not test a lower scale factor. We did not run HNSW or VectorChord in
+  the same soak, so we cannot say how much of the rise is particular to proven.
+- **Against the one-hour soak** (pg_proven 56e6926): the same result for correctness, on the build
+  we would ship. This run is four times as long, at half the write rate (154 rows a second against
+  310), with two rebuilds and masks. The one-hour soak's median rose from 0.63 to 1.10 ms as its
+  table grew 1.9 times.
+
+Limits. One machine. The primary, the standby, the writers and the readers share 4 cores, and
+there is no network between the nodes. One reader a node. 10-query checks. Four hours, not days.
+No soak of HNSW or VectorChord to compare. The noise phase of the last 1.5 hours makes new vectors
+that lie near earlier ones. Logs: `research/vec/results/log.tsv` (rows `soak`, build `pg-sb`, from
+2026-12-14T03:24).
