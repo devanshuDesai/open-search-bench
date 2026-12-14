@@ -11,6 +11,9 @@
 # Installs the nightly toolchain, removes it, Miri's sysroots and the build directories at the end (the disk holds
 # about 8 GB). Each cargo step runs through work.sh (never beside a timed benchmark).
 # Run as: bash lab/vec/sanitize.sh [KERNEL_DIR]   (default /root/vecbench/proven-push)
+# SANITIZE_SKIP_ASAN=1 runs only Miri. SANITIZE_OWN_NIGHTLY=1 uninstalls nightly at the end even if it was installed
+# before this run (a run that was stopped and started again). MIRI_TIMEOUT limits each Miri run (default 1800 s); the
+# limit starts when work.sh lets the run start, not while it waits behind other work.
 K=${1:-/root/vecbench/proven-push}
 L=${SANITIZE_LOG:-/root/vecbench/sanitize.log}
 T=/root/vecbench/target-san
@@ -21,6 +24,7 @@ free_gb() { df --output=avail -BG / | tail -1 | tr -dc 0-9; }
 [ "$(free_gb)" -ge 5 ] || { say "only $(free_gb) GB free: stop"; exit 1; }
 OWN_NIGHTLY=0
 rustup toolchain list | grep -q '^nightly' || OWN_NIGHTLY=1
+[ "${SANITIZE_OWN_NIGHTLY:-0}" = 1 ] && OWN_NIGHTLY=1
 cleanup() {
   rm -rf -- $T "$HOME/.cache/miri"
   [ $OWN_NIGHTLY = 1 ] && rustup toolchain uninstall nightly >> $L 2>&1
@@ -30,6 +34,7 @@ trap cleanup EXIT
 rustup toolchain install nightly --profile minimal --component miri,rust-src >> $L 2>&1 || { say "nightly install failed"; exit 1; }
 cd $K || exit 1
 say "kernel $(git rev-parse --short HEAD), $(rustc +nightly --version)"
+if [ "${SANITIZE_SKIP_ASAN:-0}" != 1 ]; then
 say "asan"
 ( export CARGO_TARGET_DIR=$T/asan RUSTFLAGS="-Zsanitizer=address -C target-cpu=native" RUSTDOCFLAGS="-Zsanitizer=address" \
     CARGO_PROFILE_RELEASE_LTO=false CARGO_PROFILE_RELEASE_DEBUG=line-tables-only CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 \
@@ -39,6 +44,7 @@ say "asan"
 say "asan rc=$? :: $(grep -E '^test result' $L.asan | awk '{p+=$4; f+=$6; i+=$8} END {print p" passed, "f" failed, "i" ignored"}') in $(grep -c '^test result' $L.asan) binaries, $(grep -c 'ERROR: AddressSanitizer' $L.asan) ASan reports"
 grep -B2 -A30 "ERROR: AddressSanitizer" $L.asan | head -60 >> $L
 rm -rf -- $T/asan
+fi
 LIB="scan::tests::the_sketch_kernel_matches_the_plain_one scan::tests::the_level_kernels_match_the_plain_loops
  scan::tests::the_row_kernels_match_the_plain_ones scan::tests::the_rotation_kernel_matches_the_plain_one
  scan::tests::the_half_rotation_kernels_match_the_plain_one scan::tests::codes_of_four_bits_pack_and_unpack
@@ -52,7 +58,7 @@ miri() {  # name target rustflags cargo-args...
   local name=$1 target=$2 flags=$3; shift 3
   # (-Zmiri-ignore-leaks: rayon's pool threads, which build() starts, never exit; Miri would end the run on them)
   RUSTFLAGS="$flags" CARGO_TARGET_DIR=$T/miri MIRIFLAGS="-Zmiri-env-forward=RAYON_NUM_THREADS -Zmiri-ignore-leaks" RAYON_NUM_THREADS=1 \
-    timeout ${MIRI_TIMEOUT:-1800} $W cargo +nightly miri test --target $target "$@" -- --exact --test-threads=1 > $L.miri 2>&1
+    $W timeout ${MIRI_TIMEOUT:-1800} cargo +nightly miri test --target $target "$@" -- --exact --test-threads=1 > $L.miri 2>&1
   local rc=$?
   local res=$(grep -E '^test result' $L.miri | tail -1)
   local verdict=ok
