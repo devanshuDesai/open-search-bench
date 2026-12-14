@@ -11261,3 +11261,108 @@ the stored table. It is queued; its results go below. On the whitened rows the t
 **Caveats.** One machine, one client, 200 queries. The three sets ran in one run of flat.sh (19:29 to
 22:24); spectrum.py and the pg_proven build that ran in that time ran between timed steps (work.sh), not
 beside them.
+
+
+## P127. Round 18: a standby's fold-forward in a rebuild worker (P124 objection 1), and partitions under writes again (P122) (2026-12-14)
+
+**The fault.** A standby replays the primary's folds as WAL, but its cache file (format 5, not
+WAL-logged) stays at the fold it last made. Its next scan folds that cache forward: it reads the old
+file, adds the rows folded since, and writes a new file (`once::forward`). Before this change the
+scan did that work in its own backend. Under a `statement_timeout` shorter than the fold-forward,
+each query lost its work at its timeout and the next query began again. This is the livelock P119
+fixed for a cache made from the table, here on the fold-forward path. The preload launcher checked a
+standby's databases every five minutes, so on an idle standby the cache could stay behind for up to
+five minutes after a fold.
+
+**The change (pg_proven `d0c9669`).**
+1. **The scan hands its fold-forward to a rebuild worker and waits for it.** A cancel or a timeout
+   then ends only the wait; the worker goes on, and the next query finds its file. The worker shows
+   a new phase, "folding forward", in `proven_rebuild_status`.
+2. **A failed fold-forward.** If the worker finds no file to fold from (a file that fails its
+   checksum) or its fold-forward fails, it reads the table, as for a missing cache. The scan does
+   not wait for that whole rebuild: it goes to the path for a missing cache (`proven.rebuild_wait`).
+3. **A fold replayed meanwhile.** If the worker ends one fold behind (the standby replayed another
+   fold while it worked), the scan starts it again, up to 8 times, then folds forward itself.
+4. **No worker free.** With no background worker slot free, the scan waits up to 10 s for one,
+   then folds forward itself. The path for format 4 caches (P119) waits the same way.
+5. **Preload.** On a standby the launcher checks every database every 30 s (5 minutes on a
+   primary), and a check also hands the fold-forward to a rebuild worker.
+
+A sub-agent reviewed the first version (no compile) and found three faults, all fixed above before
+the tests: the scan waited for a whole table rebuild after a failed fold-forward (item 2); with no
+worker free it fell back to folding forward in the backend at once (item 4); a worker that ended a
+fold behind made the scan fall back (item 3). It also found that the preload check folded forward
+in its own process (item 5).
+
+**Tests (once.py X30, library `4b3224f2`, all pass).** A fault (`fold_forward_slow`) makes each
+fold-forward take 3 s more.
+
+| Case | What it checks | Result |
+|---|---|---|
+| X30 (a) | 1 s `statement_timeout`, 3 s fold-forward | first answer after 3.2 s and 3 timeouts; the fold-forward ran in worker 24275, not the querying backend 24274; 0 of 23 queries differ from a sequential scan |
+| X30 (c) | no worker free at the first try (`no_worker_once`) | the miss logged; answered in 1.1 s; a worker folded forward |
+| X30 (d) | the worker's fold-forward fails (`fold_forward_fail`), its table read held | answered in 0.1 s from the table while the rebuild was held; then the cache made from the table; 0 of 20 differ |
+| X30 (e) | a fold replayed during a 3 s fold-forward | answered in 6.3 s: one worker folded forward to fold 4, a second to fold 5; 0 differ |
+| X30 (b) | preload on, an idle standby, a fold replayed | the fold-forward logged 1.8 s after the replay; 0 of 20 differ |
+
+With X30 the run covered F1, S1, S2, Q1, Q1b to Q1f, B2, X4 and X27: 26 checks passed, 0 failed.
+
+**What this does not fix.**
+- Replay can cancel the worker. A rebuild worker holds a snapshot and AccessShareLock on the table;
+  a replayed conflict (a VACUUM's cleanup, an ACCESS EXCLUSIVE lock) cancels it after
+  `max_standby_streaming_delay` (30 s by default), as it cancels queries, and the worker starts the
+  fold-forward again. A standby with heavy cleanup on the primary and a fold-forward longer than that
+  delay could fail to finish one. We did not run that case here (P128 removes the snapshot).
+- A standby under steady writes stalls at each fold for the length of a fold-forward (P128).
+- The fold-forward still writes a whole new cache file: about 7 GB at 10M rows.
+- With preload off, an idle standby still folds forward only at its first scan after a fold.
+
+**Failover in normal running (P124 objection 1; `lab/vec/gaptest.py`, variants steady,
+steady_preload and steady_hnsw).** Each variant starts from nothing. A primary of 250,000 rows of
+Cohere 1M (halfvec) builds its index, and a hot standby streams from it. The primary then inserts
+250,000 rows more (12 folds for proven). The standby, which served no queries, is promoted, and from
+the promote 100 clients send 100 queries a second with a 500 ms timeout, for 61 s.
+`proven.reindex_growth` is 0, so no automatic REINDEX runs: this is a failover in normal running.
+The comparison is pgvector's HNSW (m 16, ef_construction 64, the defaults).
+
+| Variant | Library | Answered of 6,126 | Timeouts | Bad seconds | Last timeout | After the first scan: p50, p99 |
+|---|---|---|---|---|---|---|
+| proven | `8adacf50` (before `d0c9669`) | 0 | 6,126 | 62 | 61.3 s | all timed out |
+| proven, preload on | `8adacf50` | 5,409 | 717 | 8 | 7.2 s | 13.7, 528.0 ms |
+| proven | `4b3224f2` (`d0c9669`) | 6,004 | 122 | 2 | 1.3 s | 14.1, 46.7 ms |
+| proven, preload on | `4b3224f2` | 6,009 | 117 | 3 | 1.2 s | 14.9, 38.7 ms |
+| HNSW | pgvector | 6,126 | 0 | 1 | none | 5.9, 10.1 ms |
+
+A bad second has a timeout or a p99 over 50 ms. On the old library the promoted node's scans folded
+the cache forward in their own backends: each lost its work at its 500 ms timeout, and no query
+answered in the 61 s. On `4b3224f2` the queries time out only while the worker folds forward, about
+1.2 s at 500,000 rows. That is still a gap, and HNSW has none: its graph is in WAL-logged pages.
+(HNSW's inserts on the primary took 1,744 s for the 250,000 rows, proven's 18 to 19 s.) P128 closes
+the gap.
+
+**Partitions under writes again (P122's run, library `4b3224f2`).** P122's change (one copy of the
+unfolded rows for the node) was meant to fix the run that stopped the server there: 100 partitions
+of 10,000 rows, 241,150 rows written in 30 s, then 64 connections each querying all tenants. The
+same run (`lab/vec/partwrites.py`, `PARTW_MAX_INSERT=241150`), 6.3 minutes:
+
+| Phase | P122's run (library `fb1eb542`) | This run (library `4b3224f2`) |
+|---|---|---|
+| writes | 241,150 rows in 30 s; queries across all tenants p50 222 ms, p99 448 ms; one tenant p50 3.3 ms; 0 folds, no autovacuum run | 241,150 rows in 29 s (8,208 a second); write p50 39.6 ms, p99 158.9 ms; queries across all tenants p50 298 ms, p99 873 ms; one tenant p50 6.0 ms, p99 33.7 ms; 26 folds, 28 autovacuum runs; 10 of 10 exact; no errors |
+| restore, no caches | every partition's index used after 28.1 s; p99 1,977 ms; 27 timeouts of 130 | every partition's index used after 26.6 s; p99 1,936 ms; 14 timeouts of 126; at most 7 rebuild workers; 4 waits for a worker slot |
+| 64 connections | all 64 failed: the OOM killer stopped the server | 64 of 64 answered; query p50 1,940 ms, p99 4,812 ms; per backend RSS 964 MB, of which 11.9 MB its own (anonymous); PSS 30.9 MB |
+| parallel queries | not reached | 1,890 parallel queries, no errors; at most 71 DSM segments of 744; 299 queries across all tenants in fresh connections, p50 198 ms, p99 13,071 ms (each round restarts the server and removes 3 partitions' caches) |
+
+The queries during the writes were slower in this run than in P122's: 298 against 222 ms in
+median across all tenants, 873 against 448 ms at p99, and 6.0 against 3.3 ms for one tenant. This
+run had 26 folds and 28 autovacuum runs during the writes; P122's had none. We do not yet know
+whether the library or the run made the difference: an A/B of the writes phase, the two libraries
+in turn, twice each, is queued.
+
+RSS counts every page of the shared cache files that a backend has mapped; PSS divides each page
+among the processes that map it, so PSS is the backend's fair share. The 64 connections ran 192
+queries across 100 partitions on 4 cores: 16 connections a core, so their latencies include the
+queue for the cores. The p99 of 13 s in the parallel phase is the first query in a
+fresh connection after a restart with 3 caches removed: it waits for those caches (at most 7 rebuild
+workers, 11 waits for a slot) while 16 clients hold the parallel workers.
+
+Commits: pg_proven `d0c9669`.
