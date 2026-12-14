@@ -9564,6 +9564,8 @@ What this shows:
   at 4M 0.9885; the target 0.85 found 0.844, 0.802 and 0.793. Several targets give the same
   lists (the same recall in two rows of a column), because the table is coarse. A user who needs
   0.99 at 2M rows must set 0.995. This is a fault to fix, not a property of IVF; it is open.
+  (P110: with `proven_calibrate` on 500 queries every target holds at 4M, and at 2M all but 0.9
+  and 0.95.)
 - **Fixed cost on this set.** proven's lowest setting took 1.7 to 2.2 ms here, against 0.98 to
   1.10 ms on Cohere 1M (P103 section 4); HNSW's lowest took the same on both. We did not find the
   cause. Two things differ: the queries, and the table (10M rows, its blocks prewarmed into the OS
@@ -9817,7 +9819,7 @@ claim against the journal before changing anything.
    writing masks, and rebuilds.
 4. "The recall setting misses its target as the table grows" (P104). Plan: `proven_calibrate` at 2M
    and 4M (queued; the first try failed on a catalog made before the function joined version 0.3.0),
-   then a finer build-time table if calibration is the only fix.
+   then a finer build-time table if calibration is the only fix. (Done: P110.)
 5. "Your headline rows come from builds you no longer ship." The scorecard and the 10M tables
    predate the read checks. Plan: one pinned build, one session, in turn.
 6. "The cache and mask files are outside the WAL: show a power cut." Every crash test kept the page
@@ -9973,3 +9975,76 @@ are P106's, from the night before on the same machine.
 
 Limits. Not in turn with Qdrant. The clients share the server's 4 cores, and Qdrant's Python
 client costs more CPU than psycopg (P106); the server CPU figures do not include the clients.
+
+## P110. Round 16: `proven_calibrate` at 2M and 4M rows (2026-12-14)
+
+P104 found that `proven.recall` undershoots its target more as the rows grow, because the build
+measures its table of recall against lists with its own rows as queries: at 4M the target 0.85
+found 0.793 and 0.99 found 0.9885. The documented remedy is `proven_calibrate` on a sample of real
+queries. This round runs it. `scale10m.py` with `CALIBRATE=500` (pg-sb, pg10m, library bdf461ec)
+built the same partial indexes as P104, ran `proven_calibrate` on queries 200 to 699 of Cohere
+10M's query set, and timed queries 0 to 199 as P104 did (one client, three timed passes, the middle
+one logged). The calibration took 76 s at 2M and 130 s at 4M.
+
+The build is deterministic: at each list count P104's build (8e9affdf) and this one found the same
+recall on the timed queries. So the lists below for P104 are found from the equal recall, and the
+lists for the calibrated rows from the stored table (the first count whose stored share reaches the
+target).
+
+**2M rows.** Stored table (the mean share less the margin): 128 lists 0.8361, 256 0.9064, 512 0.9523,
+1,024 0.9797, 2,048 0.9923, 4,096 0.9973.
+
+| target | build's table (P104): found, ms | calibrated: lists, found, ms |
+|---|---|---|
+| 0.85 | 0.8015, 2.21 | 256, 0.8840, 2.18 |
+| 0.9 | 0.8840, 2.22 | 256, 0.8840, 2.24 |
+| 0.95 | 0.9405, 2.97 | 512, 0.9405, 2.75 |
+| 0.97 | 0.9770, 3.86 | 1,024, 0.9770, 3.61 |
+| 0.98 | 0.9770, 4.09 | 2,048, 0.9940, 5.52 |
+| 0.99 | 0.9770, 4.31 | 2,048, 0.9940, 5.49 |
+| 0.995 | 0.9940, 5.30 | 4,096, 0.9990, 7.12 |
+
+**4M rows.** Stored table: 128 lists 0.8289, 256 0.8893, 512 0.9394, 1,024 0.9668, 2,048 0.9873,
+4,096 0.9942, 8,192 0.9985.
+
+| target | build's table (P104): found, ms | calibrated: lists, found, ms |
+|---|---|---|
+| 0.85 | 0.7930, 1.94 | 256, 0.8630, 2.27 |
+| 0.9 | 0.8630, 2.34 | 512, 0.9215, 2.81 |
+| 0.95 | 0.9215, 3.01 | 1,024, 0.9675, 3.81 |
+| 0.97 | 0.9675, 3.81 | 2,048, 0.9885, 5.38 |
+| 0.98 | 0.9675, 3.87 | 2,048, 0.9885, 5.44 |
+| 0.99 | 0.9885, 5.45 | 4,096, 0.9960, 7.26 |
+| 0.995 | 0.9885, 5.32 | 8,192, 0.9990, 10.40 |
+
+What this shows:
+
+- **At 4M every target holds.** Calibrated, each target from 0.85 to 0.995 found at least its
+  value (0.863 to 0.999). With the build's table, every target missed.
+- **At 2M two targets still miss.** 0.85 and 0.97 to 0.995 hold; 0.9 found 0.884 and 0.95 found
+  0.9405. Calibration fixed the misses at 0.85, 0.98, 0.99 and 0.995 (0.802, 0.977, 0.977 and
+  0.994 before), and not those at 0.9 and 0.95.
+- **The gap is at few lists.** At 256 and 512 lists the timed queries found 0.012 to 0.026 less
+  than the stored share, at both sizes (2M: 0.884 against 0.906, 0.9405 against 0.952; 4M: 0.863
+  against 0.889, 0.9215 against 0.939). From 1,024 lists the two agree within 0.003. The stored
+  share is a lower bound at about 97.5% confidence for the mean over queries like the sample's;
+  the 200 timed queries are a sample too, with a standard error near 0.01 at these counts. A gap
+  of 0.02 to 0.03 below the bound at two sizes is more than that error explains if the two
+  samples come from one population.
+- **Do the samples differ?** On the 10M truth (`gt.f64`), the timed queries lie slightly farther
+  from their nearest rows than the calibration queries: mean distance to the nearest 0.206
+  against 0.196, local intrinsic dimension (100 nearest) 15.4 against 14.7. A permutation test
+  over the first 700 queries gives p = 0.10 and 0.23: suggestive, not proof. `lab/vec/calgap.py`
+  (written, queued) settles it on one build: it measures the timed queries at fixed lists, and
+  runs `proven_calibrate` on queries 0-199, 200-699 and 700-999. If the calibration's mean on
+  queries 0-199 equals their recall at each count, the measure is right and the samples differ.
+- **The cost of holding a target.** The table doubles the lists at each step, so a target just
+  above a step pays for the next one. At 4M, 0.99 now costs 7.26 ms and finds 0.996 (5.45 ms for
+  0.9885 before); 0.995 costs 10.4 ms for 0.999 (5.32 ms for 0.9885). At 2M, 0.99 costs 5.49 ms
+  for 0.994 (4.31 ms for 0.977). For comparison, HNSW at 1M took 22.0 ms for 0.990 on these
+  queries (P104). Finer steps (for example 1.5 times the lists) would let a target stop nearer
+  its value; not done.
+
+Limits. One machine, one client, 200 timed queries and one sample of 500. The build's table is
+still optimistic past 1M rows on this data: a user who has no sample of real queries gets P104's
+misses. HNSW was not measured past 1M (P104).
