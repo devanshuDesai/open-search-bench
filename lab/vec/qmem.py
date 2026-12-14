@@ -9,33 +9,46 @@ index. The table's other indexes are marked invalid for the run, and the plan is
 for the run (QMEM_SB; huge_pages off, so the cgroup counts it), so most of what Postgres reads sits in the page
 cache, which the cgroup also counts.
 
-Qdrant (the release binary; lab/vec/qdrant.sh, loopback only, telemetry off): a collection with Qdrant's settings
+Qdrant (the release binary; lab/vec/qdrant.sh, loopback only, telemetry off): collections with Qdrant's settings
 for low memory: the vectors on disk (on_disk) as float16 (2 bytes a coordinate, as halfvec stores), the graph on
-disk (hnsw on_disk; m 16 and ef_construct 100, Qdrant's defaults), binary quantization kept in memory (always_ram),
-no payload. ENCODING is one_bit (Qdrant's binary quantization: 96 bytes a vector here) or two_bits, with the query
-as 8-bit scalars (query_encoding scalar8bits; 192 bytes a vector), which Qdrant's documentation gives for fewer
-than 1,024 dimensions. Searches rescore from the vectors on disk (rescore true) at oversampling 2 and 4. The
-storage is on the real disk (QDRANT_STORAGE), not on /dev/shm.
+disk (hnsw on_disk; m 16 and ef_construct 100, Qdrant's defaults), binary quantization kept in memory
+(always_ram), no payload, two segments (default_segment_number 2, max_segment_size 5,000,000 KB: Qdrant's
+setting for throughput, as qdrantbench.py --segments 2). Collections (KIND):
+  one_bit_s8          1-bit codes (96 bytes a vector here), the query as 8-bit scalars (query_encoding scalar8bits)
+  two_bits_s8         2-bit codes (192 bytes a vector), the query as 8-bit scalars
+  two_bits_s8_inline  two_bits_s8 with hnsw inline_storage: copies of the vectors and codes in the graph file,
+                      which Qdrant describes as "reducing amount of random seeks during the search" (types.rs)
+  one_bit             1-bit codes, binary query (Qdrant's plain binary quantization)
+Searches rescore from the vectors on disk (rescore true) at oversampling 2 to 16, hnsw_ef 64 to 512. The server
+runs with its default reads (memory maps), or with KIND:uring, with io_uring for reads from disk
+(storage.performance async_scorer true and io_uring auto: config.yaml, "use io_uring for components with a cold
+memory placement, where reads hit the disk"). Storage is on the real disk (QDRANT_STORAGE), not /dev/shm. Before
+the budgets, the collection must be green with every vector indexed and no optimization running, and its
+configuration as the server reports it is logged.
 
 Memory: each server runs in the cgroup v1 memory controller CG, whose limit is the budget. The cgroup charges its
 processes' anonymous memory, their shared memory (Postgres's buffers) and the page cache they read in. The machine
 has no swap: anonymous memory cannot leave, page cache can. Before each start the cgroup is emptied and the page
-cache is dropped, so no page that another cgroup read serves the server.
+cache is dropped, so no page that another cgroup read serves the server. A start is refused if a Qdrant already
+answers on its port, and after a start the server's process must be in the cgroup.
 
 For each budget and setting: drop the page cache; start the server in the cgroup; run queries 0 to NQ-1 untimed
 (they warm the cache); time queries NQ to 2NQ-1 once, from one client outside the cgroup; stop the server. Logged:
-recall, median, p95 and mean ms; the bytes the server's processes read from storage a query in the timed queries
-(/proc/<pid>/io); the cgroup's peak use, and its anonymous (rss) and page-cache use at the end; failcnt (times it
-reached the limit); OOM kills. A server that does not start, or that the OOM killer stops, is logged as failed.
+recall, median, p95 and mean ms; over the timed queries, the bytes the server's processes read from storage a query
+(/proc/<pid>/io read_bytes: page faults, readahead, pread and io_uring alike), the sectors the disk read a query
+(/sys/block/DEV/stat, all processes), and the cgroup's major faults a query; the cgroup's peak use, its anonymous
+(rss) and page-cache use at the end (Postgres's shared buffers are in the cache figure, and also shown as shmem);
+failcnt (times it reached the limit); OOM kills. A server that does not start, or that the OOM killer stops, is
+logged as failed.
 
-    python -I lab/vec/qmem.py load one_bit|two_bits      (Qdrant, no limit: create and load the collection)
-    python -I lab/vec/qmem.py run qdrant one_bit 2048 1024 512 256
+    python -I lab/vec/qmem.py load KIND                  (Qdrant, no limit: create and load the collection)
+    python -I lab/vec/qmem.py run qdrant KIND[:uring] 2048 1024 512 256
     python -I lab/vec/qmem.py run proven - 2048 1024 512 256
-    python -I lab/vec/qmem.py drop one_bit
+    python -I lab/vec/qmem.py drop KIND
 
 QMEM_SMOKE=1 prints the rows and logs nothing (with a small NQ, a check of the harness).
 """
-import os, subprocess, sys, time
+import os, socket, subprocess, sys, time
 from pathlib import Path
 
 import numpy as np
@@ -48,6 +61,7 @@ from common import Dataset, log, recall
 HERE = Path(__file__).resolve().parent
 CG = Path(os.environ.get("QMEM_CG", "/sys/fs/cgroup/memory/vecbench_qmem"))
 NQ = int(os.environ.get("NQ", "300"))
+DEV = os.environ.get("QMEM_DEV", "vda")
 PG = Path(os.environ.get("VECBENCH_PG", "/root/vecbench/pg-fold"))
 SB = os.environ.get("QMEM_SB", "128MB")
 T, IX = os.environ.get("TABLE", "cohere_1m_s"), os.environ.get("INDEX", "cohere_1m_s_proven")
@@ -55,21 +69,27 @@ DSN = "host=localhost port=28900 user=bench dbname=postgres"
 QENV = {"QDRANT_BIN": os.environ.get("QDRANT_BIN", "/root/vecbench/qdrant-v1.20.3/qdrant"),
         "QDRANT_CONF": os.environ.get("QDRANT_CONF", "/home/user/qdrant/qdrant"),
         "QDRANT_STORAGE": os.environ.get("QDRANT_STORAGE", "/root/vecbench/qdrant-qmem")}
+URING = {"QDRANT__STORAGE__PERFORMANCE__ASYNC_SCORER": "true", "QDRANT__STORAGE__PERFORMANCE__IO_URING": "auto"}
+KINDS = ("one_bit", "one_bit_s8", "two_bits_s8", "two_bits_s8_inline")
 PROVEN = [("recall=0.9", "SET proven.recall = 0.9"), ("recall=0.95", "SET proven.recall = 0.95"),
           ("recall=0.99", "SET proven.recall = 0.99"), ("probes=2048", "SET proven.probes = 2048"),
           ("exact", "SET proven.probes = 0")]
 QDRANT = [(f"hnsw_ef={ef},oversampling={o:g}", dict(ef=ef, oversampling=o))
-          for ef, o in ((64, 2.0), (128, 2.0), (128, 4.0), (256, 4.0), (512, 4.0))]
+          for ef, o in ((64, 2.0), (128, 4.0), (128, 8.0), (256, 8.0), (256, 16.0), (512, 16.0))]
 SQL = f"SELECT id FROM {T} ORDER BY embedding <=> %s::halfvec LIMIT 10"
 SMOKE = os.environ.get("QMEM_SMOKE") == "1"  # print only, log nothing (a check of the harness)
 FLIP = "UPDATE pg_index SET indisvalid = %s WHERE indexrelid = ANY(%s::regclass[])"
 
 
-def collection(encoding):
-    return f"cohere_1m_bq_{encoding}"
+def text(v):
+    return v.decode() if isinstance(v, bytes) else v  # (pg-fold's database is SQL_ASCII: some text comes back as bytes)
 
 
-# --- the cgroup -------------------------------------------------------------------------------------------------
+def collection(kind):
+    return f"cohere_1m_bq_{kind}"
+
+
+# --- the cgroup and the counters ------------------------------------------------------------------------------------
 
 def cg(name, value=None):
     p = CG / name
@@ -92,7 +112,7 @@ def procs():
 
 
 def read_bytes():
-    """Bytes the cgroup's processes have read from storage (/proc/<pid>/io; processes that ended are not counted)."""
+    """Bytes the cgroup's processes have read from storage (/proc/<pid>/io; a process that ended is not counted)."""
     total = 0
     for pid in procs():
         try:
@@ -100,6 +120,15 @@ def read_bytes():
         except (OSError, StopIteration):
             pass
     return total
+
+
+def sectors():
+    """Sectors (512 bytes) the disk has read, all processes (/sys/block/DEV/stat, field 3)."""
+    return int(Path(f"/sys/block/{DEV}/stat").read_text().split()[2])
+
+
+def counters():
+    return read_bytes(), sectors(), int(cg_stat().get("total_pgmajfault", 0))
 
 
 def drop_page_cache():
@@ -124,6 +153,14 @@ def in_cgroup(cmd, env=None, timeout=600):
                           env={**os.environ, **(env or {})}, capture_output=True, text=True, timeout=timeout)
 
 
+def wait_empty(seconds=120):
+    """Waits for every process of the cgroup to end (a stopped server's children)."""
+    end = time.time() + seconds
+    while procs() and time.time() < end:
+        time.sleep(0.5)
+    return not procs()
+
+
 # --- the servers --------------------------------------------------------------------------------------------------
 
 def pg_ctl(*args):
@@ -144,73 +181,99 @@ def pg_connect():
     return c
 
 
-def q_start():
-    return in_cgroup(["sh", str(HERE / "qdrant.sh"), "start"], env=QENV)
+def q_answers():
+    try:
+        with socket.create_connection((qb.HOST, 6333), timeout=1):
+            return True
+    except OSError:
+        return False
+
+
+class Failed(Exception):
+    pass
+
+
+def q_start(uring=False, limited=True):
+    """Starts Qdrant (in the cgroup when limited). Refuses if a Qdrant already answers; checks the new process is the
+    one in the pid file, alive, and (limited) in the cgroup."""
+    if q_answers():
+        raise Failed("a Qdrant already answers on port 6333")
+    env = {**QENV, **(URING if uring else {})}
+    cmd = ["sh", str(HERE / "qdrant.sh"), "start"]
+    r = in_cgroup(cmd, env=env) if limited else subprocess.run(cmd, env={**os.environ, **env}, capture_output=True, text=True, timeout=600)
+    if r.returncode != 0:
+        raise Failed((r.stdout + r.stderr).strip().replace("\n", " ")[-200:])
+    pid = int(Path(QENV["QDRANT_STORAGE"] + ".pid").read_text().split()[0])
+    if not Path(f"/proc/{pid}").exists() or (limited and pid not in procs()):
+        raise Failed(f"qdrant pid {pid} not running in the cgroup")
+    return pid
 
 
 def q_stop():
     subprocess.run(["sh", str(HERE / "qdrant.sh"), "stop"], env={**os.environ, **QENV}, capture_output=True)
 
 
-def wait_empty(seconds=120):
-    """Waits for every process of the cgroup to end (a stopped server's children)."""
-    end = time.time() + seconds
-    while procs() and time.time() < end:
-        time.sleep(0.5)
-    return not procs()
-
-
-# --- Qdrant's collection --------------------------------------------------------------------------------------------
-
-def load(encoding):
+def q_ready(name, n, seconds=600):
+    """Waits for the collection to be green with every vector indexed and no optimization running; its info."""
     from qdrant_client import models as m
+    q, end = qb.connect(), time.time() + seconds
+    while time.time() < end:
+        try:
+            info = q.get_collection(name)
+            if info.status == m.CollectionStatus.GREEN and info.points_count == n and (info.indexed_vectors_count or 0) >= n \
+                    and not qb.optimizing(name):
+                return info
+        except Exception:
+            pass
+        time.sleep(0.5)
+    raise Failed(f"collection {name} not ready in {seconds} s")
+
+
+# --- Qdrant's collections -------------------------------------------------------------------------------------------
+
+def load(kind):
+    from qdrant_client import models as m
+    if kind not in KINDS:
+        sys.exit(f"KIND must be one of {KINDS}")
     ds = Dataset("cohere-1m")
-    name = collection(encoding)
-    if subprocess.run(["sh", str(HERE / "qdrant.sh"), "status"], env={**os.environ, **QENV}, capture_output=True).returncode != 0:
-        r = subprocess.run(["sh", str(HERE / "qdrant.sh"), "start"], env={**os.environ, **QENV}, capture_output=True, text=True)
-        print(r.stdout.strip(), r.stderr.strip(), flush=True)
-    q = qb.connect()
-    if q.collection_exists(name):
-        sys.exit(f"collection {name} exists; drop it first")
-    enc = {"one_bit": dict(encoding=m.BinaryQuantizationEncoding.ONE_BIT),
-           "two_bits": dict(encoding=m.BinaryQuantizationEncoding.TWO_BITS,
-                            query_encoding=m.BinaryQuantizationQueryEncoding.SCALAR8BITS)}[encoding]
-    q.create_collection(name, vectors_config=m.VectorParams(size=ds.d, distance=m.Distance.COSINE, on_disk=True, datatype=m.Datatype.FLOAT16),
-                        hnsw_config=m.HnswConfigDiff(on_disk=True),
-                        quantization_config=m.BinaryQuantization(binary=m.BinaryQuantizationConfig(always_ram=True, **enc)))
-    start = time.perf_counter()
-    batch = 1000
-    for lo in range(0, ds.n, batch):
-        hi = min(lo + batch, ds.n)
-        q.upload_collection(name, vectors=np.asarray(ds.base[lo:hi]), ids=list(range(lo, hi)), batch_size=batch, wait=False)
-    loaded = time.perf_counter() - start
-    quiet = None
-    while True:  # ready: every point indexed and status green, or every point loaded and no optimization for 60 s
-        info = q.get_collection(name)
-        done = (info.indexed_vectors_count or 0) >= ds.n and info.points_count == ds.n
-        if done and info.status == m.CollectionStatus.GREEN:
-            break
-        if info.points_count == ds.n and info.status in (m.CollectionStatus.RED, m.CollectionStatus.GREEN) and not qb.optimizing(name):
-            quiet = quiet or time.perf_counter()
-            if time.perf_counter() - quiet >= 60:
-                break
-        else:
-            quiet = None
-        time.sleep(2)
-    ready = (quiet or time.perf_counter()) - start
-    info = q.get_collection(name)
-    du = subprocess.run(["du", "-sm", QENV["QDRANT_STORAGE"]], capture_output=True, text=True).stdout.split()[0]
-    log("qmem_load", ds.name, collection=name, version=qb.version(), encoding=encoding, vectors="on_disk,float16", hnsw="on_disk,m=16,ef_construct=100",
-        points=info.points_count, indexed_vectors=info.indexed_vectors_count, segments=info.segments_count,
-        load_s=f"{loaded:.1f}", ready_s=f"{ready:.1f}", storage_mb=du, status=str(info.status.value))
-    q_stop()
+    name = collection(kind)
+    q_start(limited=False)
+    try:
+        q = qb.connect()
+        if q.collection_exists(name):
+            sys.exit(f"collection {name} exists; drop it first")
+        BQ, QE = m.BinaryQuantizationEncoding, m.BinaryQuantizationQueryEncoding
+        enc = {"one_bit": dict(encoding=BQ.ONE_BIT),
+               "one_bit_s8": dict(encoding=BQ.ONE_BIT, query_encoding=QE.SCALAR8BITS),
+               "two_bits_s8": dict(encoding=BQ.TWO_BITS, query_encoding=QE.SCALAR8BITS),
+               "two_bits_s8_inline": dict(encoding=BQ.TWO_BITS, query_encoding=QE.SCALAR8BITS)}[kind]
+        q.create_collection(name, vectors_config=m.VectorParams(size=ds.d, distance=m.Distance.COSINE, on_disk=True, datatype=m.Datatype.FLOAT16),
+                            hnsw_config=m.HnswConfigDiff(on_disk=True, **({"inline_storage": True} if kind.endswith("_inline") else {})),
+                            optimizers_config=m.OptimizersConfigDiff(default_segment_number=2, max_segment_size=5_000_000),
+                            quantization_config=m.BinaryQuantization(binary=m.BinaryQuantizationConfig(always_ram=True, **enc)))
+        start = time.perf_counter()
+        batch = 1000
+        for lo in range(0, ds.n, batch):
+            hi = min(lo + batch, ds.n)
+            q.upload_collection(name, vectors=np.asarray(ds.base[lo:hi]), ids=list(range(lo, hi)), batch_size=batch, wait=False)
+        loaded = time.perf_counter() - start
+        info = q_ready(name, ds.n, seconds=7200)
+        ready = time.perf_counter() - start
+        du = subprocess.run(["du", "-sm", QENV["QDRANT_STORAGE"]], capture_output=True, text=True).stdout.split()[0]
+        log("qmem_load", ds.name, collection=name, version=qb.version(), kind=kind, vectors="on_disk,float16",
+            hnsw=f"on_disk,m={info.config.hnsw_config.m},ef_construct={info.config.hnsw_config.ef_construct},inline={info.config.hnsw_config.inline_storage}",
+            points=info.points_count, indexed_vectors=info.indexed_vectors_count, segments=info.segments_count,
+            load_s=f"{loaded:.1f}", ready_s=f"{ready:.1f}", storage_mb=du, status=str(info.status.value))
+    finally:
+        q_stop()
 
 
-def drop(encoding):
-    r = subprocess.run(["sh", str(HERE / "qdrant.sh"), "start"], env={**os.environ, **QENV}, capture_output=True, text=True)
-    print(r.stdout.strip(), r.stderr.strip(), flush=True)
-    qb.connect().delete_collection(collection(encoding))
-    q_stop()
+def drop(kind):
+    q_start(limited=False)
+    try:
+        qb.connect().delete_collection(collection(kind))
+    finally:
+        q_stop()
 
 
 # --- the runs -------------------------------------------------------------------------------------------------------
@@ -218,72 +281,69 @@ def drop(encoding):
 def pg_flip(valid_others):
     """Marks the table's other indexes valid or invalid (the server must be running)."""
     with pg_connect() as c:
-        others = [r[0] for r in c.execute("SELECT indexrelid::regclass::text FROM pg_index WHERE indrelid = %s::regclass", (T,)).fetchall()
-                  if r[0] != IX]
+        others = [text(r[0]) for r in c.execute("SELECT indexrelid::regclass::text FROM pg_index WHERE indrelid = %s::regclass", (T,)).fetchall()]
+        others = [o for o in others if o != IX]
         c.execute(FLIP, (valid_others, others))
         return others
 
 
-def run_one(engine, encoding, budget, label, setting, Q, texts, gt):
+def run_one(engine, kind, uring, budget, label, setting, Q, texts, gt, n):
     """One setting at one budget: a fresh start in the cgroup, NQ untimed, NQ timed. Returns the log fields."""
     drop_page_cache()
     prepare(budget)
     oom0 = ooms()
+    c = None
     try:
-        started = (pg_start() if engine == "proven" else q_start())
-        if started.returncode != 0:
-            return dict(status="failed_start", detail=(started.stdout + started.stderr).strip().replace("\n", " ")[-200:],
-                        oom_kills=ooms() - oom0, peak_mib=int(cg("memory.max_usage_in_bytes")) >> 20, failcnt=int(cg("memory.failcnt")))
         n0 = NQ
         if engine == "proven":
+            started = pg_start()
+            if started.returncode != 0:
+                raise Failed((started.stdout + started.stderr).strip().replace("\n", " ")[-200:])
             c = pg_connect()
             cur = c.cursor(binary=True)
             c.execute(setting)
-            plan = " ".join(r[0] if isinstance(r[0], str) else r[0].decode() for r in c.execute("EXPLAIN " + SQL, (texts[0],)).fetchall())
+            plan = " ".join(text(r[0]) for r in c.execute("EXPLAIN " + SQL, (texts[0],)).fetchall())
             if IX not in plan:
-                c.close()
                 return dict(status="wrong_plan", detail=plan[:200])
 
             def ask(i):
                 return [r[0] for r in cur.execute(SQL, (texts[i],), prepare=True).fetchall()]
         else:
-            q = qb.connect()
-            name = collection(encoding)
-            for _ in range(600):  # (the collection loads after the server answers)
-                try:
-                    if q.get_collection(name).points_count:
-                        break
-                except Exception:
-                    pass
-                time.sleep(0.5)
-            stub = q.grpc_points
+            q_start(uring=uring)
+            name = collection(kind)
+            q_ready(name, n)
+            stub = qb.connect().grpc_points
             reqs = {i: qb.request(name, Q[i], **setting) for i in range(2 * n0)}
 
             def ask(i):
                 return [p.id.num for p in stub.Query(reqs[i]).result]
         for i in range(n0):  # warm (untimed)
             ask(i)
-        rb0 = read_bytes()
+        rb0, sec0, mf0 = counters()
         ids, ms = [], np.empty(n0)
         for j, i in enumerate(range(n0, 2 * n0)):
             t = time.perf_counter()
             ids.append(ask(i))
             ms[j] = (time.perf_counter() - t) * 1e3
-        rb1 = read_bytes()
+        rb1, sec1, mf1 = counters()
         st = cg_stat()
-        out = dict(status="ok", recall=f"{recall(ids, gt[n0:2 * n0], 10):.4f}", ms_median=f"{np.median(ms):.3f}",
-                   ms_p95=f"{np.quantile(ms, .95):.3f}", ms_mean=f"{ms.mean():.3f}", nq=n0, timed_from=n0,
-                   mib_read_per_query=f"{(rb1 - rb0) / n0 / 2**20:.3f}",
-                   peak_mib=int(cg("memory.max_usage_in_bytes")) >> 20, rss_mib=int(st["total_rss"]) >> 20,
-                   shmem_mib=int(st.get("total_shmem", 0)) >> 20, cache_mib=int(st["total_cache"]) >> 20,
-                   failcnt=int(cg("memory.failcnt")), oom_kills=ooms() - oom0)
-        if engine == "proven":
-            c.close()
-        return out
+        return dict(status="ok", recall=f"{recall(ids, gt[n0:2 * n0], 10):.4f}", ms_median=f"{np.median(ms):.3f}",
+                    ms_p95=f"{np.quantile(ms, .95):.3f}", ms_mean=f"{ms.mean():.3f}", nq=n0, timed_from=n0,
+                    mib_read_per_query=f"{(rb1 - rb0) / n0 / 2**20:.3f}", disk_mib_per_query=f"{(sec1 - sec0) * 512 / n0 / 2**20:.3f}",
+                    major_faults_per_query=f"{(mf1 - mf0) / n0:.1f}",
+                    peak_mib=int(cg("memory.max_usage_in_bytes")) >> 20, rss_mib=int(st["total_rss"]) >> 20,
+                    shmem_mib=int(st.get("total_shmem", 0)) >> 20, cache_mib=int(st["total_cache"]) >> 20,
+                    failcnt=int(cg("memory.failcnt")), oom_kills=ooms() - oom0)
     except Exception as e:  # (an OOM kill shows here as a lost connection)
-        return dict(status="failed", detail=f"{type(e).__name__}: {e}".replace("\n", " ")[:200], oom_kills=ooms() - oom0,
+        status = "failed_start" if isinstance(e, Failed) else "failed"
+        return dict(status=status, detail=f"{type(e).__name__}: {e}".replace("\n", " ")[:200], oom_kills=ooms() - oom0,
                     peak_mib=int(cg("memory.max_usage_in_bytes")) >> 20, failcnt=int(cg("memory.failcnt")))
     finally:
+        if c is not None:
+            try:
+                c.close()
+            except Exception:
+                pass
         pg_stop() if engine == "proven" else q_stop()
         if not wait_empty():
             for pid in procs():  # (only the processes this run started are in the cgroup)
@@ -291,48 +351,70 @@ def run_one(engine, encoding, budget, label, setting, Q, texts, gt):
             wait_empty()
 
 
-def run(engine, encoding, budgets):
+def run(engine, arm, budgets):
     ds = Dataset("cohere-1m")
     Q = np.asarray(ds.queries, dtype=np.float32)
     texts = ["[" + ",".join(f"{x:.6g}" for x in v) + "]" for v in Q]
     gt = np.asarray(ds.gt)[:, :10]
+    kind, _, io = arm.partition(":")
+    uring = io == "uring"
     settings = PROVEN if engine == "proven" else QDRANT
-    extra = {}
+    flipped = False
+    prepare(0)
     if engine == "proven":
-        prepare(0)
         if pg_start().returncode != 0:
             sys.exit("Postgres did not start")
-        others = pg_flip(False)
-        with pg_connect() as c:
-            db = c.execute("SELECT oid FROM pg_database WHERE datname = current_database()").fetchone()[0]
-            info = c.execute(f"SELECT built_rows, cache_file FROM proven_index_info('{IX}'::regclass)").fetchone()
-            cache = PG / "data-18" / "pg_proven" / str(db) / (info[1] if isinstance(info[1], str) else info[1].decode())
-            extra = dict(index=IX, cache_file_mib=f"{cache.stat().st_size / 2**20:.0f}",
-                         index_pages_mib=c.execute("SELECT pg_relation_size(%s::regclass) >> 20", (IX,)).fetchone()[0],
-                         table_mib=c.execute("SELECT pg_relation_size(%s::regclass) >> 20", (T,)).fetchone()[0],
-                         shared_buffers=SB, build=os.environ.get("RUN_LABEL", ""))
-        pg_stop()
-        wait_empty()
+        try:
+            pg_flip(False)
+            flipped = True
+            with pg_connect() as c:
+                db = c.execute("SELECT oid FROM pg_database WHERE datname = current_database()").fetchone()[0]
+                info = c.execute(f"SELECT built_rows, cache_file FROM proven_index_info('{IX}'::regclass)").fetchone()
+                cache = PG / "data-18" / "pg_proven" / str(db) / text(info[1])
+                extra = dict(index=IX, cache_file_mib=f"{cache.stat().st_size / 2**20:.0f}",
+                             index_pages_mib=c.execute("SELECT pg_relation_size(%s::regclass) >> 20", (IX,)).fetchone()[0],
+                             table_mib=c.execute("SELECT pg_relation_size(%s::regclass) >> 20", (T,)).fetchone()[0],
+                             shared_buffers=SB, build=os.environ.get("RUN_LABEL", ""))
+        finally:
+            pg_stop()
+            wait_empty()
     else:
-        du = subprocess.run(["du", "-sm", QENV["QDRANT_STORAGE"]], capture_output=True, text=True).stdout.split()[0]
-        extra = dict(collection=collection(encoding), encoding=encoding, storage_mb=du, version=Path(QENV["QDRANT_BIN"]).parent.name)
-    print(engine, encoding, extra, flush=True)
+        if kind not in KINDS:
+            sys.exit(f"KIND must be one of {KINDS}")
+        name = collection(kind)
+        q_start(uring=uring, limited=False)
+        try:
+            info = q_ready(name, ds.n, seconds=120)
+            qc = info.config.quantization_config.binary
+            vp = info.config.params.vectors
+            extra = dict(collection=name, kind=kind, io="io_uring" if uring else "mmap", version=Path(QENV["QDRANT_BIN"]).parent.name,
+                         segments=info.segments_count, indexed_vectors=info.indexed_vectors_count,
+                         quant=f"{getattr(qc.encoding, 'value', qc.encoding)},{getattr(qc.query_encoding, 'value', qc.query_encoding)},always_ram={qc.always_ram}",
+                         hnsw=f"on_disk={info.config.hnsw_config.on_disk},inline={info.config.hnsw_config.inline_storage}",
+                         vectors=f"on_disk={vp.on_disk},{getattr(vp.datatype, 'value', vp.datatype)}",
+                         storage_mb=subprocess.run(["du", "-sm", QENV["QDRANT_STORAGE"]], capture_output=True, text=True).stdout.split()[0])
+        finally:
+            q_stop()
+            wait_empty()
+    print(engine, arm, extra, flush=True)
     try:
         for budget in budgets:
             for label, setting in settings:
-                r = run_one(engine, encoding, budget, label, setting, Q, texts, gt)
+                r = run_one(engine, kind, uring, budget, label, setting, Q, texts, gt, ds.n)
                 print(f"  {budget} MiB {label}: {r}", flush=True)
                 if not SMOKE:
                     log("qmem_run", ds.name, engine=engine, budget_mib=budget or "none", setting=label, **extra, **r)
     finally:
-        if engine == "proven":
+        if flipped:
             prepare(0)
             if pg_start().returncode == 0:
-                pg_flip(True)
-                pg_stop()
-                wait_empty()
+                try:
+                    pg_flip(True)
+                finally:
+                    pg_stop()
+                    wait_empty()
             else:
-                print("could not start Postgres to mark the other indexes valid again:", others, flush=True)
+                print("could not start Postgres to mark the other indexes valid again", flush=True)
 
 
 def main():
