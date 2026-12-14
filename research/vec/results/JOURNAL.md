@@ -10038,6 +10038,7 @@ What this shows:
   (written, queued) settles it on one build: it measures the timed queries at fixed lists, and
   runs `proven_calibrate` on queries 0-199, 200-699 and 700-999. If the calibration's mean on
   queries 0-199 equals their recall at each count, the measure is right and the samples differ.
+  (Answered: P112. The samples differ.)
 - **The cost of holding a target.** The table doubles the lists at each step, so a target just
   above a step pays for the next one. At 4M, 0.99 now costs 7.26 ms and finds 0.996 (5.45 ms for
   0.9885 before); 0.995 costs 10.4 ms for 0.999 (5.32 ms for 0.9885). At 2M, 0.99 costs 5.49 ms
@@ -10147,3 +10148,52 @@ there is no network between the nodes. One reader a node. 10-query checks. Four 
 No soak of HNSW or VectorChord to compare. The noise phase of the last 1.5 hours makes new vectors
 that lie near earlier ones. Logs: `research/vec/results/log.tsv` (rows `soak`, build `pg-sb`, from
 2026-12-14T03:24).
+
+## P112. Round 16: why calibrated targets missed at 2M rows (P110 continued) (2026-12-14)
+
+P110 left one question. At 256 and 512 lists, the 200 timed queries (queries 0 to 199 of Cohere
+10M's query set) found 0.012 to 0.026 less than the lower bound that `proven_calibrate` stored from
+500 other queries (200 to 699). Either the samples differ, or `proven_calibrate` measures something
+other than what the searches find. `lab/vec/calgap.py` (pg-sb, pg10m, library bdf461ec) built the
+same partial index at 2M rows (381.5 s; the build is deterministic, so it is P110's index). On that
+one build it searched the timed queries at fixed list counts and counted the true 10 found, and it
+ran `proven_calibrate` on three disjoint samples. Nothing was timed.
+
+Recall of the true 10, mean over each sample, at each list count (the stored lower bound in
+brackets):
+
+| lists | timed queries 0-199, searched | `proven_calibrate` on 0-199 | on 200-699 (P110's sample) | on 700-999 |
+|---|---|---|---|---|
+| 64 | 0.7190 | 0.7190 (0.6825) | 0.7770 (0.7549) | 0.7517 (0.7204) |
+| 128 | 0.8015 | 0.8015 (0.7694) | 0.8546 (0.8361) | 0.8373 (0.8119) |
+| 256 | 0.8840 | 0.8840 (0.8593) | 0.9198 (0.9064) | 0.9053 (0.8860) |
+| 512 | 0.9405 | 0.9405 (0.9229) | 0.9614 (0.9523) | 0.9477 (0.9333) |
+| 1,024 | 0.9770 | 0.9770 (0.9669) | 0.9848 (0.9797) | 0.9757 (0.9666) |
+| 2,048 | 0.9940 | 0.9940 (0.9890) | 0.9950 (0.9923) | 0.9933 (0.9895) |
+| 4,096 | 0.9990 | 0.9990 (0.9963) | 0.9988 (0.9973) | 0.9990 (0.9970) |
+| 8,192 | 1.0000 | 1.0000 (0.9980) | 0.9996 (0.9985) | 1.0000 (0.9987) |
+
+What this shows:
+
+- **The measure is right.** On the timed queries, `proven_calibrate`'s mean equals the recall the
+  searches found at every list count, to four decimals. It measures what a search finds.
+- **The samples differ.** Queries 0 to 199 are harder at few lists than both other samples. At 256
+  lists they found 0.0358 less than queries 200 to 699, and at 512 lists 0.0209 less. With the
+  per-query spread of the timed queries (standard deviation 0.160 at 256 lists, 0.109 at 512), that
+  is 2.7 and 2.3 standard errors of the difference. Against queries 700 to 999 the gap is 0.0213
+  and 0.0072 (1.5 and 0.6 standard errors). From 1,024 lists all three samples agree within 0.01.
+- **What the stored bound promises.** The bound is a lower bound, at about 97.5% confidence, for
+  the mean over queries like the calibration sample. It does not bound the mean of another fixed
+  set of queries. At 256 lists a set of 200 queries varies by about 0.02 (two standard errors)
+  around the population mean by chance alone, and these 200 lie further below it than that. The
+  P110 misses at 2M (0.9 found 0.884, 0.95 found 0.9405) come from a calibration sample easier
+  than the timed one. P110 found, from the distances, the same direction: the timed queries lie
+  slightly farther from their nearest rows.
+- **The sample decides the outcome near a step.** Calibrated on queries 700 to 999, the stored
+  bounds (0.8860 at 256 lists, 0.9333 at 512, 0.9666 at 1,024) would have chosen 512 lists for 0.9
+  and 1,024 for 0.95. The timed queries would have found 0.9405 and 0.9770, and both targets would
+  have held. Calibrated on the timed queries themselves, the choice is the same.
+
+No code changes. Advice for users, now in REPORT: calibrate on a sample that looks like the
+queries the index will serve, and expect a small set of queries to vary by about 0.02 around the
+target at few lists. Limits: one build at 2M rows, three samples from one query set.
