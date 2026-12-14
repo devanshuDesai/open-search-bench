@@ -19,6 +19,9 @@ setting for throughput, as qdrantbench.py --segments 2). Collections (KIND):
   two_bits_s8_inline  two_bits_s8 with hnsw inline_storage: copies of the vectors and codes in the graph file,
                       which Qdrant describes as "reducing amount of random seeks during the search" (types.rs)
   one_bit             1-bit codes, binary query (Qdrant's plain binary quantization)
+  int8                scalar quantization, 8-bit codes (768 bytes a vector; quantile 0.99) kept in memory, the
+                      vectors and the graph on disk as above (round 18, objection 4: "Qdrant with int8 codes in RAM
+                      and the originals on disk was not run"); searched at oversampling 1 to 4, hnsw_ef 64 to 512
 Searches rescore from the vectors on disk (rescore true) at oversampling 2 to 16, hnsw_ef 64 to 512. The server
 runs with its default reads (memory maps), or with KIND:uring, with io_uring for reads from disk
 (storage.performance async_scorer true and io_uring auto: config.yaml, "use io_uring for components with a cold
@@ -78,12 +81,14 @@ QENV = {"QDRANT_BIN": os.environ.get("QDRANT_BIN", "/root/vecbench/qdrant-v1.20.
         "QDRANT_CONF": os.environ.get("QDRANT_CONF", "/home/user/qdrant/qdrant"),
         "QDRANT_STORAGE": os.environ.get("QDRANT_STORAGE", "/root/vecbench/qdrant-qmem")}
 URING = {"QDRANT__STORAGE__PERFORMANCE__ASYNC_SCORER": "true", "QDRANT__STORAGE__PERFORMANCE__IO_URING": "auto"}
-KINDS = ("one_bit", "one_bit_s8", "two_bits_s8", "two_bits_s8_inline")
+KINDS = ("one_bit", "one_bit_s8", "two_bits_s8", "two_bits_s8_inline", "int8")
 PROVEN = [("recall=0.9", "SET proven.recall = 0.9"), ("recall=0.95", "SET proven.recall = 0.95"),
           ("recall=0.99", "SET proven.recall = 0.99"), ("probes=2048", "SET proven.probes = 2048"),
           ("exact", "SET proven.probes = 0")]
 QDRANT = [(f"hnsw_ef={ef},oversampling={o:g}", dict(ef=ef, oversampling=o))
           for ef, o in ((64, 2.0), (128, 4.0), (128, 8.0), (256, 8.0), (256, 16.0), (512, 16.0))]
+QDRANT_INT8 = [(f"hnsw_ef={ef},oversampling={o:g}", dict(ef=ef, oversampling=o))
+               for ef, o in ((64, 1.0), (128, 1.0), (128, 2.0), (256, 2.0), (512, 2.0), (512, 4.0))]
 SQL = f"SELECT id FROM {T} ORDER BY embedding <=> %s::halfvec LIMIT 10"
 SMOKE = os.environ.get("QMEM_SMOKE") == "1"  # print only, log nothing (a check of the harness)
 FLIP = "UPDATE pg_index SET indisvalid = %s WHERE indexrelid = ANY(%s::regclass[])"
@@ -296,11 +301,14 @@ def load(kind):
         enc = {"one_bit": dict(encoding=BQ.ONE_BIT),
                "one_bit_s8": dict(encoding=BQ.ONE_BIT, query_encoding=QE.SCALAR8BITS),
                "two_bits_s8": dict(encoding=BQ.TWO_BITS, query_encoding=QE.SCALAR8BITS),
-               "two_bits_s8_inline": dict(encoding=BQ.TWO_BITS, query_encoding=QE.SCALAR8BITS)}[kind]
+               "two_bits_s8_inline": dict(encoding=BQ.TWO_BITS, query_encoding=QE.SCALAR8BITS),
+               "int8": None}[kind]
+        quant = (m.ScalarQuantization(scalar=m.ScalarQuantizationConfig(type=m.ScalarType.INT8, quantile=0.99, always_ram=True))
+                 if enc is None else m.BinaryQuantization(binary=m.BinaryQuantizationConfig(always_ram=True, **enc)))
         q.create_collection(name, vectors_config=m.VectorParams(size=ds.d, distance=m.Distance.COSINE, on_disk=True, datatype=m.Datatype.FLOAT16),
                             hnsw_config=m.HnswConfigDiff(on_disk=True, **({"inline_storage": True} if kind.endswith("_inline") else {})),
                             optimizers_config=m.OptimizersConfigDiff(default_segment_number=2, max_segment_size=5_000_000),
-                            quantization_config=m.BinaryQuantization(binary=m.BinaryQuantizationConfig(always_ram=True, **enc)))
+                            quantization_config=quant)
         start = time.perf_counter()
         batch = 1000
         for lo in range(0, ds.n, batch):
@@ -418,7 +426,7 @@ def run(engine, arm, budgets):
     gt = np.asarray(ds.gt)[:, :10]
     kind, _, io = arm.partition(":")
     uring = io == "uring"
-    settings = PROVEN if engine == "proven" else QDRANT
+    settings = PROVEN if engine == "proven" else QDRANT_INT8 if kind == "int8" else QDRANT
     flipped = False
     prepare(0)
     if engine == "proven":
@@ -445,11 +453,12 @@ def run(engine, arm, budgets):
         q_start(uring=uring, limited=False)
         try:
             info = q_settle(name, ds.n)
-            qc = info.config.quantization_config.binary
+            qc = info.config.quantization_config
             vp = info.config.params.vectors
             extra = dict(collection=name, kind=kind, io="io_uring" if uring else "mmap", version=Path(QENV["QDRANT_BIN"]).parent.name,
                          segments=info.segments_count, indexed_vectors=info.indexed_vectors_count,
-                         quant=f"{getattr(qc.encoding, 'value', qc.encoding)},{getattr(qc.query_encoding, 'value', qc.query_encoding)},always_ram={qc.always_ram}",
+                         quant=(f"int8,quantile={qc.scalar.quantile},always_ram={qc.scalar.always_ram}" if getattr(qc, "scalar", None) is not None else
+                                f"{getattr(qc.binary.encoding, 'value', qc.binary.encoding)},{getattr(qc.binary.query_encoding, 'value', qc.binary.query_encoding)},always_ram={qc.binary.always_ram}"),
                          hnsw=f"on_disk={info.config.hnsw_config.on_disk},inline={info.config.hnsw_config.inline_storage}",
                          vectors=f"on_disk={vp.on_disk},{getattr(vp.datatype, 'value', vp.datatype)}",
                          storage_mb=subprocess.run(["du", "-sm", QENV["QDRANT_STORAGE"]], capture_output=True, text=True).stdout.split()[0])
