@@ -14,6 +14,10 @@ builds the index it needs and drops the other. Two ways to query them:
              plain query on the partitioned table and through nearest(q, k), which sends the
              LIMIT to every shard (see NEAREST), and through nearest_par(q, k), which sends the
              query to the four shards at once with dblink's asynchronous calls (see NEAREST_PAR).
+             nearest_seq(q, k) is its control: the same dblink calls, each shard's answer read
+             before the next shard is asked (nearest() ships each shard's 10 vectors as text and
+             the coordinator computes the distances; the dblink pair ship ids and distances, so
+             only nearest_seq against nearest_par measures what running the shards at once gives).
 
 Latency is the median over the queries, after one untimed pass; throughput runs C client threads,
 each doing scatter-gather. Recall is against the global exact top 10 (data/vec/cohere-1m/gt.i32).
@@ -38,6 +42,9 @@ AS = ["runuser", "-u", "vecbench", "--"] if os.geteuid() == 0 else []
 SHARDS = [(DIR / f"shard{s}", 28941 + s) for s in range(4)]
 COORD = (DIR / "coord", 28940)
 DS = "cohere-1m"
+# In /dev/shm the files are memory already, and shared_buffers would hold the same pages again: four 1 GB pools on
+# top of four 1 GB tables passed the 16 GB memory limit with the indexes and WAL. There each shard gets 256 MB.
+SHARD_BUFFERS = "256MB" if str(DIR).startswith("/dev/shm") else "1GB"
 # settings swept, per engine: (label, SET statements on each shard)
 SETTINGS = {
     "proven": [(f"probes={p}", [f"SET proven.probes = {p}"]) for p in (16, 32, 64, 128, 256)] + [("exact", ["SET proven.probes = 0"])],
@@ -73,10 +80,11 @@ def stop_all():
 
 
 def initdb(node, buffers):
-    pg("initdb", "-D", node[0], "-U", "bench", "--no-sync")
-    with open(node[0] / "postgresql.conf", "a") as f:
+    pg("initdb", "-D", node[0], "-U", "bench", "--no-sync", "-E", "UTF8", "--locale=C")
+    with open(node[0] / "postgresql.conf", "a") as f:  # (no replicas: minimal WAL, at most 256 MB of it)
         f.write(f"listen_addresses = 'localhost'\nport = {node[1]}\nshared_buffers = {buffers}\nmaintenance_work_mem = 1GB\n"
-                "max_parallel_maintenance_workers = 3\nfsync = off\nsynchronous_commit = off\njit = off\nmax_connections = 60\n")
+                "max_parallel_maintenance_workers = 3\nfsync = off\nsynchronous_commit = off\njit = off\nmax_connections = 60\n"
+                "wal_level = minimal\nmax_wal_senders = 0\nmax_wal_size = 256MB\n")
     start(node)
 
 
@@ -100,7 +108,7 @@ def setup(ds):
     if AS:
         shutil.chown(DIR, "vecbench")
     for s, node in enumerate(SHARDS):
-        initdb(node, "1GB")
+        initdb(node, SHARD_BUFFERS)
         with connect(node) as c:
             c.execute("CREATE EXTENSION vector")
             c.execute("CREATE EXTENSION pg_proven")
@@ -247,6 +255,48 @@ BEGIN
 END $f$"""
 
 
+# The control for nearest_par: the same connections, prepared statement and merge, but each shard's answer is read
+# (dblink(), which waits) before the next shard is asked.
+NEAREST_SEQ = """CREATE OR REPLACE FUNCTION nearest_seq(q vector, k int) RETURNS TABLE (id int, distance float8)
+LANGUAGE plpgsql AS $f$
+#variable_conflict use_column
+DECLARE
+  s int;
+  conns text[] := coalesce(dblink_get_connections(), '{{}}');
+  got_ids int[] := '{{}}';
+  got_d float8[] := '{{}}';
+BEGIN
+  FOR s IN 0..{last} LOOP
+    IF NOT ('s' || s) = ANY (conns) THEN
+      PERFORM dblink_connect('s' || s, format('host=localhost port=%s user=bench dbname=postgres', {port0} + s));
+      PERFORM dblink_exec('s' || s, 'PREPARE nn(vector, int) AS SELECT id, embedding <=> $1 FROM items ORDER BY embedding <=> $1 LIMIT $2');
+    END IF;
+    SELECT got_ids || coalesce(array_agg(t.id), '{{}}'), got_d || coalesce(array_agg(t.d), '{{}}') INTO got_ids, got_d
+      FROM dblink('s' || s, format('EXECUTE nn(%L, %s)', q, k)) AS t(id int, d float8);
+  END LOOP;
+  RETURN QUERY SELECT u.id, u.d FROM unnest(got_ids, got_d) AS u(id, d) ORDER BY u.d, u.id LIMIT k;
+END $f$"""
+
+
+def text(v):
+    return v.decode() if isinstance(v, bytes) else v  # (a cluster made SQL_ASCII hands text out as bytes)
+
+
+def shard_plan(q):
+    """The plan shard 0 runs for the dblink functions' prepared statement, as Postgres plans it and forced generic:
+    each must read the proven index."""
+    lit = "'[" + ",".join(f"{float(x):.9g}" for x in q) + "]'"
+    with connect(SHARDS[0]) as c:
+        for cache in ("auto", "force_generic_plan"):
+            c.execute(f"SET plan_cache_mode = {cache}")
+            c.execute(f"PREPARE nn_{cache}(vector, int) AS SELECT id, embedding <=> $1 FROM items ORDER BY embedding <=> $1 LIMIT $2")
+            for _ in range(6):
+                c.execute(f"EXECUTE nn_{cache}({lit}, 10)").fetchall()
+            plan = "\n".join(text(r[0]) for r in c.execute(f"EXPLAIN EXECUTE nn_{cache}({lit}, 10)").fetchall())
+            if "items_proven" not in plan:
+                sys.exit(f"shard 0 does not read items_proven for the dblink statement ({cache}):\n{plan}")
+
+
 def fdw(ds, nq=100):
     """Through the coordinator, proven at its default (exact) setting: the merged answer must equal
     the global exact top 10. Both ways: the plain query on the partitioned table, and nearest()."""
@@ -258,12 +308,15 @@ def fdw(ds, nq=100):
         c.execute(NEAREST.format(branches=branches))
         gets = "\n    UNION ALL ".join(f"SELECT * FROM dblink_get_result('s{s}') AS t(id int, d float8)" for s in range(len(SHARDS)))
         c.execute(NEAREST_PAR.format(last=len(SHARDS) - 1, port0=SHARDS[0][1], gets=gets))
+        c.execute(NEAREST_SEQ.format(last=len(SHARDS) - 1, port0=SHARDS[0][1]))
         q = ds.queries[0]
+        shard_plan(q)
         ways = {"partitioned_table": "SELECT id FROM items ORDER BY embedding <=> %s LIMIT 10",
                 "nearest_function": "SELECT id FROM nearest(%s, 10)",
+                "nearest_seq_dblink": "SELECT id FROM nearest_seq(%s, 10)",
                 "nearest_par_dblink": "SELECT id FROM nearest_par(%s, 10)"}
         for way, sql in ways.items():
-            plan = "\n".join(r[0] for r in c.execute("EXPLAIN (VERBOSE) " + sql, (q,)).fetchall()) if "dblink" not in way else ""
+            plan = "\n".join(text(r[0]) for r in c.execute("EXPLAIN (VERBOSE) " + sql, (q,)).fetchall()) if "dblink" not in way else ""
             print(plan)
             remote = [l for l in plan.splitlines() if "Remote SQL" in l]
             bad, ms = 0, []

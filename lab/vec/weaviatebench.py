@@ -280,18 +280,24 @@ def run(ds, name, nq, clients, keep):
 
 def acorn(ds, name, nq, keep):
     """Why ACORN found 0.47 to 0.75 under 1 in 100 (JOURNAL P103, P112): each setting once over nq queries, after 20
-    warm ones, and per query the share of the true 10 found and the rows returned. Settings: the default flat search
-    (the truth's check), ACORN at ef 64, 512, 2,048 and 10,000 (at 10,000, more than the 10,000 objects that pass 1 in
-    100, the result heap never fills, so the search walks every allowed node it can reach: a recall well below 1 then
-    means allowed nodes it cannot reach, not too small an ef), sweeping and PathSeer at ef 512. Cutoff 1,000 for the
-    graph settings, as run() uses."""
+    warm ones, and per query the share of the true 10 found and the rows returned. Settings: a flat search (the
+    truth's check: a cutoff of twice the objects that pass, so Weaviate searches them all), then the three filter
+    strategies (ACORN, sweeping, PathSeer) at ef 32, 64, 512 and 2,048, their order turned at each ef, so each is
+    compared with the others at the same ef; then ACORN at ef 20,000 (at 1 in 100, twice the 10,000 objects that pass:
+    the result heap never fills, so the search walks every allowed node it can reach, and a recall well below 1 means
+    allowed nodes it cannot reach, not too small an ef; at 1 in 10, 100,000 pass, so this reading does not hold).
+    Cutoff 1,000 for the graph settings, as run() uses. A setting stops after 600 s (q_done logged)."""
     ch, st = stub()
     Q = ds.queries[:nq]
     gt = pgbench.filtered_truth(ds, Q, keep, 10)
     ver = version()
-    settings = [("default,flat_cutoff=40000", dict(ef=-1, cutoff=40000, strategy="ACORN"))]
-    settings += [(f"ef={ef},acorn,flat_cutoff=1000", dict(ef=ef, strategy="ACORN", cutoff=1000)) for ef in (64, 512, 2048, 10000)]
-    settings += [(f"ef=512,{s.lower()},flat_cutoff=1000", dict(ef=512, strategy=s, cutoff=1000)) for s in ("SWEEPING", "PATHSEER")]
+    passing = ds.n // keep
+    strategies = ["ACORN", "SWEEPING", "PATHSEER"]
+    settings = [(f"flat,flat_cutoff={2 * passing}", dict(ef=-1, cutoff=2 * passing, strategy="ACORN"))]
+    for i, ef in enumerate((32, 64, 512, 2048)):
+        for s in strategies[i % 3:] + strategies[:i % 3]:
+            settings.append((f"ef={ef},{s.lower()},flat_cutoff=1000", dict(ef=ef, strategy=s, cutoff=1000)))
+    settings.append(("ef=20000,acorn,flat_cutoff=1000", dict(ef=20000, strategy="ACORN", cutoff=1000)))
     for label, kw in settings:
         try:
             vic = configure(name, **kw)
@@ -302,15 +308,20 @@ def acorn(ds, name, nq, keep):
         for r in reqs[:20]:
             st.Search(r)
         per, got, ms = np.empty(nq), np.empty(nq), np.empty(nq)
+        start, done = time.perf_counter(), nq
         for i, r in enumerate(reqs):
+            if time.perf_counter() - start > 600:
+                done = i
+                break
             t = time.perf_counter()
             resp = st.Search(r)
             ms[i] = (time.perf_counter() - t) * 1e3
             ids = ids_of(resp)
             got[i] = len(ids)
             per[i] = len(set(ids[:10]) & set(gt[i].tolist())) / 10
+        per, got, ms = per[:done], got[:done], ms[:done]
         log("weaviate_acorn", ds.name, collection=name, version=ver, setting=label, ef_config=vic.get("ef"),
-            strategy_config=vic.get("filterStrategy"), flat_cutoff_config=vic.get("flatSearchCutoff"), keep_one_in=keep, nq=nq,
+            strategy_config=vic.get("filterStrategy"), flat_cutoff_config=vic.get("flatSearchCutoff"), keep_one_in=keep, nq=nq, q_done=done,
             recall=f"{per.mean():.4f}", q_all10=f"{(per == 1).mean():.3f}", q_half_or_less=f"{(per <= 0.5).mean():.3f}",
             q_none=f"{(per == 0).mean():.3f}", recall_p10=f"{np.quantile(per, .1):.2f}", returned_mean=f"{got.mean():.2f}",
             q_short=f"{(got < 10).mean():.3f}", ms_median=f"{np.median(ms):.3f}", ms_p95=f"{np.quantile(ms, .95):.3f}", status="ok")

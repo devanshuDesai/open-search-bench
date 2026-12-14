@@ -1,6 +1,8 @@
 #!/bin/bash
 # Server against server with compiled clients (srvonly.py): builds the clients, loads Qdrant's m 32 collection
-# (as JOURNAL P106), then Qdrant, proven, proven, Qdrant; servers on cores 0-2, clients on core 3.
+# (as JOURNAL P106) in 2 segments (Qdrant's layout for throughput), then Qdrant, proven, proven, Qdrant; then the
+# same collection again in Qdrant's own segment count (its layout for low latency), and Qdrant once more.
+# Servers on cores 0-2, clients on core 3.
 # Run as: /root/vecbench/bench.sh bash lab/vec/srvonly.sh   (no other server running)
 cd /home/user/open-search-bench
 PY=".venv/bin/python -I"
@@ -48,6 +50,11 @@ P() {
   say "qdrant cpu over the proven block: $q0 -> $(ps -o times= -p $QPID | tr -d ' ')"
   lab/vec/pg.sh stop >> $L 2>&1
 }
-Q() { $NOPX QD_COLLECTION=$C $PY lab/vec/srvonly.py qd $QPID >> $L 2>&1 || say "qdrant run failed"; say "qdrant ran"; }
+Q() { $NOPX QD_COLLECTION=$C $PY lab/vec/srvonly.py qd $QPID >> $L 2>&1 || say "qdrant run failed"; say "qdrant ran ($C)"; }
 Q; P; P; Q
+$NOPX $PY -c "import sys; sys.path.insert(0, 'lab/vec'); import qdrantbench; qdrantbench.connect().delete_collection('$C')" >> $L 2>&1 || { say "delete failed"; exit 1; }
+C=cohere_1m_int8_m32_lowlat
+$NOPX $PY lab/vec/qdrantbench.py load cohere-1m --collection $C --quant int8 --fields m100 --m 32 --ef-construct 256 >> $L 2>&1 || { say "load (own segments) failed"; exit 1; }
+say "loaded $C"
+Q
 say "srvonly done"
