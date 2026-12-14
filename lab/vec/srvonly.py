@@ -7,6 +7,7 @@ srvonly/qclient (Rust, Qdrant's gRPC client crate). Each reads the server's CPU 
 starts and stops its clock (SRV_PID), so connection setup and warm-up queries are left out.
 
     python -I lab/vec/srvonly.py prep               query file and truths in $SRVONLY_DIR
+    python -I lab/vec/srvonly.py pgcheck            proven's plans only (each setting reads the index), no timing
     python -I lab/vec/srvonly.py pg SERVER_PID      proven on pg-fold (port 28900), its settings
     python -I lab/vec/srvonly.py qd SERVER_PID      Qdrant (127.0.0.1:6334), collection $QD_COLLECTION
 
@@ -73,7 +74,11 @@ def prep():
         print(k, truth(ds, k).shape)
 
 
-def pg(pid):
+def text(v):
+    return v.decode() if isinstance(v, bytes) else v  # (pg-fold's database is SQL_ASCII: text arrives as bytes)
+
+
+def pg(pid, check_only=False):
     import psycopg
     ds = Dataset(DS)
     t, own = pgbench.table(ds), pgbench.index_name(ds, "proven")
@@ -84,7 +89,8 @@ def pg(pid):
         flip = "UPDATE pg_index SET indisvalid = %s WHERE indexrelid = ANY(%s::regclass[])"
         c.execute(flip, (False, others))
         try:
-            c.execute(f"SELECT proven_prewarm('{own}'::regclass)")
+            if not check_only:
+                c.execute(f"SELECT proven_prewarm('{own}'::regclass)")
             for keep in KEEPS:
                 where = f"WHERE (id % {keep}) = {pgbench.residue(keep)} " if keep else ""
                 sql = f"SELECT id FROM {t} {where}ORDER BY embedding <=> $1 LIMIT 10"
@@ -94,9 +100,12 @@ def pg(pid):
                     with c.transaction(force_rollback=True):
                         for s in sets:
                             c.execute(s.replace("SET ", "SET LOCAL ", 1))
-                        plan = "\n".join(r[0] for r in c.execute("EXPLAIN " + sql.replace("$1", "%s::vector"), (str(ds.queries[0].tolist()),)).fetchall())
+                        plan = "\n".join(text(r[0]) for r in c.execute("EXPLAIN " + sql.replace("$1", "%s::vector"), (str(ds.queries[0].tolist()),)).fetchall())
                     if own not in plan:
                         sys.exit(f"the plan does not read {own}:\n{plan}")
+                    if check_only:
+                        print(f"keep {keep} probes {probes}: the plan reads {own}")
+                        continue
                     ids = DIR / f"ids-pg-{keep}-{probes}.txt"
                     one = taskset([PGCLIENT, conninfo, DIR / "q.f32", ds.d, NQ, 1, sql, ids, *sets], pid)
                     many = taskset([PGCLIENT, conninfo, DIR / "q.f32", ds.d, NQ, CLIENTS, sql, "-", *sets], pid)
@@ -121,4 +130,4 @@ def qd(pid):
 
 
 if __name__ == "__main__":
-    {"prep": lambda: prep(), "pg": lambda: pg(int(sys.argv[2])), "qd": lambda: qd(int(sys.argv[2]))}[sys.argv[1]]()
+    {"prep": lambda: prep(), "pgcheck": lambda: pg(0, True), "pg": lambda: pg(int(sys.argv[2])), "qd": lambda: qd(int(sys.argv[2]))}[sys.argv[1]]()

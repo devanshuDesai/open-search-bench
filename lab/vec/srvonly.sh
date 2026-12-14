@@ -28,6 +28,11 @@ cleanup() {
   say "cleaned up"
 }
 trap cleanup EXIT
+# (check proven's plans before the half-hour Qdrant load)
+lab/vec/pg.sh start >> $L 2>&1 9>&- || { say "pg start failed"; exit 1; }
+$NOPX $PY lab/vec/srvonly.py pgcheck >> $L 2>&1 || { say "proven plan check failed"; exit 1; }
+lab/vec/pg.sh stop >> $L 2>&1
+say "proven plans checked"
 C=cohere_1m_int8_m32
 $NOPX taskset -c 0-2 sh lab/vec/qdrant.sh start >> $L 2>&1 9>&- || { say "qdrant start failed"; exit 1; }
 QPID=$(cat $QDRANT_STORAGE.pid | cut -d' ' -f1)
