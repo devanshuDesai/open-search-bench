@@ -10292,7 +10292,8 @@ line, and no ERROR or WARNING besides it.
   were not counted).
 - After the heal: the standby replayed to the primary's position in 4.3 s, held the same 100,588
   rows, and gave 0 mismatched answers of 100. It made its cache from the table once and folded it
-  forward 66 times as the rest of the WAL came in (each 0.2 to 0.6 s, without reading the table).
+  forward 66 times as the rest of the WAL came in (the last 20, the ones the run printed, took 0.2 to
+  0.6 s each, without reading the table; the run removed the log, so the first ones' times are lost).
 - The primary held every acknowledged write: 1,560 transactions, 0 lost, rows as expected.
 
 What this adds: the multi-machine results of P47 and P79 hold with 1% of the packets lost and with
