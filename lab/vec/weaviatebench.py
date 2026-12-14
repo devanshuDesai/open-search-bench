@@ -96,12 +96,12 @@ def load(ds, name, quant):
     try:
         if client.collections.exists(name):
             sys.exit(f"collection {name} exists; delete it first")
-        q = {"default": None, "none": None, "rq8": wc.Configure.VectorIndex.Quantizer.rq(bits=8),
+        q = {"default": None, "none": wc.Configure.VectorIndex.Quantizer.none(), "rq8": wc.Configure.VectorIndex.Quantizer.rq(bits=8),
              "pq": wc.Configure.VectorIndex.Quantizer.pq(), "bq": wc.Configure.VectorIndex.Quantizer.bq()}[quant]
         hnsw = wc.Configure.VectorIndex.hnsw(distance_metric=wc.VectorDistances.COSINE, quantizer=q)
         props = [wc.Property(name=p, data_type=wc.DataType.INT, index_filterable=True, index_range_filters=False) for p in ("rid", "m100", "m10")]
         client.collections.create(name, vector_config=wc.Configure.Vectors.self_provided(vector_index_config=hnsw), properties=props)
-        if quant == "none":  # (a server whose default for new collections compresses: ask for none)
+        if quant == "none":  # (Quantizer.none() sends skipDefaultQuantization; check that the server kept no compression)
             cfg = http(f"/v1/schema/{name}")
             vic = cfg.get("vectorConfig", {}).get("default", {}).get("vectorIndexConfig") or cfg.get("vectorIndexConfig") or {}
             on = [k for k in ("pq", "bq", "sq", "rq") if (vic.get(k) or {}).get("enabled")]
