@@ -23,8 +23,12 @@ Searches rescore from the vectors on disk (rescore true) at oversampling 2 to 16
 runs with its default reads (memory maps), or with KIND:uring, with io_uring for reads from disk
 (storage.performance async_scorer true and io_uring auto: config.yaml, "use io_uring for components with a cold
 memory placement, where reads hit the disk"). Storage is on the real disk (QDRANT_STORAGE), not /dev/shm. Before
-the budgets, the collection must be green with every vector indexed and no optimization running, and its
-configuration as the server reports it is logged.
+the budgets, the collection must be green with every vector indexed once, no optimization running, and as many
+segment directories on disk as the server counts, and its configuration as the server reports it is logged. (A
+load that stopped the server just after its optimizer finished left the source segment on disk; at the next start
+Qdrant found its 1M points superseded, reported the collection grey with 5 segments and 2M indexed vectors, and
+would have searched the extra segment. So a load waits for the disk to match, and a grey collection gets its
+optimizers started, outside the cgroup, before any timed run.)
 
 Memory: each server runs in the cgroup v1 memory controller CG, whose limit is the budget. The cgroup charges its
 processes' anonymous memory, their shared memory (Postgres's buffers) and the page cache they read in. The machine
@@ -33,7 +37,9 @@ cache is dropped, so no page that another cgroup read serves the server. A start
 answers on its port, and after a start the server's process must be in the cgroup.
 
 For each budget and setting: drop the page cache; start the server in the cgroup; run queries 0 to NQ-1 untimed
-(they warm the cache); time queries NQ to 2NQ-1 once, from one client outside the cgroup; stop the server. Logged:
+(they warm the cache; at most CAP_S / 2 seconds); time queries NQ to 2NQ-1 once, from one client outside the
+cgroup (a setting that reads most of its index from disk each query stops after CAP_S seconds and at least
+MIN_NQ queries, and its row says capped=1 with the queries timed in nq); stop the server. Logged:
 recall, median, p95 and mean ms; over the timed queries, the bytes the server's processes read from storage a query
 (/proc/<pid>/io read_bytes: page faults, readahead, pread and io_uring alike), the sectors the disk read a query
 (/sys/block/DEV/stat, all processes), and the cgroup's major faults a query; the cgroup's peak use, its anonymous
@@ -61,6 +67,8 @@ from common import Dataset, log, recall
 HERE = Path(__file__).resolve().parent
 CG = Path(os.environ.get("QMEM_CG", "/sys/fs/cgroup/memory/vecbench_qmem"))
 NQ = int(os.environ.get("NQ", "300"))
+CAP_S = float(os.environ.get("QMEM_CAP_S", "240"))  # a setting's timed queries stop after this many seconds,
+MIN_NQ = 20  # once at least this many ran (the row says capped=1 and gives nq); the warm queries stop at CAP_S / 2
 DEV = os.environ.get("QMEM_DEV", "vda")
 PG = Path(os.environ.get("VECBENCH_PG", "/root/vecbench/pg-fold"))
 SB = os.environ.get("QMEM_SB", "128MB")
@@ -213,20 +221,62 @@ def q_stop():
     subprocess.run(["sh", str(HERE / "qdrant.sh"), "stop"], env={**os.environ, **QENV}, capture_output=True)
 
 
-def q_ready(name, n, seconds=600):
-    """Waits for the collection to be green with every vector indexed and no optimization running; its info."""
+def disk_segments(name):
+    """The segment directories of the collection on disk."""
+    return len(list(Path(QENV["QDRANT_STORAGE"], "collections", name).glob("*/segments/*/")))
+
+
+def clean(info, name, n):
+    """Green, every point indexed once (no segment holding points the optimizer already moved: P111), no
+    optimization running, and as many segment directories on disk as Qdrant counts."""
     from qdrant_client import models as m
-    q, end = qb.connect(), time.time() + seconds
+    return info.status == m.CollectionStatus.GREEN and info.points_count == n and n <= (info.indexed_vectors_count or 0) <= n * 1.01 \
+        and not qb.optimizing(name) and disk_segments(name) == info.segments_count
+
+
+def q_ready(name, n, seconds=600):
+    """Waits for the collection to be clean (above); its info. A grey collection (optimizations pending, as after a
+    restart that found a segment the optimizer had replaced) fails at once: the timed runs do not optimize."""
+    from qdrant_client import models as m
+    q, end, last = qb.connect(), time.time() + seconds, None
     while time.time() < end:
         try:
             info = q.get_collection(name)
-            if info.status == m.CollectionStatus.GREEN and info.points_count == n and (info.indexed_vectors_count or 0) >= n \
-                    and not qb.optimizing(name):
+            last = (info.status, info.points_count, info.indexed_vectors_count, info.segments_count, disk_segments(name))
+            if info.status == m.CollectionStatus.GREY:
+                raise Failed(f"collection {name} is grey (optimizations pending): {last}")
+            if clean(info, name, n):
                 return info
+        except Failed:
+            raise
         except Exception:
             pass
         time.sleep(0.5)
-    raise Failed(f"collection {name} not ready in {seconds} s")
+    raise Failed(f"collection {name} not ready in {seconds} s: {last}")
+
+
+def q_settle(name, n, seconds=3600):
+    """Outside the cgroup: starts the optimizers of a grey collection (an empty optimizer update, as Qdrant's
+    documentation gives), then waits until the collection is clean and stays so for 30 s, so that a later
+    restart finds the same segments."""
+    import json, urllib.request
+    from qdrant_client import models as m
+    q, end, last = qb.connect(), time.time() + seconds, None
+    while time.time() < end:
+        info = q.get_collection(name)
+        last = (info.status, info.points_count, info.indexed_vectors_count, info.segments_count, disk_segments(name))
+        if info.status == m.CollectionStatus.GREY:
+            req = urllib.request.Request(f"http://{qb.HOST}:6333/collections/{name}", method="PATCH",
+                                         data=json.dumps({"optimizers_config": {}}).encode(), headers={"Content-Type": "application/json"})
+            urllib.request.urlopen(req, timeout=60).read()
+            print(f"{name}: grey {last}; optimizers started", flush=True)
+        elif clean(info, name, n):
+            time.sleep(30)
+            info = q.get_collection(name)
+            if clean(info, name, n):
+                return info
+        time.sleep(2)
+    raise Failed(f"collection {name} not clean in {seconds} s: {last}")
 
 
 # --- Qdrant's collections -------------------------------------------------------------------------------------------
@@ -257,7 +307,7 @@ def load(kind):
             hi = min(lo + batch, ds.n)
             q.upload_collection(name, vectors=np.asarray(ds.base[lo:hi]), ids=list(range(lo, hi)), batch_size=batch, wait=False)
         loaded = time.perf_counter() - start
-        info = q_ready(name, ds.n, seconds=7200)
+        info = q_settle(name, ds.n, seconds=7200)
         ready = time.perf_counter() - start
         du = subprocess.run(["du", "-sm", QENV["QDRANT_STORAGE"]], capture_output=True, text=True).stdout.split()[0]
         log("qmem_load", ds.name, collection=name, version=qb.version(), kind=kind, vectors="on_disk,float16",
@@ -317,20 +367,28 @@ def run_one(engine, kind, uring, budget, label, setting, Q, texts, gt, n):
 
             def ask(i):
                 return [p.id.num for p in stub.Query(reqs[i]).result]
-        for i in range(n0):  # warm (untimed)
+        t0 = time.perf_counter()
+        for i in range(n0):  # warm (untimed), at most CAP_S / 2
             ask(i)
+            if time.perf_counter() - t0 > CAP_S / 2:
+                break
         rb0, sec0, mf0 = counters()
         ids, ms = [], np.empty(n0)
+        t0 = time.perf_counter()
         for j, i in enumerate(range(n0, 2 * n0)):
             t = time.perf_counter()
             ids.append(ask(i))
             ms[j] = (time.perf_counter() - t) * 1e3
+            if t - t0 > CAP_S and j + 1 >= MIN_NQ:  # (a setting that reads the whole index from disk each query)
+                break
+        done = len(ids)
+        ms = ms[:done]
         rb1, sec1, mf1 = counters()
         st = cg_stat()
-        return dict(status="ok", recall=f"{recall(ids, gt[n0:2 * n0], 10):.4f}", ms_median=f"{np.median(ms):.3f}",
-                    ms_p95=f"{np.quantile(ms, .95):.3f}", ms_mean=f"{ms.mean():.3f}", nq=n0, timed_from=n0,
-                    mib_read_per_query=f"{(rb1 - rb0) / n0 / 2**20:.3f}", disk_mib_per_query=f"{(sec1 - sec0) * 512 / n0 / 2**20:.3f}",
-                    major_faults_per_query=f"{(mf1 - mf0) / n0:.1f}",
+        return dict(status="ok", recall=f"{recall(ids, gt[n0:n0 + done], 10):.4f}", ms_median=f"{np.median(ms):.3f}",
+                    ms_p95=f"{np.quantile(ms, .95):.3f}", ms_mean=f"{ms.mean():.3f}", nq=done, timed_from=n0, capped=int(done < n0),
+                    mib_read_per_query=f"{(rb1 - rb0) / done / 2**20:.3f}", disk_mib_per_query=f"{(sec1 - sec0) * 512 / done / 2**20:.3f}",
+                    major_faults_per_query=f"{(mf1 - mf0) / done:.1f}",
                     peak_mib=int(cg("memory.max_usage_in_bytes")) >> 20, rss_mib=int(st["total_rss"]) >> 20,
                     shmem_mib=int(st.get("total_shmem", 0)) >> 20, cache_mib=int(st["total_cache"]) >> 20,
                     failcnt=int(cg("memory.failcnt")), oom_kills=ooms() - oom0)
@@ -384,7 +442,7 @@ def run(engine, arm, budgets):
         name = collection(kind)
         q_start(uring=uring, limited=False)
         try:
-            info = q_ready(name, ds.n, seconds=120)
+            info = q_settle(name, ds.n)
             qc = info.config.quantization_config.binary
             vp = info.config.params.vectors
             extra = dict(collection=name, kind=kind, io="io_uring" if uring else "mmap", version=Path(QENV["QDRANT_BIN"]).parent.name,
