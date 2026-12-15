@@ -101,6 +101,8 @@ def setup(a):
 INDEXES = {
     "plain": ("docs_proven", "proven (embedding halfvec_cosine_ops)"),
     "coll": ("docs_proven_coll", "proven (embedding halfvec_cosine_ops, collection_id)"),
+    # meta as a filter column (pg_proven's jsonb_ops, round 21): `meta @> '{...}'` answered in the index
+    "meta": ("docs_proven_meta", "proven (embedding halfvec_cosine_ops, meta)"),
     "hnsw": ("docs_hnsw", "hnsw (embedding halfvec_cosine_ops) WITH (m = 16, ef_construction = 64)"),
     "vchord": ("docs_vchord", "vchordrq (embedding halfvec_cosine_ops) WITH (options = $$\nresidual_quantization = true\n[build.internal]\n"
                               "lists = [2000]\nspherical_centroids = true\nbuild_threads = 4\n$$)"),
