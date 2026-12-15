@@ -1,11 +1,11 @@
 # Red team round 23 (2026-12-15)
 
-*What was done with each item (JOURNAL P135):* A1 confirmed in Postgres 18.7's planner source and fixed (a scan with
-no ORDER BY and no `==>` query hands the executor every page; once.py X42; V8 and V9 changed with it). A2: the
-first map's whole read now answers a cancel and `statement_timeout` (X43); concurrent first reads are documented, not
-yet merged into one. A5: `proven_files()` lists removed files a process still maps (X45). A6: tested (X44). A10: the
-fuzzer has two forms with no ORDER BY by distance. A3, A4, A9 and overclaims B1 to B3 and B5 went into REPORT; B4
-and B6 into the README and REPORT with the fixes. A7, A8 and A11 are open.
+*What is being done with each item (JOURNAL P135):* A1 confirmed in Postgres 18.7's planner source; a fix is under
+test (a scan with no ORDER BY and no `==>` query hands the executor every page; once.py X42; V8 and V9 change with
+it). A2: a change under test makes the first map's whole read answer a cancel and `statement_timeout` (X43);
+concurrent first reads are documented, not merged into one. A5: a change under test makes `proven_files()` list
+removed files a process still maps (X45). A6: a test is queued (X44). A10: two fuzzer forms with no ORDER BY by
+distance are queued. A3, A4, A9 and overclaims B1 to B3 and B5 went into REPORT. A7, A8 and A11 are open.
 
 A sub-agent read REPORT's objections table (REPORT.md:69-114), the critics of rounds 1 to 22, pg_proven's
 README, tests/once.py (116 tests, by docstring), tests/fuzz.py, sql/check.sql, the JOURNAL from P128 on, and
