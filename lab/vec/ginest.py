@@ -11,9 +11,11 @@ proven.recall 1 and 0.95 (recall against the GIN plan's rows).
 Needs the frameworks table (python -I lab/vec/frameworks.py setup) on the fw cluster. Usage: python -I lab/vec/ginest.py
 """
 import statistics, sys, time
+from pathlib import Path
 
 import psycopg
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))  # (python -I leaves the script's directory off the path)
 from common import Dataset, log
 from frameworks import DSN, text
 
