@@ -17,6 +17,7 @@ from pathlib import Path
 
 import psycopg
 from pgvector import Vector
+from pgvector.psycopg import register_vector
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from common import Dataset, log
@@ -34,6 +35,7 @@ def main():
     pgbench.TYPE, pgbench.COLUMNS, pgbench.PLAIN, pgbench.LISTS = "vector", False, False, 0
     ix = pgbench.index_name(ds, "proven")
     with psycopg.connect(pgbench.DSN, autocommit=True) as c:
+        register_vector(c)  # (else psycopg cannot send Vector values: the run of 2026-12-14 failed so)
         if not c.execute("SELECT 1 FROM pg_class WHERE relname = %s", (ix,)).fetchone():
             sys.exit(f"{ix} does not exist: run pgbench.py run {a.dataset} proven first")
         if a.reset:
