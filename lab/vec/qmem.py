@@ -74,6 +74,13 @@ CG = Path(os.environ.get("QMEM_CG", "/sys/fs/cgroup/memory/vecbench_qmem"))
 NQ = int(os.environ.get("NQ", "300"))
 CAP_S = float(os.environ.get("QMEM_CAP_S", "240"))  # a setting's timed queries stop after this many seconds,
 MIN_NQ = 20  # once at least this many ran (the row says capped=1 and gives nq); the warm queries stop at CAP_S / 2
+# CLIENTS=N (round 21, objection 3: "your memory-budget wins are single-client"): after the warm queries, N client
+# processes, each with its own connection, ask the timed queries (each from its own offset, round and round) for
+# QMEM_DUR_S seconds at once; the row gives clients, qps, and the latency's median, p95 and p99 over all of them.
+CLIENTS = int(os.environ.get("CLIENTS", "1"))
+DUR_S = float(os.environ.get("QMEM_DUR_S", "30"))
+# QMEM_ONLY="recall=0.95;exact": run only the settings with these labels (separated by ;)
+ONLY = [x for x in os.environ.get("QMEM_ONLY", "").split(";") if x]
 DEV = os.environ.get("QMEM_DEV", "vda")
 PG = Path(os.environ.get("VECBENCH_PG", "/root/vecbench/pg-fold"))
 SB = os.environ.get("QMEM_SB", "128MB")
@@ -357,6 +364,62 @@ def pg_flip(valid_others):
         return others
 
 
+_SHARED = {}  # what the client processes of a run with CLIENTS > 1 read (set before they fork)
+
+
+def _client(k):
+    """Client k of CLIENTS: its own connection; from the shared start time, the timed queries from its own offset,
+    round and round, until the end time. Returns (query, ms, ids) for each."""
+    s = _SHARED
+    conn = None
+    try:
+        if s["engine"] == "proven":
+            conn = pg_connect()
+            cur = conn.cursor(binary=True)
+            conn.execute(s["setting"])
+
+            def ask(i):
+                return [r[0] for r in cur.execute(SQL, (s["texts"][i],), prepare=True).fetchall()]
+        else:
+            conn = qb.connect()
+            stub = conn.grpc_points
+            reqs = {}
+
+            def ask(i):
+                if i not in reqs:
+                    reqs[i] = qb.request(s["name"], s["Q"][i], **s["setting"])
+                return [p.id.num for p in stub.Query(reqs[i]).result]
+        idx = list(range(s["n0"], 2 * s["n0"]))
+        at = k * len(idx) // s["clients"]
+        idx = idx[at:] + idx[:at]
+        ask(idx[-1])  # (the connection's first query, before the start)
+        while time.time() < s["start"]:
+            time.sleep(0.001)
+        out, j = [], 0
+        while time.time() < s["end"]:
+            i = idx[j % len(idx)]
+            t = time.perf_counter()
+            ids = ask(i)
+            out.append((i, (time.perf_counter() - t) * 1e3, ids))
+            j += 1
+        return out
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
+def concurrent(engine, name, setting, Q, texts, n0):
+    """CLIENTS processes asking at once for DUR_S seconds (`_client`): their (query, ms, ids), all together."""
+    import multiprocessing
+    _SHARED.update(engine=engine, name=name, setting=setting, Q=Q, texts=texts, n0=n0, clients=CLIENTS,
+                   start=time.time() + 3.0, end=time.time() + 3.0 + DUR_S)
+    with multiprocessing.get_context("fork").Pool(CLIENTS) as pool:
+        return [r for part in pool.map(_client, range(CLIENTS)) for r in part]
+
+
 def run_one(engine, kind, uring, budget, label, setting, Q, texts, gt, n):
     """One setting at one budget: a fresh start in the cgroup, NQ untimed, NQ timed. Returns the log fields."""
     drop_page_cache()
@@ -394,6 +457,27 @@ def run_one(engine, kind, uring, budget, label, setting, Q, texts, gt, n):
             if time.perf_counter() - t0 > CAP_S / 2:
                 break
         rb0, sec0, mf0 = counters()
+        if CLIENTS > 1:
+            for conn in (c, qc):  # (closed before the clients fork: a gRPC channel does not survive a fork)
+                if conn is not None:
+                    conn.close()
+            c = qc = None
+            got = concurrent(engine, None if engine == "proven" else name, setting, Q, texts, n0)
+            rb1, sec1, mf1 = counters()
+            st = cg_stat()
+            done = len(got)
+            if done == 0:
+                return dict(status="failed", detail="no query finished", clients=CLIENTS, oom_kills=ooms() - oom0)
+            ms = np.array([g[1] for g in got])
+            return dict(status="ok", clients=CLIENTS, seconds=f"{DUR_S:g}", qps=f"{done / DUR_S:.1f}",
+                        recall=f"{recall([g[2] for g in got], gt[[g[0] for g in got]], 10):.4f}",
+                        ms_median=f"{np.median(ms):.3f}", ms_p95=f"{np.quantile(ms, .95):.3f}", ms_p99=f"{np.quantile(ms, .99):.3f}",
+                        ms_mean=f"{ms.mean():.3f}", nq=done, timed_from=n0,
+                        mib_read_per_query=f"{(rb1 - rb0) / done / 2**20:.3f}", disk_mib_per_query=f"{(sec1 - sec0) * 512 / done / 2**20:.3f}",
+                        major_faults_per_query=f"{(mf1 - mf0) / done:.1f}",
+                        peak_mib=int(cg("memory.max_usage_in_bytes")) >> 20, rss_mib=int(st["total_rss"]) >> 20,
+                        shmem_mib=int(st.get("total_shmem", 0)) >> 20, cache_mib=int(st["total_cache"]) >> 20,
+                        failcnt=int(cg("memory.failcnt")), oom_kills=ooms() - oom0)
         ids, ms = [], np.empty(n0)
         t0 = time.perf_counter()
         for j, i in enumerate(range(n0, 2 * n0)):
@@ -439,6 +523,7 @@ def run(engine, arm, budgets):
     kind, _, io = arm.partition(":")
     uring = io == "uring"
     settings = PROVEN if engine == "proven" else QDRANT_INT8 if kind.startswith("int8") else QDRANT
+    settings = [(label, setting) for label, setting in settings if not ONLY or label in ONLY]
     flipped = False
     prepare(0)
     if engine == "proven":
