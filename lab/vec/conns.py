@@ -42,6 +42,12 @@ ENGINES = {
     "proven": ("proven", ["proven.recall=0.95"]),
     "hnsw": ("hnsw", ["hnsw.ef_search=80"]),
     "vchordrq": ("vchordrq", ["vchordrq.probes=40", "vchordrq.epsilon=1.9"]),
+    # near 0.99, and proven's default (exact), for round 21's objections 1 and 4 ("no numbers on the build you would
+    # ship"; "exact does not scale"): named on the command line, as `proven_exact hnsw_99`
+    "proven_exact": ("proven", ["proven.recall=1"]),
+    "proven_99": ("proven", ["proven.recall=0.99"]),
+    "hnsw_99": ("hnsw", ["hnsw.ef_search=300"]),
+    "vchordrq_99": ("vchordrq", ["vchordrq.probes=120", "vchordrq.epsilon=1.9"]),
 }
 ds = Dataset("cohere-1m")
 
