@@ -42,9 +42,12 @@ for spec in "cohere-500k-half:--alpha 0.5 --white-out cohere-500k-half" "cohere-
   say "$ds proven, built-in table"
   $W $PY lab/vec/pgbench.py run $ds proven --nq 200 "${built[@]}" >> $L 2>&1 9>&- || say "$ds built-in run failed"
   say "$ds calibrate"
-  $W $PY lab/vec/flatcal.py $ds >> $L 2>&1 9>&- || say "$ds calibrate failed"
-  say "$ds proven, calibrated table"
-  $W $PY lab/vec/pgbench.py run $ds proven --nq 200 "${cal[@]}" >> $L 2>&1 9>&- || say "$ds calibrated run failed"
+  if $W $PY lab/vec/flatcal.py $ds >> $L 2>&1 9>&-; then
+    say "$ds proven, calibrated table"
+    $W $PY lab/vec/pgbench.py run $ds proven --nq 200 "${cal[@]}" >> $L 2>&1 9>&- || say "$ds calibrated run failed"
+  else
+    say "$ds calibrate failed: no calibrated run (its rows would time the built-in table)"
+  fi
   sql "DROP TABLE $t" && sql "CHECKPOINT"
   [ "$ds" != cohere-500k ] && rm -f -- data/vec/$ds/base.f32 data/vec/$ds/queries.f32
   say "$ds done ($(free_gb) GB free)"
