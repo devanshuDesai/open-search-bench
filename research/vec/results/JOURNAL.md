@@ -11867,3 +11867,183 @@ objection 3); Qdrant's `inline_storage` (its optimizer needs 7.6 GiB of free dis
 past 16; one data set, 4 cores, a virtual disk.
 
 Commits: open-search-bench `78d86b1` (int8_disk, the red-status fix), `231adc0` and later (rows).
+
+## P132. Round 20's B5 to B7 and round 21's first answers: 65,536 notes, jsonb filter columns, a second-order float allowance (2026-12-15)
+
+**B6: more than 65,536 unfolded rows (once.py X33).** The fold line is a sixteenth of the built rows
+(at least 10,000), so past 1,048,576 built rows an index holds more than 65,536 unfolded rows
+before each fold (625,000 at 10M). X33 builds 2,200,000 rows of 8 dimensions (fold line 137,500)
+with a standby, then files 135,000 rows. On both libraries (`5e57717f` and the new build): no fold
+ran; the primary's files of unfolded rows tiled the 134,976 rows of whole 64-row groups as blocks of
+64 to 2,048 rows and two of 65,536, none larger; 20 queries (10 near unfolded rows) answered as the
+sequential scan, unfiltered and under `cat = 3`; a second backend mapped the same files; the
+standby answered exactly from files of its own; 3,000 rows more brought a fold in 1.5 s, both nodes
+stayed exact, and no earlier fold's file was left. B6 was a gap in the tests, not a fault.
+
+**B5: more files than the table of notes (once.py X34).** A backend maps a cache file or a file of
+unfolded rows without reading it whole only if the server noted it sound, and a standby makes a view
+only over a noted file. The table held 4,096 notes in groups of 8 chosen by a file's inode. X34
+makes 1,000 range partitions of 600 built and 960 unfolded rows (a cache file and 4 files of
+unfolded rows each: 5,000 files a node) with a standby, then has 5 new backends in turn run one
+query over the parent at DEBUG1 and counts the files each reads whole.
+- On `5e57717f`: each new backend read 414 to 421 cache files whole on the standby and 357 to 373
+  on the primary, every time (that library logs only cache files; it read its files of unfolded rows
+  whole too, uncounted).
+- The change (pg_proven `110d995`): 65,536 notes (4 MB of shared memory; the table is renamed, so a
+  server restarts to load the library), and a DEBUG1 line when a file of unfolded rows is read whole.
+  With 8,192 groups, about one group in 1,000 has more than 8 of 20,000 files.
+- On the new builds (`5059b5ec`, `60f5b648`, `a778dd5c`): 0 files read whole by each of the 5
+  backends, on both nodes.
+
+**The timing of the two libraries (X33, three runs of each in turn).** A warm backend's 60 queries
+with 135,000 rows unfolded: medians 62.9, 76.3 and 71.1 ms on `5e57717f`, 68.4, 73.8 and 67.2 on the
+new build. After the fold: 65.2, 58.0, 55.8 against 64.1, 71.7 and once 118.2 ms. chain31's single
+pair (54.0 against 76.6 ms) was noise. The 118 ms was one run: three more on `a778dd5c` gave 63.4 to 76.3 ms with the rows unfolded and 59.4, 65.8 and 83.5 ms after the fold.
+
+**B7: the planner and a selective JSONB filter (`lab/vec/ginest.py`).** Round 20 took the plan flip
+of P94 (GIN plan at an estimate of 1%, proven scan at 2%) to come from `@>`'s estimate moving in
+steps of about 1%. On the frameworks table (Cohere 1M, vecs's `meta @> '{"cat": 3}'`, 1%), library
+`5e57717f`, five ANALYZE runs at each statistics target: at 100 the estimate was 1.01% three times
+and 2.02% twice, at 1,000 it was 0.90% to 1.00%; the planner chose the proven scan every time
+(59 to 83 ms a query). Forced, the GIN bitmap and a sort took 11.7 ms, the exact proven scan 70.6 ms
+and the proven scan at `proven.recall` 0.95 17.5 ms (recall 0.975). So the estimate is not the
+cause and a higher statistics target does not help: Postgres prices the GIN plan's random reads
+at `random_page_cost` (P94), and proven's exact scan is priced lower than the GIN plan whatever the
+estimate. The README's advice stands (give the column to the index, or turn index scans off for
+the query); the next item gives JSONB to the index.
+
+**jsonb filter columns (pg_proven `ea3dca4`, round 21).** vecs and Supabase's `match_documents`
+filter metadata with `@>` on a jsonb column. (LangChain's PGVector store uses `jsonb_path_match` and
+`->>`, which this does not cover.) A new operator class, `jsonb_ops`, makes a jsonb column a filter
+column: each row keeps a 64-bit signature in which each scalar of its value (a key's value or an
+array's element) sets two bits, chosen by the hash of the keys on its path and its own value, as
+GIN's `jsonb_path_ops` hashes them (`JsonbHashScalarValue`: strings by their bytes, equal numerics
+alike, so `7` and `7.0` set the same bits; arrays add nothing to the path). If a value contains
+another, every scalar of the other lies on the same keys in it, so its signature has every bit of
+the other's: the index never drops a row that matches. Rows whose bits only collide pass, and the
+executor's check drops them (by the arithmetic of 2 bits in 64, about one in 50 for a one-scalar
+query against rows of 5 scalars). The array columns' code (estimates of the rows that only collide,
+the sparse-filter scan, the executor's check) serves it. The same index answers `<@` with the
+column on the right and `meta @> ANY(array)`: for ANY, the index is handed the array, so it takes
+one signature for each element and adds their chances. (A review found that the first build raised
+an ERROR for `@> ANY`; the fix and its test are in the commit.) The 0.2.0 to 0.3.0 update script
+adds the class.
+- once.py X35: 22,000 rows of 16 dimensions with metadata in the shapes frameworks write and some
+  they do not (NULL, `{}`, top-level arrays and scalars, 8 kB values kept in TOAST, arrays of
+  objects, arrays of arrays), and a proven index on (embedding, meta). 27 filters: one key; two
+  keys; nested keys; array elements; a number as 7, 7.0 and 7.00; true; JSON null; `{}`; a key no
+  row has; a scalar where the rows hold an array; a top-level array and scalar; objects inside
+  arrays; arrays inside arrays; the 8 kB value; `<@`; `@> ANY`; two `@>` joined by AND. Each with
+  4 queries: 0 of 108 answers differed from the sequential scan, each by an index plan with the
+  filter in its Index Cond, and the index read to the end returned every row that matches. The same
+  with 2,000 rows unfolded and after `proven_fold`. At `proven.recall` 0.9 under the 1% category,
+  1.000 of the true 10 over 20 queries. In a generic plan with the filter as a parameter (3 filters
+  and NULL), the filter stays in the Index Cond as `$1` and 0 of 16 answers differed. An index on
+  (embedding, (meta->'nested')) answers `meta->'nested' @> ...` the same way.
+- once.py P3 now also checks that after `ALTER EXTENSION pg_proven UPDATE` from 0.2.0 the proven
+  operator classes, their defaults and operators are those of a fresh install (jsonb_ops among
+  them): they are.
+- On the frameworks table (Cohere 1M, 50 queries a case, pg_proven `a778dd5c`), with the proven index on (embedding, meta) against the embedding alone: vecs's `@>` at 1% took 26.9 ms exact (84.3 ms; GIN and a sort 15.9 ms), and at 25% 28.0 ms (34.1 ms), with recall at `proven.recall` 0.95 0.978 (0.962). But vecs's filter that 10 rows match (`{"rare": 1}`) took the proven scan, 125 ms, where GIN and a sort took 0.4 ms: P133 has the cause and the fix.
+
+**C1 (round 21): the float allowance at high dimensions.** A bound must allow for what pgvector's
+float4 sums can be off by. It allowed (d + 8) u (u = 2^-24), the first-order term. A sum of k terms
+is within gamma(k) = k u / (1 - k u) of its magnitude (Higham 3.1); the difference, about (k u)^2,
+passes the 8 spare terms' 8 u above about 11,600 dimensions (pgvector takes up to 16,000). The
+allowance is now gamma(d + 8) (pg_proven `ed7f504`): at 768 d it is 0.005% wider, at 16,000 d 0.1%.
+fuzz.py takes `FUZZ_DIMS`; 60 minutes at 768, 1,536, 3,072, 4,000, 8,000 and 16,000 dimensions on
+`60f5b648` (which has the new allowance) made 1,374 checks and 2,151 comparisons with the
+sequential scan. It found no new failure class. Its 2 saved failures are the known class K4 (under
+`proven.probes`, a LIMIT query can return fewer rows than qualify, as IVFFlat's can).
+
+**README (round 21, objections 4 and 6; pg_proven `ef885dc`).** `proven.recall` can be set per
+role, database or server (`ALTER ROLE app SET proven.recall = 0.95`), and its default is exact,
+which an application moved from pgvector pays for until it sets it. A new paragraph, "Data at
+rest, and what a delete leaves": the cache, mask and run files are outside the storage manager, so
+storage-manager encryption (pg_tde, EDB TDE) does not cover them (encrypt the file system, or put
+`proven.cache_dir` on an encrypted volume); a deleted row's codes stay in the cache until a whole
+cache is written, in a replaced file for an hour, in run files until the next fold, and in the
+pages until a rebuild; REINDEX CONCURRENTLY removes them.
+
+**The whole once.py suite** on `60f5b648`: 230 of 231 checks passed. The one failure was X35 (e)'s
+test, which bound a parameter in a utility statement that Postgres cannot type; the test now
+writes the values into the EXECUTE text, and X35 passes in full on `a778dd5c` (X35 (a)'s check that
+the 8 kB value is in TOAST was also wrong and now uses `pg_column_toast_chunk_id`). check.sql on
+`a778dd5c`: exit 0 in 282 s, no check false. The whole suite on the final build is in chain37's run (P133).
+
+Commits: pg_proven `110d995`, `ed7f504`, `ea3dca4`, `ef885dc`; open-search-bench `5d48e33`, `272edc6`, `c693016` and the log rows.
+
+## P133. Round 21 continued: many clients under a memory limit, open scans' memory, the price of rows that only collide, and a Postgres bug (2026-12-15)
+
+**Objection 3: memory-budget results with 4 and 8 clients (`lab/vec/qmem.py`, CLIENTS).** Each server in a memory
+cgroup with the page cache dropped, as in P131; pg_proven `2b821a03` against Qdrant 1.20.3 with 1-bit quantization
+on disk (io_uring) and with int8 codes in RAM. 30 s a point, after 300 warm-up queries.
+
+| budget | clients | proven at recall 0.969 | Qdrant near it | proven at 0.994 | Qdrant at 0.980 |
+|---|---|---|---|---|---|
+| 1,024 MiB | 4 | 4,954 qps, p95 1.16 ms | int8 0.968: 1,494 qps, 4.43 ms; 1-bit 0.973: 1,292 qps, 5.12 ms | 3,760 qps, 1.56 ms | int8 987 qps, 6.61 ms |
+| 1,024 MiB | 8 | 4,805 qps, 2.63 ms | int8 0.968: 1,757 qps, 7.76 ms; 1-bit 0.973: 1,710 qps, 7.90 ms | 3,123 qps, 4.12 ms | int8 1,192 qps, 10.87 ms |
+| 512 MiB | 4 | 4,654 qps, 1.24 ms | 1-bit 0.973: 1,236 qps, 5.47 ms | 3,281 qps, 1.89 ms | 1-bit 946 qps, 7.03 ms |
+| 512 MiB | 8 | 4,670 qps, 2.87 ms | 1-bit 0.973: 1,605 qps, 8.68 ms | 3,482 qps, 3.67 ms | 1-bit 1,198 qps, 10.75 ms |
+| 384 MiB | 4 | 1,105 qps, p95 10.3, p99 20.4 ms | 1-bit 0.973: 577 qps, 10.2 / 11.7 ms; 0.959: 1,412 qps, 5.1 / 6.4 ms | 600 qps, 19.0 / 29.3 ms | 1-bit 571 qps, 10.6 / 12.7 ms |
+| 384 MiB | 8 | 1,290 qps, 17.7 / 36.7 ms | 1-bit 0.973: 883 qps, 14.7 / 18.1 ms; 0.959: 1,755 qps, 7.9 / 10.1 ms | 837 qps, 27.5 / 49.7 ms | 1-bit 866 qps, 15.2 / 18.9 ms |
+
+At 1,024 and 512 MiB the single-client result holds with 4 and 8 clients: proven serves 2.7 to 3.8 times the
+queries a second at the same recall or more, with a third of the p95, and 0.994 where Qdrant tops out at 0.980.
+int8 in RAM did not start below 1,024 MiB (P131). At 384 MiB it does not hold: proven still serves more queries
+near 0.97 (1.3 to 1.9 times), but its p95 and p99 are up to twice Qdrant's, and Qdrant's setting at 0.959 serves
+more than proven's lowest point (0.969). Exact search under the limit is not usable: 1.7 to 2.7 queries a second
+at 512 MiB and 0.8 to 1.6 at 384 (108 and 100 at 1,024).
+
+**C2 (round 21): not a fault.** The red team took the table pass (`drain`) to hand out proven's f64 distance with
+`xs_recheckorderby` off, so that near-ties could come out in f64 order. It hands out the ORDER BY operator's own
+value (`FunctionCall2Coll` on the scan key's function, `ScanState::pass`): pgvector's float4 distance.
+
+**C3 (round 21): memory of a query over many partitions whose indexes have no segment.** An index created empty
+keeps its rows as vectors in each backend's own memory until 10,000 rows (about 3 KB a row at 768 dimensions), and a
+scan held them until it ended. A MergeAppend opens a scan of every partition at once, so `proven.delta_memory` held
+only between queries. A scan now measures its rows when it is rescanned, keeps their bounds (24 bytes a row), and
+lets go of the vectors, which the limit then frees (pg_proven `12a2922`). A first version measured at the first
+search; a review found that a rescan of a MergeAppend whose scans' parameters did not change (a LATERAL join whose
+outer rows give only the LIMIT) rescans every partition's scan before any searches, so it measures in `amrescan`.
+once.py X36, 100 partitions of 2,000 rows of 768 dimensions, a new backend's ordered query over the parent:
+
+| | before (`a778dd5c`) | after |
+|---|---|---|
+| rise while it runs, default limit (64 MB) | 596.5 MB | 79.9 MB |
+| at `'16MB'` | 598.9 MB | 33.7 MB |
+| a LATERAL join of 3 queries, default limit | 599.4 MB | 82.2 MB |
+
+Every answer stayed the sequential scan's, and X36 (f) checks later searches at `proven.k = 1` (300 rows, and all
+2,000 through a cursor). The cost: a LATERAL join that rescans each partition reads again, at each rescan, the
+rows the limit let go of. X28 (f), 40 partitions at `'16MB'`, 4 queries: 3.95 times the index pages of a backend
+at `'1GB'`, and the backend rose 0 MB while it ran (it held 247 MB before).
+
+**The price of rows that only collide (round 21 follow-up).** frameworks.py with `meta` in the proven index
+(pg_proven `a778dd5c`, P132) found the planner taking the proven scan for vecs's `meta @> '{"rare": 1}'`, which 10 of
+Cohere 1M's rows match: 125 ms, where GIN and a sort took 0.4 ms. The scan was priced as reading the rows that
+match; but rows whose signatures only collide pass it too (a few percent of the table for a one-scalar filter), and
+the executor reads, checks and drops each. The planner now prices them (`chance_priced`, pg_proven `7fb32da`): from the cache's bit counts (`true_share`'s estimate, from a cache this backend has mapped; the planner
+maps nothing) and the planner's own estimate of the rows that match, as heap pages an index scan reads. once.py X37
+(50,000 rows, 6 scalars each, a GIN index beside the proven one): once the backend has mapped the cache, a filter
+10 rows match is planned through GIN, one a quarter of the rows match through proven, both answering as the
+sequential scan. A new backend's first plan is priced without it and still takes the proven scan. On the frameworks
+table (library `11c76bd0`, a GIN `jsonb_path_ops` index beside the proven index on (embedding, meta)): the rare filter took 0.69 ms at the median exact and 0.52 ms at 0.95 (GIN's plan: 0.6 ms), but 218 ms at most, the first query of a new backend; `@>` at 1% kept the proven scan, 26.1 ms exact (GIN and a sort 13.4 ms) and 38.5 ms at 0.95 (24.2 ms in the run on `a778dd5c`, a change these plans do not explain and a second run did not check); at 25%, 30.8 ms exact and 2.5 ms at 0.95 (recall 0.974). The first plan's price is the gap left: a prior for a backend that has not mapped the cache is next.
+
+**A Postgres 18.7 bug that X36 met.** X36 (e)'s reference (the same LATERAL join with index scans off) returned
+wrong rows. Postgres planned it as Limit over Gather Merge over Sort over a Parallel Append, rescanned for each
+outer row with that row's LIMIT. The rows the proven scan returned were the exact ones (they equal a plain
+`ORDER BY ... LIMIT 20` by sequential scan and a numpy computation over the stored values); the reference left out
+rows that were nearer than those it returned, and different ones on each run. With no extension loaded, a
+partitioned table of 200,000 random floats, `SELECT ... FROM (VALUES (5), (10), (20), (50)) v(k) CROSS JOIN LATERAL
+(SELECT id FROM p ORDER BY x LIMIT v.k)` with two parallel workers left out 1 of 20 rows and 18 of 50; with
+`max_parallel_workers_per_gather = 0`, none. (It looks as if the workers keep the row bound of the first run while
+the leader takes each new one.) The tests now compute such references without parallel workers. Not reported
+upstream from here.
+
+**Objection 6, the workers' role.** The red team took the rebuild worker to connect as the bootstrap superuser.
+The worker that runs `REINDEX CONCURRENTLY` connects as the table's owner (`reindex.rs`), and the rebuild worker
+runs user code (index expressions, `calibrate_with`) as the table's owner in a security-restricted operation with a
+restricted search_path (`rebuild.rs`); the fold and preload workers run no user code. The README says so (Build,
+Automatic rebuilds, proven_recalibrate).
+
+Commits: pg_proven `12a2922`, `7fb32da`, `3213ca9`; open-search-bench `202b735` (ops.py incremental, not yet run) and the log rows.
