@@ -12047,3 +12047,150 @@ restricted search_path (`rebuild.rs`); the fold and preload workers run no user 
 Automatic rebuilds, proven_recalibrate).
 
 Commits: pg_proven `12a2922`, `7fb32da`, `3213ca9`; open-search-bench `202b735` (ops.py incremental, not yet run) and the log rows.
+
+## P134. Round 22, the release build's scorecard, two 4-hour soaks, incremental backups and many writers (2026-12-15)
+
+**Round 22 (`research/vec/critics/05-round22.md`).** A red-team agent read the REPORT, the README and this
+journal and ranked what a buyer would still say. What was done with each:
+
+- B1 to B5, overclaims: fixed in the README (pg_proven `fb54750`: tested on Postgres 18.7; 17 last at `56e6926`;
+  pgvector 0.8.x) and the REPORT (open-search-bench `af8cdf1`: the 10M HNSW result is one graph; proven was tuned
+  by hand at 10M and under memory budgets too; no test adds machines; Kubernetes, Barman and pgBackRest not
+  tested, and incremental backups queued, not run).
+- C5, mixed CPU fleets: answered from the code. The kernel's `fma()` is fused only in a build with the `fma`
+  target feature, and our builds use the default x86-64 target. The SIMD paths add in `dot_f32`'s order. So one
+  build makes the same cache bytes on any x86 CPU (README, pg_proven `13f4232`). Not run on two CPUs.
+- C4, `cache_dir` across pg_rewind and PITR: once.py F2 already runs pg_rewind with `cache_dir` set, and masks
+  are named with a nonce, so a rewound node cannot take another timeline's mask for its own. PITR with
+  `cache_dir` is not tested.
+- C3, approximate answers within one snapshot: documented (README: page approximate results by keyset over an
+  exact sort, or run them at `proven.recall = 1`; pg_proven `c81b675`).
+- A6, monitoring: `proven_files()` (below).
+- A9, the maintenance window: README recipe with `proven.reindex_growth = 0` (pg_proven `c81b675`).
+- A3, A8 and C1 at 4M or 10M rows: not possible on this machine's free disk (7.5 GB).
+
+**The release build's scorecard (round 21, objections 1 and 4: "no numbers on the build you would ship"; "exact
+does not scale").** conns.py on pg-fold's `cohere_1m_s` (halfvec, 1M rows, one table with a proven, an HNSW and a
+VectorChord index), pg_proven `11c76bd0`, Postgres's pgbench with 1, 4, 8 and 64 clients, 30 s a point, the three
+engines in turn. Recall of the true 10 measured on 1,000 queries at each setting.
+
+| setting (recall) | 1 client | 4 | 8 | 64 (p99) |
+|---|---|---|---|---|
+| proven 0.95 (0.971) | 1,273 qps | 5,852 | 5,317 | 4,746 (34 ms) |
+| HNSW ef_search 80 (0.967) | 298 | 1,251 | 1,204 | 935 (248 ms) |
+| VectorChord 40 probes (0.932) | 369 | 1,753 | 1,506 | 1,277 (129 ms) |
+| proven 0.99 (0.995) | 932 | 3,934 | 3,699 | 3,041 (53 ms) |
+| HNSW ef_search 300 (0.991) | 105 | 441 | 442 | 383 (419 ms) |
+| VectorChord 120 probes (0.979) | 148 | 595 | 525 | 510 (248 ms) |
+| proven exact (0.9997) | 22 | 80 | 85 | 88 (1,300 ms) |
+
+On the build we would ship, proven serves 4.3 to 5.1 times HNSW's queries a second near 0.97 and 7.9 to 8.9 times
+near 0.99, with a lower p99 at every client count. Exact search does not scale with clients: 22 queries a second
+alone, 88 at most, a p99 of 1.3 s at 64. That is the cost of reading every list, and why the README's advice for
+a service is a recall target. (The exact median, 43.5 ms here on halfvec, has been 40 to 46 ms since 12-14; a
+quick check gave 20 ms on the float4 index `cohere_1m_proven`. Task 205: not yet explained.)
+
+**The 4-hour soak filled the disk (round 21, objection 2).** soak.py on pg-sb (library `11c76bd0`): a primary and a
+streaming standby, 200,000 rows to start, 150 rows changed a second (inserts, deletes, updates), autovacuum on, 10
+exact queries checked on each node every 120 s and readers on both all the while. It kept `wal_keep_size` and
+`max_wal_size` at 2 GB on each node (the script's default), and the disk filled at 1.6 hours (7.5 GB free at the
+start). Up to then:
+
+| | primary | standby |
+|---|---|---|
+| checks against exact (10 queries each) | 47, 0 differ | 47, 0 differ |
+| queries served by the readers | 5.0 million | 4.1 million |
+| median latency (median of checks; worst check) | 0.97 ms; 1.07 | 1.19 ms; 1.50 |
+| worst p99 of a check | 4.6 ms | 6.2 ms |
+| recall at `proven.recall` 0.95 (mean; worst check of 10 queries) | 0.949; 0.85 | 0.949; 0.84 |
+| most memory of its own a backend held | 14 MB | 121 MB |
+
+32 folds; 0 client errors; 0 panics until the disk was full. Then, in order: the standby's fold-forward failed
+with "No space left on device" (twice) and the standby kept answering from the cache it had (0 differ); the primary's fold worker refused to
+write a cache it had no room for ("it needs about 307 MB, and the disk has 280 MB free"); and Postgres's WAL writer
+stopped the primary with a PANIC on a full `pg_wal`, as Postgres does. soak.py now ends the soak early, with a line
+that says so, below `MIN_FREE_MB` (open-search-bench `1bb4868`).
+
+**The soak again, 4 hours to the end (soak43).** The same script on library `c8d9b50e` (pg_proven `fa58dd7`: the
+scorecard's build with the planner's prior and `proven_files()`), with `wal_keep_size`
+128 MB, `max_wal_size` 384 MB, 150,000 rows to start and 120 rows changed a second. It ran the full 4 hours
+(14,436 s) and did not stop early. Free disk went from 5.9 GB to 3.6 GB at its lowest and stayed above 3.5 GB.
+
+| | primary | standby |
+|---|---|---|
+| checks against exact (10 queries each) | 117, 0 differ | 117, 0 differ |
+| queries served by the readers | 12.0 million | 10.1 million |
+| median latency (median of checks; worst check) | 1.03 ms; 1.25 | 1.21 ms; 1.64 |
+| worst p99 of a check | 5.3 ms | 6.7 ms |
+| recall at `proven.recall` 0.95 (mean; worst check of 10 queries) | 0.961; 0.87 | 0.961; 0.87 |
+| most memory of its own a backend held | 14 MB | 19 MB |
+| panics; errors in the server log | 0; 1 | 0; 0 |
+
+1,732,875 rows changed; the table grew to 498,351 rows. 59 folds, and the rebuild worker rebuilt the index twice
+when it outgrew its lists (at 1.05 h, 143 MB of index pages; at 3.3 h, 289 MB). Replication lag at each check: 0
+MB. At the end, 100 exact queries on each node: 0 differ, recall 0.966 on both, no invalid index. The one error
+was "deadlock detected" between the soak's two writers at its second minute: each deletes and updates rows it
+picks at random, so two can lock the same rows in opposite order. Postgres cancelled one transaction, and the
+writer rolled it back and went on. That is the workload's fault, not the index's. Limits: one machine with 4 cores; 4
+hours, not days; 10 queries a check at 0.95 (27 and 28 of the 117 checks below 0.95 on the primary and the standby, lowest 0.87); no HNSW or VectorChord
+soak to compare.
+
+**A new backend's first plan for a rare jsonb filter (P133's gap).** Where a backend has not mapped the cache, the
+planner has no bit counts and priced the rows that only collide at 0. It now uses a prior: each row's signature
+with 10 of its 64 bits set, each bit as common as any other, so 2.2% of the rows pass a mask of 2 bits by chance
+and 0.03% one of 4 (`chance_prior`, pg_proven `ec87bd3`). once.py X37 (a) now requires that a new backend's first
+plan for the rare filter is not the proven scan; it passes, with X35, X19, X36 and P3/P4. frameworks.py on the
+same table, library `c8d9b50e`: `meta @> '{"rare": 1}'` took GIN at 0.52 ms median and 0.8 ms at most, the first
+query of each new backend included (218 ms before). The 1% and 25% filters kept the proven scan: 24.1 ms and
+25.0 ms exact, 21.5 ms and 2.2 ms at 0.95 (GIN and a sort: 12.1 ms for the 1% filter).
+
+**Monitoring the files (round 22, A6).** `proven_files()` lists every file pg_proven keeps for the current
+database's indexes: oid, kind, bytes, whether the index still has it, and the path (relative to the data
+directory, or absolute under `proven.cache_dir`). Only `pg_monitor` and superusers may run it (pg_proven
+`fa58dd7`, README `47baec1`). once.py X38: the listing equals the files on disk; after DROP INDEX no file of the
+dropped index is listed as kept; a role without `pg_monitor` is refused. A first run failed X38 (a): the test
+compared absolute paths with the function's relative ones. The fix was in the test.
+
+**Incremental backups and PITR across folds (round 21, objection 9; ops.py `incremental`, library `11c76bd0`).**
+Ubuntu's pgBackRest (2.50) predates Postgres 18, so this uses Postgres's own `pg_basebackup --incremental` and
+`pg_combinebackup`, with `summarize_wal` on. 100,000 rows of Cohere; a full backup and two incremental ones, each
+taken while three writers insert, update and delete, a fold every 2 s and a VACUUM every 8 s (7, 7 and 10 folds
+during the three backups; 49,425 transactions, 0 errors). The incremental backups took 128 and 221 MiB against
+the full backup's 582 MiB: an incremental backup copies each cache file whole, as it is not a relation file.
+pg_combinebackup took 0.5 and 0.6 s. Each restore was checked row by row against the writers' logs, exact, and
+then took writes on its new timeline:
+
+| restore | rows | missing / extra | cache on the restored node |
+|---|---|---|---|
+| chain to the first incremental, restore point between the two | 118,327 | 0 / 0 | fold 9 from the backup, folded forward to fold 23 in 1.0 s, table not read |
+| chain to the second, restore point after it | 124,253 | 0 / 0 | fold 23 folded forward to 41 in 0.8 s |
+| LSN 5 s after a REINDEX CONCURRENTLY | 126,640 | 0 / 0 | no cache of the new build in the backup: made from the table in 2.2 s; the first query (0.23 s) read the table |
+| end of the archive | 126,640 | 0 / 0 | the same, then folded |
+
+All 5 pass. Barman and pgBackRest themselves were not tested.
+
+**Many writers (round 21, objection 11: "your index has one write lock").** writes.py on pg-sb (library `c8d9b50e`):
+200,000 Cohere rows, then 90 s of inserts, one row a transaction, from 1, 4, 8 and 16 writers while one client
+queries; proven and VectorChord in turn; each insert's wait event sampled every 10 ms.
+
+| writers | proven rows/s | VectorChord rows/s | proven insert p99 / max | VectorChord p99 / max | proven query p50 / p99 during | VectorChord |
+|---|---|---|---|---|---|---|
+| 1 | 1,893 | 2,402 | 1.43 / 120 ms | 1.17 / 40 ms | 1.04 / 2.3 ms | 2.11 / 4.0 ms |
+| 4 | 3,856 | 5,112 | 3.42 / 348 ms | 2.44 / 82 ms | | |
+| 8 | 4,723 | 6,129 | 5.09 / 472 ms | 3.73 / 125 ms | | |
+| 16 | 5,019 | 7,363 | 10.35 / 303 ms | 6.10 / 160 ms | 3.06 / 13.1 ms (max 254) | 4.60 / 10.2 ms (max 23) |
+
+Where the inserts waited (share of samples, 16 writers): proven on Postgres's WAL write lock (`LWLock:WALWrite`)
+65%, CPU 17%, WAL fsync 9%, page content locks (`LWLock:BufferContent`) 5%; VectorChord 63%, 21%, 11% and less
+than 1%. At 4 and 8 writers the shares are alike. So no lock of the index holds the writers back: both wait on
+the WAL, and proven's rate grows 2.7 times from 1 to 16 writers (VectorChord 3.1 times). But VectorChord inserts
+27% to 47% more rows a second, with fewer slow inserts (16 over 100 ms at 16 writers against proven's 64). At
+one writer, where nothing contends, the gap is CPU per insert (median 0.48 ms against 0.37). proven's queries
+during the inserts had a lower median at every count, and a higher p99 and maximum at 16 writers.
+
+Not yet run on this build, and written up in P135: the power-cut test, the whole once.py suite, the fuzzer,
+Patroni, and Postgres 17.
+
+Commits: pg_proven `fb54750`, `13f4232`, `c81b675`, `ec87bd3`, `fa58dd7`, `47baec1`, `cc9c6fe`; open-search-bench
+`af8cdf1` (round 22's report), `1bb4868` (soak.py's disk guard), `d80fa50` (patroni.py, not yet run) and the log
+rows.
