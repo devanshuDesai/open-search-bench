@@ -1,0 +1,4 @@
+# STDIN=/home/dev/wb/gate/sql/top10-and-clean.sql /home/dev/wb/gate/pg-d6off/bin/postgres --single -D /home/dev/wb/gate/data-d6off.3 gate STDIN=/home/dev/wb/gate/sql/top10-and-clean-enable_pending_reuse.sql /home/dev/wb/gate/pg-d6off/bin/postgres --single -D /home/dev/wb/gate/data-d6off.3 gate STDIN=/home/dev/wb/gate/sql/top10-and-clean.open.sql /home/dev/wb/gate/pg-d6off/bin/postgres --single -D /home/dev/wb/gate/data-d6off.3 gate STDIN=/home/dev/wb/gate/sql/top10-and-clean-enable_pending_reuse.open.sql /home/dev/wb/gate/pg-d6off/bin/postgres --single -D /home/dev/wb/gate/data-d6off.3 gate
+0 506,685,451 506,693,688 1.0000
+1 506,685,693 506,685,315 1.0000
+median A 506,685,572  B 506,689,502  B/A 1.0000

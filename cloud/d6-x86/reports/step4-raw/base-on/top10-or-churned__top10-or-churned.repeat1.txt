@@ -1,0 +1,4 @@
+# STDIN=/home/dev/wb/gate/sql/top10-or-churned.sql /home/dev/wb/gate/pg-d6base/bin/postgres --single -D /home/dev/wb/gate/data-d6base gate STDIN=/home/dev/wb/gate/sql/top10-or-churned.sql /home/dev/wb/gate/pg-d6on/bin/postgres --single -D /home/dev/wb/gate/data-d6on gate STDIN=/home/dev/wb/gate/sql/top10-or-churned.open.sql /home/dev/wb/gate/pg-d6base/bin/postgres --single -D /home/dev/wb/gate/data-d6base gate STDIN=/home/dev/wb/gate/sql/top10-or-churned.open.sql /home/dev/wb/gate/pg-d6on/bin/postgres --single -D /home/dev/wb/gate/data-d6on gate
+0 828,295,603 831,647,778 1.0040
+1 828,295,523 831,647,539 1.0040
+median A 828,295,563  B 831,647,658  B/A 1.0040

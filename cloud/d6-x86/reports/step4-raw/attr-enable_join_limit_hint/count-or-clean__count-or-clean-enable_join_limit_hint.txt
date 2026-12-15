@@ -1,0 +1,4 @@
+# STDIN=/home/dev/wb/gate/sql/count-or-clean.sql /home/dev/wb/gate/pg-d6off/bin/postgres --single -D /home/dev/wb/gate/data-d6off.3 gate STDIN=/home/dev/wb/gate/sql/count-or-clean-enable_join_limit_hint.sql /home/dev/wb/gate/pg-d6off/bin/postgres --single -D /home/dev/wb/gate/data-d6off.3 gate STDIN=/home/dev/wb/gate/sql/count-or-clean.open.sql /home/dev/wb/gate/pg-d6off/bin/postgres --single -D /home/dev/wb/gate/data-d6off.3 gate STDIN=/home/dev/wb/gate/sql/count-or-clean-enable_join_limit_hint.open.sql /home/dev/wb/gate/pg-d6off/bin/postgres --single -D /home/dev/wb/gate/data-d6off.3 gate
+0 1,826,111,415 1,826,105,859 1.0000
+1 1,826,111,646 1,826,103,640 1.0000
+median A 1,826,111,530  B 1,826,104,750  B/A 1.0000

@@ -1,0 +1,4 @@
+# STDIN=/home/dev/wb/gate/sql/plan-top10-or-churned.sql /home/dev/wb/gate/pg-d6off/bin/postgres --single -D /home/dev/wb/gate/data-d6off.3 gate STDIN=/home/dev/wb/gate/attr-sql/plan-top10-or-churned-enable_generic_order_pushdown.sql /home/dev/wb/gate/pg-d6off/bin/postgres --single -D /home/dev/wb/gate/data-d6off.3 gate STDIN=/home/dev/wb/gate/sql/plan-top10-or-churned.open.sql /home/dev/wb/gate/pg-d6off/bin/postgres --single -D /home/dev/wb/gate/data-d6off.3 gate STDIN=/home/dev/wb/gate/attr-sql/plan-top10-or-churned-enable_generic_order_pushdown.open.sql /home/dev/wb/gate/pg-d6off/bin/postgres --single -D /home/dev/wb/gate/data-d6off.3 gate
+0 1,326,718,598 1,332,464,403 1.0043
+1 1,326,718,143 1,332,463,945 1.0043
+median A 1,326,718,370  B 1,332,464,174  B/A 1.0043

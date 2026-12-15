@@ -1,0 +1,4 @@
+# STDIN=/home/dev/wb/gate/sql/plan-sparse.sql /home/dev/wb/gate/pg-d6off/bin/postgres --single -D /home/dev/wb/gate/data-d6off.2 gate STDIN=/home/dev/wb/gate/sql/plan-sparse-enable_pending_reuse.sql /home/dev/wb/gate/pg-d6off/bin/postgres --single -D /home/dev/wb/gate/data-d6off.2 gate STDIN=/home/dev/wb/gate/sql/plan-sparse.open.sql /home/dev/wb/gate/pg-d6off/bin/postgres --single -D /home/dev/wb/gate/data-d6off.2 gate STDIN=/home/dev/wb/gate/sql/plan-sparse-enable_pending_reuse.open.sql /home/dev/wb/gate/pg-d6off/bin/postgres --single -D /home/dev/wb/gate/data-d6off.2 gate
+0 1,333,618,423 1,333,915,519 1.0002
+1 1,333,604,153 1,333,900,828 1.0002
+median A 1,333,611,288  B 1,333,908,174  B/A 1.0002

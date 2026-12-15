@@ -1,0 +1,4 @@
+# STDIN=/home/dev/wb/gate/sql/plan-two-field-order.sql /home/dev/wb/gate/pg-d6off/bin/postgres --single -D /home/dev/wb/gate/data-d6off.3 gate STDIN=/home/dev/wb/gate/attr-sql/plan-two-field-order-max_parallel_workers.sql /home/dev/wb/gate/pg-d6off/bin/postgres --single -D /home/dev/wb/gate/data-d6off.3 gate STDIN=/home/dev/wb/gate/sql/plan-two-field-order.open.sql /home/dev/wb/gate/pg-d6off/bin/postgres --single -D /home/dev/wb/gate/data-d6off.3 gate STDIN=/home/dev/wb/gate/attr-sql/plan-two-field-order-max_parallel_workers.open.sql /home/dev/wb/gate/pg-d6off/bin/postgres --single -D /home/dev/wb/gate/data-d6off.3 gate
+0 1,334,754,968 1,334,753,518 1.0000
+1 1,334,723,853 1,334,760,253 1.0000
+median A 1,334,739,410  B 1,334,756,886  B/A 1.0000

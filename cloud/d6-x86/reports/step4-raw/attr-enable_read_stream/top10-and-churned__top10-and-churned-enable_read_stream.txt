@@ -1,0 +1,4 @@
+# STDIN=/home/dev/wb/gate/sql/top10-and-churned.sql /home/dev/wb/gate/pg-d6off/bin/postgres --single -D /home/dev/wb/gate/data-d6off.3 gate STDIN=/home/dev/wb/gate/sql/top10-and-churned-enable_read_stream.sql /home/dev/wb/gate/pg-d6off/bin/postgres --single -D /home/dev/wb/gate/data-d6off.3 gate STDIN=/home/dev/wb/gate/sql/top10-and-churned.open.sql /home/dev/wb/gate/pg-d6off/bin/postgres --single -D /home/dev/wb/gate/data-d6off.3 gate STDIN=/home/dev/wb/gate/sql/top10-and-churned-enable_read_stream.open.sql /home/dev/wb/gate/pg-d6off/bin/postgres --single -D /home/dev/wb/gate/data-d6off.3 gate
+0 529,678,725 540,116,137 1.0197
+1 529,678,832 540,116,022 1.0197
+median A 529,678,778  B 540,116,080  B/A 1.0197

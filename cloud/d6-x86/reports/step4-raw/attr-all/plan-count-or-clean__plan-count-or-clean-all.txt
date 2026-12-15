@@ -1,0 +1,4 @@
+# STDIN=/home/dev/wb/gate/sql/plan-count-or-clean.sql /home/dev/wb/gate/pg-d6off/bin/postgres --single -D /home/dev/wb/gate/data-d6off.2 gate STDIN=/home/dev/wb/gate/attr-sql/plan-count-or-clean-all.sql /home/dev/wb/gate/pg-d6off/bin/postgres --single -D /home/dev/wb/gate/data-d6off.2 gate STDIN=/home/dev/wb/gate/sql/plan-count-or-clean.open.sql /home/dev/wb/gate/pg-d6off/bin/postgres --single -D /home/dev/wb/gate/data-d6off.2 gate STDIN=/home/dev/wb/gate/attr-sql/plan-count-or-clean-all.open.sql /home/dev/wb/gate/pg-d6off/bin/postgres --single -D /home/dev/wb/gate/data-d6off.2 gate
+0 1,070,721,258 1,070,822,089 1.0001
+1 1,070,721,522 1,070,821,565 1.0001
+median A 1,070,721,390  B 1,070,821,827  B/A 1.0001

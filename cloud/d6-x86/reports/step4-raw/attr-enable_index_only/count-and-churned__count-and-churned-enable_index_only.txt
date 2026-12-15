@@ -1,0 +1,4 @@
+# STDIN=/home/dev/wb/gate/sql/count-and-churned.sql /home/dev/wb/gate/pg-d6off/bin/postgres --single -D /home/dev/wb/gate/data-d6off.3 gate STDIN=/home/dev/wb/gate/sql/count-and-churned-enable_index_only.sql /home/dev/wb/gate/pg-d6off/bin/postgres --single -D /home/dev/wb/gate/data-d6off.3 gate STDIN=/home/dev/wb/gate/sql/count-and-churned.open.sql /home/dev/wb/gate/pg-d6off/bin/postgres --single -D /home/dev/wb/gate/data-d6off.3 gate STDIN=/home/dev/wb/gate/sql/count-and-churned-enable_index_only.open.sql /home/dev/wb/gate/pg-d6off/bin/postgres --single -D /home/dev/wb/gate/data-d6off.3 gate
+0 944,519,020 944,441,074 0.9999
+1 944,519,304 944,432,844 0.9999
+median A 944,519,162  B 944,436,959  B/A 0.9999

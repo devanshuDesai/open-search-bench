@@ -1,0 +1,4 @@
+# STDIN=/home/dev/wb/gate/sql/sparse.sql /home/dev/wb/gate/pg-d6off/bin/postgres --single -D /home/dev/wb/gate/data-d6off.2 gate STDIN=/home/dev/wb/gate/attr-sql/sparse-all.sql /home/dev/wb/gate/pg-d6off/bin/postgres --single -D /home/dev/wb/gate/data-d6off.2 gate STDIN=/home/dev/wb/gate/sql/sparse.open.sql /home/dev/wb/gate/pg-d6off/bin/postgres --single -D /home/dev/wb/gate/data-d6off.2 gate STDIN=/home/dev/wb/gate/attr-sql/sparse-all.open.sql /home/dev/wb/gate/pg-d6off/bin/postgres --single -D /home/dev/wb/gate/data-d6off.2 gate
+0 528,536,534 545,847,871 1.0328
+1 528,544,379 545,847,581 1.0327
+median A 528,540,456  B 545,847,726  B/A 1.0327

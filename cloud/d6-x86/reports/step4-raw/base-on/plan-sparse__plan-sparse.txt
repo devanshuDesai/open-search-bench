@@ -1,0 +1,4 @@
+# STDIN=/home/dev/wb/gate/sql/plan-sparse.sql /home/dev/wb/gate/pg-d6base/bin/postgres --single -D /home/dev/wb/gate/data-d6base gate STDIN=/home/dev/wb/gate/sql/plan-sparse.sql /home/dev/wb/gate/pg-d6on/bin/postgres --single -D /home/dev/wb/gate/data-d6on gate STDIN=/home/dev/wb/gate/sql/plan-sparse.open.sql /home/dev/wb/gate/pg-d6base/bin/postgres --single -D /home/dev/wb/gate/data-d6base gate STDIN=/home/dev/wb/gate/sql/plan-sparse.open.sql /home/dev/wb/gate/pg-d6on/bin/postgres --single -D /home/dev/wb/gate/data-d6on gate
+0 1,328,863,131 1,357,784,889 1.0218
+1 1,328,862,988 1,357,784,966 1.0218
+median A 1,328,863,060  B 1,357,784,928  B/A 1.0218

@@ -1,0 +1,10 @@
+[10:16:51] install d6base at c2fa63d (rustc 1.100.0 (0ef1bc386 2026-11-09)) RUSTFLAGS=unset
+[32m[1m     Writing[0m[39m SQL entities to /home/dev/wb/gate/pg-d6base/share/postgresql/extension/pg_bitbm25--0.1.0.sql
+[32m[1m    Finished[0m[39m installing pg_bitbm25
+[10:21:05] install d6off at 3896a05 (rustc 1.100.0 (0ef1bc386 2026-11-09)) RUSTFLAGS=unset
+[32m[1m     Writing[0m[39m SQL entities to /home/dev/wb/gate/pg-d6off/share/postgresql/extension/pg_bitbm25--0.1.0.sql
+[32m[1m    Finished[0m[39m installing pg_bitbm25
+ pg/src/scale.rs | 12 ++++++------
+ 1 file changed, 6 insertions(+), 6 deletions(-)
+[10:24:28] install d6on: 3896a05 + defaults on (rustc 1.100.0 (0ef1bc386 2026-11-09)) RUSTFLAGS=unset
+[32m[1m    Finished[0m[39m installing pg_bitbm25
