@@ -65,6 +65,7 @@ CHECK_S = float(os.environ.get("FOLLOW_CHECK_S", "2"))
 VARIANTS = ("proven", "proven_preload", "hnsw", "proven_large", "proven_recall")
 STANDBY_CONF = {"proven_large": "proven.view_rows_max = 0\n", "proven_recall": "proven.recall = 0.95\n"}
 P, S, T, IDX = g.P, g.S, g.T, g.IDX
+VIEW = re.compile(r"searches read the cache of fold \d+ \((\d+) of its rows alive\) and (\d+) records past it .*\(view made by (a scan|the fold-forward) in ([\d.]+) s")
 FORWARD = re.compile(r"folded the cache of index (\d+) forward from fold (\d+) to fold (\d+) \((\d+) rows\) in ([\d.]+) s")
 LABEL = ""
 
@@ -231,6 +232,7 @@ def run(variant, ds):
             e = g.stamp(l)
             if e is not None and e >= t0 - 1:
                 fwd.append((e - t0, int(m[2]), int(m[3]), int(m[4]), float(m[5])))
+    views = [(m[3], float(m[4]), int(m[1]), int(m[2])) for l in text.splitlines() for m in [VIEW.search(l)] if m and (g.stamp(l) or 0) >= t0 - 1]
     inside = set()
     for e, _, _, _, took in fwd:
         inside.update(range(int(e - took - 1), int(e + 1) + 1))
@@ -244,6 +246,8 @@ def run(variant, ds):
              forward_s_max=f"{max((x[4] for x in fwd), default=0):.1f}", due=load.due, sent=len(rows),
              completed=sum(r[3] == "ok" for r in rows), timeouts=a[3], errors=sum(r[3] == "error" for r in rows),
              p50_ms=a[1], p99_ms=a[2], bad_seconds=len(bad), bad_in_forward=len(bad_in), bad_elsewhere=len(bad) - len(bad_in),
+             views=len(views), views_by_scan=sum(v[0] == "a scan" for v in views),
+             view_s_max=f"{max((v[1] for v in views), default=0):.2f}", view_s_mean=f"{np.mean([v[1] for v in views]) if views else 0:.2f}",
              checks=chk.get("checks", 0), check_differ=chk.get("differ", 0), check_recall=chk.get("recall", "-"),
              check_recall_min=chk.get("recall_min", "-"), check_errors=chk.get("check_errors", 0),
              primary_cache_max_mb=du.get("primary", 0) >> 20, standby_cache_max_mb=du.get("standby", 0) >> 20,
@@ -253,6 +257,8 @@ def run(variant, ds):
     g.say(f"[{variant}] standby: {f['due']} queries due, {f['completed']} answered, {f['timeouts']} timeouts, {f['errors']} errors; "
           f"p50 {a[1]} ms, p99 {a[2]} ms; {len(bad)} bad seconds of {int(SECONDS + TAIL)}, {len(bad_in)} of them within a "
           f"fold-forward; fold-forwards {len(fwd)}, {f['forward_s_sum']} s in all, longest {f['forward_s_max']} s")
+    g.say(f"[{variant}] views made: {f['views']} ({f['views_by_scan']} by a scan), in {f['view_s_mean']} s on average, at most {f['view_s_max']} s"
+          + (f"; the last over {views[-1][2]} rows of its file and {views[-1][3]} records past it" if views else ""))
     g.say(f"[{variant}] checks: {f['checks']} by the index and a scan in one snapshot, {f['check_differ']} differ, recall "
           f"{f['check_recall']} (lowest {f['check_recall_min']}), {f['check_errors']} failed {chk.get('check_error', [])}; "
           f"pg_proven directories at most {f['primary_cache_max_mb']} MB (primary), {f['standby_cache_max_mb']} MB (standby)")
