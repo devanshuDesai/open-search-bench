@@ -13,7 +13,7 @@ Throwaway clusters of the benchmark's Postgres build ($VECBENCH_PG) run as the O
 stopped and removed at the end. Data: Cohere 100k (768 d, cosine). Results go to the log as `ops` rows.
 
 Usage: python -I lab/vec/ops.py [test ...]    (default: all, in order, then clean)
-Tests: pitr backup filecopy logical pooler upgrade clean
+Tests: pitr incremental backup filecopy logical pooler upgrade clean
 """
 import multiprocessing, os, re, shutil, signal, subprocess, sys, threading, time
 from pathlib import Path
@@ -698,6 +698,148 @@ def t_pitr(ds):
     drop(PRIMARY)
 
 
+def t_incremental(ds):
+    """Incremental backups and point-in-time recovery across folds (round 21, objection 9: "our DR runs pgBackRest
+    with PITR"; Ubuntu's pgBackRest, 2.50, predates Postgres 18, so this uses Postgres's own pg_basebackup
+    --incremental and pg_combinebackup). summarize_wal on; a full base backup, then two incremental ones, each taken
+    while three writers insert, update and delete and the index folds (proven_fold every 2 s, VACUUM every 8 s), the
+    first across an insert that crosses the fold line. A cache file is not a relation file: an incremental backup
+    copies each cache file it finds whole, and pg_combinebackup takes each file from the newest backup that has it.
+    The chain to the first incremental is restored to a restore point between the two; the chain to the second to a
+    restore point after it, to an LSN 5 s after a REINDEX CONCURRENTLY, and to the end of the archive. Each restore
+    is checked as t_pitr's are: row by row against the writers' logs, exact, and taking writes on its new timeline."""
+    full, inc1, inc2 = OPS / "inc_full", OPS / "inc_1", OPS / "inc_2"
+    for node in (RESTORED, PRIMARY):
+        drop(node)
+    for d in (ARCHIVE, BACKUP, LOGS, full, inc1, inc2):
+        shutil.rmtree(d, ignore_errors=True)
+    init(PRIMARY, "archive_mode = on\narchive_command = '/bin/true'\nsummarize_wal = on\n")
+    ARCHIVE.mkdir(parents=True)
+    own(ARCHIVE)
+    build = load_items(PRIMARY, ds)
+    bad0 = exact(PRIMARY, ds.queries[:100])
+    with connect(PRIMARY) as c:
+        c.execute(f"ALTER SYSTEM SET archive_command = 'test ! -f {ARCHIVE}/%f && cp %p {ARCHIVE}/%f'")
+        c.execute("SELECT pg_reload_conf()")
+        time.sleep(0.5)
+        wait_archived(c)
+        fold0 = info(c)["fold"]
+    folder = Folder(PRIMARY)
+    folder.start()
+    taken = {}
+
+    def backup(dest, since, rate, during=None):
+        with connect(PRIMARY) as c:
+            f0 = info(c)["fold"]
+        t0 = time.time()
+        args = AS + [str(BIN / "pg_basebackup"), "-h", "localhost", "-p", str(PRIMARY[1]), "-U", "bench", "-D", str(dest),
+                     "-X", "none", "-c", "fast", f"--max-rate={rate}"]
+        if since is not None:
+            args += ["--incremental", str(since / "backup_manifest")]
+        bb = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        extra = during() if during else None
+        out = bb.communicate()[0]
+        if bb.returncode:
+            sys.exit(f"pg_basebackup to {dest.name} failed: {out}")
+        with connect(PRIMARY) as c:
+            f1 = info(c)["fold"]
+        files = cache_files(dest)
+        taken[dest.name] = {"s": round(time.time() - t0, 1), "mib": du(dest), "folds_during": list(range(f0 + 1, f1 + 1)), "cache_files": files}
+        print(f"backup {dest.name}: {taken[dest.name]['s']} s, {taken[dest.name]['mib']} MiB, folds during it "
+              f"{taken[dest.name]['folds_during']}, cache files {files}", flush=True)
+        return extra
+
+    def bulk():
+        """An insert of 11,000 rows that crosses the fold line, with the folder paused (as t_pitr's)."""
+        time.sleep(2)
+        folder.paused.set()
+        rng = np.random.default_rng(78)
+        ids = np.arange(9_000_000, 9_011_000, dtype=np.int64)
+        vecs = (np.asarray(ds.base[:11_000]) + rng.normal(0, 0.02, (11_000, ds.d))).astype(np.float32)
+        with connect(PRIMARY) as c:
+            with c.transaction():
+                xid = int(c.execute("SELECT pg_current_xact_id()::text::bigint").fetchone()[0])
+                lsn = lsn_int(c.execute("SELECT pg_current_wal_insert_lsn()::text").fetchone()[0])
+                copy_rows(c, ids.astype(np.int32), vecs)
+            nxt = lsn_int(c.execute("SELECT pg_current_wal_insert_lsn()::text").fetchone()[0])
+        folder.paused.clear()
+        return {"kinds": np.array(["i"] * len(ids)), "ids": ids, "xids": np.full(len(ids), xid), "lsns": np.full(len(ids), lsn),
+                "hits": np.ones(len(ids), np.int64), "vecs": vecs, "final": nxt}
+
+    def phase(n, seconds, during):
+        ps, paths, ev = run_writers(PRIMARY, n, 120, seconds)
+        time.sleep(3)
+        out = during()
+        ev.set()
+        for p in ps:
+            p.join()
+        return paths, out
+
+    def mark(name, wait):
+        def at():
+            time.sleep(wait)
+            with connect(PRIMARY) as c:
+                return lsn_int(c.execute(f"SELECT pg_create_restore_point('{name}')::text").fetchone()[0]), info(c)["fold"]
+        return at
+
+    paths1, _ = phase(1, 300, lambda: backup(full, None, "40M"))
+    paths2, bulk_log = phase(2, 300, lambda: backup(inc1, full, "10M", bulk))
+    paths3, (rp_mid, fold_mid) = phase(3, 300, mark("inc_mid", 12))
+    paths4, _ = phase(4, 300, lambda: backup(inc2, inc1, "10M"))
+    paths5, (rp_late, fold_late) = phase(5, 300, mark("inc_late", 12))
+    # REINDEX CONCURRENTLY (a new build) under writers, and an LSN target 5 s after it
+    folder.paused.set()
+
+    def reindex():
+        with connect(PRIMARY) as c:
+            t0 = time.time()
+            c.execute(f"REINDEX INDEX CONCURRENTLY {IDX}")
+            took = time.time() - t0
+        folder.paused.clear()
+        time.sleep(5)
+        with connect(PRIMARY) as c:
+            return took, lsn_int(c.execute("SELECT pg_current_wal_insert_lsn()::text").fetchone()[0]), info(c)["fold"]
+    paths6, (reindex_s, l6, fold_l6) = phase(6, 300, reindex)
+    folder.stop()
+    with connect(PRIMARY) as c:
+        fold_end = info(c)["fold"]
+        wait_archived(c)
+    bad_p = exact(PRIMARY, ds.queries[:100])
+    stop(PRIMARY)
+    logs = [load_log(p) for p in paths1] + [load_log(p) for p in paths2] + [bulk_log]
+    for paths in (paths3, paths4, paths5, paths6):
+        logs += [load_log(p) for p in paths]
+    ops = sum(len(L["xids"]) for L in logs)
+    werr = sum(int(L.get("nerrors", 0)) for L in logs)
+    print(f"writers: {ops} transactions logged, {werr} errors; folds {fold0} -> {fold_end} (inc_mid at fold {fold_mid}, "
+          f"inc_late at {fold_late}, LSN target at {fold_l6}); folder errors {folder.errors[:3]}; archive {du(ARCHIVE)} MiB", flush=True)
+    folds_ok = all(len(taken[k]["folds_during"]) >= 1 for k in ("inc_full", "inc_1", "inc_2"))
+    record("incremental_primary", bad0 == [] and bad_p == [] and folds_ok and not werr, rows=ds.n, build_s=f"{build:.1f}",
+           transactions=ops, writer_errors=werr, reindex_s=f"{reindex_s:.1f}", folds_total=len(folder.events),
+           **{f"{k}_{f}": (len(v[f]) if f in ("folds_during", "cache_files") else v[f]) for k, v in taken.items() for f in ("s", "mib", "folds_during", "cache_files")},
+           mismatched_before=len(bad0) if bad0 is not None else "no index", mismatched_end=len(bad_p) if bad_p is not None else "no index")
+
+    def combine(*parts):
+        shutil.rmtree(BACKUP, ignore_errors=True)
+        t0 = time.time()
+        r = subprocess.run(AS + [str(BIN / "pg_combinebackup"), "-o", str(BACKUP), *[str(x) for x in parts]], stdout=subprocess.PIPE,
+                           stderr=subprocess.STDOUT, text=True)
+        if r.returncode:
+            sys.exit(f"pg_combinebackup {[x.name for x in parts]} failed: {r.stdout}")
+        print(f"combined {[x.name for x in parts]} in {time.time() - t0:.1f} s: {du(BACKUP)} MiB, cache files {cache_files(BACKUP)}", flush=True)
+
+    combine(full, inc1)
+    restore_and_check(ds, "incremental_mid", "recovery_target_name = 'inc_mid'\n", logs, (rp_mid - 256, rp_mid), ds.queries[:100])
+    combine(full, inc1, inc2)
+    restore_and_check(ds, "incremental_late", "recovery_target_name = 'inc_late'\n", logs, (rp_late - 256, rp_late), ds.queries[100:200])
+    l6s = f"{l6 >> 32:X}/{l6 & 0xFFFFFFFF:X}"
+    restore_and_check(ds, "incremental_lsn_after_reindex", f"recovery_target_lsn = '{l6s}'\n", logs, (l6, l6 + 1), ds.queries[200:300])
+    restore_and_check(ds, "incremental_end_of_wal", "", logs, None, ds.queries[300:400])
+    for d in (ARCHIVE, BACKUP, LOGS, full, inc1, inc2):
+        shutil.rmtree(d, ignore_errors=True)
+    drop(PRIMARY)
+
+
 # ---------------------------------------------------------------- 2. a base backup of a cache being written
 
 def racer(node, seconds, out, stop_evt):
@@ -1361,7 +1503,7 @@ def t_clean(ds):
     shutil.rmtree(OPS, ignore_errors=True)
 
 
-TESTS = {"pitr": t_pitr, "backup": t_backup, "filecopy": t_filecopy, "logical": t_logical, "pooler": t_pooler, "upgrade": t_upgrade, "clean": t_clean}
+TESTS = {"pitr": t_pitr, "incremental": t_incremental, "backup": t_backup, "filecopy": t_filecopy, "logical": t_logical, "pooler": t_pooler, "upgrade": t_upgrade, "clean": t_clean}
 
 
 def main():
