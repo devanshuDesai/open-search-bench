@@ -1,0 +1,19 @@
+#!/bin/bash
+# Machine plumbing for bench.wave/bench.gate on Linux (D6 cloud run): answers the two macOS sysctl
+# keys the harness's machine guard reads, from Linux's /proc; any other call goes to the real sysctl.
+#   kern.memorystatus_vm_pressure_level: macOS's 1 normal / 2 warn / 4 critical, mapped from PSI
+#     (/proc/pressure/memory): full avg10 >= 10 -> 4, some avg10 >= 10 -> 2, else 1; and 4 when
+#     MemAvailable is under 3% of MemTotal.
+#   vm.swapusage: macOS's format, from /proc/meminfo's SwapTotal and SwapFree (this VM has no swap).
+case "$*" in
+  "-n kern.memorystatus_vm_pressure_level")
+    some=$(awk '/^some/{split($2,a,"="); print a[2]}' /proc/pressure/memory)
+    full=$(awk '/^full/{split($2,a,"="); print a[2]}' /proc/pressure/memory)
+    low=$(awk '/^MemTotal/{t=$2} /^MemAvailable/{a=$2} END{print (a < 0.03*t) ? 1 : 0}' /proc/meminfo)
+    if [ "$low" = 1 ] || awk -v f="$full" 'BEGIN{exit !(f >= 10)}'; then echo 4
+    elif awk -v s="$some" 'BEGIN{exit !(s >= 10)}'; then echo 2
+    else echo 1; fi ;;
+  "vm.swapusage")
+    awk '/^SwapTotal/{t=$2} /^SwapFree/{f=$2} END{printf "vm.swapusage: total = %.2fM  used = %.2fM  free = %.2fM  (encrypted)\n", t/1024, (t-f)/1024, f/1024}' /proc/meminfo ;;
+  *) exec /usr/sbin/sysctl "$@" ;;
+esac
