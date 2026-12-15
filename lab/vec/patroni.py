@@ -468,7 +468,10 @@ def t_rejoin(ds):
     ok = follows(ds, name, "rejoin")
     rewound = patroni_lines(name, r"(?i)rewind")
     say(f"[rejoin] {name}: Patroni's rewind lines {rewound[-4:]}; files before {files_before}; after {M.cache_files(NODES[name][0])}")
-    record("rejoin_rewind", ok and any("pg_rewind" in l or "rewind" in l.lower() for l in rewound), node=name,
+    # (whether Patroni ran pg_rewind is recorded, not judged: in synchronous mode the lost leader often has no WAL
+    # the new leader lacks, and Patroni then rejoins it without a rewind. The rejoin passes if the node follows
+    # with the same rows and exact answers; once.py F2 runs pg_rewind with proven caches itself)
+    record("rejoin_rewind", ok, node=name, rewound=any("pg_rewind" in l or "rewind" in l.lower() for l in rewound),
            rewind_lines=len(rewound), took_s=f"{time.time() - t0:.1f}", last_rewind_line=(rewound[-1][-150:] if rewound else ""))
     return ok
 
