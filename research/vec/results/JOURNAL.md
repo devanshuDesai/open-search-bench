@@ -11366,3 +11366,205 @@ fresh connection after a restart with 3 caches removed: it waits for those cache
 workers, 11 waits for a slot) while 16 clients hold the parallel workers.
 
 Commits: pg_proven `d0c9669`.
+
+## P128. Round 19: a standby searches a view of its older cache while the cache is folded forward (red team B1, C1 to C3), and eight corrections (2026-12-14 and 15)
+
+**The red team.** A sub-agent read P127, the README and the code (brief in the scratchpad,
+`redteam19-brief.md`). It found eight overclaims (A1 to A8, corrected below), eight objections a
+buyer would raise (B1 to B8), and three risks in the code (C1 to C3). The strongest objection was
+B1: "a standby stalls after every fold". With P127's change a standby's scan waits while a worker
+folds its cache forward, and a standby under steady writes on the primary replays a fold every
+twenty seconds or so.
+
+**B1 measured (`lab/vec/followtest.py`, library `4b3224f2`).** A primary of 250,000 rows (Cohere
+1M, halfvec) builds its index; a hot standby answers one query, then 100 clients send it 100 queries
+a second with a 500 ms timeout, while the primary inserts 1,000 rows a second in COPYs of 100, for
+300 s. A bad second has a timeout, an error or a p99 over 50 ms.
+
+| Variant | Folds | Answered of 33,000 | Timeouts | Bad seconds | In a fold-forward | Fold-forwards: total, longest |
+|---|---|---|---|---|---|---|
+| proven | 13 | 31,392 | 1,608 | 45 of 330 | 38 | 19.4 s, 2.5 s |
+| proven, preload on | 13 | 31,473 | 1,527 | 45 of 330 | 37 | 18.5 s, 2.6 s |
+| HNSW (pgvector) | 0 | 33,000 | 0 | 10 of 330 | none | none |
+
+The HNSW primary did not keep up with the writes: it inserted 43,000 rows in the 300 s (143 a
+second, COPY p50 689 ms), against 300,000 for proven (COPY p50 9.7 ms, p99 62.7 ms). So its standby
+had a seventh of the new rows to replay. Its p50 was 5.2 ms and p99 10.6 ms, against 15.6 and 504
+ms for proven. Of proven's 45 bad seconds, 38 came while a worker folded the standby's cache
+forward: the scans waited for it. That is the stall B1 named.
+
+**The change (pg_proven `dff479d`, then `7f1ce86`).**
+1. **A view.** A scan that finds no cache file of the current fold, but an older file of the same
+   build in the metapage's fold history, searches that file as it is (`once::overlay`). A bit mask
+   leaves out the rows removed since: a built row whose dead bit is set, or a folded record marked
+   gone. The records past the file's fold line are searched as unfolded rows, as they would be past
+   any cache. Those are the rows the folded cache would hold (`fold_forward` makes it from the same
+   pages), so the scan returns what a scan of that cache would. The scan still asks for the worker,
+   and takes the folded cache once it is there.
+2. **The worker makes the mask.** Before it writes the new cache, the worker makes the view's mask
+   and writes it beside the cache files under the view's own name. It reads the older file's row ids
+   once and each index page once, so the mask costs a small part of the fold-forward. Scans read the
+   mask. The next fold's cache or mask removes it.
+3. **A scan makes a mask only when it is cheap and safe.** A scan that finds no mask makes one
+   itself only if the index holds at most 2,000,000 rows and this server has already checksummed
+   the older file whole. One backend makes it under a lock file; the others wait and then read it.
+   Otherwise the scan waits for the worker, as before. So a scan never checksums a cache, and never
+   reads the pages of a large index.
+4. **Its own name.** A view has a fold number of its own (the fold with bit 62 set) and a nonce of
+   its own, so its unfolded rows' files and its per-backend state are never taken for those of the
+   fold's own cache. The cleanup of run files now compares the real folds: before, a view's run files
+   would have outlived every later fold, and a view's first run file would have removed the fold's
+   own.
+5. **Smaller blocks.** A block of unfolded rows now holds at most 65,536 rows. One backend lays out a
+   block while the others wait for it, and a cancel ends its work; at 524,288 rows that took seconds.
+6. **No snapshot and no table lock in the fold-forward (C2).** The worker drops its snapshot, and
+   the catalog's, while it folds forward: it reads only the index's pages and files. It also lets go
+   of its lock on the table for that time, and it runs in READ COMMITTED whatever the server's
+   default. Replay of a cleanup on the table, or of a VACUUM that cuts pages off the table's end, then
+   no longer waits on the worker or cancels it after `max_standby_streaming_delay`.
+7. **C3.** A worker that ends between the scan's request and its look at the slot is now seen as
+   done: the scan takes its file, or starts it again. Before, it fell back to folding forward itself.
+8. **C1.** The preload check still folds forward in its own worker process when no rebuild worker
+   can start; queries no longer wait on it, since they search the view.
+9. **Tests.** `proven.inject_fault` takes a list; a new point, `no_overlay`, turns the view off.
+
+**A review.** A second sub-agent reviewed the first version of the change, in which each scan
+made the mask. It found four problems:
+1. High: every backend that came before the worker could make the mask itself. On a large index that
+   is a read of every index page and a checksum of the whole cache, in each such backend. Items 2
+   and 3 answer it.
+2. Medium: the worker kept its lock on the table, and, when the server's default isolation is
+   REPEATABLE READ, its transaction snapshot. Replay could still wait on it and cancel it. Item 6
+   answers it.
+3. Low to medium: a view lays out its unfolded rows again at each fold. The README now says so.
+4. Low: the smaller blocks of item 5 may cost speed on a primary. Not yet measured.
+
+It also named tests that were missing: a filtered search of the view, rows deleted inside the older
+file and past it, new rows on freed ctids, many backends that arrive before the mask, and a VACUUM
+that cuts the table. X31 now has them.
+
+**A second review (of pg_proven `dff479d`).** A third sub-agent read the revised change, and only
+read it. It found no path where a view returns wrong rows. It found seven faults of cost, cleanup
+and availability, all fixed in `7f1ce86`:
+1. Medium: where the folds since the file only removed rows and the mask could not be written (a full
+   disk), each scan of each backend started the worker again and made the mask again. The backend
+   now keeps that mask as the fold's cache, as it keeps one read from a file.
+2. Low to medium: a scan cancelled while it made a mask left its lock file, and nothing removed it
+   on a standby. The cleanup that removes a fold's older masks now removes those lock files too.
+3. Low: `make_view` removed its lock file before it unlocked. A backend that came then could lock a
+   new file of that name while another still waited on the old one, and two could make the mask.
+   The lock file now stays until that cleanup.
+4. Low: two backends with views of one fold over different files removed each other's delta files.
+   A view now leaves the files of its own fold alone.
+5. Low: the note that this server read a file whole (which a scan needs before it searches a view
+   of it) sits in a table of 4,096 files and can give way to another's. The worker now notes the
+   file again after it makes the view's mask, and the README says what happens past 4,096 files. A
+   scan no longer makes a view over a file of the format without checks on each read: checking its
+   ids would read it whole.
+6. Low: a view's mask did not depend on the timeline. A node rewound onto another timeline, with
+   `proven.cache_dir` outside its data directory, could read a mask made from changes it no longer
+   has. The view's nonce now includes the timeline. (A fold's own mask, as before this change, still
+   does not: that gap is older than this round.)
+7. Low: after `SET TABLESPACE`, a file of the old file name could use up the worker's one view.
+   The worker now counts a view only when it made one.
+
+**Tests (once.py).** On library `75ad8b4c` (pg_proven `dff479d`) the whole suite passed: 109 tests,
+212 checks. A container restart stopped the first run after 26 tests; the other 83 ran again on
+the same library. X31 is new in this round:
+- (a) An index of 20,000 rows; the standby folds its cache forward once, so its file holds 1,500
+  folded records too. The primary then adds 2,820 rows and folds four times, while the standby's
+  worker is held (its fold-forward fails by an injected fault). Rows near the queries were deleted
+  inside the file (95 built rows, 56 records) and past it (37 + 37), VACUUMs freed their ctids, and
+  20 copies of the query vectors and 188 other rows took freed ctids. The view (21,349 of the file's
+  rows alive, 2,820 records past it) answered 20 unfiltered and 10 filtered (`cat = 3`) queries as
+  the sequential scan did, by index plans.
+- (b) Three more backends searched the view by index plans, with 0 of 5 differing each, and made
+  no mask of their own.
+- (c) After one more fold replayed, the next scan made a view at the new fold: 0 of 20 differ.
+- (d) Under a 3 s fold-forward and a 1 s `statement_timeout`, one backend sent 4,338 queries in
+  6 s: every one answered, the first in 0.012 s. The worker, not the querying backend, folded
+  forward; then scans took its cache, and no view files were left.
+- (e) A replayed cleanup on the table cancelled a standby session that held a snapshot, and not
+  the worker folding forward.
+- (f) A VACUUM that cut the table from 5,327 to 4,662 pages, replayed while the worker folded
+  forward under a 3 s delay, did not cancel the worker: 0 of 10 differ after.
+
+On library `4cf92ac7` (pg_proven `7f1ce86`, the fixes of the second review), X31 (a) to (f), X30
+(a) to (e), F1, F2, F3, F5, X25 (a) to (i), X27, X28 (a) to (f), S2, B2 and W2 passed: 43 checks.
+The rest of the suite was not run again on it; the fixes change only the view's cleanup, its lock,
+its nonce and when a backend keeps it.
+
+**B1 again, on library `75ad8b4c` (pg_proven `dff479d`).** The same test, after the change:
+
+| Variant | Library | Answered of 33,000 | Timeouts | p50 / p99 ms | Bad seconds | In a fold-forward | Fold-forwards: total, longest |
+|---|---|---|---|---|---|---|---|
+| proven | 4b3224f2 | 31,392 | 1,608 | 15.6 / 504 | 45 of 330 | 38 | 19.4 s, 2.5 s |
+| proven | 75ad8b4c | 33,000 | 0 | 11.5 / 38.3 | 19 of 330 | 18 | 11.7 s, 1.8 s |
+| proven, preload on | 4b3224f2 | 31,473 | 1,527 | 15.7 / 503 | 45 of 330 | 37 | 18.5 s, 2.6 s |
+| proven, preload on | 75ad8b4c | 33,000 | 0 | 10.7 / 37.2 | 16 of 330 | 15 | 11.3 s, 1.4 s |
+| HNSW (pgvector) | 4b3224f2 | 33,000 | 0 | 5.2 / 10.6 | 10 of 330 | none | none |
+
+Both primaries made 13 folds and inserted all 300,000 rows (COPY p50 7.0 and 6.9 ms). No query timed
+out, and the p99 fell from 504 to 38 ms. The bad seconds left are seconds whose p99 passed 50 ms,
+almost all while the worker folded forward: the worker takes one of the four cores, and the scans
+search the records past the older file as unfolded rows. HNSW still had fewer bad seconds (10) and a
+lower p99, but its primary took a seventh of the writes.
+
+**Failover in normal running, again (`gaptest.py steady`, library `75ad8b4c`).** As in P127: 500,000
+rows, the standby replays 250,000 inserts and their folds and serves no queries, then is promoted;
+100 clients send 100 queries a second with a 500 ms timeout from the promotion, for 61 s.
+
+| Variant | Library | Answered of 6,126 | Timeouts | Last timeout | p50 / p99 after the first index scan |
+|---|---|---|---|---|---|
+| steady | 4b3224f2 | 6,004 | 122 | 1.3 s | 14.1 / 46.7 ms |
+| steady | 75ad8b4c | 6,076 | 50 | 0.6 s | 10.7 / 27.9 ms |
+| steady, preload on | 4b3224f2 | 6,009 | 117 | 1.2 s | 14.9 / 38.7 ms |
+| steady, preload on | 75ad8b4c | 6,126 | 0 | none | 11.0 / 27.9 ms |
+
+The new primary's scans now search a view while its worker folds the cache forward. With
+`proven.preload` on, the node had folded forward before the promotion, and every query answered.
+
+**Corrections (A1 to A8).**
+- A1. The README said the full test suite runs on each build. It did not: the last full once.py ran
+  on `7eaaa40a` (P122), and check.sql last ran on `956cb379` (P96). The README now says which suites ran where is in this
+  journal, and that a commit can be newer than the last full run.
+- A2. REPORT gave proven's exact search on Cohere 1M as 13.0 to 15.9 ms. On the builds of 2026-12-13
+  it took 20.9 to 30.0 ms in medians (log.tsv). REPORT now gives both; the cause is not found.
+- A3. REPORT's 10M speeds used `lists = 12649` set by hand, on builds up to 2026-12-07. REPORT now
+  says so, and that 10M was not run again on the current build.
+- A4. P127's partitions table left out P122's query latencies during the writes. They are added:
+  this run was slower (298 against 222 ms in median across all tenants), with 26 folds and 28
+  autovacuum runs where P122's had none. An A/B of the two libraries in turn is below.
+- A5. REPORT said proven was faster than Qdrant on disk "even at 256 MiB". The medians were equal
+  there (9.32 against 10.2 ms at nearly the same recall); REPORT now says so.
+- A6. The README said a standby's replay cancels the worker and the worker starts again. That was
+  not tested; it is now changed (item 5) and tested (X31 (e)).
+- A7. The README said the preload check does not wait for the fold-forward. With no worker free it
+  folds forward itself; the README now says so.
+- A8. REPORT's headline of 3,248 queries a second at 8 clients was one run; 15 later runs on the
+  pinned build averaged 2,863 and 2,900 (P82). REPORT now says so where it gives the figure.
+
+**A4, the A/B.** `partwrites.py`'s writes phase in P122's shape (100 partitions of 10,000 rows, 8
+writers, 241,150 rows inserted), P122's library (`fb1eb542`) and P127's (`4b3224f2`) in turn, twice
+each, on 2026-12-15. Times in ms.
+
+| Library | Round | Insert time | Write p50 / p99 | All tenants p50 / p99 | One tenant p50 / p99 | Folds |
+|---|---|---|---|---|---|---|
+| fb1eb542 | 1 | 21 s | 29.1 / 99.8 | 221.7 / 324.8 | 4.40 / 25.5 | 0 |
+| 4b3224f2 | 1 | 19 s | 27.0 / 69.0 | 225.6 / 331.9 | 5.33 / 29.3 | 0 |
+| fb1eb542 | 2 | 19 s | 27.2 / 77.6 | 207.9 / 347.3 | 4.18 / 21.2 | 0 |
+| 4b3224f2 | 2 | 18 s | 25.5 / 60.5 | 211.4 / 337.9 | 4.56 / 24.8 | 31 |
+
+The two libraries differ by 4 ms in the median across all tenants (under 2%), less than the 14 ms
+between two rounds of one library. Every run answered its 10 checks exactly. So the libraries do not
+explain P127's 298 ms against P122's 222. This A/B did not reproduce that slower run, and its cause
+is not found. (A container restart stopped the first try at round 2; that round ran again in full.)
+
+**Objections not yet acted on.** B2 (no run past 10M rows), B4 (Qdrant's int8 codes under the memory
+limits: queued), B5 (disk headroom: a fold-forward writes a whole cache, 7 GB at 10M), B6 (maturity:
+one machine, one team), B7 (Citus: not reachable here), B8 (filters that keep few rows on a column
+the index was not given). B3 (stale numbers) is A2, A3 and A8. Also not measured: whether the smaller blocks of
+unfolded rows (item 5) slow a primary's searches. A primary holds more than 65,536 unfolded rows only
+above about 1M rows (its fold line is a sixteenth of the rows), so that needs a larger run.
+
+Commits: pg_proven `dff479d`, `7f1ce86`; open-search-bench `185eb19`, `8632b2e` (flatcal).
