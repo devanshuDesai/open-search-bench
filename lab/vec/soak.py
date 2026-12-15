@@ -31,7 +31,7 @@ At the end, 100 queries on each node, the row counts of both, and invalid indexe
 
 Usage: python -I lab/vec/soak.py
 """
-import os, random, re, subprocess, sys, threading, time
+import os, random, re, shutil, subprocess, sys, threading, time
 from pathlib import Path
 import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -55,6 +55,7 @@ NOISE = float(os.environ.get("NOISE", "0.004"))  # noise a coordinate on new vec
 SB = os.environ.get("SB", "1GB")
 WAL_KEEP = os.environ.get("WAL_KEEP", "2GB")  # wal_keep_size and max_wal_size: lower them on a small disk
 MAX_WAL = os.environ.get("MAX_WAL", "2GB")
+MIN_FREE_MB = int(os.environ.get("MIN_FREE_MB", "1500"))  # end the soak early, with a line that says so, below this much free disk
 SQL = "SELECT id, embedding <=> %s AS d FROM s ORDER BY embedding <=> %s LIMIT 10"
 NODES = {"primary": (PDIR, PORT), "standby": (SDIR, PORT + 1)}
 
@@ -247,7 +248,11 @@ def main():
         while time.time() - t0 < SOAK_S:
             time.sleep(CHECK_S)
             queries = qs[np.random.default_rng(int(time.time())).choice(len(qs), 10, replace=False)]
-            row = dict(build=W.LABEL, rows0=ROWS, t_s=f"{time.time() - t0:.0f}")
+            free_mb = shutil.disk_usage(PDIR).free >> 20
+            if free_mb < MIN_FREE_MB:
+                log("soak", W.DS, build=W.LABEL, t_s=f"{time.time() - t0:.0f}", stopped_early=f"free disk {free_mb} MB < MIN_FREE_MB {MIN_FREE_MB}")
+                break
+            row = dict(build=W.LABEL, rows0=ROWS, t_s=f"{time.time() - t0:.0f}", free_mb=free_mb)
             with connect("primary") as c:
                 lsn = c.execute("SELECT pg_current_wal_lsn()").fetchone()[0]
                 row.update(rows=c.execute("SELECT count(*) FROM s").fetchone()[0],
