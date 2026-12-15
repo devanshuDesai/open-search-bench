@@ -11724,3 +11724,54 @@ half-whitened set and on Cohere 500k, 1.5 and 1.3 times the time for no recall g
 the mean less two standard errors, P68).
 
 Commits: pg_proven `67d100f`; open-search-bench `63939db`, `3e77e31`, `e7d1a1a`.
+
+## P130. A view worker for large indexes, check.sql brought up to date, and the release gate on pg_proven c8038b8 (2026-12-15)
+
+**The gap left in B1.** On an index above `proven.view_rows_max` (2 million rows), scans may not make
+a view's mask: at 10M rows that reads every record's page and sorts 10M ids, too much for a scan
+under a timeout. Only the rebuild worker made it, before its fold-forward. So a fold replayed while
+that worker folded forward to the fold before (a fold-forward takes seconds at 10M; the primary
+folds every sixteenth of the rows) left every scan waiting for the whole fold-forward, and then for
+the next one. P129 listed it as not measured.
+
+**The change (pg_proven `c8038b8`).** A scan that finds the rebuild worker folding forward, and
+passed over the older file only for the index's size, starts a view worker for its fold, once per
+fold (a new field of the shared slot, `view_fold`; the shared table is renamed, so a server must
+restart to load this library, as for any library change). The view worker opens the index, lets
+go of the table's lock and its snapshots (as the rebuild worker does while it folds forward, P128),
+makes the fold's mask as a scan would but whatever the index's size, notes the older file as read
+whole, and ends. One process at a time makes a mask, under the mask's lock file. The scans take the
+mask as soon as it is written, and the rebuild worker's fold-forward goes on.
+
+once.py X32 (d): at `proven.view_rows_max = 0` (the path of a large index), a fold replayed during a
+3 s fold-forward. A view worker made the mask; a new backend's query answered in 0.109 s under a
+1 s `statement_timeout`; queries went on until the cache was folded forward; exact after. The
+first run of (d) failed for the test's own fault: it waited for the fold-forward without sending
+queries, and a standby folds forward when a scan asks (or at `proven.preload`'s 30 s check). The
+test now queries while it waits. How long a view worker takes at 10M was not measured (at 540,000
+rows a scan made a view in 0.11 s, P129).
+
+**check.sql.** It had not run since library `956cb379` (P96); round 19's correction A1 said so. On
+`94d738d2` it stopped at the first of several stale expectations; five runs later it passes. None
+was a fault in the code:
+- The first segment of an index built empty comes from a background worker since `a23c8f2` (P121),
+  not from the insert that brings it to 10,000 rows. A helper, `pg_temp.await_segment`, waits for
+  it up to 60 s (five checks).
+- After a build the kernel refused (every row alike), that worker rests a minute and tries again at
+  twice the rows. The check's inserts end within the minute; it now calls `proven_fold`, which makes
+  the segment at once, as the README says.
+- Inside a transaction that truncated the table or created it, the worker waits for the commit's
+  lock. Two checks of the files a transaction leaves now call `proven_fold` in the transaction.
+- Since `d0c9669`, a worker may start to fold a moved index's cache forward to its new file name.
+  "No move read the table" compared the worker's start time; it now also accepts a run that read no
+  row (`rows_done = 0`).
+
+Result on library `5e57717f` (pg_proven `c8038b8`): exit 0, 188 comparisons with a sequential scan
+and 0 differing, 63 checks true, and the 10 announced errors.
+
+**The whole once.py suite** passed on `94d738d2` (pg_proven `67d100f`, P129's fixes): 215 checks; P129
+said it had not been run again, and it now has. On `5e57717f` (`c8038b8`): 216 checks, 0 failed.
+With check.sql, that is the release gate (#183) on `c8038b8`. That library is now in pg-F, pg-fold
+and pg-sb.
+
+Commits: pg_proven `c8038b8`.
