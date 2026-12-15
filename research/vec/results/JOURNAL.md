@@ -11775,3 +11775,95 @@ With check.sql, that is the release gate (#183) on `c8038b8`. That library is no
 and pg-sb.
 
 Commits: pg_proven `c8038b8`.
+
+## P131. Memory budgets on one host: Qdrant with int8 and 1-bit codes, and proven (round 18, objection 4) (2026-12-15)
+
+Round 18's objection 4: "Qdrant with int8 codes in RAM and the originals on disk was not run." P123
+ran Qdrant's 1-bit and 2-bit codes only, and on the host before the 00:42 restart, which was up to
+1.8 times slower. This entry runs both kinds of Qdrant collection and proven on the present host,
+in turn, and its numbers replace P123's.
+
+**Setup.** As P123: Cohere 1M (768 d), LIMIT 10, one client, 300 warm queries and 300 timed ones,
+each server in a memory cgroup of the budget's size, the page cache dropped before each start.
+- proven: pg-fold, table `cohere_1m_s` (halfvec in the row), its proven index (a 595 MB cache file),
+  library `5e57717f` (pg_proven c8038b8), shared_buffers 128 MB. Runs 06:45 to 07:00 (chain24),
+  09:19 (2,048 MiB again, chain28) and 09:30 (384 MiB, chain29).
+- Qdrant 1.20.3, vectors on disk as float16, graph on disk (m 16, `ef_construct` 100), rescoring
+  from the vectors on disk, two segments.
+  - `int8`: scalar quantization to 8 bits (quantile 0.99) in memory (`always_ram`; 768 bytes a
+    vector, 732 MiB in all), `hnsw_ef` 64 to 512, oversampling 1 to 4. 08:50 to 09:04.
+  - `int8_disk`: the same codes read through the page cache (`always_ram` false). 09:41 to 10:09.
+  - `one_bit_s8`: P123's 1-bit codes with the query as 8-bit scalars, `hnsw_ef` 64 to 512,
+    oversampling 2 to 16, with io_uring (as P123) and with memory maps. 09:23 to 09:30.
+
+Median ms, p95 in brackets, near recall 0.97 and above:
+
+| Budget | proven 0.9690 | proven 0.9943 | Qdrant int8 0.9730 | Qdrant int8, codes on disk, 0.9690 | Qdrant 1-bit 0.9753 (io_uring / mmap) | Qdrant 1-bit 0.9610 |
+|---|---|---|---|---|---|---|
+| 2,048 MiB | 1.94 (2.99); 1.87 (2.41) | 2.33 (3.54); 2.42 (3.33) | 2.21 (2.85) | not run | 3.99 (5.80) / not run | 2.87 (3.65) |
+| 1,024 MiB | 1.88 (2.77) | 1.99 (2.67) | 2.34 (2.88) | 4.15 (5.67) | 3.91 (5.59) / not run | 3.16 (4.00) |
+| 512 MiB | 3.48 (7.43) | 3.90 (12.1) | did not start | 85.7 (114) | 4.85 (8.15) / 3.44 (6.19) | 2.89 (3.57) |
+| 384 MiB | 3.98 (8.33) | 4.79 (14.9) | did not start | 136 (187) | 4.51 (6.09) / 4.16 (6.43) | 3.31 (4.67) |
+| 256 MiB | 4.54 (11.0) | 5.82 (18.9) | did not start | 161 (229) | 8.06 (10.0) / 12.2 (19.1) | 5.52 (7.59) |
+
+The proven columns are `proven.recall` 0.95 and 0.99; at 2,048 MiB the two runs are both given.
+The int8 column is `hnsw_ef` 256 at oversampling 2; the 1-bit columns are `hnsw_ef` 256 at
+oversampling 16 and 8 (io_uring; the mmap run at 512 MiB and below only).
+
+What the table shows:
+
+- **2,048 and 1,024 MiB, near 0.97.** proven found 0.9690 in 1.9 ms; Qdrant with int8 codes in
+  memory 0.9730 in 2.2 to 2.3 ms (proven's median 12% to 20% lower at a recall 0.004 lower; p95s
+  within 10%); with 1-bit codes 0.9753 in 3.9 to 4.0 ms; with int8 codes on disk 0.9690 in 4.15 ms.
+- **512 and 384 MiB, near 0.97.** Even in median against 1-bit codes: 3.48 and 3.98 ms for proven
+  at 0.9690, 3.44 and 4.16 for Qdrant at 0.9753 (memory maps). Qdrant's p95 is lower (6.2 and 6.4
+  against 7.4 and 8.3).
+- **256 MiB, near 0.97.** proven 4.54 ms (p95 11.0), Qdrant 1-bit 8.06 (p95 10.0) at 0.9753, or
+  5.52 (p95 7.6) at 0.9610.
+- **int8 codes under 1 GiB.** With the codes in memory Qdrant did not start at 512 or 256 MiB: the
+  OOM killer stopped it at each of the 12 starts (6 settings at each budget); its codes alone are
+  732 MiB. With the codes on disk it starts, and reads 2 to 25 MiB a query: 30 to 330 ms.
+- **Above 0.98.** No Qdrant setting found more than 0.9840 (int8 in memory, from 1,024 MiB:
+  `hnsw_ef` 512, oversampling 4, 3.02 ms at 2,048 MiB and 4.49 at 1,024), 0.9810 (1-bit) or
+  0.9800 (int8 on disk). proven found 0.9943 at every budget in 2.0 to 5.8 ms, and 0.9980 (2,048
+  lists) in 2.1 to 7.7 ms.
+- **Memory used.** At 2,048 MiB the cgroup's peak was 1,652 MiB for Qdrant int8 (850 to 876 MiB of
+  it the server's own memory), 478 to 868 MiB for Qdrant 1-bit, and 789 to 794 MiB for proven
+  (Postgres's processes 10 MiB, its shared buffers 82 MiB, the rest page cache).
+
+Results that went against proven:
+
+- At 512 and 384 MiB Qdrant's 1-bit collection is as fast in median near 0.97, with a lower p95.
+- Between the grid's settings: at 512 and 384 MiB Qdrant gives 0.9610 in 2.9 and 3.3 ms, where
+  proven gives 0.9353 in 2.6 and 3.4 ms (proven's grid has no setting between 0.9353 and 0.9690);
+  and Qdrant has 0.8327 in 1.7 to 2.3 ms at every budget from 384 MiB up.
+- At 2,048 and 1,024 MiB, int8 in memory is within 12% to 20% of proven near 0.97.
+
+**Against P123.** On the old host Qdrant 1-bit took 7.7 to 13.5 ms near 0.97, here 3.4 to 8.1;
+proven took 2.1 to 9.3 ms there, here 1.9 to 4.5. Both changed with the host, so P123's ratios
+(proven 2.3 to 3.3 times faster from 512 MiB up, even at 256 MiB) no longer hold: about 2 times at
+1 to 2 GiB, even at 384 and 512 MiB, 1.8 times at 256 MiB. REPORT now gives these.
+
+**proven's slow first setting.** chain24's first setting at 2,048 MiB (`proven.recall` 0.9) took
+272 ms in median (p95 1,442): `du` commands I ran by hand over two large directory trees read from
+the same disk then (the disk read 2.1 MiB a query against the server's own 0.11). Run again alone
+(chain28), it took 1.98 ms (p95 2.96). P123's 136.6 ms for the same setting also ran beside other
+disk work (a second qmem.py run). The cause was the other work, not the setting.
+
+**Qdrant's loads.** The first int8 load (chain24) ended red: Qdrant's merge optimizer needs free
+disk for the merged segment, and found 2.74 GiB against 4.41 needed. After 1.6 GB of throwaway data
+was removed, the second load's first merge failed the same check (3.99 GiB, while the upload's
+write-ahead log still took space); Qdrant tried the merge again 5 s later, found 5.58 GiB, and
+finished at 07:03:53. The collection stayed red with the first error for 105 minutes, until an empty
+optimizer update (`PATCH /collections/NAME` with `{"optimizers_config": {}}`) cleared it: Qdrant
+1.20.3 clears an optimizer's error only when it recreates its optimizers
+(`local_shard/updaters.rs`). The load's row gives `ready_s` 6,571; the upload took 53 s and the
+build ended about 3.5 minutes after the start. qmem.py's `q_settle` now sends that update to a red
+collection with no optimization running, at most once a minute. The `int8_disk` load hit the same
+check twice and went on by itself (`ready_s` 268).
+
+Not run, or not like for like: one client (a run with 4 and 8 clients is queued: round 21,
+objection 3); Qdrant's `inline_storage` (its optimizer needs 7.6 GiB of free disk); oversampling
+past 16; one data set, 4 cores, a virtual disk.
+
+Commits: open-search-bench `78d86b1` (int8_disk, the red-status fix), `231adc0` and later (rows).
