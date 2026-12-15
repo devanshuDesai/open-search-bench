@@ -11568,3 +11568,159 @@ unfolded rows (item 5) slow a primary's searches. A primary holds more than 65,5
 above about 1M rows (its fold line is a sixteenth of the rows), so that needs a larger run.
 
 Commits: pg_proven `dff479d`, `7f1ce86`; open-search-bench `185eb19`, `8632b2e` (flatcal).
+
+## P129. Round 20: a new host, a same-host A/B, the red team on P128, three faults fixed (C1 to C3), and flatcal calibrated (2026-12-15)
+
+**A new host.** A container restart at 00:42 moved this work to another host (kernel build
+`6.18.44-fc-v1782` against `-v1607`; both report a 4-core Intel Xeon at 2.30 GHz). flatcal ran the
+same library (`bdf461ec`) there up to 1.8 times faster than the night before: on the half-whitened
+set at `proven.recall = 0.9`, 0.676 ms against 1.214 ms in median. Every run of library `75ad8b4c`
+in P128 came after the restart; every run of `4b3224f2` came before it. So P128's millisecond gains
+mixed the library with the host.
+
+**The same-host A/B (`chain18.sh`).** On the new host, in turn:
+
+| Test | Library | Answered | Timeouts | p50 / p99 ms | Bad seconds (in a fold-forward) |
+|---|---|---|---|---|---|
+| followtest proven | 4b3224f2 | 32,311 of 33,000 | 689 | 10.0 / 501 | 26 (24) |
+| followtest proven | 75ad8b4c, run 1 (P128) | 33,000 | 0 | 11.5 / 38.3 | 19 (18) |
+| followtest proven | 75ad8b4c, run 2 | 33,000 | 0 | 10.4 / 55.0 | 21 (17) |
+| gaptest steady | 4b3224f2 | 6,017 of 6,126 | 109 (last at 1.2 s) | 10.0 / 30.2 after the first index scan | 2 |
+| gaptest steady | 75ad8b4c (P128) | 6,076 of 6,126 | 50 (last at 0.6 s) | 10.7 / 27.9 after the first index scan | 2 |
+
+The view takes away the timeouts: 689 to 0 on the standby, 109 to 50 after a failover. It does not
+make the searches faster: the p50 is the same within the runs' spread. On the first host the old
+library timed out 1,608 times; the new host times it out less, and its p99 still sits at the
+timeout. REPORT now gives the same-host numbers.
+
+**The red team (round 20).** A sub-agent read REPORT, P127, P128, the README and the code, and only
+read them. Brief: `redteam20-brief.md` in the scratchpad. It found no path to a wrong row.
+
+Overclaims, all corrected:
+- A1. The standby row and paragraphs did not say: one run of each; up to 550,000 rows, with
+  fold-forwards of at most 1.8 s; exact searches only; answers timed but not checked against a
+  scan; not run on the newest commit; and that above `proven.view_rows_max` a fold replayed during a
+  fold-forward makes scans wait. REPORT now says each.
+- A2. "All 6,126 with `proven.preload` on" used no view: the node had folded forward before the
+  promotion. It was one run, the p99 before the first index scan was 441 ms against a 500 ms
+  timeout, and gaptest writes nothing to the new primary. REPORT now says so.
+- A3. P128 said the fixes of `7f1ce86` "change only the view's cleanup, its lock, its nonce and when
+  a backend keeps it". They also stop scans from making a view over a file without per-read checks,
+  and put the timeline in the view's nonce (since taken out again, C1 below).
+- A4. P128 said "a scan never checksums a cache". The worker does: where this server has not read
+  the older file whole, `forward` reads it for its checksum before it makes the view, and queries
+  wait for that (7 GB at 10M). Scans also still fold forward themselves in the cases
+  `forward_for_scan` lists (no worker for 10 s, a blocked worker, 8 restarts). The README now says so.
+- A5. REPORT said steady writes at 10M hold "about 14.4 GB for that hour". While a fold writes within
+  `proven.replaced_cache_keep`, the disk holds three caches: about 21.6 GB at 10M, from the code,
+  not measured. REPORT now says so.
+- A6. P128 said "the libraries do not explain P127's 298 ms". Three of the four A/B rounds had no
+  folds, and P127's run had 26: the A/B shows only that the slower run was not reproduced.
+- A7. P128 put the bad seconds left down to the worker's core and the records past the file. No run
+  separates those causes; it is a guess.
+- A8. REPORT set HNSW's lower p99 aside for its 143 inserts a second. That writer was one COPY
+  session on a machine shared with the standby and 100 clients (it took 876 rows a second in
+  `writes.py`), and HNSW searched at `ef_search` 40, an approximate search, against proven's exact
+  search. REPORT now says both.
+- A9. The README's "every query on a standby of about 25,000 rows answered" was one backend's 4,338
+  queries; "the view returns the rows the folded cache would" was tested with exact searches only.
+  The README now says so.
+
+Faults in the code (C1 to C3), fixed in pg_proven `67d100f`:
+- C1. `7f1ce86` mixed the timeline into a view's nonce. After a promotion the worker's mask no
+  longer matched, and on an index above `proven.view_rows_max` every scan waited for the whole
+  fold-forward: the stall of P128, at the moment of a failover. The nonce no longer takes the
+  timeline. Instead a view's mask named before the server started is not used: pg_rewind, the one
+  way a node comes back with pages that lack changes a mask was made from, needs the server stopped.
+- C2. A fold that only removed rows, on an index above `proven.view_rows_max`, with a mask that
+  cannot be written: each query started the worker again, up to 8 times, and each worker read every
+  row id again. Now a scan whose worker ends twice at the same fold with nothing it can map makes
+  the cache itself.
+- C3. A fold-forward's cleanup removed every mask named before its file, among them a scan's view
+  mask for a fold replayed during the fold-forward (and that mask's lock file, which brought back
+  two makers of one mask). The cleanup now removes only masks of its own fold and earlier ones.
+- C4 (not changed). `overlay` checks the note that this server read a file whole, then maps it; a
+  note evicted between the two makes that one scan read the whole file. It is rare, and it costs
+  time, not answers.
+
+For tests: `proven.view_rows_max` (2,000,000 by default; 0: scans never make a view's mask, the path
+of an index over 2 million rows) is now a setting, and `mask_write_fail` a fault point. once.py X32
+tests C1 to C3: (a) a promotion during a 3 s fold-forward at `view_rows_max = 0`, then a new
+backend's query under a 1 s timeout; (b) a later fold's view mask kept when the earlier fold's
+cache is published; (c) a removal-only fold with an unwritable mask, its mask made at most 3 times
+for one backend's queries.
+
+On library `94d738d2` (pg_proven `67d100f`): X32 (a) to (c), X31 (a) to (f), X30 (a) to (e), X27,
+X25 (a) to (i), F1, F2, F3, F5, S2 and B2 passed, 34 checks. In X32 (a) the first query on the
+standby answered in 0.112 s and, after the promotion, a new backend's in 0.012 s, with no view made
+by a scan; in (b) the later fold's mask was there before and after the earlier fold's cache; in (c)
+the mask was made 3 times, none written, and 10 queries of one backend were exact. The rest of the
+suite was not run again on this commit.
+
+**followtest, extended (round 20, B1 to B3).** A checker asks the standby one query every 2 s by the
+index and by a sequential scan in one REPEATABLE READ snapshot (exact: distances compared; at
+`proven.recall` below 1: recall). A sampler logs the largest size of each node's `pg_proven`
+directory. Two variants: `proven_large` (`proven.view_rows_max = 0` on the standby) and
+`proven_recall` (`proven.recall = 0.95`).
+
+On library `94d738d2` (pg_proven `67d100f`), new host:
+
+| Variant | Checker | Answered of 33,000 | Timeouts | p50 / p99 ms | Bad seconds (in a fold-forward) | Checks |
+|---|---|---|---|---|---|---|
+| proven | on | 32,996 | 4 | 11.3 / 61.1 | 48 (23) | 165, 0 differ |
+| proven_large | on | 33,000 | 0 | 11.5 / 66.9 | 57 (25) | 165, 0 differ |
+| proven_recall | on | 32,996 | 4 | 1.7 / 9.7 | 15 (14) | 165, mean recall 0.960, lowest 0.40 |
+| proven | off | 33,000 | 0 | 9.4 / 36.0 | 18 (17) | none |
+
+- The checker found no wrong answer: 330 exact checks, over views and folded caches alike, and 0
+  differ. At `proven.recall = 0.95` the mean recall was 0.960; one query found 4 of its 10 (the
+  spread of recall across queries, P120).
+- With the checker on, the bad seconds were two to three times as many, and two variants had 4
+  timeouts each, all 8 within 3 s of the end of a fold-forward. The checker runs a sequential scan
+  of 250,000 to 550,000 rows every 2 s on the 4 cores the two nodes and 100 clients share. Without
+  it, the same build had no timeout and 18 bad seconds. The two causes were not separated further.
+- `proven_large`, the path of an index over 2 million rows (scans wait for the worker's mask), had
+  no timeout.
+- Views: 13 made, all by a scan before the worker came to it, in 0.11 s on average and at most
+  0.18 s. The last was over 508,300 rows of its file and 32,600 records past it.
+- The `pg_proven` directories peaked at 1,126 to 1,168 MB on each node: about three caches of the
+  final size (540,000 rows at REPORT's 7.2 GB for 10M), as A5 says.
+
+**Failover under writes (round 20, objection 4).** `gaptest.py steady` with `GAP_WRITES=1000`,
+library `94d738d2`: the new primary took 61,300 rows at 1,001 a second from the promotion on (COPY
+p50 6.7 ms, p99 39.4 ms, no error) and folded once, while its own cache was being folded forward.
+It answered 6,097 of 6,126 queries; the 29 timeouts all came in the first 0.3 s; after the first
+index scan, p50 was 11.8 ms and p99 31.8 ms. Without writes, the same build answered 6,107, with 19
+timeouts in the first 0.2 s and a p99 of 25.8 ms.
+
+**Objections left (round 20).** B1 in part: the fold-forwards here took at most 1.9 s, so a 30 s
+fold-forward under load (as at a few million rows) is not measured; `proven_large` ran the path at
+550,000 rows. B5, a standby with more cache and delta files than its table of 4,096 notes (1,000
+partitions): not run. B6, a primary with more than 65,536 unfolded rows: not run. B7, a selective
+filter on a key with its own GIN index (vecs's `@>` at 1%: GIN 13 to 16 ms, proven 20 to 34 ms, and
+Postgres picks proven when it estimates 2%): not changed. B8: maturity, past 10M, Citus: as before.
+
+**flatcal, calibrated (P126 again).** The run of 2026-12-14 never calibrated: `flatcal.py` did not
+register pgvector's type with psycopg, so `proven_calibrate` failed in each set, and the rows labeled
+`cal_recall` timed the built-in table. They were removed from log.tsv, the script fixed, and
+`flatcal.sh` now skips the calibrated run when the calibration fails. Run again on the new host
+(library `bdf461ec`, queries 200 to 699 for the calibration, 0 to 199 timed):
+
+| Set | Target | Built-in table: recall, median | Calibrated: recall, median |
+|---|---|---|---|
+| half-whitened | 0.90 | 0.9110, 0.68 ms | 0.9110, 0.65 ms |
+| half-whitened | 0.95 | 0.9440, 0.74 ms | 0.9645, 0.97 ms |
+| half-whitened | 0.99 | 0.9965, 1.51 ms | 0.9965, 2.24 ms |
+| whitened | 0.90 | 0.9165, 4.63 ms | 0.9165, 4.79 ms |
+| whitened | 0.95 | 0.9775, 7.85 ms | 0.9775, 8.68 ms |
+| whitened | 0.99 | 1.0000, 81.5 ms | 1.0000, 84.1 ms |
+| Cohere 500k | 0.90 | 0.9510, 0.86 ms | 0.9510, 0.87 ms |
+| Cohere 500k | 0.95 | 0.9770, 0.71 ms | 0.9770, 0.74 ms |
+| Cohere 500k | 0.99 | 0.9965, 0.86 ms | 0.9965, 1.11 ms |
+
+The calibration mends the one miss of P126 (0.944 at a target of 0.95 on the half-whitened set, now
+0.9645). Elsewhere it picks the same list count, or more lists at the same recall: at 0.99 on the
+half-whitened set and on Cohere 500k, 1.5 and 1.3 times the time for no recall gained (its margin,
+the mean less two standard errors, P68).
+
+Commits: pg_proven `67d100f`; open-search-bench `63939db`, `3e77e31`, `e7d1a1a`.
