@@ -60,6 +60,10 @@ stopped and removed at the end, on an error too. A full variant needs about 5 GB
 peak (two copies of an 820 MB table, caches, the REINDEX's temporary file, WAL); the script does
 not start a variant with less free than GAP_ROWS x 10 kB.
 
+GAP_WRITES (0): rows a second inserted into the new primary from the promotion until the queries stop, in
+COPYs of 100, from row GAP_ROWS on, so that the new primary folds while its cache is still folded forward (red
+team round 20, objection 4). Logged: the rows inserted, the COPYs' p50 and p99, their errors, and the folds.
+
 Knobs, for a smoke test: GAP_ROWS (500000; half built, half inserted), GAP_RATE (100 a second),
 GAP_SECONDS (300), GAP_AFTER (60), GAP_CLIENTS (as many as the rate, at least 8), GAP_TIMEOUT
 (500ms), GAP_LABEL (the build field; else RUN_LABEL, else the md5 of pg_proven.so).
@@ -93,6 +97,7 @@ SECONDS = float(os.environ.get("GAP_SECONDS", "300"))
 AFTER = float(os.environ.get("GAP_AFTER", "60"))
 CLIENTS = int(os.environ.get("GAP_CLIENTS", str(max(8, round(RATE)))))
 TIMEOUT = os.environ.get("GAP_TIMEOUT", "500ms")
+WRITES = float(os.environ.get("GAP_WRITES", "0"))
 VARIANTS = ("default", "preload", "wait30", "codes_in_pages", "restore_nocache", "steady", "steady_preload", "steady_hnsw")
 SQL = f"SELECT id FROM {T} ORDER BY embedding <=> %s::halfvec LIMIT 10"
 REBUILT = re.compile(r"rebuilt it with REINDEX CONCURRENTLY in ([\d.]+) s")
@@ -350,6 +355,27 @@ def lsn_after_rebuild(variant, ds, f):
     return oid, lsn
 
 
+def post_writer(ds, node, t0, stop, out):
+    """Inserts rows ROWS.. into the promoted node at WRITES rows a second, in COPYs of 100, until stop()."""
+    lat, errors, i, k = [], [], ROWS, 0
+    with mn.connect(ci(node)) as c:
+        while not stop() and i + 100 <= ds.n:
+            due = t0 + k * 100 / WRITES
+            if due > time.time():
+                time.sleep(min(due - time.time(), 0.05))
+                continue
+            s0 = time.time()
+            try:
+                ops.copy_rows(c, np.arange(i, i + 100, dtype=np.int32), np.asarray(ds.base[i:i + 100]), table=T, half=True)
+                lat.append(time.time() - s0)
+                i += 100
+            except psycopg.Error as e:
+                errors.append(str(e).splitlines()[0][:120])
+                time.sleep(0.2)
+            k += 1
+    out.update(inserted=i - ROWS, lat=lat, errors=errors, seconds=time.time() - t0)
+
+
 def run(variant, ds, lits):
     f = {}
     oid, lsn = lsn_after_rebuild(variant, ds, f)
@@ -382,6 +408,12 @@ def run(variant, ds, lits):
     t_load = time.time()
     load = Load(ci(node), lits, t_load, t_prom + SECONDS)
     load.start()
+    pw, pwt, fold0 = {}, None, None
+    if WRITES > 0 and verb == "promote":
+        with mn.connect(ci(node)) as c:
+            fold0 = ops.info(c, IDX)["fold"] if variant != "steady_hnsw" else None
+        pwt = threading.Thread(target=post_writer, args=(ds, node, t_prom, lambda: time.time() >= load.stop_at, pw), daemon=True)
+        pwt.start()
     f["load_start_ms"] = ms(t_load - t_prom)
     first, tick, samples, slow_samples = None, t_load, 0, 0
     try:
@@ -412,6 +444,20 @@ def run(variant, ds, lits):
         load.finish()
         if mon is not None:
             mon.close()
+    if pwt is not None:
+        pwt.join(timeout=60)
+        lat = np.array(pw.get("lat") or [0.0])
+        fold1 = None
+        if fold0 is not None:
+            with mn.connect(ci(node)) as c:
+                fold1 = ops.info(c, IDX)["fold"]
+        f.update(post_writes_asked=f"{WRITES:g}", post_inserted=pw.get("inserted", 0),
+                 post_writes_reached=f"{pw.get('inserted', 0) / max(pw.get('seconds', 1.0), 1e-9):.0f}",
+                 post_copy_p50_ms=ms(np.percentile(lat, 50)), post_copy_p99_ms=ms(np.percentile(lat, 99)),
+                 post_write_errors=len(pw.get("errors", [])), post_folds=(fold1 - fold0) if fold0 is not None else "-")
+        say(f"[{variant}] writes on the new primary: {f['post_inserted']} rows ({f['post_writes_reached']} a second of {WRITES:g}), "
+            f"COPY p50 {f['post_copy_p50_ms']} ms, p99 {f['post_copy_p99_ms']} ms, {f['post_write_errors']} errors "
+            f"{pw.get('errors', [])[:1]}; folds {f['post_folds']}")
     t_end = time.time()
     text = log_text(node)
     stop(node)
