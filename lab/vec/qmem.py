@@ -22,6 +22,8 @@ setting for throughput, as qdrantbench.py --segments 2). Collections (KIND):
   int8                scalar quantization, 8-bit codes (768 bytes a vector; quantile 0.99) kept in memory, the
                       vectors and the graph on disk as above (round 18, objection 4: "Qdrant with int8 codes in RAM
                       and the originals on disk was not run"); searched at oversampling 1 to 4, hnsw_ef 64 to 512
+  int8_disk           int8 with the codes on disk too (always_ram false), read through the page cache: int8's codes
+                      (732 MiB) did not fit at 512 MiB and below, and Qdrant did not start there (P131)
 Searches rescore from the vectors on disk (rescore true) at oversampling 2 to 16, hnsw_ef 64 to 512. The server
 runs with its default reads (memory maps), or with KIND:uring, with io_uring for reads from disk
 (storage.performance async_scorer true and io_uring auto: config.yaml, "use io_uring for components with a cold
@@ -81,7 +83,7 @@ QENV = {"QDRANT_BIN": os.environ.get("QDRANT_BIN", "/root/vecbench/qdrant-v1.20.
         "QDRANT_CONF": os.environ.get("QDRANT_CONF", "/home/user/qdrant/qdrant"),
         "QDRANT_STORAGE": os.environ.get("QDRANT_STORAGE", "/root/vecbench/qdrant-qmem")}
 URING = {"QDRANT__STORAGE__PERFORMANCE__ASYNC_SCORER": "true", "QDRANT__STORAGE__PERFORMANCE__IO_URING": "auto"}
-KINDS = ("one_bit", "one_bit_s8", "two_bits_s8", "two_bits_s8_inline", "int8")
+KINDS = ("one_bit", "one_bit_s8", "two_bits_s8", "two_bits_s8_inline", "int8", "int8_disk")
 PROVEN = [("recall=0.9", "SET proven.recall = 0.9"), ("recall=0.95", "SET proven.recall = 0.95"),
           ("recall=0.99", "SET proven.recall = 0.99"), ("probes=2048", "SET proven.probes = 2048"),
           ("exact", "SET proven.probes = 0")]
@@ -263,18 +265,28 @@ def q_ready(name, n, seconds=600):
 def q_settle(name, n, seconds=3600):
     """Outside the cgroup: starts the optimizers of a grey collection (an empty optimizer update, as Qdrant's
     documentation gives), then waits until the collection is clean and stays so for 30 s, so that a later
-    restart finds the same segments."""
+    restart finds the same segments. A red collection with no optimization running gets the same update at most
+    once a minute: Qdrant 1.20.3 keeps an optimizer's error, and so the red status, after a later try of the same
+    optimization succeeds (P131: its first merge failed the free-disk check, a try 5 s later passed and finished,
+    and the collection stayed red for 105 minutes, until an empty optimizer update cleared the error)."""
     import json, urllib.request
     from qdrant_client import models as m
-    q, end, last = qb.connect(), time.time() + seconds, None
+    q, end, last, kicked = qb.connect(), time.time() + seconds, None, 0.0
+
+    def kick(why):
+        req = urllib.request.Request(f"http://{qb.HOST}:6333/collections/{name}", method="PATCH",
+                                     data=json.dumps({"optimizers_config": {}}).encode(), headers={"Content-Type": "application/json"})
+        urllib.request.urlopen(req, timeout=60).read()
+        print(f"{name}: {why} {last}; optimizers started", flush=True)
+
     while time.time() < end:
         info = q.get_collection(name)
         last = (info.status, info.points_count, info.indexed_vectors_count, info.segments_count, disk_segments(name))
         if info.status == m.CollectionStatus.GREY:
-            req = urllib.request.Request(f"http://{qb.HOST}:6333/collections/{name}", method="PATCH",
-                                         data=json.dumps({"optimizers_config": {}}).encode(), headers={"Content-Type": "application/json"})
-            urllib.request.urlopen(req, timeout=60).read()
-            print(f"{name}: grey {last}; optimizers started", flush=True)
+            kick("grey")
+        elif info.status == m.CollectionStatus.RED and not qb.optimizing(name) and time.time() - kicked >= 60:
+            kicked = time.time()
+            kick(f"red ({info.optimizer_status})")
         elif clean(info, name, n):
             time.sleep(30)
             info = q.get_collection(name)
@@ -302,8 +314,8 @@ def load(kind):
                "one_bit_s8": dict(encoding=BQ.ONE_BIT, query_encoding=QE.SCALAR8BITS),
                "two_bits_s8": dict(encoding=BQ.TWO_BITS, query_encoding=QE.SCALAR8BITS),
                "two_bits_s8_inline": dict(encoding=BQ.TWO_BITS, query_encoding=QE.SCALAR8BITS),
-               "int8": None}[kind]
-        quant = (m.ScalarQuantization(scalar=m.ScalarQuantizationConfig(type=m.ScalarType.INT8, quantile=0.99, always_ram=True))
+               "int8": None, "int8_disk": None}[kind]
+        quant = (m.ScalarQuantization(scalar=m.ScalarQuantizationConfig(type=m.ScalarType.INT8, quantile=0.99, always_ram=kind == "int8"))
                  if enc is None else m.BinaryQuantization(binary=m.BinaryQuantizationConfig(always_ram=True, **enc)))
         q.create_collection(name, vectors_config=m.VectorParams(size=ds.d, distance=m.Distance.COSINE, on_disk=True, datatype=m.Datatype.FLOAT16),
                             hnsw_config=m.HnswConfigDiff(on_disk=True, **({"inline_storage": True} if kind.endswith("_inline") else {})),
@@ -426,7 +438,7 @@ def run(engine, arm, budgets):
     gt = np.asarray(ds.gt)[:, :10]
     kind, _, io = arm.partition(":")
     uring = io == "uring"
-    settings = PROVEN if engine == "proven" else QDRANT_INT8 if kind == "int8" else QDRANT
+    settings = PROVEN if engine == "proven" else QDRANT_INT8 if kind.startswith("int8") else QDRANT
     flipped = False
     prepare(0)
     if engine == "proven":
