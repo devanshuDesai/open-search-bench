@@ -8,6 +8,9 @@ Each argument is one variant:
 - proven: pg_proven's defaults (proven.reindex_growth = 0, so no automatic REINDEX runs during the test).
 - proven_preload: the same with proven.preload = on on both nodes.
 - hnsw: a pgvector HNSW index (m 16, ef_construction 64, ef_search 40) in place of proven's, for comparison.
+- proven_large: proven with proven.view_rows_max = 0 on the standby: its scans never make a view's mask themselves,
+  as on an index over 2 million rows; only the worker does, before it folds forward (red team round 20, B1).
+- proven_recall: proven with proven.recall = 0.95 on the standby (approximate searches; round 20, B2).
 
 Each variant starts from nothing. A primary loads the first FOLLOW_FIRST rows (250,000) of Cohere 1M as
 halfvec(768) and builds the index (halfvec_cosine_ops). An async hot standby is made from it with pg_basebackup and
@@ -31,8 +34,13 @@ Servers: as gaptest.py (its helpers: the Postgres of VECBENCH_PG, as the OS user
 28950-28951, no Unix socket, data under /root/vecbench/gap, all stopped and removed at the end, on an error too).
 A variant needs about 4 GB of disk at its peak.
 
+A checker (round 20, B2) asks the standby one more query every FOLLOW_CHECK_S seconds (2; 0: none), by the index
+and then by a sequential scan in the same REPEATABLE READ snapshot: for exact searches it counts the queries whose 10
+distances differ; at proven.recall below 1 it gives the mean recall of the index's 10 against the scan's. A sampler
+reads the size of each node's pg_proven directory every second and logs the largest (round 20, B3).
+
 Knobs: FOLLOW_FIRST (250000), FOLLOW_SECONDS (300), FOLLOW_WRITES (1000 rows a second), FOLLOW_TAIL (30),
-FOLLOW_BATCH (100), and gaptest.py's GAP_RATE, GAP_CLIENTS, GAP_TIMEOUT for the queries.
+FOLLOW_BATCH (100), FOLLOW_CHECK_S (2), and gaptest.py's GAP_RATE, GAP_CLIENTS, GAP_TIMEOUT for the queries.
 
 Usage, as root:
   .venv/bin/python -I lab/vec/followtest.py proven proven_preload hnsw
@@ -53,7 +61,9 @@ SECONDS = float(os.environ.get("FOLLOW_SECONDS", "300"))
 WRITES = float(os.environ.get("FOLLOW_WRITES", "1000"))
 TAIL = float(os.environ.get("FOLLOW_TAIL", "30"))
 BATCH = int(os.environ.get("FOLLOW_BATCH", "100"))
-VARIANTS = ("proven", "proven_preload", "hnsw")
+CHECK_S = float(os.environ.get("FOLLOW_CHECK_S", "2"))
+VARIANTS = ("proven", "proven_preload", "hnsw", "proven_large", "proven_recall")
+STANDBY_CONF = {"proven_large": "proven.view_rows_max = 0\n", "proven_recall": "proven.recall = 0.95\n"}
 P, S, T, IDX = g.P, g.S, g.T, g.IDX
 FORWARD = re.compile(r"folded the cache of index (\d+) forward from fold (\d+) to fold (\d+) \((\d+) rows\) in ([\d.]+) s")
 LABEL = ""
@@ -62,7 +72,7 @@ LABEL = ""
 def setup(variant, ds, f):
     """The primary with FIRST rows and the index, and a streaming standby that has answered one query."""
     g.pg("initdb", "-D", P[0], "-U", "bench", "--no-sync", "--data-checksums")
-    gv = {"proven": "steady", "proven_preload": "steady_preload", "hnsw": "steady_hnsw"}[variant]
+    gv = {"proven": "steady", "proven_preload": "steady_preload", "hnsw": "steady_hnsw", "proven_large": "steady", "proven_recall": "steady"}[variant]
     with open(P[0] / "postgresql.conf", "a") as fh:
         fh.write(g.conf(P[1], gv))
     g.start(P)
@@ -81,7 +91,7 @@ def setup(variant, ds, f):
         oid = c.execute(f"SELECT '{IDX}'::regclass::oid").fetchone()[0]
     g.pg("pg_basebackup", "-h", "127.0.0.1", "-p", P[1], "-U", "bench", "-D", S[0], "-X", "stream", "-c", "fast",
          "-R", "-C", "-S", "gap_standby")
-    mn.auto_conf(S, f"port = {S[1]}\n")
+    mn.auto_conf(S, f"port = {S[1]}\n" + STANDBY_CONF.get(variant, ""))
     g.start(S)
     with mn.connect(g.ci(P)) as c:
         lsn = ops.lsn_int(c.execute("SELECT pg_current_wal_lsn()::text").fetchone()[0])
@@ -134,16 +144,69 @@ def writer(ds, am, t0, stop_at, out):
                 time.sleep(0.5)
 
 
+def checker(stop_at, out, approximate):
+    """Every CHECK_S seconds, one query on the standby by the index and by a sequential scan in one snapshot."""
+    sql = f"SELECT id, embedding <=> %s::halfvec AS d FROM {T} ORDER BY embedding <=> %s::halfvec LIMIT 10"
+    checks, differ, recalls, errors, i = 0, 0, [], [], 0
+    while time.time() < stop_at:
+        t = time.time()
+        q = LITS[(i * 7919) % len(LITS)]
+        i += 1
+        try:
+            with mn.connect(g.ci(S)) as c:
+                c.execute("BEGIN ISOLATION LEVEL REPEATABLE READ")
+                c.execute("SET LOCAL statement_timeout = '60s'")
+                c.execute("SET LOCAL enable_seqscan = off")
+                a = c.execute(sql, (q, q)).fetchall()
+                c.execute("SET LOCAL enable_indexscan = off")
+                c.execute("SET LOCAL enable_bitmapscan = off")
+                c.execute("SET LOCAL enable_seqscan = on")
+                b = c.execute(sql, (q, q)).fetchall()
+                c.execute("COMMIT")
+            checks += 1
+            if approximate:
+                recalls.append(len({r[0] for r in a} & {r[0] for r in b}) / max(len(b), 1))
+            elif [round(r[1], 6) for r in a] != [round(r[1], 6) for r in b] or len({r[0] for r in a}) != len(a):
+                differ += 1
+        except Exception as e:  # (a failed check is counted, not the end of the run)
+            errors.append(str(e).splitlines()[0][:120])
+        time.sleep(max(0.0, CHECK_S - (time.time() - t)))
+    out.update(checks=checks, differ=differ, recall=f"{np.mean(recalls):.4f}" if recalls else "-",
+               recall_min=f"{min(recalls):.2f}" if recalls else "-", check_errors=len(errors), check_error=errors[:1])
+
+
+def sizes(stop_at, out):
+    """The largest size of each node's pg_proven directory, read every second."""
+    def du(d):
+        n = 0
+        for root, _, files in os.walk(d):
+            for name in files:
+                try:
+                    n += os.lstat(os.path.join(root, name)).st_size
+                except OSError:
+                    pass
+        return n
+    while time.time() < stop_at:
+        for k, node in (("primary", P), ("standby", S)):
+            out[k] = max(out.get(k, 0), du(node[0] / "pg_proven"))
+        time.sleep(1.0)
+
+
 def run(variant, ds):
     f = {}
     oid, am = setup(variant, ds, f)
     t0 = time.time()
     stop_w = t0 + SECONDS
     load = g.Load(g.ci(S), LITS, t0, stop_w + TAIL)
-    w = {}
+    w, chk, du = {}, {}, {}
     wt = threading.Thread(target=writer, args=(ds, am, t0, stop_w, w), daemon=True)
+    ct = threading.Thread(target=checker, args=(stop_w + TAIL, chk, variant in ("hnsw", "proven_recall")), daemon=True)
+    dt = threading.Thread(target=sizes, args=(stop_w + TAIL, du), daemon=True)
     load.start()
     wt.start()
+    dt.start()
+    if CHECK_S > 0:
+        ct.start()
     try:
         while time.time() < load.stop_at:
             time.sleep(0.5)
@@ -152,6 +215,9 @@ def run(variant, ds):
             load.abort()
         load.finish()
         wt.join(timeout=TAIL + 60)
+        if CHECK_S > 0:
+            ct.join(timeout=90)
+        dt.join(timeout=30)
     text = g.log_text(S)
     plog = g.log_text(P)
     rows = sorted(load.rows)
@@ -178,12 +244,18 @@ def run(variant, ds):
              forward_s_max=f"{max((x[4] for x in fwd), default=0):.1f}", due=load.due, sent=len(rows),
              completed=sum(r[3] == "ok" for r in rows), timeouts=a[3], errors=sum(r[3] == "error" for r in rows),
              p50_ms=a[1], p99_ms=a[2], bad_seconds=len(bad), bad_in_forward=len(bad_in), bad_elsewhere=len(bad) - len(bad_in),
+             checks=chk.get("checks", 0), check_differ=chk.get("differ", 0), check_recall=chk.get("recall", "-"),
+             check_recall_min=chk.get("recall_min", "-"), check_errors=chk.get("check_errors", 0),
+             primary_cache_max_mb=du.get("primary", 0) >> 20, standby_cache_max_mb=du.get("standby", 0) >> 20,
              run_s=f"{time.time() - t0:.1f}", log_issues=len(g.issues(text)) + len(g.issues(plog)))
     g.say(f"[{variant}] writer: {f['inserted']} rows in {SECONDS:g} s ({f['writes_reached']} a second of {WRITES:g} asked), "
           f"COPY p50 {f['copy_p50_ms']} ms, p99 {f['copy_p99_ms']} ms; primary folds {f['primary_folds']}")
     g.say(f"[{variant}] standby: {f['due']} queries due, {f['completed']} answered, {f['timeouts']} timeouts, {f['errors']} errors; "
           f"p50 {a[1]} ms, p99 {a[2]} ms; {len(bad)} bad seconds of {int(SECONDS + TAIL)}, {len(bad_in)} of them within a "
           f"fold-forward; fold-forwards {len(fwd)}, {f['forward_s_sum']} s in all, longest {f['forward_s_max']} s")
+    g.say(f"[{variant}] checks: {f['checks']} by the index and a scan in one snapshot, {f['check_differ']} differ, recall "
+          f"{f['check_recall']} (lowest {f['check_recall_min']}), {f['check_errors']} failed {chk.get('check_error', [])}; "
+          f"pg_proven directories at most {f['primary_cache_max_mb']} MB (primary), {f['standby_cache_max_mb']} MB (standby)")
     for e, a0, b0, n, took in fwd:
         g.say(f"[{variant}]   fold-forward ended at {e:6.1f} s: fold {a0} -> {b0}, {n} rows, {took:.1f} s")
     if load.errors:
