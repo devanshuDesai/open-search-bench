@@ -13011,3 +13011,126 @@ partitioned proven scans is 8 to 14% slower than a sequential scan).
 Commits: pg_proven `e11fa84` (A1, X62, check.sql), `3ecc058` (A8, round 27's A1 and A2, X63 to X65, the X37 (c) and
 X60 test fixes); open-search-bench: the round 26 and 27 critiques, `lab/vec/updates.py`, `lab/vec/pricesweep.py`,
 `lab/vec/oomrepro.py`, REPORT's rows on the fuzzer, out of memory, the build and upgrade path, and filter-column updates; this entry.
+
+## P139. Round 28: preload checks capped and paced, cache_dir kept until a restart, EXPLAIN lines; the red team's review of them (2026-12-16)
+
+**The whole suite on `3ecc058`, once more.** P138's gate on Postgres 18 had two test faults, and their fixes (X37 (c)
+timed in turn with a 25% margin, X60 by catalog oids) were rerun alone. `tests/once.py` whole on library 6b14f2d5
+(pg_proven `3ecc058`): 284 passed, 0 failed.
+
+**What round 28 changes (pg_proven `78e9f0f`).** The open items of rounds 26 and 27 that code on this machine
+can close:
+- *Preload checks (round 27, A3, MEDIUM).*
+  - A check is started by a change in a database's main relation files (names all digits), not by the directory's
+    modification time, so temporary tables, new segments and forks start none. The launcher lists a directory again
+    only when its time changed.
+  - `proven.max_check_workers` (default 2) caps checks over all databases.
+  - The periodic checks and the daily verifications come due at each database's own point in the interval.
+  - One check verifies at a time.
+  - A check waits at most a second for an index's lock (`lock_timeout`).
+  - The verification finds each file under the index's lock (`store::check_plan`), lets the lock go, pops pgrx's
+    snapshot and the catalog snapshot, and reads the file (`store::check_planned`) at no more than
+    `proven.verify_io_limit` a second (64 MB by default) over the whole check.
+  - A database with `datallowconn = false` is passed over (connected with `BGWORKER_BYPASS_ALLOWCONN`, then asked).
+- *`proven.cache_dir` (round 27, A7).*
+  - Postgres refuses a postmaster-only setting from a library that is not in `shared_preload_libraries` (it is a
+    FATAL), so the setting stays reloadable.
+  - Instead, the first process to use it after a start writes its value to `pg_proven/cache_dir.<postmaster pid>.<start
+    time>`, and every process takes the value from there until the next restart; the log says so once a minute.
+  - The refusal's WARNING comes once a minute on the node, not once a backend (round 26, A12).
+  - The README gives a Kubernetes recipe.
+- *EXPLAIN ANALYZE (round 26, A11; Postgres 18's `explain_per_node_hook`).* A proven Index Scan adds `Proven Searches`,
+  `Proven Lists Read`, `Proven Lists`, `Proven Exact`, `Proven Table Searches` and `Proven Table Passes`, summed over
+  its loops. Not shown: waits for the cache, page faults, bitmap scans, parallel workers, Postgres 17.
+- *Round 27's notes.*
+  - The rebuild worker's timers run on the monotonic clock. The shared-memory segment is renamed "pg_proven rebuilds 5",
+    so a library swapped in without a restart does not read the old one's wall-clock times.
+  - `proven_rebuilds_info()` and `proven_reindexes_info()` show other databases' rows only to members of `pg_monitor`.
+  - The fuzzer builds `read_checks = false` too.
+
+**Red team round 28** (`research/vec/critics/11-round28.md`; read-only, run on the uncommitted tree) found one HIGH item
+in these changes, before any of them was built:
+- *A1 (HIGH): the paced verification still held a snapshot.* pgrx's `BackgroundWorker::transaction` pushes one
+  (bgworkers.rs:284-291). Paced to two minutes a 7.1 GB file, it would have kept `CREATE INDEX CONCURRENTLY` waiting
+  and VACUUM from removing rows, and been a recovery conflict on a standby every day. Now the check pops it, as the
+  rebuild worker does (rebuild.rs:477-478), with read committed set for the worker.
+- *Two MEDIUM items.*
+  - Pacing came in 32 MiB steps with a budget a file, so small files were read at full speed. Now there is one budget
+    over the check, paced at each file's end too.
+  - Two slow checks could hold the cap for every database, and a check waited on an index's lock with no limit. Now one
+    verification runs at a time, and a check takes a lock with a 1 s `lock_timeout`.
+- *LOW items.*
+  - The functions under the views were not filtered (now they are).
+  - The shared-memory name had not changed with the clock (now it has).
+  - A base file swept between the two steps gave a false checksum warning (now it is not damage).
+  - The changed-`cache_dir` warning went to every new backend's client (now a LOG once a minute).
+  - Left-over temporary marker files stayed (now removed).
+  - Still documented, not fixed: TRUNCATE, `CREATE TABLE AS`, `VACUUM FULL`, `CLUSTER`, a plain `REFRESH MATERIALIZED
+    VIEW` and any `CREATE INDEX` still schedule checks; an invalid database still fails its connection; a crash
+    restart keeps the `cache_dir` value.
+- *The tree did not compile* (a tuple's arity in preload.rs), and the README stated X66 and X67 results before they
+  ran. Both are corrected: the README now says what each test checks, and the results below are the tests' own.
+- *Seven overclaims* in the README, corrected.
+
+**A regression the related tests caught before any commit.** The first build of round 28 (library 62b51a51) failed S1
+and S2: on a standby every check ended with "cannot assign TransactionIds during recovery".
+- The new `datallowconn` query used pgrx's `Spi::get_one`, which runs as an `update`. The check's other query had
+  always used `select` for this reason.
+- The query is now a `select`. In the rerun (library 15b217fd), S1 had the cache of a REINDEXed index on the standby
+  7.6 s after the REINDEX began (rebuild 1.0 s), and S2 noted the cache at start and folded it forward from fold 0
+  to 3.
+- Three test faults of mine failed in that first run too:
+  - X66 counted one check during the temporary tables: a startup check had queued behind three paced verifications at
+    the cap of 1. The test now waits for the queue to empty first.
+  - X67 read the `proven_rebuilds` view as a plain role, but the view is granted to no role but its owner. The test
+    now reads the function under it, which is PUBLIC's.
+  - X68 compared psycopg's parsed JSON as text.
+
+**The new tests (library 15b217fd, Postgres 18).**
+- *X66* (four databases, one with `datallowconn = false`, `proven.max_check_workers = 1`, verification every 6 s at
+  1 MB/s):
+  - never more than one check at once;
+  - a 7.4 MB file's verification lasted 7.3 s (7.4 s at the rate);
+  - a `DROP INDEX` of that index (2 s `lock_timeout`, rolled back) got its lock during the read;
+  - `backend_xmin` was null while the check read;
+  - no FATAL for the database that allows no connections;
+  - 15 s of temporary tables from two clients started no check, and a new proven index started one within 5 s;
+  - searches exact.
+- *X67*:
+  - after `ALTER SYSTEM SET proven.cache_dir` and a reload, the cache stayed in the old directory with no rebuild and
+    exact searches, and the log said so; after a restart it was made in the new one;
+  - a refused directory: 30 new backends logged the WARNING once;
+  - from another database, a role without `pg_monitor` saw 0 of this database's rebuild rows and 0 other databases'
+    automatic REINDEX rows; a `pg_monitor` member saw 1.
+- *X68*:
+  - an exact search: 1 search, 64 lists of 64, exact true;
+  - `proven.probes = 2`: 2 lists, exact false;
+  - a post-filter that keeps nothing: 1 pass over the table;
+  - the same keys in JSON; plain EXPLAIN adds nothing.
+- *The related tests*, all passed: X65, X55, X41, V2, X2, S1, S2, X15, X60, P3 and P4.
+
+**The gate (library 15b217fd, pg_proven `78e9f0f`).**
+- `tests/once.py` whole on Postgres 18: 287 passed, 0 failed.
+- On Postgres 17: 281 passed, 0 failed, 2 skipped (P3 and P4 need the 0.2.0 binary, which is built for 18; X68 needs
+  Postgres 18's hook).
+- `tests/fuzz.py`, 15 minutes, 109 cases (seed 50640), with `read_checks = false` among the options:
+  - 5,791 comparisons in exact mode, 0 wrong.
+  - 15,381 comparisons in approximate mode. Five came back short: K4 three times (6 of 10 rows, 16 of 33, 204 of 207)
+    and K1 twice (53 of 76, 101 of 102), the known classes of P96. Five others raised the cosine norm ERROR of class
+    A2, which the README allows.
+  - The five saved short results, replayed three times each on the build before (library 6b14f2d5, `3ecc058`), give
+    the same counts. So round 28 did not cause them.
+- Installed in pg-F, pg-fold, pg-sb and pg-T, with the extension's SQL files. A database that already has 0.3.0 keeps
+  its old `proven_rebuilds` view; the function under it filters all the same.
+
+**Still open.**
+- Round 26's A2 (one column order per backend, not per node), A6 (a cold restart reads the cache file before the first
+  answer), A7 (a new filter column needs a new index) and A9 (asymmetric query encoders, no such data here).
+- Round 27's A5 (write maps unguarded against SIGBUS on btrfs and ZFS) and A6 (the pgvector check reads extversion).
+- Round 28's leftovers above.
+- Task 218 (the merge of partitioned proven scans, 8 to 14% slower than a sequential scan).
+- Out of reach here: managed Postgres services, more than one real machine, more than 10M rows, Citus.
+
+Commits: pg_proven `78e9f0f` (round 28: preload checks, `cache_dir`, EXPLAIN ANALYZE, round 27's notes, X66 to X68);
+open-search-bench `15591e7` (the round 28 critique), REPORT's rows on running it and on damage, the `cache_dir` note, and
+this entry.
