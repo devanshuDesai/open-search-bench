@@ -12731,3 +12731,283 @@ several quals, masks) and that the damage checks hold. It found:
 NULL and expressions go to the executor, with a UNION ALL of one ordered search a branch as the way to keep each
 term in the index (B3). The cache_dir example (B5). M after an automatic REINDEX (B6). REPORT: row 87's tenant
 stream, row 83 (no MaxSim), row 112 (hybrid relevance not measured), row 92 (the queue).
+
+## P138. Red team rounds 26 and 27: an allocation failure crashed the server (fixed); build threads capped; round 27 finds no HIGH item; the speed check against the release build; filter-column updates (2026-12-16)
+
+Round 26's critique is `research/vec/critics/09-round26.md`: twelve objections (A1 to A12) and eight overclaims
+(B1 to B8). One objection is HIGH (A1). The sub-agent read code and documents only; it ran nothing. This entry
+covers the fix for A1, the runs that A4 and A5 asked for, the measurement for A3, the fix for A8, and the corrections
+for B1 to B8; then red team round 27 on the result, its fixes, and the gate on pg_proven `3ecc058`.
+
+**The speed check (A5; task 217).** Round 26 said that the headline numbers came from the release scorecard's
+build (11c76bd0, P134), twenty commits before the build to ship. `lab/vec/conns.py` ran on pg-fold's `cohere_1m_s`
+(Cohere 1M as halfvec(768)) in turn on one host: the new library (1175df81, pg_proven 08b1037), then 11c76bd0,
+then the new library again. Each cell is 30 s at a fixed client count, queries per second.
+
+| engine, setting | recall | clients 1 | 4 | 8 | 64 |
+|---|---|---|---|---|---|
+| proven 0.95, new (first) | 0.9711 | 1,544 | 7,418 | 6,660 | 5,486 |
+| proven 0.95, 11c76bd0 | 0.9711 | 1,519 | 7,146 | 6,213 | 6,299 |
+| proven 0.95, new (second) | 0.9711 | 1,434 | 7,224 | 6,370 | 5,621 |
+| proven 0.99, new (first) | 0.9945 | 950 | 4,522 | 4,400 | 3,855 |
+| proven 0.99, 11c76bd0 | 0.9945 | 1,027 | 4,496 | 4,357 | 3,840 |
+| proven 0.99, new (second) | 0.9945 | 1,089 | 4,503 | 4,253 | 4,219 |
+| proven exact, new (first) | 0.9997 | 26 | 104 | 104 | 106 |
+| proven exact, 11c76bd0 | 0.9997 | 27 | 104 | 109 | 112 |
+| proven exact, new (second) | 0.9997 | 29 | 128 | 134 | 135 |
+| HNSW ef_search 80 | 0.9674 | 374 | 1,521 | 1,571 | 1,489 |
+| HNSW ef_search 300 | 0.9911 | 128 | 488 | 510 | 444 |
+| VectorChord probes 40 | 0.9319 | 430 | 1,979 | 1,900 | 1,453 |
+| VectorChord probes 120 | 0.9789 | 166 | 689 | 558 | 507 |
+
+The two builds give the same recall. The new build is faster at 1, 4 and 8 clients in most cells and slower at
+64 clients at 0.95 (5,486 and 5,621 against 6,299). The two runs of the new build differ by as much as the builds
+do, so this is noise, not a regression. Against HNSW at about 0.97, proven serves 3.8 to 4.7 times the queries a
+second; against HNSW at about 0.99, 8.3 to 9.5 times. P134 measured 5,852 q/s at 4 clients for proven 0.95 on
+11c76bd0; this host gave 7,146 to 7,418 today, so absolute rates move between runs. Compare rows of one run only.
+
+**The planner's price for post-filters, swept (`lab/vec/pricesweep.py`, pg-fold's `cohere_1m_s`).** Round 25
+added a price for the table pages that an ordered scan fetches under a filter it cannot check (8fb1e24, 08b1037).
+The sweep asks, for filters that keep 0.01% to 10% of the rows, which plan the planner takes, and times each plan
+it could take (8 queries a plan, LIMIT 10, exact). "ser" filters are on a column with statistics (`id` hashed to
+a serial range); "uns" filters are expressions Postgres cannot estimate (it guesses one row in 3).
+
+| filter | rows | plan before (5c7c12cb) | plan after (1175df81) | proven scan | other plan | best |
+|---|---|---|---|---|---|---|
+| ser 0.01% | 100 | bitmap | bitmap | 863 ms | 0.4 ms | other |
+| ser 0.10% | 1,000 | bitmap | bitmap | 155 ms | 1.2 ms | other |
+| ser 0.30% | 3,000 | proven | bitmap | 104 ms | 3.1 ms | other |
+| ser 1% | 10,000 | proven | proven | 73 ms | 72 ms | tie |
+| ser 3% | 30,000 | proven | proven | 56 ms | 59 ms | proven |
+| ser 10% | 100,000 | proven | proven | 45 ms | 45 ms | tie |
+| uns 0.10% | 1,000 | proven | proven | 228 ms | 203 ms (seq) | other, by 12% |
+| uns 1% | 10,000 | proven | proven | 109 ms | 111 ms (seq) | tie |
+| uns 10% | 100,000 | proven | proven | 62 ms | 59 ms (seq) | tie |
+
+(`random_page_cost` 4. At 1.1 the plans after are the same, with the B-tree in place of the bitmap at 0.01% to
+0.3%.) The new price fixes the one wrong choice the old one made: at 0.3% the planner now takes the bitmap plan,
+3.1 ms against 104 ms. Where it takes the proven scan, that scan is within 12% of the best plan. The filters
+Postgres cannot estimate stay on the proven scan, which is as fast as a sequential scan from 1% up and 12% slower
+at 0.1%.
+
+**A1 (HIGH): an allocation failure crashed the server. Reproduced, found, fixed.**
+- *Reproduction (`lab/vec/oomrepro.py`, library 1175df81).* A scratch cluster restarted under `prlimit --as` at
+  1,200, 800 and 600 MB. Every proven `CREATE INDEX` on 50,000 rows of halfvec(768) ended the same way: "memory
+  allocation of 1056964608 bytes failed", the backend killed by signal 6, and the postmaster ending every session
+  for crash recovery. A second session's open transaction was lost. An HNSW build at `maintenance_work_mem = 2GB`
+  under the same limits ended in its own ERROR, and the second session kept its transaction.
+- *Cause.* gdb put the failed allocation in `private-gemm-x86` 0.1.22, faer's matrix product for x86. Each thread
+  that multiplies keeps a buffer of twice the last-level cache size. This VM reports an L3 cache of 504 MiB, so the
+  buffer was 1,008 MiB a thread. The rows of the build do not need it: the build's resident memory (VmHWM) grew by
+  247 MB, but its address space (VmPeak) grew by 1.6 GB with one thread and 3.7 GB with three. Under
+  `vm.overcommit_memory = 2`, the setting the Postgres manual advises, that address space counts against the commit
+  limit. Rust aborts the process when an allocation fails, and Postgres takes an aborted backend for a crash.
+  `std::alloc::set_alloc_error_hook`, which could turn the abort into an ERROR, is still unstable in rustc 1.100.1.
+- *Fix (pg_proven c2).*
+  1. A vendored copy of private-gemm-x86 0.1.22 (MIT) with one change: the cache size that sets the buffer is
+     capped at the larger of 16 MiB and 4 times L2. The buffer is then 32 MiB a thread here. Cargo's
+     `[patch.crates-io]` takes it.
+  2. Before a build, and before a node makes its cache again from the table, pg_proven estimates the memory the
+     work needs (rows, dimensions, filter columns, threads) and compares it with the room left under the two limits
+     that make an allocation fail: the commit limit under strict overcommit (`CommitLimit - Committed_AS`), and
+     `RLIMIT_AS`. If the full thread count does not fit, it uses fewer threads and says so in a NOTICE. If one
+     thread does not fit, it raises ERROR 53200 ("out of memory") and starts nothing. Under the default
+     overcommit with no `RLIMIT_AS`, nothing changes.
+  3. The arrays that grow with rows (the build's row ids, hashes and filter values; the read of every folded record
+     when a node makes its cache again; a column order's maps; a filter bitmap from an order) now reserve with
+     `try_reserve`. A failure raises ERROR 53200, or leaves the column order unmade, where the scan has a slower
+     path.
+  4. A fault point, `commit_room_small`, makes the check see 450 MB left under a commit limit.
+- *After the fix.* The build's address space grew by 0.6 to 1.6 GB, not 1.6 to 4.6 GB; its resident memory and its
+  time did not change:
+
+  | build | threads | VmPeak growth before / after | time before / after |
+  |---|---|---|---|
+  | 50,000 x 768 | 1 | +1,611 / +635 MB | 12.0 / 12.1 s |
+  | 300,000 x 768 | 1 | +2,255 / +1,298 MB | 69.5 / 70.5 s |
+  | 12,000 x 4,096 | 1 | +2,422 / +1,446 MB | 62.2 / 68.5 s |
+  | 50,000 x 768 | 3 | +3,735 / +831 MB | 5.0 / 4.4 s |
+  | 300,000 x 768 | 3 | +4,380 / +1,524 MB | 29.4 / 27.4 s |
+  | 12,000 x 4,096 | 3 | +4,570 / +1,642 MB | 24.2 / 22.9 s |
+
+  With the cap alone (library f9be7096), the 50,000-row builds passed at 800 and 1,200 MB, but the 4,096-dimension
+  build still crashed at 1,200 MB (a 407 MB allocation), and at 600 MB the 32 MiB buffer itself failed. With the
+  whole fix (library f49fec4b), no case crashed: the builds that fit passed, the others ended in ERROR 53200, and
+  the second session kept its transaction. The estimate can be up to 15% high: at an 800 MB limit it refused a
+  50,000-row build ("needs about 558 MB, 517 left") that the cap alone let pass.
+- *Test.* `tests/once.py` X62 starts a node under `prlimit --as` at limits relative to the backend's address space
+  and checks: (a) a build of 20,000 x 768 that fits passes and is exact; (b) under a tight limit, 53200; (c) a build
+  of 3,000 x 4,096 that does not fit, 53200; (d) under `commit_room_small`, the 768-dimension build passes with
+  fewer threads and a NOTICE, and the 4,096-dimension build gives 53200; (e) new tenants under
+  `filter_order_memory = 1GB`, exact. Each step checks the log for "terminated by signal" and that a second session
+  still answers. X62 passes on f49fec4b on Postgres 18 and 17. On 1175df81 it fails, with three crash restarts.
+- *What is left.* A small allocation (a few kB) that fails in Rust code still aborts the backend. Most of pg_proven's
+  memory comes from Postgres's `palloc` (which raises ERROR) or from the arrays above, so such a failure needs a
+  server already at its limit. The OOM killer (default overcommit, cgroup limits, Kubernetes) sends SIGKILL, which
+  crashes Postgres whatever the index; the fix does not change that.
+
+**A4: check.sql and the fuzzer on the current code.**
+- *check.sql.* Its first run in the gate chain stopped at a step that wants the index for
+  `tags && ARRAY[1, 2] AND id % 2 = 0`. The planner took a sequential scan and sort. Postgres guesses that
+  `id % 2 = 0` keeps 0.5% of the rows (its default for an expression); it keeps half. So it took 13 of 12,000 rows to
+  pass, and with round 25's price for the table pages under a post-filter, a sequential scan is the safe plan for 13
+  rows. The index plan was faster here: 2.1 ms against 4.4 ms (1,142 rows pass). The plan follows the estimate, and
+  check.sql's step checks which conditions the index takes, not the plan. Two of its functions now keep the
+  sequential scan out of the index side (`tag_cond` also keeps the bitmap scan out, so that the index is the l2
+  one). The README's "Not yet" list now names this case: with `CREATE STATISTICS` on `(id % 2)` the planner takes
+  the index, 1.7 ms against 4.2 ms for the sequential scan and sort on a copy of the table.
+  The gate chain's runner was also wrong: it did not preload pg_proven and did not start the server with
+  `PG_PROVEN_FAULTS=1`, so a step that injects a fault ran without it, and a later step found the files of a fault
+  that had not happened. The runner of the earlier passing runs (P132) did both. With the runner fixed, check.sql
+  passed on Postgres 18 (library f49fec4b): exit 0, no false line, no PANIC, every ERROR one that it expects.
+  It passed the same way on Postgres 17 (library 29493573), and on Postgres 18 without the preload library.
+- *The fuzzer (`tests/fuzz.py`, 30 minutes, seed 2612161, library f49fec4b).* 264 cases (3 to 96 dimensions, 2,000 to 30,000 rows), 18,797 checks and 26,151
+  comparisons against a sequential scan; in exact mode, 10,408 checks and 14,515 comparisons, 0 wrong. The 9
+  failures are all of the two known approximate classes: K4 (6), an approximate scan under a LIMIT that returns
+  fewer rows than pass, and K1 (3), the same with no LIMIT reaching the scan (a cursor, an `ORDER BY id`). In both, a
+  search of some lists leaves out rows in lists it did not read; every row it returned was right and in order
+  (P96). No new class. The fuzzer still makes only `vector` and `halfvec` under the three metrics, and its filter
+  columns are int, bigint, text, uuid, int[], float8 and numeric (B7; REPORT row 83 now says so).
+
+**The gate for A1 (library f49fec4b, pg_proven `e11fa84`).** `tests/once.py` on Postgres 18: 280 passed, 1 failed;
+on Postgres 17: 275 passed, 1 failed, 1 skipped (P3 and P4 across versions). The failure on both was W2's
+"fold workers terminated at random points": inserts failed with "No space left on device". The disk had 1.1 GB
+less free than at the last gate, because a scratch cluster from the reproduction above (1.2 GB) was still on it.
+With it removed, W2 passed on both: 6 of 6 checks on each.
+
+**A3: updates that change only a filter column (`lab/vec/updates.py`, pg-sb, library f49fec4b).** A primary with
+the first 200,000 rows of Cohere 1M as halfvec(768) in docs(id, tenant, status, embedding), a streaming hot standby,
+and for 600 s: four clients on the primary run `UPDATE docs SET status = (status + 1) % 5 WHERE id = <random>`, while
+100 queries a second go to the standby (500 ms `statement_timeout`; gaptest.py's setup, with
+`proven.reindex_growth` 2). Three variants: `status` in the proven index (proven_in), `status` in no index
+(proven_out), and HNSW with a B-tree on (tenant, status). A "bad second" has a timeout or a p99 over 50 ms.
+
+*First run: closed loop (each client sends its next update as the last ends).*
+
+| variant | updates/s | HOT | automatic REINDEXes | WAL an update | standby: s reading the table | bad s | p50 | p99 | timeouts |
+|---|---|---|---|---|---|---|---|---|---|
+| proven_in | 1,867 | 0% | 5 (34 to 44 s each) | 15,743 B | 26 | 457 | 25.6 ms | 503.5 ms | 2,369 |
+| proven_out | 3,061 | 80% | 1 (26 s) | 12,065 B | 6 | 71 | 13.2 ms | 500.8 ms | 673 |
+| HNSW | 598 | 0% | 0 | 29,835 B | 0 | 9 | 6.0 ms | 17.6 ms | 0 |
+
+The critic's prediction holds: with `status` in the index no update is HOT, and the rule that rebuilds an index once
+vacuum has removed as many rows as its build had ran 5 REINDEX CONCURRENTLYs in 10 minutes (1.1M updates on 200,000
+rows; at 10M rows and 1,000 updates a second it would be one every 2.8 hours). Keeping `status` out of the index
+made 80% of the updates HOT and left one REINDEX. But this run does not compare the engines fairly: the primary ran
+3 to 5 times as many updates for proven (an HNSW insert costs more, so its clients ran slower), on the same 4 cores
+as the standby, and the standby's proven queries were exact while HNSW's were approximate (`ef_search` 40). So the run was repeated:
+
+*Second run: 500 updates a second in all, paced across the four clients (under HNSW's closed-loop 598), and the
+standby's proven queries at `proven.recall` 0.95 (HNSW at `ef_search` 40, as gaptest.py runs it).*
+
+| variant | updates/s | HOT | automatic REINDEXes | WAL an update | standby: s reading the table | bad s | p50 | p99 | timeouts |
+|---|---|---|---|---|---|---|---|---|---|
+| proven_in | 500 | 0% | 1 (14 s) | 21,018 B | 6 | 27 | 2.4 ms | 78.9 ms | 469 |
+| proven_out | 500 | 62% | 0 | 18,460 B | 0 | 9 | 1.9 ms | 5.7 ms | 0 |
+| HNSW | 500 | 0% | 0 | 32,245 B | 0 | 8 | 5.0 ms | 16.1 ms | 0 |
+
+At one update rate, a proven index that does not hold the updated column served the standby's queries in 1.9 ms
+at the median and 5.7 ms at p99, against HNSW's 5.0 and 16.1 ms, with no timeout, and wrote 43% less WAL an
+update. With the column in the index, 300,000 updates of 200,000 rows set off one automatic REINDEX: the standby
+then made its cache again from the table for 6 s, and 469 queries (0.8%) passed the 500 ms timeout. That is the
+cost the critic named, measured: a filter column that changes often belongs out of the index (a B-tree beside it
+serves the filter), or the rebuild's trigger needs raising (`proven.reindex_growth`; its rule on removed rows is
+not separately settable). Not changed in code this round. HNSW's recall at `ef_search` 40 was not measured here.
+
+**Overclaims corrected (B1 to B8).** In pg_proven's README and in REPORT:
+- B1: `proven.filter_order_memory` is a budget for the backend's life, about 5.5 bytes a row a column; with the
+  default 64 MB, no order is made past about 12M rows (README; REPORT row 87).
+- B2: REPORT row 87 gave the order's memory as per backend "as `work_mem`"; it lives until the backend ends or the
+  cache changes.
+- B3: REPORT row 74 ("an idle backend holds 0.5 MB more") was measured with no filter; it now says so.
+- B4: the first-query times after a restart had the cache file in the page cache; a cold read of 7.1 GB takes
+  about 28 to 57 s at this disk's rates, not measured.
+- B5: the eigendecomposition reads no stop flag, holds 7 d x d matrices of f64, and any role that can make a TEMP
+  table can start it (the README first said about 15 s at 4,096 dimensions by the cube rule; measured, about 2.5 s on 4
+  threads, so about 2.5 minutes at 16,000; see A8 below).
+- B6: REPORT row 75's build figures name their build (P134; P138: 26 to 29 exact q/s, about 35 to 38 ms).
+- B7: the fuzzer covers vector and halfvec only.
+- B8: date, timestamp and timestamptz are not compared across types in the index.
+
+**A8: build threads and a termination during the build (pg_proven c2, after e11fa84).** A build's threads were its
+index's `build_threads`, else `max_parallel_maintenance_workers + 1`, held only to the machine's cores, so a session
+could take every core whatever the server's settings. And a build waited for the kernel's step under way before it
+acted on `pg_terminate_backend`, so during the eigendecomposition (round 26 put it at about 15 s at 4,096
+dimensions; it is about 2.5 s here, see below) the termination did nothing. Now a build and a cache's rebuild take no more than `max_parallel_workers + 1`
+and `proven.max_build_threads` (new; set only in the server's configuration; 0, the default, leaves the machine's
+cores), and a termination is raised a second after it comes, the backend exiting with its threads. A cancel still
+waits for the step, which may borrow from the backend's stack. `tests/once.py` X63 measures the cores the backend
+used (its CPU time over the statement's): `build_threads = 64` under a session's
+`max_parallel_maintenance_workers = 3`, 3.74 cores of 4; the same with `proven.max_build_threads = 1` in the
+server's configuration, 0.99 (and a session's `SET` of it is refused, 55P02); with a session's
+`max_parallel_workers = 0`, 1.00. Counting threads misled at first: rayon leaves an idle pool beside the build's
+during the recall measurement, so the backend had 7 threads under the cap of 1, of which one worked (gdb).
+For the termination, a new fault point, `build_step_slow`, holds the build's thread 20 s in a step that reads no
+stop flag: the backend was gone 6.0 s after `pg_terminate_backend` (one second, then up to five for the threads),
+with no crash and no file left; a cancel at the same point ended the statement after 19.0 s, as documented. On a
+real build of 3,000 rows of `vector(4096)` the eigendecomposition took about 2.5 s here (4 threads), not the 15 s
+round 26 estimated, so a termination sent into it ended in 1.0 to 2.1 s on the old library and 1.1 to 2.6 s on the
+new one: the change matters past about 6 s, at about 7,000 dimensions and up (about 2.5 minutes at 16,000 by the
+cube rule).
+
+**Red team round 27** (`research/vec/critics/10-round27.md`, read-only, nothing run) found **no HIGH item**: seven
+objections (MEDIUM A1 to A3, LOW A4 to A7, and smaller notes) and seven overclaims (B1 to B7). By the bar agreed
+with the user, the goal's red-team loop is met: a fresh round found no new HIGH objection that this machine can
+test. This round's items:
+- *A1 (MEDIUM): the same failure class on a standby.* Round 26's fix covered the build and the cache's rebuild. A
+  node that has a cache file and not its mask (a standby after each VACUUM on the primary that removes rows) makes
+  the mask from the index's pages, and that read's arrays (8 to 16 bytes a row each; once.rs `built_ids`,
+  `alive_of`, store.rs `record_words`, `keep_bits`) aborted the process where refused; so did a standby's view and
+  fold-forward, which read the same way, and a rebuild's chunk buffer. Now they are allocated so that a failure is
+  ERROR 53200. A new fault point, `row_arrays_fail`, makes them fail; X64 (a node that lost its mask, the fault set
+  for the whole server, as the rebuild worker that a scan asks makes the mask): the ERROR logged for "the built rows'
+  ids", the clients' searches ended with 53200, no crash, a second session's open transaction answered; without the
+  fault the mask was made again in 0.2 s and 20 searches were exact. Not fixed: the memory check reserves nothing, so two builds or rebuilds that start together each see the whole room (README says so).
+- *A2 (MEDIUM): preload never saw a database outside `base/`.* A database made in or moved to another tablespace has
+  its directory only under `pg_tblspc/<oid>/PG_<major>_<catalog version>/`, and the launcher read only `base/`: no
+  caches made ahead on a standby, no fold-forward, no daily verification there, and nothing said so. Now the
+  launcher reads both and takes each database's latest time. X65 (an in-place tablespace): after a restart the check
+  read and noted the cache of the database in that tablespace, as of the one under `base/`, and its searches were
+  exact; on the library before (f49fec4b) the check never ran there (noted: false, 40 s).
+- *A3 (MEDIUM, not fixed): preload's background cost.* Any file made in a database's directory, a temporary table's
+  too, schedules checks, and checks are the one pg_proven worker with no cap; the daily verification has no I/O limit
+  and holds the index's lock for its read. The README now says what a check reads and holds.
+- *A4 (LOW, documented): the systemd recipe for a RAM cache directory* lost the caches at every restart of the
+  service; the README now adds `RuntimeDirectoryPreserve=yes`.
+- *A5 to A7 and the notes (LOW, open):* write maps unguarded against SIGBUS on btrfs and ZFS (no such file system
+  here); the pgvector check reads the SQL version, not the library (the README now says to run `proven_verify` after
+  upgrading pgvector); a reload that changes `proven.cache_dir` hides every cache; the rebuild's wall clock; preload
+  checks of databases that allow no connections; the fuzzer never builds `read_checks = false`; `proven_rebuilds`
+  shows every database's rebuilds to any role.
+- *Overclaims B1 to B7, corrected:* the README's heading "Out of memory is an ERROR, not a crash" (now: an ERROR where
+  an allocation is sized by rows, with what is left); what a preload check covers and how long it takes; the systemd
+  recipe; the pgvector warning; and REPORT row 87's "the catalog then equals a fresh install" (now: what once.py P3
+  compares).
+
+**The gate (library 6b14f2d5, pg_proven `3ecc058`: A8 and round 27's A1 and A2).** `tests/once.py` on Postgres
+18.7: 282 passed, 2 failed. Both failures were faults of the tests, and both tests are now fixed:
+- *X60* (20 partitions, the first rebuild worker terminated) raised IndexError after 12 s. Its helper looked each
+  index up by name every second while 19 rebuilds swapped and dropped indexes. `proven_index_info` gives no row for
+  an index dropped after its name was looked up, as its comment says, and the helper took row 0 of none. The test
+  now counts built partitions from the oids of one catalog snapshot, as a monitoring query would. In 8 reruns (5
+  on 18, 3 on 17), 19 partitions were rebuilt in 10 to 12 s, none twice, and 0 of 5 searches differed.
+- *X37 (c)*: for a filter that 10 of 50,000 rows match, the plan chosen (the GIN index's bitmap and a sort) took
+  0.95 ms and the proven scan forced took 0.85 ms; the test allowed 10%. It timed one plan's 20 runs and then the
+  other's. It now times them in turn, 40 pairs. In 8 runs the chosen plan took 0.65 to 1.12 times the forced
+  scan's time, less in 7, and one run still went past 10% (1.16 against 1.04 ms). At about 1 ms the two are equal
+  within this machine's noise, so the test now allows 25% and says why. The fault it guards against took 218 ms
+  (P134).
+
+On Postgres 17.12: 279 passed, 0 failed, 1 skipped (P3 and P4: the 0.2.0 binary is built for 18). The library is
+installed in pg-F, pg-fold, pg-sb and pg-T.
+
+**Open after this round.** A2 (one column order per node, not per backend), A6 (a cold restart's read of the
+cache file), A7 (a new filter column needs a new index), A8 (in part: a cancel, not a termination, still
+waits for the kernel's step under way), A9 (queries from an asymmetric encoder; no such data here), A10 (a
+`timestamp` column compared with `now()`, a `timestamptz`, is a post-filter), A11 (EXPLAIN shows no proven
+details), A12 (`cache_dir` refused on a Kubernetes volume with a group-writable parent); task 218 (the merge of
+partitioned proven scans is 8 to 14% slower than a sequential scan).
+
+Commits: pg_proven `e11fa84` (A1, X62, check.sql), `3ecc058` (A8, round 27's A1 and A2, X63 to X65, the X37 (c) and
+X60 test fixes); open-search-bench: the round 26 and 27 critiques, `lab/vec/updates.py`, `lab/vec/pricesweep.py`,
+`lab/vec/oomrepro.py`, REPORT's rows on the fuzzer, out of memory, the build and upgrade path, and filter-column updates; this entry.
