@@ -46,9 +46,6 @@ waitquiet() {
   while [ $(/bin/df -k / | awk 'NR==2{print $4}') -lt 8388608 ]; do log "waiting: under 8 GB free on /"; sleep 60; done
 }
 lock() {
-  # a caller holding bench.lock through lockf(1) on the file (BENCH_LOCKF=1 /usr/bin/lockf -k
-  # $L sh gate.sh ...) has it already: the directory lock can't be taken at a file's path
-  if [ -n "$BENCH_LOCKF" ]; then log "bench.lock: held by the caller (lockf)"; return; fi
   until mkdir $L 2>/dev/null; do log "bench.lock held: $(cat $L/owner.txt 2>/dev/null)"; sleep 60; done
   echo "bitbm25 write-path gate $1 (gate-wp, $BASE vs $HEAD), pid $$, $(date)" > $L/owner.txt
   trap '/bin/rm -f $L/owner.txt; rmdir $L' EXIT; trap 'exit 143' INT TERM
