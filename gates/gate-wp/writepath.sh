@@ -8,6 +8,10 @@
 #   --smoke    each command's smoke sizes (writepath.params)
 #   R28's pair is one call per side, each on a fresh data directory (cold), in the order head, base,
 #   base, head; insert/update/upsert run once per call (writepath.params; `-- --runs N` overrides)
+#   --tuple names the head's tuple; base (W0, neither switch) runs it as off,r,off,t, its reuse r
+#   the tuple's unless BASE_REUSE=on|off names the other W0 baseline (summary.members refuses a
+#   base whose read-back settings don't stand for the baseline). neighbours takes the default as
+#   given on both sides (it maps each neighbour for W0 itself).
 set -e
 G=/Volumes/ExternalData/exp/gate-wp OSB=/Volumes/ExternalData/exp/osb-wp
 LOGS=$G/logs
@@ -15,7 +19,7 @@ L=/Volumes/ExternalData/bench.lock
 PORT=29706
 COMMANDS="insert update upsert firstuse sparse copy build static policy vacuum widevacuum waits outcomes neighbours concurrent disk"
 log() { echo "[$(date +%H:%M:%S)] $*"; }
-usage() { sed -n '4,10p' "$0"; exit 2; }
+usage() { sed -n '4,14p' "$0"; exit 2; }
 [ $# -ge 3 ] || usage
 cmd=$1 name=$2 side=$3; shift 3
 case " $COMMANDS " in *" $cmd "*) ;; *) usage ;; esac
@@ -42,6 +46,10 @@ case $side:$BUILD in
   head:release) BINARY=head@$GATE ;;
   head:measure) BINARY=head-m@$GATE ;;
 esac
+case ${BASE_REUSE:-} in ''|on|off) ;; *) usage ;; esac
+if [ $side = base ] && [ -n "$TUPLE" ] && [ $cmd != neighbours ]; then
+  TUPLE=$(echo "$TUPLE" | awk -F, -v r="${BASE_REUSE:-}" '{ print "off," (r != "" ? r : $2) ",off," $4 }')
+fi
 [ -x $P/bin/postgres ] || { echo "no install at $P: setup.sh install $side${BUILD#release}"; exit 2; }
 B=$P/bin D=$G/data-writepath-$name OUT=$LOGS/writepath-$cmd-$name
 mkdir -p $LOGS
