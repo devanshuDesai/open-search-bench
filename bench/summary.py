@@ -95,10 +95,12 @@ def _settings(rec: dict | None, key: str = "settings") -> frozenset | None:
 def _writes_ctx(rec: dict) -> dict:
     inv = rec.get("invalid") or {}
     counted = [v for k, v in (rec.get("readers") or {}).items() if k in ("count", "aggregate")]
+    samples = rec.get("samples") or {}
     return {
         "incomplete": inv.get("incomplete"), "wal_not_retained": inv.get("wal_not_retained"), "trace_gaps": inv.get("trace_gaps"),
         "standby_invalid": inv.get("standby_invalid"), "sampler_gaps": inv.get("sampler_gaps"),
-        "invalid_samples": (rec.get("samples") or {}).get("fraction"), "zero_passes": sum(v.get("zero_passes", 0) for v in counted),
+        "samples_skipped": samples.get("skipped"), "invalid_samples": samples.get("fraction"),
+        "zero_passes": sum(v.get("zero_passes", 0) for v in counted),
     }
 
 

@@ -919,7 +919,7 @@ def test_parallel_samples_checked(monkeypatch):
     assert any("max_parallel_workers_per_gather" in x for x in sc.sql) and any("bitbm25.max_parallel_workers" in x for x in c.sql)
     s = writes.sample_summary([out, {**out, "samples": 10, "invalid_samples": 0, "sample_reasons": {}}])
     assert s == {"total": 20, "invalid": 10, "fraction": 0.5, "reasons": {"no Gather or Gather Merge": 10}, "skipped": 0}
-    w0, _, _ = _reader_run(monkeypatch, cls="parallel_top10", iterations=40, plan=gather, binary="w0m")
+    w0, _, _ = _reader_run(monkeypatch, cls="parallel_top10", iterations=50, plan=gather, binary="w0m")
     assert w0["samples"] == 2  # W0 sets PostgreSQL's parallel costs only (it has no bitbm25 parallel controls)
 
 
@@ -1068,12 +1068,13 @@ class SlowConn:
 
     GATHER: ClassVar[list] = [{"Plan": {"Node Type": "Gather", "Workers Launched": 2, "Plans": []}}]
 
-    def __init__(self, ms, samples_ms=()):
+    def __init__(self, ms, samples_ms=(), holds=None):
         import threading
         import types
 
         self.ms, self.statements, self.sql, self.starts = ms, 0, [], []
         self.samples_ms = list(samples_ms)  # the first samples' own durations, then `ms`
+        self.holds = holds or {}  # sample index (from 0) -> an Event the sample waits for
         self.busy = threading.Event()  # set while a sample runs
         self.description = [types.SimpleNamespace(name="x")]
 
@@ -1085,6 +1086,8 @@ class SlowConn:
         if sql.startswith("EXPLAIN (ANALYZE"):
             self.starts.append(time.monotonic())
             self.busy.set()
+            if (hold := self.holds.get(len(self.starts) - 1)) is not None:
+                assert hold.wait(10)
             time.sleep((self.samples_ms.pop(0) if self.samples_ms else self.ms) / 1000)
             self.busy.clear()
             self.row = (self.GATHER,)
@@ -1131,7 +1134,7 @@ def test_samples_off_the_readers_clock(monkeypatch):
         th.join()
     one, eight = got[2.0], got[16.0]
     assert one["samples"] > 10 and eight["samples"] > 10
-    assert one["samples_skipped"] <= 1 and eight["samples_skipped"] <= 1  # at most one offered as the run ended, never run
+    assert one["samples_skipped"] == eight["samples_skipped"] == 0  # the final offer, if never run, isn't counted
     assert abs(len(eight["lat"]) / len(one["lat"]) - 1) < 0.10, (len(one["lat"]), len(eight["lat"]))
     serial, sc = run(8.0, "top10")
     assert serial["samples"] == 0 and sc.sql == [] and not writes.sampled("top10", set()) and writes.sampled("top10", tuples.OBSERVERS["w0m"])
@@ -1217,15 +1220,15 @@ def test_no_per_transaction_scratch_peak():
 
 
 def test_sampler_behind_invalidates_the_run(monkeypatch):
-    """S1 (R25): a sampler that falls behind loses samples exactly when they're slow, so a skipped
-    sample counts as an invalid one (R25's 10% rule), and a sample still queued when the reader's
-    run ends is never run against the index after the write phase: it counts as skipped. The
-    re-review's stub shape: 0.5 ms statements, 40 ms samples, a 2 s run skipped 20 samples, stayed
-    valid, and drained its backlog for 3 s after stop."""
+    """S1 (R25): a sampler that falls behind loses samples exactly when they're slow, so a skip makes
+    the run invalid, and a sample still queued when the reader's run ends is never run against the
+    index after the write phase: it counts as skipped (all but the final offer). The re-review's
+    stub shape: 0.5 ms statements, 40 ms samples, a 2 s run skipped 20 samples, stayed valid, and
+    drained its backlog for 3 s after stop."""
     import threading
     import time
 
-    from bench import footprint
+    from bench import footprint, summary
 
     monkeypatch.setattr(footprint, "cpu_ns", lambda pid: 0)
     monkeypatch.setattr(footprint, "footprint", lambda pid: (1, 2))
@@ -1242,6 +1245,7 @@ def test_sampler_behind_invalidates_the_run(monkeypatch):
     s = writes.sample_summary([out])
     assert s["skipped"] > 0 and s["fraction"] > 0.10, s
     assert tuples.ROW["reads_qps"].invalid({"invalid_samples": s["fraction"]}) == "over 10% of samples invalid"
+    assert tuples.ROW["reader_memory_heap"].invalid(summary._writes_ctx({"samples": s})) == f"sampler fell behind: {s['skipped']} skipped"
     assert all(t < stopped[0] for t in sc.starts)  # nothing sampled after the run
     assert returned < 0.5  # at most the sample in flight at stop, no backlog drained
     assert s["total"] == len(sc.starts) + s["skipped"]  # every offer counted, run or skipped
@@ -1279,3 +1283,72 @@ def test_sampler_idle_wait_is_paused(monkeypatch):
     out = got["out"]
     assert t_held - t_pause > 0.2  # the reader waited for its sampler before holding
     assert out["paused_s"] >= (t_resume - t_pause) - 0.05, (out["paused_s"], t_resume - t_pause)
+
+
+# ---- fix round 4 ----
+
+
+def _held_reader(monkeypatch, sc, release_at: int, release):
+    """A parallel top-10 reader (1 ms statements) sampled on `sc`; once the reader has run
+    `release_at` statements, `release()` runs on the test's thread. Returns (out, reader conn)."""
+    import threading
+
+    from bench import footprint
+
+    monkeypatch.setattr(footprint, "cpu_ns", lambda pid: 0)
+    monkeypatch.setattr(footprint, "footprint", lambda pid: (1, 2))
+    stop, got, c = threading.Event(), {}, SlowConn(1.0)
+    work = {"cls": "parallel_top10", "qs": ["a"], "have": set(), "warmup": 0, "binary": "w0"}
+    th = threading.Thread(target=lambda: got.update(out=writes._equal_reader(c, 0, "t", work, 0.0, stop, sc)))
+    th.start()
+    while c.statements < release_at:
+        time.sleep(0.0005)
+    release(stop)
+    th.join(10)
+    return got["out"], c
+
+
+def test_one_mid_run_skip_invalidates_the_run(monkeypatch):
+    """Fix round 4 (S1): the sampler skips exactly when samples are slow, when the pending state is
+    largest, so even one skip leaves a worst moment unsampled: the run is invalid, though one sample
+    in some 60 is far under R25's 10%. With a backlog of 1, the second sample (offered at statement
+    40) holds until statement 85: the one at 60 queues, the one at 80 is skipped."""
+    import threading
+
+    from bench import summary
+
+    monkeypatch.setattr(writes, "SAMPLE_BACKLOG", 1)
+    hold = threading.Event()
+    sc = SlowConn(0.0, holds={1: hold})
+
+    def release(stop):
+        hold.set()
+        threading.Timer(1.5, stop.set).start()
+
+    out, _ = _held_reader(monkeypatch, sc, 85, release)
+    s = writes.sample_summary([out])
+    assert s["skipped"] == 1 and s["total"] > 40 and s["fraction"] < 0.10, s
+    ctx = summary._writes_ctx({"samples": s})
+    assert tuples.ROW["reads_qps"].invalid(ctx) == tuples.ROW["reader_memory_heap"].invalid(ctx) == "sampler fell behind: 1 skipped"
+
+
+def test_final_offer_not_counted(monkeypatch):
+    """Fix round 4 (S1): the one sample offered in the final sample period, still queued at stop
+    behind the sample in flight, is never run (no drain after stop) and isn't counted as offered:
+    the run stays valid. The in-flight sample started inside the run, so it runs and counts."""
+    import threading
+
+    from bench import summary
+
+    hold = threading.Event()
+    sc = SlowConn(0.0, holds={2: hold})  # the third sample (statement 60) is in flight at stop
+
+    def release(stop):  # at statement 85 the fourth (statement 80) is queued behind it
+        stop.set()
+        hold.set()
+
+    out, c = _held_reader(monkeypatch, sc, 85, release)
+    s = writes.sample_summary([out])
+    assert c.statements < 100 and len(sc.starts) == 3  # no fifth offer; the fourth never ran
+    assert (s["total"], s["invalid"], s["skipped"]) == (3, 0, 0), s
+    assert tuples.ROW["reader_memory_heap"].invalid(summary._writes_ctx({"samples": s})) is None

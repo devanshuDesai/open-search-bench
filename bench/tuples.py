@@ -129,7 +129,8 @@ def _m_on_a_off(t: Tuple) -> bool:
 def _invalid(*extra: str, own_incompleteness: bool = False) -> Callable[[dict], str | None]:
     """A row's invalid-run condition over the run's context (`summary.observe` builds it from the
     records the commands emit): the checks every row has (an observer absent on the binary, sampler
-    gaps, over 10% invalid samples, and incomplete equal work in the run the row reads, R28), then
+    gaps, a skipped sample, over 10% invalid samples, and incomplete equal work in the run the row
+    reads, R28), then
     `extra`'s by name, then the command's own check. `own_incompleteness`: the row's observation is
     the incompleteness itself (the incomplete and backlog rows), so an incomplete run is its event,
     not a reason to discard it."""
@@ -148,6 +149,8 @@ def _invalid(*extra: str, own_incompleteness: bool = False) -> Callable[[dict], 
             return f"observer absent on this binary: {', '.join(run['observers_absent'])}"
         if run.get("sampler_gaps"):
             return f"sampler gaps: {run['sampler_gaps']}"
+        if run.get("samples_skipped"):
+            return f"sampler fell behind: {run['samples_skipped']} skipped"
         if (run.get("invalid_samples") or 0) > 0.10:
             return "over 10% of samples invalid"
         if run.get("incomplete") and not own_incompleteness:

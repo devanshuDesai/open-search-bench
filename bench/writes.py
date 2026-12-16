@@ -1237,8 +1237,9 @@ class _Sampler:
     without waiting and the sampler runs them in order, but only while the run lasts (`stop`, or
     the reader's end): a sample never runs against the index after the write phase. A sample that
     doesn't run is skipped: offered with SAMPLE_BACKLOG already queued (the sampler fell behind) or
-    still queued when the run ended. A skipped sample counts as an invalid one (R25's 10% rule),
-    since samples are skipped exactly when they're slow (S1)."""
+    still queued when the run ended, except the final offer, which no sampler could run once the
+    run ends without a drain: that one isn't counted as offered. Samples are skipped exactly when
+    they're slow, at the run's largest pending state, so any skip makes the run invalid (S1)."""
 
     BEHIND = "skipped: the sampler was behind"
     ENDED = "skipped: not started before the run ended"
@@ -1248,6 +1249,8 @@ class _Sampler:
         self.q: queue.Queue = queue.Queue(maxsize=SAMPLE_BACKLOG)
         self.lock = threading.Lock()  # the reader's thread counts skips, this one samples
         self.ended = threading.Event()
+        self.offers = 0  # offers made, numbered from 1 (the reader's thread)
+        self.unstarted: list[int] = []  # offers still queued when the run ended, never run
         self.error: Exception | None = None
         self.thread = threading.Thread(target=self._run, daemon=True)
         self.thread.start()
@@ -1267,8 +1270,9 @@ class _Sampler:
     def offer(self, q: str) -> None:
         if self.error is not None:
             return
+        self.offers += 1
         try:
-            self.q.put_nowait(q)
+            self.q.put_nowait((self.offers, q))
         except queue.Full:
             self._count(self.BEHIND)
 
@@ -1277,21 +1281,26 @@ class _Sampler:
         self.q.join()
 
     def close(self) -> None:
-        """Ends the run's sampling: what is still queued is skipped, not run."""
+        """Ends the run's sampling: what is still queued is skipped, not run, but the final offer
+        isn't counted at all."""
         self.ended.set()
         self.q.put(None)
         self.thread.join()
+        for n in self.unstarted:
+            if n != self.offers:
+                self._count(self.ENDED)
         if self.error is not None:
             raise RuntimeError(f"sampler: {self.error!r}") from self.error
 
     def _run(self) -> None:
         while True:
-            q = self.q.get()
+            item = self.q.get()
             try:
-                if q is None:
+                if item is None:
                     return
+                n, q = item
                 if self.ended.is_set() or (self.stop is not None and self.stop.is_set()):
-                    self._count(self.ENDED)
+                    self.unstarted.append(n)  # counted by close(), once the final offer is known
                 elif self.error is None:
                     got = sample_query(self.sc, self.have, self.table, self.sql, q, self.cls)
                     self._count(got["invalid"], got["peaks"])
@@ -1602,6 +1611,8 @@ def run(dsn: str, *, work_rows: int = 960_000, max_seconds: int = 900, writers: 
     if (gaps := sampler_gaps(ticks, end_s)) is not None:
         invalid["sampler_gaps"] = gaps
     samples = sample_summary(readers_out)
+    if samples["skipped"]:
+        invalid["samples_skipped"] = samples["skipped"]
     if samples["fraction"] is not None and samples["fraction"] > 0.10:
         invalid["invalid_samples"] = samples["fraction"]
     trace = None
@@ -1649,9 +1660,9 @@ def reader_qps(readers_out: list[dict], end_s: float) -> float | None:
 
 
 def sample_summary(readers_out: list[dict]) -> dict:
-    """The run's sampled queries (sample_query): how many were offered, how many invalid and why,
-    a skipped sample (the sampler behind, or not started before the run ended) counting as invalid;
-    over 10% invalid makes the run invalid (R25, the parallel top-10 check)."""
+    """The run's sampled queries (sample_query): how many were offered (the final offer, never run,
+    left out), how many invalid and why, a skipped sample (_Sampler) counting as invalid. Any skip
+    makes the run invalid, and so does over 10% invalid (R25, the parallel top-10 check)."""
     total, bad = sum(o["samples"] for o in readers_out), sum(o["invalid_samples"] for o in readers_out)
     reasons: dict[str, int] = {}
     for o in readers_out:
