@@ -12194,3 +12194,277 @@ Patroni, and Postgres 17.
 Commits: pg_proven `fb54750`, `13f4232`, `c81b675`, `ec87bd3`, `fa58dd7`, `47baec1`, `cc9c6fe`; open-search-bench
 `af8cdf1` (round 22's report), `1bb4868` (soak.py's disk guard), `d80fa50` (patroni.py, not yet run) and the log
 rows.
+
+## P135. Power cuts, the suite and the fuzzer on fa58dd7; round 23's fixes; Patroni; Postgres 17 again (2026-12-15 and 16)
+
+**40 power cuts (powercut43; `lab/vec/powercut.py`, library `c8d9b50e`, pg_proven `fa58dd7`).** The method is
+P108's: the data directory on a FUSE layer that keeps written data in memory until its file is synced; two
+writers, a maintainer (VACUUM, fold, CHECKPOINT, ANALYZE, now and then REINDEX CONCURRENTLY) and a reader; every
+server process killed at a random moment from 2 to 20 s; then the layer drops what was not synced (all of it,
+or half at random; in strict mode it also undoes directory changes no fsync made durable), and the server
+recovers from the WAL. 40 cycles with fsync on, 10 of each mode:
+
+| | 40 cycles, fsync on |
+|---|---|
+| transactions committed; rows changed | 31,666; 1,583,300 |
+| pages dropped at the cuts (of them, cache and mask pages) | 768,989 (174,404, in 33 cycles) |
+| committed changes lost; rows back that never committed | 0; 0 |
+| exact queries after recovery that differ (30 a cycle) | 0 |
+| `proven_verify` (cache file sound, exact answers right) | 40 of 40 |
+| PANIC or ERROR in the log after the restart | 0 |
+| recovery time, median; most | 4.0 s; 24.5 s |
+
+In 6 cycles a backend found a cache file damaged by the cut (its checksum failed), dropped it and went on
+from the pages and the table, as the README says. In 18 cycles a REINDEX CONCURRENTLY cut short left an
+invalid index, as it does for any index type; the script drops it. The control cycle, with fsync off, lost
+38,710 WAL pages and Postgres did not start again ("could not read file pg_logical/replorigin_checkpoint"): the
+layer drops what Postgres did not sync, so the 40 passes are not because nothing was lost.
+
+**The whole suite (testall5).** `tests/once.py`, all 116 tests, on the same library: 244 checks passed, 0
+failed, in 45 minutes.
+
+**The fuzzer, 30 minutes (fuzz-t5, seed 2112152).** 709 tables. Exact mode: 27,772 checks, 1 flagged and 0 wrong.
+The one flagged was the fuzzer's own error. A `WITH TIES` query under a zero query vector (cosine: every distance
+NaN) gave 63 rows through the index and 65 by the sequential scan; the judge compared the index's rows with the
+first 63 of the oracle's, in the oracle's order, and the oracle had put two rows with zero vectors, which the index
+does not hold (README), among them. Replayed on its own cluster: the two rows have norm 0, and the index's 63 rows
+are the oracle's 65 less those two. The judge now compares rows of NaN distance as a subset (`tests/fuzz.py`).
+Approximate modes: 32 short results at a fixed number of lists or at `proven.recall` 0.9, all of the known classes
+K1 and K4 (P96: a row in a list the search did not read is left out; each row returned was right and in order).
+
+**Red team round 23 (`research/vec/critics/06-round23.md`).** A sub-agent read REPORT, the README, once.py's 116
+test docstrings, the fuzzer and the Postgres 18.7 source, as a competitor's sales engineer, for objections no
+round had raised. It ran nothing. Its first item was a wrong answer, and it was right.
+
+*A1: a count or DELETE by a filter column alone skipped rows (fixed).* Without an ORDER BY by distance the index
+answers only a `==>` query on its first column; amcostestimate prices any other such path at 1e12 and, on
+Postgres 18, marks it disabled twice. But Postgres 18.7's `cost_bitmap_heap_scan` sets a bitmap heap path's
+disabled count from `enable_bitmapscan` alone (costsize.c:1112), dropping its index path's. So with
+`enable_seqscan = off`, which pgvector's notes suggest for checking index use and which our own tests set, the
+proven bitmap beat the disabled sequential scan at any cost, for a query whose only indexable quals are on filter
+columns. Its bitmap held only the rows the index has, and the index does not hold rows with a NULL vector or,
+under cosine, a zero vector. On the old library (c8d9b50e) once.py X42 counted 312 of a tenant's 400 rows
+through the index: the 88 missing were its 57 NULL and 31 zero vectors, the number the red team predicted from
+the code. A `DELETE ... WHERE tenant = 3`, or a foreign key's `ON DELETE CASCADE`, would leave them behind. Now a
+scan with no ORDER BY and no `==>` query hands the executor every page of the table, lossy, and the executor
+checks each row, as a sequential scan would; under SERIALIZABLE it also locks the table. It still reads and checks
+its own rows first, so damage to them is found as before. An index scan in that state raises an error rather than
+leave rows out (it is never planned). X42 on the new build: the count, the DELETE and the cascade (its query seen
+through the index by auto_explain) all match a sequential scan; two serializable transactions that count one tenant
+each and insert a NULL-vector row into the other's cannot both commit; a partial index scanned with no key and an
+index with no row count right. V8 and V9 changed with it: without read checks, their bitmap count is now right too.
+A partial index's scan with no key also gave Rust a slice from a NULL pointer (`keyData`); that is guarded.
+
+*A2: after a restart, each backend that maps a cache reads it whole, and that read did not answer a cancel.* Every
+other whole-file read checked for interrupts every 32 MB; this one did not. It does now (X43: a query with
+`statement_timeout` 300 ms held in that read is cancelled at 0.31 s, and `pg_cancel_backend` cancels another at
+once; on the old library neither happened). Backends that map the file at the same time still each read it: the
+README says so; not merged into one read yet.
+
+*A5: idle connections keep removed cache files on disk, unseen.* A backend lets go of an index's replaced cache at
+its next search of that index. `proven_files()` now lists each removed file a process of the server still maps, as
+`removed, still mapped`, with the processes (X45). The README says a pooler's idle timeout or
+`idle_session_timeout` bounds it.
+
+*A6: a binary-compatible ALTER COLUMN TYPE on a filter column (fixed).* Postgres drops the index and makes it again
+under a new oid that keeps the old file and skips the build. Caches are named by oid, so X44 found both nodes making
+the cache again from the table (exact, but a table pass on every node: minutes at 10M rows). Now a cache of a gone
+oid stays while a proven index has its tablespace and file number, and the new index folds it forward to its own
+name and removes it, as it already did for a file from before SET TABLESPACE; the random build number keeps a cache
+of another build from being taken. X44 now requires it: both nodes fold forward, neither reads the table, exact.
+X3, X4, X38, X45, F2, F4, P1, P2, P5, R1 and X25 pass with it.
+
+*A10: the fuzzer asked only ordered queries.* It has two more forms, `filter_only` (count and sum of ids by the filter
+columns alone) and `filter_dml` (a DELETE by them in a savepoint, rolled back), compared exactly in every mode.
+
+*A3, A4, A9, A11 and the overclaims.* REPORT now says where the pass over the table does not run (expression and
+partial indexes, parallel plans), that an inner-product index refuses longer rows (also during the REINDEX that
+fixes it), that enums, ranges and PostGIS types go to the executor, and corrects four overclaims (B1 the writers'
+wait events, B2 exact search on the release build, B3 errors after an empty index grows, B5). The README says an
+ordered scan with a NULL query vector returns no rows, where a sequential scan and pgvector's HNSW return rows
+with a NULL distance (A11, not changed). A7 (a recovery conflict during the table pass on a standby ends the
+session) and A8 (the automatic REINDEX against migrations with a short `lock_timeout`) are documented, not tested.
+
+**The build with these fixes and round 22's (chain45).** 19 of 20 passed: X42 to X45, V4, V6, V8 to V11, X38, P3,
+P4, A10, A11. X39 failed at its first call: `proven_measure_recall` took `target real`, and Postgres has no implicit
+cast from the `double precision` a client such as psycopg sends for a float, so the call found no function. A user
+calling it from Python would have met the same error. It now takes `float8` (compared as `real`, `proven.recall`'s
+type).
+
+
+**Recall measured online (round 22, A7: "nothing measures recall online"): `proven_measure_recall`.** A new
+plpgsql function. It takes an index, a target and an array of queries (a sample of the application's own). For
+each query it runs the exact search and the search at the target. It returns the mean share of the true k nearest
+found, a lower bound at about 97.5% confidence (proven_calibrate's margin), the worst query's share, the number of
+queries below the target, and the mean time of each search. It stores nothing. It is meant for a pg_cron job that
+writes into a table, so that a recall objective has a number to alert on.
+
+A sub-agent reviewed the function before it was built, as a competitor's engineer would. It found one serious fault
+and several small ones. All were fixed before the first build:
+
+- Serious: the function ran an index's expression and predicate, and the table's row security policies, with the
+  caller's rights. A tenant who owns a table could put a function in an index expression, and a superuser's pg_cron
+  job would then run it as superuser (the class of CVE-2022-1552). proven_calibrate already refused this; the new
+  function did not. Now only the table's owner may measure an index on an expression or with a predicate, and a
+  role without BYPASSRLS may not measure an index on a table with row security unless it owns the table.
+- The bound left out calibrate's skew term. For 30 queries, 27 at 1.0 and 3 at 0.5, it gave 0.894 where
+  calibrate's margin gives 0.874. Now it uses the same formula, with a NOTICE below 100 queries.
+- A row at the same distance as the k-th true row, but another row, counted as a miss (a tie; with Hamming distances,
+  almost every query has one). The two searches also took separate snapshots under READ COMMITTED, so a row updated
+  or inserted between them counted as a miss. Now a returned row counts as found if it is one of the true nearest or
+  if it is as near as the k-th of them. The README asks for a REPEATABLE READ transaction.
+- `below` compared a float8 share with a real target: 8 of 10 counted as below 0.8. Now both are real.
+- No `ONLY`: on a table with inheritance children, the query read the children too. proven_calibrate had the same
+  fault. Both now read `FROM ONLY`.
+- A NULL first query broke the plan check; NULL queries are now skipped (in proven_calibrate too, where a NULL query
+  returned any 10 rows and counted them).
+- `SET proven.k = 0` in the function's header; an index of vector sets is refused, as in calibrate.
+- `proven_files()`: a read error on a directory gave no rows and no warning (now a warning), and a running build's
+  temporary file showed `kept = false`, which the README says means "the next sweep removes it" (now `kept` says
+  whether the process writing it still runs).
+- Not changed: the planner's prior assumes 10 bits a row. Where rows set fewer bits (one tag sets 2), it prices too
+  many collisions, and a new backend can choose GIN and a sort where the proven scan would be faster, until a scan
+  maps the cache. The README now says so.
+
+X39 tests the function: its mean equals the test's own count, target 1 gives 1, it refuses bad input, it still
+equals the test's count after 8,000 inserts, and the refusals of the review's first fault hold for a non-owner
+superuser and a role without BYPASSRLS, while the owner and a superuser (on row security) may measure. On the build of chain45b all five parts
+pass: the mean 0.9217 equals the test's own count, the bound 0.8825, worst query 0.40, 10 of 60 queries below 0.9.
+(chain45's first run failed at its first call: see above.)
+
+
+**Right to erasure (round 22, A5: "a deleted row's codes stay in your files"): `proven.erase_removed`.** By
+default, VACUUM writes a mask that hides removed rows (a few hundred KB, not the whole cache), so their codes
+stay in the cache file until a fold writes it anew; the file a fold replaced stays for an hour; and a removed row
+that was added after the build keeps its record in the index pages until a REINDEX. A new setting, off by default
+and set on every node, makes VACUUM take them out at once: it writes the whole cache without the removed rows (a
+mask only where there is no room for a whole cache, with a warning), removes the file it replaced at once, and
+zeroes the removed records in the pages after their ctids, those of rows removed earlier included (a generic WAL
+record, which standbys replay). A standby with the setting folds forward to a whole file, not a mask. What stays:
+a built row's ctid, the keyed hash of its vector and its filter values in the pages until a REINDEX (format 5 keeps
+no codes there); old page images in WAL and backups; the blocks of removed files until the file system reuses them;
+and the table's own dead tuples. The cost: each VACUUM that removes rows writes the whole cache, as a fold does.
+
+X40 tests it on a primary and a standby: 20,000 rows built under an index with a bigint filter column of random
+values, 2,000 added after; the index's files and pages searched for each row's value as 8 bytes. With the setting
+off, the 600 removed rows' values are found (so the test can see them); with it on, after two more deletes, none
+of the 1,200 values is in either node's files and none of the later rows' values is in either node's pages, each
+node keeps one cache file and no mask, live rows' values are still found, and both answer exactly. A part (g) does
+the same for an index built empty, whose pages hold its rows as vectors. On the erase build all
+seven parts pass: with the setting off 600 of 600 removed rows' values are found; with it on 0 in either node's
+files and pages, one cache file and no mask on each node, 50 and 50 live rows found, exact; and the same for an
+index built empty. Its first two runs failed in the test, not in the index: once a temporary file vanished between
+the test's listing and its read, and twice the standby lost the WAL segment it was streaming when the test
+checkpointed right after a VACUUM (no slot, `wal_keep_size` 0; the setting was still off). The test now passes over
+vanished files and keeps 512 MB of WAL.
+
+A sub-agent reviewed the change before it was built. What it found, and what was done:
+
+- With the setting on and the disk short, a VACUUM that removed no indexed rows (only rows with a NULL vector, or
+  rows outside a partial index) took the whole-cache path to clear an old mask, found no room, and failed with a
+  disk-full error, at every autovacuum. Fixed: that path is taken only where there is room.
+- Indexes built empty were left out of the zeroing (their records hold vectors), and the README did not say so.
+  Every reader checks for a removed record before it reads the rest, so they are now zeroed too. An index built
+  empty that later grew a segment leaves its first rows' pages unused, with the vectors in them, until a REINDEX:
+  the README now says so.
+- On a standby, scans took the mask over the older file through the path that accepts masks, and asked the rebuild
+  worker for a whole file only when they found no cache. If no worker slot was free, the older file stayed for the
+  whole fold, and backends that had mapped the mask kept it after the whole file came. Fixed: a backend that finds
+  such a mask asks the worker once a fold, and drops the mask once the fold's own file exists.
+- The README promised a mask on no room in every case. A `codes_in_pages` index, or one with many masks in a row,
+  fails the VACUUM instead; and with no replaced file kept, a base backup taken across such a VACUUM may hold no
+  cache. The README now says both.
+- After a damaged source file, the standby's fallback masked the damaged file. Fixed: the fallback skips that case.
+- A comment said a reader never sees a zeroed record that is not marked removed. A reader that reads a record across
+  two pages can; the row is dead to every snapshot that reads it, so no wrong rows come of it. The comment is fixed.
+- X40 searches only the 8-byte filter values, not the codes or vectors around them, which the same zeroing covers.
+  Part (c) does not reach the new standby branch (the fold moved past unfolded rows, so the standby writes a whole
+  file anyway); part (f) does. The docstring says so.
+
+**PITR with `proven.cache_dir` (round 22, C4).** A cache in `cache_dir` is outside the data directory, so a base
+backup holds none, and a restore in place (the same data directory, so the same cluster directory under
+`cache_dir`) finds the files the old timeline made after the restore point. once.py X41: a base backup; a fold;
+a named restore point; then on the old timeline a VACUUM that removes 2,000 rows (a mask), another fold (a file of
+fold 3, kept with the file of fold 1 for `proven.replaced_cache_keep`), and a REINDEX CONCURRENTLY of a second
+index; the restore in place to the restore point. The restored node took the index's cache from its own fold-1
+file, at the restore point's nonce, with no table read, used neither later file, was exact, and found through the
+index, by their own vectors, the rows deleted after the restore point. On its new timeline a VACUUM and a fold that
+reached fold numbers 2 and 3 drew other nonces than the old timeline's, and a REINDEX CONCURRENTLY of the second
+index got the same oid as the old timeline's REINDEX (the oid counter was back) but another build number; exact
+after each. The first runs of X41 failed in the test: its stop of the node did not check pg_ctl's result, and the
+restored directory held the old socket's lock file, copied by the backup; and the first version's REINDEX of the
+same index had removed the later files it meant to leave. All three are fixed in the test.
+
+**Patroni (round 22, A1; `lab/vec/patroni.py`, library `c8d9b50e`).** Patroni 4.1.6 with one etcd 3.5.17, two Postgres
+18.7 nodes on loopback addresses, `synchronous_mode` on, `use_pg_rewind`, ttl 20 s; 100,000 Cohere rows with a proven
+index; writers inserting, updating and deleting, and readers on both nodes, through each act. Each act was checked
+row by row against the writers' log of acknowledged commits, and with exact queries on every node.
+
+| act | leader after | writes and queries stopped for | transactions | acknowledged and lost | exact after (new leader; the other node) |
+|---|---|---|---|---|---|
+| `patronictl switchover` | in 0.0 s | 2.9 s; 2.4 s | 2,688 | 0 | 100 of 100; 50 of 50 |
+| leader killed (Patroni and postmaster, SIGKILL) | in 19.5 s (the ttl) | 19.8 s; 19.7 s | 3,463 | 0 | 100 of 100 |
+| the killed node started again | follows in 4.0 s | | | | 50 of 50, same rows |
+| failback (`switchover` back) | in 0.0 s | 3.2 s; 2.5 s | 2,673 | 0 | 100 of 100; 50 of 50 |
+
+After each act the first answers on the new leader took 4 to 16 ms, and none over 50 ms. The nodes folded their
+caches forward from the WAL ("without reading the table") and no node read the table to make a cache. The killed
+leader rejoined without pg_rewind: in synchronous mode it had no WAL the new leader lacked, so Patroni did not rewind
+it. The script expected a rewind and counted that as a failure; it now records whether one ran (once.py F2 runs
+pg_rewind with proven caches). Making the replica took 347 s: Patroni's log shows its pg_basebackup running
+for 342 s, for about 400 MB over loopback. That is most likely the backup waiting for a spread checkpoint, the
+default (not checked); `checkpoint: fast` in Patroni's basebackup options would avoid it. One machine, two nodes,
+loopback addresses; no Kubernetes operator.
+
+**The gate on the combined code (chain52, pg_proven 94c3c74: round 23's fixes, measure_recall, erase_removed, the A6
+takeover, the Postgres 17 build fix).** The whole `tests/once.py` on Postgres 18.7, now 122 tests: 263 checks
+passed, 0 failed, in 51 minutes. That library (`6a5b42ff`) was installed in every Postgres build of the benchmarks.
+
+**Postgres 17 (round 22, B1).** The README said that the code was tested on 18.7 and last tested on 17 at 56e6926.
+Building the current code for 17.12 failed: `vacuum_delay_point` takes an argument only since Postgres 18, and the
+pass over the table's dead line pointers gave it one. The call now depends on the version (pg_proven `94c3c74`).
+The whole `tests/once.py` on 17.12 then gave 244 checks passed and 11 failed. None of the 11 was a wrong answer
+from the index:
+
+- P3/P4 starts the old 0.2.0 library, which was built for Postgres 18 only, so the node did not start. The test
+  runner then destroyed every node, including the shared "big" node that P5, F4 and B1 use, but `big()` still
+  returned the destroyed node. P5, F4 and B1 failed with "connection refused". Rerun alone on 17, P1/P2, P5, F4
+  and B1 pass (11 checks, 0 failed). Now P3/P4 prints a SKIP line when the old library and the server differ in
+  major version, and the runner makes the shared node again after a test raises.
+- V8, V9, V10, V11 and X25 (i) read a damaged cache through a filter-only bitmap scan (a count `WHERE cat = 3`
+  with no ORDER BY). On Postgres 17 the planner never takes that scan. Its path costs 1e12, more than a disabled
+  sequential scan (1e10). Postgres 18 counts disabled nodes before cost, so the scan is reachable there (round 23,
+  A1). The counts on 17 were right; only the plan checks failed. On 17 these tests now check the counts' answers
+  and that the plan is not the index's, and they find the damage by exact searches through the index. On 17, V9's
+  checked cases all warn and answer right (0 of 20 differ), and its controls without read checks give 16, 16 and
+  20 of 20 searches wrong, and 8 of 12 `==>` queries wrong. So the damage reaches those scans.
+- X16's two `UNION ALL` forms (`SELECT * FROM ((pinned rows) UNION ALL (nearest under a rare filter)) u LIMIT n`)
+  differed from the sequential scan in 10 of 10 searches, and their pass over the table did not run. On 17, with
+  `enable_seqscan = off`, the planner puts these forms under a Gather with a Parallel Append, and the Parallel
+  Append returned the index branch's rows first. A `UNION ALL` with no ORDER BY sets no order between its branches,
+  so both orders are right. A parallel worker ran the index branch, and the pass never runs in a worker. The forms
+  now run with `max_parallel_workers_per_gather = 0`. A new form runs the same query under a Parallel Append on
+  purpose and checks each branch: the index branch's rows are the first rows of the sequential scan, in order, the
+  other rows are the first pinned rows, there are 8 rows in all, and no pass runs. X16 passes on 17.12 and 18.7,
+  and both reach the Parallel Append plan.
+
+**The whole suite on 17.12 at ffeab06**, with these test changes and enum filter columns: 260 checks passed, 0
+failed, 1 skipped (P3/P4), in 42 minutes, library `647d9dd6` built with `--features pg17`. The README's install
+section and REPORT's "It runs only on the newest Postgres" row now say so.
+
+**Enum filter columns (round 23, A9; pg_proven `a1b44d7`).** An enum column can now be a filter column. The
+operator class `enum_ops` is the default for `anyenum`. The scan hashes each label with the type's extended hash
+function, as it does for `uuid` and `text`, so `=`, `IN` and `= ANY` become index conditions; `<>`, ranges and
+`IS NULL` stay with the executor. once.py X46 checks five forms of WHERE against a sequential scan, after updates
+and after `ALTER TYPE ... ADD VALUE`: 20 searches each, 0 differ, and the first three are index conditions. P3/P4
+(the operator classes after `ALTER EXTENSION UPDATE` equal a fresh install's), X35 and X42 pass with it (12 checks,
+0 failed).
+
+**The gate on ffeab06 (round 23's fixes, enum filter columns, the Postgres 17 test changes).** The whole
+`tests/once.py` on Postgres 18.7, 123 tests: 264 checks passed, 0 failed, in 48 minutes. That library
+(`11c88f9b`) is now installed in every Postgres build of the benchmarks.
+
+Commits: pg_proven `ad27898` (round 23's A1, A2, A5, measure_recall, fuzzer forms), `7904d6f` (erase_removed, X40,
+X41), `df5e360` (A6), `94c3c74` (Postgres 17 build), `ba410b3` (X16), `005e30f` (V8 to V11, X25 on 17), `a1b44d7`
+(enum filter columns), `ffeab06` (P3/P4 skip, the shared node); open-search-bench `c59c2bf`, `672b84a`, `f85a7d0`,
+`311f6c5`, `444cbcc`, `0741339` and the log rows.
