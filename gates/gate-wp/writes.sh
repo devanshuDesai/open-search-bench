@@ -11,13 +11,15 @@
 #   --standby    a streaming standby on 29709 (pg_basebackup), its readers beside the primary's
 #   --partitioned  partition_by on a declared covered grp int, 8 ranges
 #   --smoke      20,000 rows, work_rows 20,000, 2 writers, 2 readers, a 60 s cap
+#   --tuple names the head's tuple; base (W0, neither switch) runs it as off,r,off,t, its reuse r
+#   the tuple's unless BASE_REUSE=on|off names the other W0 baseline, as writepath.sh and gate.sh
 set -e
 G=/Volumes/ExternalData/exp/gate-wp OSB=/Volumes/ExternalData/exp/osb-wp
 LOGS=$G/logs
 L=/Volumes/ExternalData/bench.lock
 PORT=29708 SPORT=29709
 log() { echo "[$(date +%H:%M:%S)] $*"; }
-usage() { sed -n '5,13p' "$0"; exit 2; }
+usage() { sed -n '5,15p' "$0"; exit 2; }
 [ $# -ge 2 ] || usage
 name=$1 side=$2; shift 2
 case $side in base|head) ;; *) usage ;; esac
@@ -46,6 +48,10 @@ case $side:$BUILD in
   head:release) BINARY=head@$GATE ;;
   head:measure) BINARY=head-m@$GATE ;;
 esac
+case ${BASE_REUSE:-} in ''|on|off) ;; *) usage ;; esac
+if [ $side = base ] && [ -n "$TUPLE" ]; then
+  TUPLE=$(echo "$TUPLE" | awk -F, -v r="${BASE_REUSE:-}" '{ print "off," (r != "" ? r : $2) ",off," $4 }')
+fi
 [ -x $P/bin/postgres ] || { echo "no install at $P: setup.sh install $side${BUILD#release}"; exit 2; }
 B=$P/bin D=$G/data-writes-$name SD=$G/data-writes-$name-standby OUT=$LOGS/writes-$name
 mkdir -p $LOGS
