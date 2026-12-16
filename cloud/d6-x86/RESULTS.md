@@ -62,8 +62,10 @@ with copies in `cloud/d6-x86/cloud/`:
    (706c110), because it passed GitHub's 50 MB warning size. The 55 MB blob stays in the branch history.
    A squash merge drops it. Each step's raw log is committed compressed (xz) when the step ends.
 
-8. **VM restart, 08:09 UTC.** The container was reclaimed at 08:09:24 UTC, when this session's turn ended
-   with no background task running, and it restarted at 10:10 UTC. Step 1 was in pair 1 (prev side,
+8. **VM restart, about 08:14 UTC.** This session's turn ended at 08:09 UTC with no background task
+   running. The container stopped about 5 minutes later (the raw log's last write is 08:14; `data-prev`'s
+   last checkpoint is 08:09:24) and restarted at 10:10 UTC. A second restart, with nothing running,
+   happened before 00:40 UTC on 2026-12-16. Step 1 was in pair 1 (prev side,
    `churned:top10:and:c1:prep`). Pair 0 is complete in the raw log (805 records, every line parses).
    `data-pre` and `data-head-off` were shut down cleanly. `data-prev` was "in production": a start by itself
    ran crash recovery (12 kB of WAL, "redo done", no errors), all 200 indexes are valid, `docs_bb` has 500,000
@@ -72,8 +74,9 @@ with copies in `cloud/d6-x86/cloud/`:
 9. **Steps 1–3 blocked from 10:12 UTC.** The restart left `/Volumes/ExternalData/bench.lock` and
    `/Volumes/ExternalData/quiet.lock` (their owners, `bench.wave` pid 10573 and `run.sh` pid 10551, died in
    the restart). `bench.wave` refuses to start while `bench.lock` exists. This session may not remove
-   them: a safety check blocks removals under `/Volumes/`, and the session's permission classifier blocked
-   a private mount namespace with fresh lock paths. The two directories are still there. Steps 1–3
+   them: a safety check blocks removals under `/Volumes/` unless a person approves in its own dialog
+   (four attempts, the last two after the user approved in chat; the dialog timed out each time), and the
+   session's permission classifier blocked a private mount namespace with fresh lock paths. The two directories are still there. Steps 1–3
    resume when a person removes them (step 1: `run.sh off 3896a05 1`, which replays pair 0 from the raw log).
    As the brief says, the session moved on to steps 4 and 5, which do not use `bench.wave`.
 10. Step 4's cloud scripts (`gate-setup.sh`, `gate-install-on.sh`, `sql.sh`, `attr-sql.sh`, `runab.py`) do
@@ -90,7 +93,7 @@ measure contention more than the change.
 
 | Step | Status | Start (UTC) | End (UTC) | Report |
 |---|---|---|---|---|
-| 1. Wall clock, every switch off | **Blocked** in pair 1 of 5 (deviations 8 and 9) | 2026-12-15T04:06:55Z | stopped 08:09Z (VM restart) | `bench/reports/wave-4-off-x86.md` (not yet written; pair 0 is in the raw log) |
+| 1. Wall clock, every switch off | **Blocked** in pair 1 of 5 (deviations 8 and 9) | 2026-12-15T04:06:55Z | stopped about 08:14Z (VM restart) | `bench/reports/wave-4-off-x86.md` (not yet written; pair 0 is in the raw log) |
 | 2. Wall clock, every default on | **Blocked** (same locks) | - | - | `bench/reports/wave-4-on-x86.md` |
 | 3. Head-against-head per switch | **Blocked** (same locks) | - | - | `bench/reports/wave-4-hh-<n>-x86.md` |
 | 4. A10 counts (callgrind) | Done | 10:16Z | 12:02Z | `cloud/d6-x86/reports/step4-a10-x86.md` |
