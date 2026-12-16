@@ -1,11 +1,16 @@
-"""The write benchmark (bitbm25 execution-and-scale plan, Task D2; spec §9): writers inserting at a
-steady rate while clients query, merges in VACUUM only; it decides whether bitbm25 needs background
-merging (D3).
+"""The write benchmark: the write-path gates' equal-work run (bitbm25 write-path plan, Task 5), and
+D2's duration run (execution-and-scale plan, Task D2; spec §9), which --pg-search-docker still runs.
 
-    uv run python -m bench.writes --dsn postgresql://... [--minutes 30] [--writers 8] [--rate 200] \\
-        [--readers 8] [--rows 500000] [--index-options ', ...'] [--out PATH]
+    uv run python -m bench.writes --dsn postgresql://... --binary w0|w0m|head@T7|... [--build release|measure] \\
+        [--tuple a,r,m,t] [--work-rows 960000] [--max-seconds 900] [--writers 8] [--rate 200] [--readers 8] \\
+        [--counts N] [--aggs N] [--parallel-top10 N] [--standby-dsn ...] [--server-log PATH] [--smoke] [--out PATH]
 
-`run` builds its own table (`rows` synthetic documents, `corpus.synthetic`'s Zipf vocabulary) and
+`run` is the equal-work run: each writer commits its share of `work_rows` on a fixed schedule and
+stops, the readers stop with the last writer, and a run that reaches `max_seconds` first is
+incomplete. Its section below says what it records; `tuples.ROWS` says what each figure is judged
+against. The rest of this docstring is D2's run (`run_minutes`, `measure`).
+
+`run_minutes` builds its own table (`rows` synthetic documents, `corpus.synthetic`'s Zipf vocabulary) and
 bitbm25 index, then runs two phases of `minutes` each on it:
 
 - the reference: `readers` clients, each running top-10 OR queries back to back, and no writers;
@@ -53,6 +58,8 @@ engine: the rows change under the queries.
 
 import argparse
 import array
+import dataclasses
+import itertools
 import json
 import math
 import multiprocessing
@@ -61,6 +68,7 @@ import re
 import sys
 import threading
 import time
+from dataclasses import dataclass
 from typing import NamedTuple
 
 WINDOW_S = 10.0  # the windows queries are judged in
@@ -463,14 +471,956 @@ def measure(dsn: str, engine: str, reader: tuple[str | None, str], table: str, b
     return out
 
 
-def run(dsn: str, minutes: int = 30, writers: int = 8, rate: int = 200, readers: int = 8, *, rows: int = 500_000, batch: int = 10, churn: float = 0.1, seed: int = 0, table: str = "writes_docs", index_options: str = "") -> dict:
-    """Builds the table and our index, runs the reference phase and then the write phase, `minutes`
-    each, and returns `summarize`'s dict with the run's settings."""
+def run_minutes(dsn: str, minutes: int = 30, writers: int = 8, rate: int = 200, readers: int = 8, *, rows: int = 500_000, batch: int = 10, churn: float = 0.1, seed: int = 0, table: str = "writes_docs", index_options: str = "") -> dict:
+    """D2's duration run: builds the table and our index, runs the reference phase and then the
+    write phase, `minutes` each, and returns `summarize`'s dict with the run's settings."""
     built = setup(dsn, table, rows, seed, index_options)
     reader = reader_sql("bitbm25", table, queries(seed=seed))
     out = measure(dsn, "bitbm25", reader, table, built, minutes=minutes, writers=writers, rate=rate, readers=readers, rows=rows, batch=batch,
                   churn=churn, seed=seed, index_options=index_options)
     return {**out, "reader": reader[0], "index": bitbm25_index(table, index_options), "index_state": INDEX_STATE["bitbm25"]}
+
+
+# ---- the write-path gates' equal-work run (bitbm25 write-path plan, Task 5) ----
+#
+# Every writer commits its share of `work_rows` on a fixed schedule and stops; readers stop with
+# the last writer, so both sides of a pair do the same work, and a run that reaches `max_seconds`
+# first is incomplete (a count row). Per transaction, read after its commit and outside the timed
+# window: the deltas of every observer the binary has (`tuples.OBSERVERS`), `None` where it has
+# none (missing is not zero, R28). A sampler reads the index's state every second opening no
+# segment (R18). WAL is attributed in one scan between the phase's insert positions (walattr).
+
+from . import tuples
+
+MERGE_COLUMNS = ("attempts", "merges", "no_run", "deferred_planning", "skipped_busy", "output_over_cap", "interrupted", "refused", "errored",
+                 "left_over_cap", "left_excluded", "left_barrier", "left_under_target", "left_singleton", "left_not_cached", "left_damaged",
+                 "left_over_budget", "release_deferred", "probes", "maps", "prepares", "examined_bytes", "scratch_peak_bytes", "publish_wait_ms",
+                 "plan_ms", "merge_lock_wait_ms", "flushed_segments", "flushed_bytes", "structure_waits", "structure_wait_ms")
+OUTCOMES = ("merges", "no_run", "deferred_planning", "skipped_busy", "output_over_cap", "interrupted")
+WAIT_PATHS = ("threshold", "extend", "publication")
+# the observers writes.py itself calls (the waits schedule calls measure_hold_structure_lock;
+# measure_pending_ids and trace_swaps are read by the gate's checks, not here)
+USES = {"backend_flushes", "backend_merges", "segment_count", "measure_waits", "measure_scratch_peak", "measure_manifest_state",
+        "measure_page_accounting", "measure_heap_scope", "measure_pending_counters", "measure_pending_peaks", "measure_count_passes",
+        "measure_count_corrections", "measure_single_reference", "measure_mappings"}
+SMOKE = {"rows": 20_000, "work_rows": 20_000, "writers": 2, "readers": 2, "max_seconds": 60}
+G2_MS = tuples.G2_MS
+SAMPLE_EVERY = 20  # every 20th reader query runs through measure_pending_peaks (R25)
+COUNT = "SELECT count(*) FROM {t} WHERE body ==> %s"
+AGG = "SELECT sum(id) FROM {t} WHERE body ==> %s"
+
+
+@dataclass
+class Mix:
+    top10: int = 8
+    counts: int = 0
+    aggs: int = 0
+    parallel_top10: int = 0
+
+    def classes(self) -> list[str]:
+        return ["top10"] * self.top10 + ["count"] * self.counts + ["aggregate"] * self.aggs + ["parallel_top10"] * self.parallel_top10
+
+
+class Txn(NamedTuple):
+    writer: int
+    scheduled: float  # s from the phase's start: transaction k at k * batch / rate
+    start: float
+    commit: float
+    rows: int
+    flushes: int | None  # backend_flushes() delta; None: not observed
+    merges: dict | None  # backend_merges() deltas, by column; None on a binary without it (W0)
+    waits: int | None  # measure_waits() delta (measure builds); None on release builds
+    wait_us: int | None
+    scratch_peak: int | None = None  # measure_scratch_peak() after the commit (measure builds)
+
+
+class Tick(NamedTuple):
+    t: float
+    size: int  # pg_relation_size of the index
+    segments: int | None = None  # segment_count() where the binary has it
+    generation: int | None = None  # measure_manifest_state where the binary has it
+    manifest_segments: int | None = None
+    cache_bytes: int | None = None  # the cache directory's bytes (a cross-check)
+    scratch_bytes: int | None = None  # bitbm25's pgsql_tmp entries' bytes (a cross-check)
+    vacuums: int | None = None  # vacuum_count + autovacuum_count
+    replay_lag: float | None = None  # with a standby: replay_lag s, replay LSN, streaming
+    replay_lsn: str | None = None
+    streaming: bool | None = None
+
+
+class TraceGap(Exception):
+    """R18: the swap trace and the census disagree; the run is invalid."""
+
+
+class Operation(NamedTuple):
+    op: int
+    kind: str  # vacuum | validate
+    start_segments: int | None
+    added: int  # by this operation's flushes
+    merged_away: int  # by its merges: inputs removed - outputs added
+    end_segments: int | None  # None: aborted
+    bulk_deletes: int
+    ended: str  # end | abort
+
+
+class AutovacuumRun(NamedTuple):
+    kind: str  # completed | cancelled
+    seconds: float | None
+    index_scans: int | None
+
+
+class WaitEvent(NamedTuple):
+    path: str  # threshold | extend | publication
+    start: float  # client-side statement start (epoch s)
+    completion: float
+    release: float  # the helper's release time (epoch s)
+    confirmed: bool  # the driver saw it waiting before the release
+    acquired_us: int | None  # measure_waits' acquisition time, where read
+
+
+def shares(work_rows: int, writers: int, batch: int) -> list[int]:
+    """Each writer's rows: equal, whole transactions."""
+    if work_rows % (writers * batch):
+        raise ValueError(f"work_rows {work_rows} must be a multiple of writers x batch = {writers * batch}")
+    return [work_rows // writers] * writers
+
+
+def _cols(cur) -> dict:
+    row = cur.fetchone()
+    return dict(zip([d.name for d in cur.description], row)) if row is not None else {}
+
+
+def observe_txn(conn, have: set[str]) -> dict:
+    """A writer's cumulative counters, read outside its transactions: every one the binary has."""
+    out = {}
+    if "backend_flushes" in have:
+        out["flushes"] = int(conn.execute("SELECT bitbm25.backend_flushes()").fetchone()[0])
+    if "backend_merges" in have:
+        out["merges"] = {k: v for k, v in _cols(conn.execute("SELECT * FROM bitbm25.backend_merges()")).items() if k in MERGE_COLUMNS}
+    if "measure_waits" in have:
+        w = _cols(conn.execute("SELECT * FROM bitbm25.measure_waits()"))
+        out["waits"], out["wait_us"] = int(w["waits"]), int(w["wait_us"])
+    if "measure_scratch_peak" in have:
+        out["scratch_peak"] = int(conn.execute("SELECT bitbm25.measure_scratch_peak()").fetchone()[0])
+    return out
+
+
+def _delta(before: dict, after: dict, key: str):
+    if key not in after:
+        return None
+    if key == "merges":
+        return {k: after[key][k] - before[key].get(k, 0) for k in after[key]}
+    return after[key] - before[key]
+
+
+def _equal_writer(c, w: int, table: str, work, go_wall: float, stop) -> list[Txn]:
+    """A writer of the equal-work run: transaction k of `batch` rows at k * batch / rate s after the
+    phase's start (a slow one doesn't move the schedule), its own deletes and rewrites, until its
+    `share` of rows is committed or `stop` (the hard stop). Its observers are read after each
+    commit, outside the timed window."""
+    cfg, pool = work
+    have = cfg["have"]
+    writers, rows, batch, churn = cfg["writers"], cfg["rows"], cfg["batch"], cfg["churn"]
+    rng = random.Random(cfg["seed"] * 100 + w)
+    owned = list(range(w, rows, writers))
+    changed = round(batch * churn)
+    interval, next_id, k, out = batch / cfg["rate"], rows + w, 0, []
+    anchor = time.perf_counter() - (time.time() - go_wall)  # perf_counter at the phase's start
+    before = observe_txn(c, have)
+    while k * batch < cfg["share"] and not stop.is_set():
+        if (wait := anchor + k * interval - time.perf_counter()) > 0 and stop.wait(wait):
+            break
+        ids = list(range(next_id, next_id + writers * batch, writers))
+        next_id += writers * batch
+        s = time.perf_counter()
+        with c.transaction():
+            c.execute(f"INSERT INTO {table} (id, body) SELECT * FROM unnest(%s::bigint[], %s::text[])", [ids, [pool[(k * batch + j) % len(pool)] for j in range(batch)]])
+            if changed:
+                gone = [owned.pop(rng.randrange(len(owned))) for _ in range(min(changed, len(owned)))]
+                c.execute(f"DELETE FROM {table} WHERE id = ANY(%s)", [gone])
+                for i in rng.sample(owned, min(changed, len(owned))):
+                    c.execute(f"UPDATE {table} SET body = %s WHERE id = %s", [pool[rng.randrange(len(pool))], i])
+        e = time.perf_counter()
+        after = observe_txn(c, have)
+        out.append(Txn(w, k * interval, s - anchor, e - anchor, batch, _delta(before, after, "flushes"), _delta(before, after, "merges"),
+                       _delta(before, after, "waits"), _delta(before, after, "wait_us"), after.get("scratch_peak")))
+        before = after
+        owned += ids
+        k += 1
+    return out
+
+
+def wait_writers(finished, writers: int, stop, max_seconds: float, poll_s: float = 0.2) -> bool:
+    """Waits until every writer has finished its share (`finished()` counts them) or `max_seconds`
+    pass, then stops the readers. True: the work completed."""
+    deadline = time.monotonic() + max_seconds
+    done = False
+    while True:
+        if finished() >= writers:
+            done = True
+            break
+        if time.monotonic() >= deadline:
+            break
+        time.sleep(poll_s)
+    stop.set()
+    return done
+
+
+def _p(xs, p):
+    return _pct(xs, p) if len(xs) else None
+
+
+def verdicts(txns: list[Txn], *, plan: dict, end_s: float, query_qps: float | None, reference_qps: float | None, ticks: list[Tick]) -> dict:
+    """The run's write rows: equal work, latency at the schedule and at flushes and merges, the
+    outcomes, waiting inserts, G1 and G2 (R28's goal-run rows). A figure the binary can't observe
+    is None."""
+    import numpy as np
+
+    service = np.array([(x.commit - x.start) * 1000 for x in txns])
+    late = np.array([(x.commit - x.scheduled) * 1000 for x in txns])
+    rows = int(sum(x.rows for x in txns))
+    incomplete = rows < plan["work_rows"]
+    interval = plan["batch"] / plan["rate"]
+    per_writer = plan["work_rows"] // plan["writers"] // plan["batch"]
+    backlog = 0
+    if incomplete:
+        for w in range(plan["writers"]):
+            due = min(per_writer, math.floor(end_s / interval + 1e-6) + 1)
+            backlog += max(0, due - sum(1 for x in txns if x.writer == w)) * plan["batch"]
+    flushed = [x for x in txns if x.flushes]
+    observed_merges = bool(txns) and all(x.merges is not None for x in txns)
+    observed_waits = bool(txns) and all(x.waits is not None for x in txns)
+    ms = lambda xs: np.array([(x.commit - x.start) * 1000 for x in xs])
+    merged = [x for x in txns if observed_merges and x.merges.get("merges", 0) > 0]
+    outcomes = None
+    if observed_merges:
+        outcomes = {}
+        for o in OUTCOMES:
+            these = ms([x for x in txns if x.merges.get(o, 0) > 0])
+            outcomes[o] = {"statements": len(these), "p99_ms": _p(these, 99), "max_ms": float(these.max()) if len(these) else None}
+    p99 = _p(service, 99)
+    tail = [x for x, s in zip(txns, service) if p99 is not None and s >= p99 - 1e-9]
+    share = sum(1 for x in tail if x.flushes or (x.merges or {}).get("merges", 0) > 0) / len(tail) if tail else None
+    waiting = [x for x in txns if observed_waits and x.waits > 0]
+    return {
+        "rows": rows,
+        "incomplete": incomplete,
+        "backlog_rows": backlog,
+        "achieved_rows_s": rows / end_s if end_s else None,
+        "lateness_p99_ms": _p(late, 99),
+        "txn10_p50_ms": _p(ms([x for x in txns if x.rows == 10]), 50),
+        "g2_p99_ms": p99,
+        "g2_met": None if p99 is None else p99 <= G2_MS,
+        "at_flush": len(flushed),
+        "at_flush_p99_ms": _p(ms(flushed), 99),
+        "at_flush_max_ms": float(ms(flushed).max()) if flushed else None,
+        "at_merge": len(merged) if observed_merges else None,
+        "at_merge_p99_ms": _p(ms(merged), 99) if observed_merges else None,
+        "at_merge_max_ms": float(ms(merged).max()) if merged else None,
+        "outcomes": outcomes,
+        "attempts": int(sum(x.merges.get("attempts", 0) for x in txns)) if observed_merges else None,
+        "waiting_inserts": len(waiting) if observed_waits else None,
+        "waiting_wait_ms": sum(x.wait_us for x in waiting) / 1000 if observed_waits else None,
+        "g1_ratio": reference_qps / query_qps if query_qps and reference_qps is not None else None,
+        "peak_size_abs": max((x.size for x in ticks), default=None),
+        "flush_merge_share_p99": share,
+        "scratch_peak_max": max((x.scratch_peak for x in txns if x.scratch_peak is not None), default=None),
+    }
+
+
+# ---- R18: the swap trace against the census ----
+
+SWAP = re.compile(r"bitbm25 swap: index=(\d+) incarnation=(\d+) generation=(\d+) lsn=(\S+) kind=(\w+) who=(\w+) op=(\d+) before=(\d+) added=(\d+) "
+                  r"removed=(\d+) manifest_claim_lsn=(\S+)")
+MAINT = re.compile(r"bitbm25 maintenance: index=(\d+) op=(\d+) kind=(\w+) phase=([\w-]+) generation=(\d+) segments=(\d+)")
+
+
+def accounting(trace_lines: list[str], ticks: list[Tick], require_ops: bool = True, index: int | None = None) -> list[Operation]:
+    """R18's exact accounting: every generation swapped exactly once per incarnation, every swap's
+    `before` and every maintenance line's segments equal to the replayed count, the sampled
+    manifest state equal to the replay, every VACUUM swap inside its open operation, one start and
+    one end or abort per operation, and completed VACUUMs equal to the census's Δ(vacuum_count +
+    autovacuum_count). Raises TraceGap naming every gap. `require_ops=False` (Task 7's head, which
+    traces no operation identity, P11) accepts VACUUM swaps with op=0 and skips the census."""
+    events = []
+    for line in trace_lines:
+        if (m := SWAP.search(line)):
+            events.append(("swap", m))
+        elif (m := MAINT.search(line)):
+            events.append(("maint", m))
+    indexes = {int(m.group(1)) for _, m in events}
+    if index is None and len(indexes) > 1:
+        raise TraceGap(f"trace_gaps_detected: the trace names {len(indexes)} indexes; pass index=")
+    if index is not None:
+        events = [(k, m) for k, m in events if int(m.group(1)) == index]
+    gaps = []
+    # generations, per incarnation
+    by_inc: dict[int, list[int]] = {}
+    for k, m in events:
+        if k == "swap":
+            by_inc.setdefault(int(m.group(2)), []).append(int(m.group(3)))
+    first_tick = next((x for x in ticks if x.generation is not None), None)
+    last_tick = next((x for x in reversed(ticks) if x.generation is not None), None)
+    for inc, gens in by_inc.items():
+        seen = set()
+        for g in gens:
+            if g in seen:
+                gaps.append(f"generation {g} swapped twice (incarnation {inc})")
+            seen.add(g)
+        lo = min(seen)
+        if first_tick is not None and len(by_inc) == 1 and first_tick.generation < lo:
+            lo = first_tick.generation + 1
+        hi = max(seen)
+        if last_tick is not None and len(by_inc) == 1:
+            hi = max(hi, last_tick.generation)
+        missing = sorted(set(range(lo, hi + 1)) - seen)
+        if missing:
+            gaps.append(f"generation {', '.join(map(str, missing[:5]))}{'...' if len(missing) > 5 else ''} never swapped (incarnation {inc})")
+    # the replay: segments after each generation
+    if first_tick is not None and first_tick.manifest_segments is not None:
+        count, at = {first_tick.generation: first_tick.manifest_segments}, first_tick.manifest_segments
+    else:
+        count, at = {}, None
+    ops: dict[int, dict] = {}
+    for k, m in events:
+        if k == "swap":
+            g, kind, who, op, before, added, removed = int(m.group(3)), m.group(5), m.group(6), int(m.group(7)), int(m.group(8)), int(m.group(9)), int(m.group(10))
+            if at is None:
+                at = before
+            elif before != at:
+                gaps.append(f"generation {g}: before={before} but the replay has {at}")
+            at = at + added - removed
+            count[g] = at
+            if who == "vacuum":
+                if op == 0:
+                    if require_ops:
+                        gaps.append(f"generation {g}: a VACUUM swap without its operation (op=0)")
+                elif op not in ops or ops[op]["ended"] is not None or ops[op]["start"] is None:
+                    gaps.append(f"generation {g}: a VACUUM swap of op {op}, which isn't open")
+                else:
+                    o = ops[op]
+                    if kind == "flush":
+                        o["added"] += added
+                    elif kind == "merge":
+                        o["merged_away"] += removed - added
+        else:
+            op, kind, phase, g, n = int(m.group(2)), m.group(3), m.group(4), int(m.group(5)), int(m.group(6))
+            o = ops.setdefault(op, {"kind": kind, "start": None, "end": None, "ended": None, "added": 0, "merged_away": 0, "bulk": 0, "starts": 0, "ends": 0})
+            if g in count and count[g] != n:
+                gaps.append(f"op {op} {phase}: segments={n} at generation {g} but the replay has {count[g]}")
+            if phase == "start":
+                o["starts"] += 1
+                o["start"] = n
+            elif phase in ("end", "abort"):
+                o["ends"] += 1
+                o["ended"] = phase
+                o["end"] = n if phase == "end" else None
+            elif phase == "bulkdelete-start":
+                o["bulk"] += 1
+    for op, o in sorted(ops.items()):
+        if o["starts"] != 1:
+            gaps.append(f"op {op} has {'no' if not o['starts'] else o['starts']} start line{'s' if o['starts'] > 1 else ''}")
+        if o["ends"] != 1:
+            gaps.append(f"op {op} has {'no' if not o['ends'] else o['ends']} end or abort line{'s' if o['ends'] > 1 else ''}")
+    for x in ticks:
+        if x.generation is not None and x.manifest_segments is not None and x.generation in count and count[x.generation] != x.manifest_segments:
+            gaps.append(f"the replay disagrees with the sample at {x.t:.1f} s: generation {x.generation} has {count[x.generation]} segments, the sample {x.manifest_segments}")
+    if require_ops:
+        vac = [x.vacuums for x in ticks if x.vacuums is not None]
+        if len(vac) >= 2:
+            done = sum(1 for o in ops.values() if o["kind"] == "vacuum" and o["ended"] == "end")
+            if done != vac[-1] - vac[0]:
+                gaps.append(f"census: {done} completed VACUUM operations traced, Δ(vacuum_count + autovacuum_count) = {vac[-1] - vac[0]}")
+    if gaps:
+        raise TraceGap("trace_gaps_detected: " + "; ".join(gaps))
+    return [Operation(op, o["kind"], o["start"], o["added"], o["merged_away"], o["end"], o["bulk"], o["ended"]) for op, o in sorted(ops.items())]
+
+
+# ---- autovacuum from the server log ----
+
+AV_DONE = re.compile(r'automatic (?:aggressive )?vacuum (?:to prevent wraparound )?of table "([^"]+)": index scans: (\d+)')
+AV_ELAPSED = re.compile(r"elapsed: ([\d.]+) s")
+
+
+def _entries(log_text: str) -> list[str]:
+    """Log entries: a line not starting with whitespace and its continuation lines."""
+    out: list[str] = []
+    for line in log_text.splitlines():
+        if line[:1].isspace() and out:
+            out[-1] += "\n" + line
+        else:
+            out.append(line)
+    return out
+
+
+def _named(qualified: str, table: str) -> bool:
+    parts = qualified.split(".")
+    return parts[-1] == table or ".".join(parts[-2:]) == table
+
+
+def autovacuum_runs(log_text: str, table: str) -> list[AutovacuumRun]:
+    """`table`'s autovacuum runs in a PostgreSQL 18 log (log_autovacuum_min_duration = 0): each
+    completed run's elapsed seconds and index scans, and each cancellation (`canceling autovacuum
+    task` with its CONTEXT naming the table). Automatic analyzes aren't vacuums."""
+    entries, out = _entries(log_text), []
+    for i, e in enumerate(entries):
+        if (m := AV_DONE.search(e)) and _named(m.group(1), table):
+            el = AV_ELAPSED.search(e)
+            out.append(AutovacuumRun("completed", float(el.group(1)) if el else None, int(m.group(2))))
+        elif "canceling autovacuum task" in e:
+            ctx = e + ("\n" + entries[i + 1] if i + 1 < len(entries) and "CONTEXT:" in entries[i + 1] else "")
+            if (m := re.search(r'automatic vacuum of table "([^"]+)"', ctx)) and _named(m.group(1), table):
+                out.append(AutovacuumRun("cancelled", None, None))
+    return out
+
+
+def autovacuum_summary(runs: list[AutovacuumRun]) -> dict:
+    done = sorted(r.seconds for r in runs if r.kind == "completed" and r.seconds is not None)
+    n = len(done)
+    median = None if not n else done[n // 2] if n % 2 else (done[n // 2 - 1] + done[n // 2]) / 2
+    return {"completed": sum(1 for r in runs if r.kind == "completed"), "cancelled": sum(1 for r in runs if r.kind == "cancelled"), "runs": len(runs),
+            "total_s": float(sum(done)), "median_s": median}
+
+
+def standby_validity(ticks: list[Tick], caught_up: bool) -> str | None:
+    """Why the standby rows are invalid, or None: no samples, a sample not streaming, a sampler
+    gap, or no catch-up after the writers stopped."""
+    if not ticks:
+        return "no standby samples"
+    for x in ticks:
+        if not x.streaming:
+            return f"the standby wasn't streaming at {x.t:.1f} s"
+    for a, b in itertools.pairwise(ticks):
+        if b.t - a.t > 1.5 * SAMPLE_S:
+            return f"a sampler gap: {a.t:.1f} s to {b.t:.1f} s"
+    if not caught_up:
+        return "the standby didn't catch up after the writers stopped"
+    return None
+
+
+def waits_rows(events: list[WaitEvent]) -> dict:
+    """R29's rows, one per path, never pooled: completion - release over the confirmed waiters
+    (p50, p99, max); an unconfirmed waiter is invalid, and over 10% invalid makes the run invalid."""
+    import numpy as np
+
+    out = {}
+    for path in WAIT_PATHS:
+        mine = [e for e in events if e.path == path]
+        ok = np.array([(e.completion - e.release) * 1000 for e in mine if e.confirmed])
+        bad = sum(1 for e in mine if not e.confirmed)
+        out[path] = {"events": len(mine), "invalid": bad, "run_invalid": bool(mine) and bad / len(mine) > 0.10, "p50_ms": _p(ok, 50),
+                     "p99_ms": _p(ok, 99), "max_ms": float(ok.max()) if len(ok) else None}
+    return out
+
+
+# ---- observers outside the writers ----
+
+
+def _index(table: str) -> str:
+    return f"{table}_idx"
+
+
+def _dir_bytes(path: str, match: str | None = None) -> int:
+    import os
+
+    total = 0
+    for root, _dirs, files in os.walk(path):
+        if match and match not in root:
+            continue
+        for f in files:
+            try:
+                total += os.lstat(os.path.join(root, f)).st_size
+            except OSError:
+                pass  # a file removed while walking
+    return total
+
+
+def sample_tick(conn, table: str, t: float, have: set[str], data_dir: str | None = None, standby: bool = False) -> Tick:
+    """One sampler reading, opening no segment (R18): the index's size, segment_count() and the
+    manifest state where the binary has them, the cache and scratch bytes on disk, the census, and
+    the standby's replay state."""
+    idx = _index(table)
+    size = int(conn.execute("SELECT pg_relation_size(%s::regclass)", [idx]).fetchone()[0])
+    segs = int(conn.execute("SELECT bitbm25.segment_count(%s::regclass)", [idx]).fetchone()[0]) if "segment_count" in have else None
+    gen = msegs = None
+    if "measure_manifest_state" in have:
+        st = _cols(conn.execute("SELECT * FROM bitbm25.measure_manifest_state(%s::regclass)", [idx]))
+        gen, msegs = int(st["generation"]), int(st["segments"])
+    vac = conn.execute("SELECT vacuum_count + autovacuum_count FROM pg_stat_user_tables WHERE relid = %s::regclass", [table]).fetchone()[0]
+    cache = scratch = None
+    if data_dir:
+        import os
+
+        cache = _dir_bytes(os.path.join(data_dir, "bitbm25_cache"))
+        scratch = _dir_bytes(os.path.join(data_dir, "base", "pgsql_tmp"), ".bitbm25.")
+    lag = lsn = streaming = None
+    if standby:
+        r = conn.execute("SELECT extract(epoch FROM replay_lag), replay_lsn::text, state = 'streaming' FROM pg_stat_replication LIMIT 1").fetchone()
+        if r is not None:
+            lag, lsn, streaming = (float(r[0]) if r[0] is not None else 0.0), r[1], bool(r[2])
+        else:
+            streaming = False
+    return Tick(t, size, segs, gen, msegs, cache, scratch, int(vac) if vac is not None else None, lag, lsn, streaming)
+
+
+def debt(conn, table: str, have: set[str]) -> dict:
+    """The debt left for cleanup, read once after the run and before any manual VACUUM."""
+    idx = _index(table)
+    out = {"segments": int(conn.execute("SELECT bitbm25.segment_count(%s::regclass)", [idx]).fetchone()[0]) if "segment_count" in have else None}
+    info = conn.execute(INFO, [idx]).fetchone()[0]
+    out["pending_bytes"] = int(info["pending"]["bytes"]) if isinstance(info, dict) else None
+    out["dead_tuples"] = conn.execute("SELECT n_dead_tup FROM pg_stat_user_tables WHERE relid = %s::regclass", [table]).fetchone()[0]
+    if "measure_page_accounting" in have:
+        out["pages"] = _cols(conn.execute("SELECT * FROM bitbm25.measure_page_accounting(%s::regclass)", [idx]))
+    return out
+
+
+def reader_open(conn, have: set[str]) -> None:
+    """Opens the reader's heap scope before its first query (R25, measure builds)."""
+    if "measure_heap_scope" in have:
+        conn.execute("SELECT * FROM bitbm25.measure_heap_scope(true)").fetchall()
+
+
+def reader_after(conn, have: set[str], table: str, query: str, sample: bool = False) -> dict:
+    """What a reader reads after a query (measure builds): its scope's (live, peak), its pending
+    counters and, for a sampled query, the per-participant peaks of running it again."""
+    out = {}
+    if "measure_heap_scope" in have:
+        out["heap"] = _cols(conn.execute("SELECT * FROM bitbm25.measure_heap_scope(false)"))
+    if "measure_pending_counters" in have:
+        out["pending"] = _cols(conn.execute("SELECT * FROM bitbm25.measure_pending_counters()"))
+    if sample and "measure_pending_peaks" in have:
+        cur = conn.execute("SELECT * FROM bitbm25.measure_pending_peaks(%s::regclass, %s)", [_index(table), query])
+        cols = [d.name for d in cur.description]
+        out["peaks"] = [dict(zip(cols, r)) for r in cur.fetchall()]
+    return out
+
+
+def count_after(conn, have: set[str]) -> dict:
+    """A count reader's passes and corrections since its last read (R24: swapped to 0 on read)."""
+    out = {}
+    if "measure_count_passes" in have:
+        out["passes"] = int(conn.execute("SELECT bitbm25.measure_count_passes()").fetchone()[0])
+    if "measure_count_corrections" in have:
+        out["corrections"] = int(conn.execute("SELECT bitbm25.measure_count_corrections()").fetchone()[0])
+    return out
+
+
+def reference(conn, have: set[str], table: str) -> dict | None:
+    """R25's reference, in a fresh backend at a quiesced capture: the single-segment build over the
+    current pending list (head and tail -1: the current ones)."""
+    if "measure_single_reference" not in have:
+        return None
+    gen = -1
+    if "measure_manifest_state" in have:
+        gen = int(_cols(conn.execute("SELECT * FROM bitbm25.measure_manifest_state(%s::regclass)", [_index(table)]))["generation"])
+    return _cols(conn.execute("SELECT * FROM bitbm25.measure_single_reference(%s::regclass, %s, -1, -1)", [_index(table), gen]))
+
+
+def mappings(conn, have: set[str], table: str) -> dict | None:
+    """The backend's mapped cache storage, unlinked files included (C18), where the binary has it."""
+    if "measure_mappings" not in have:
+        return None
+    return _cols(conn.execute("SELECT * FROM bitbm25.measure_mappings(%s::regclass)", [_index(table)]))
+
+
+# ---- the run ----
+
+W0_KINDS = ("w0", "w0m")
+
+
+def index_ddl(table: str, index_options: str | None, tuple_: tuples.Tuple | None, binary: str, partition_by: str | None = None) -> str:
+    """The run's index: optionless when `index_options` is None (the default as shipped), else the
+    options and the tuple's index settings. W0 binaries take only the threshold; their tuple must
+    have a and m off (W0 has neither switch)."""
+    opts = []
+    if index_options is not None:
+        opts += [x.strip() for x in index_options.split(",") if x.strip()]
+    if tuple_ is not None:
+        if binary in W0_KINDS and (tuple_.analyzed or tuple_.merge):
+            raise ValueError(f"{binary} has no pending_analyzed or merge_on_insert: tuple {tuples.name_of(tuple_)} can't run on it")
+        opts.append(f"max_mutable_segment_size = {tuples.threshold_bytes(tuple_)}")
+        if binary not in W0_KINDS:
+            opts += [f"pending_analyzed = {str(tuple_.analyzed).lower()}", f"merge_on_insert = {str(tuple_.merge).lower()}"]
+    if partition_by:
+        opts.append(f"partition_by = '{partition_by}'")
+    with_ = f" WITH ({', '.join(opts)})" if opts else ""
+    return f"CREATE INDEX {_index(table)} ON {table} USING bitbm25 (body{', ' + partition_by if partition_by else ''}){with_}"
+
+
+PSS_LOADED = "SELECT 'pg_stat_statements' = ANY(string_to_array(replace(current_setting('shared_preload_libraries'), ' ', ''), ','))"
+
+
+def _pss(conn) -> bool:
+    return bool(conn.execute(PSS_LOADED).fetchone()[0])
+
+
+def plan_time_mean(conn) -> float | None:
+    """The readers' statements' mean planning ms since the reset (pg_stat_statements, with
+    track_planning on); None when the library isn't loaded or nothing was planned."""
+    if not _pss(conn):
+        return None
+    total, plans = conn.execute("SELECT sum(total_plan_time), sum(plans) FROM pg_stat_statements WHERE query LIKE '%==>%'").fetchone()
+    return float(total) / plans if plans else None
+
+
+def table_ddl(table: str, partition_by: str | None = None) -> str:
+    """The run's table; partitioned, a declared int `grp` (the index covers it) spreading every
+    row, the writers' too, over 8 key ranges."""
+    grp = f", {partition_by} int GENERATED ALWAYS AS ((id % 8)::int) STORED" if partition_by else ""
+    return f"CREATE TABLE {table} (id bigint PRIMARY KEY, body text{grp})"
+
+
+def _conninfo(tuple_: tuples.Tuple | None) -> dict:
+    return {"options": f"-c bitbm25.enable_pending_reuse={'on' if tuple_.reuse else 'off'}"} if tuple_ is not None else {}
+
+
+def _connect_as(dsn: str, name: str, tuple_):
+    import psycopg
+
+    c = psycopg.connect(dsn, autocommit=True, prepare_threshold=None, application_name=name, **_conninfo(tuple_))
+    c.execute("SET statement_timeout = 0")
+    return c
+
+
+def settings_read_back(conn, table: str) -> list[tuple[str, str]]:
+    """The effective settings (bitbm25's GUCs and the index's reloptions), as the evidence keys them."""
+    out = [(n, s) for n, s in conn.execute("SELECT name, setting FROM pg_settings WHERE name LIKE 'bitbm25.%'").fetchall()]
+    rel = conn.execute("SELECT coalesce(reloptions, '{}') FROM pg_class WHERE oid = %s::regclass", [_index(table)]).fetchone()[0]
+    for o in rel:
+        k, _, v = o.partition("=")
+        out.append((k, v))
+    return sorted(out)
+
+
+def _reader_sql(cls: str, table: str) -> str:
+    return {"top10": TOP10, "parallel_top10": TOP10, "count": COUNT, "aggregate": AGG}[cls].format(t=table)
+
+
+def _explain_counts(conn, sql: str, q: str) -> int:
+    plan = conn.execute("EXPLAIN (FORMAT JSON) " + sql, [q]).fetchone()[0]
+    return json.dumps(plan).count("bitbm25 count")
+
+
+def _equal_reader(c, k: int, table: str, work, go_wall: float, stop) -> dict:
+    """A reader of the equal-work run (R24, R25): its class's statement back to back until `stop`;
+    its footprint after connecting and its EXPLAIN, and its lifetime peak at the end (release row);
+    cpu at connect, after warm-up and at the end; in measure builds the heap scope across the whole
+    sequence and every SAMPLE_EVERY-th query through measure_pending_peaks; count readers drain
+    their pass counter after warm-up and read it after each statement."""
+    from . import footprint
+
+    cls, qs, have, warmup = work["cls"], work["qs"], work["have"], work.get("warmup", 20)
+    sql = _reader_sql(cls, table)
+    pid = int(c.execute("SELECT pg_backend_pid()").fetchone()[0])
+    out = {"cls": cls, "k": k, "pid": pid, "lat": [], "errors": 0, "retries": 0, "corrections": 0, "zero_passes": 0, "heap": [], "peaks": [],
+           "pending": [], "cpu_ns": [footprint.cpu_ns(pid)]}
+    if cls == "parallel_top10":
+        for s in ("max_parallel_workers_per_gather = 2", "parallel_setup_cost = 0", "parallel_tuple_cost = 0", "min_parallel_index_scan_size = 0"):
+            c.execute("SET " + s)
+    counted = cls in ("count", "aggregate")
+    if counted and (n := _explain_counts(c, sql, qs[0])) != 1:
+        raise RuntimeError(f"a {cls} reader's statement runs {n} bitbm25 count nodes, not exactly one (R24)")
+    c.execute("EXPLAIN " + sql, [qs[0]]).fetchall()
+    out["footprint_baseline"] = footprint.footprint(pid)[0]
+    reader_open(c, have)
+    i = k
+    for _ in range(warmup):
+        c.execute(sql, [qs[i % len(qs)]]).fetchall()
+        i += 7
+    if counted:
+        count_after(c, have)  # drained after warm-up
+    out["cpu_ns"].append(footprint.cpu_ns(pid))
+    n = 0
+    while not stop.is_set():
+        q = qs[i % len(qs)]
+        i += 7
+        n += 1
+        sampled = n % SAMPLE_EVERY == 0 and "measure_pending_peaks" in have
+        s = time.perf_counter()
+        try:
+            if not sampled:
+                c.execute(sql, [q]).fetchall()
+        except Exception:  # noqa: BLE001 - a read error is a count row (R28), not a crash
+            out["errors"] += 1
+            continue
+        took = (time.perf_counter() - s) * 1000
+        if not sampled:
+            out["lat"].append((time.time() - go_wall, took))
+        if counted and "measure_count_passes" in have:
+            got = count_after(c, have)
+            if got["passes"] == 0 and not sampled:
+                out["zero_passes"] += 1
+            out["retries"] += max(0, got["passes"] - 1)
+            out["corrections"] += got.get("corrections", 0)
+        after = reader_after(c, have, table, q, sample=sampled)
+        if "heap" in after:
+            out["heap"].append(after["heap"])
+        if "pending" in after:
+            out["pending"].append(after["pending"])
+        if "peaks" in after:
+            out["peaks"].append(after["peaks"])
+    out["cpu_ns"].append(footprint.cpu_ns(pid))
+    out["footprint_peak"] = footprint.footprint(pid)[1]
+    out["mappings"] = mappings(c, have, table)
+    return out
+
+
+def _standby_reader(c, k: int, table: str, work, go_wall: float, stop) -> dict:
+    """A standby reader: top-10 statements on the standby, each 40001 retried until it completes
+    (each retry counted), exposure in standby query seconds."""
+    import psycopg
+
+    qs, sql = work["qs"], TOP10.format(t=table)
+    out, i, t0 = {"lat": [], "retries": 0}, k, time.perf_counter()
+    while not stop.is_set():
+        q = qs[i % len(qs)]
+        i += 7
+        s = time.perf_counter()
+        while True:
+            try:
+                c.execute(sql, [q]).fetchall()
+                break
+            except psycopg.errors.SerializationFailure:
+                out["retries"] += 1
+        out["lat"].append((time.time() - go_wall, (time.perf_counter() - s) * 1000))
+    out["exposure_s"] = time.perf_counter() - t0
+    return out
+
+
+def _eq_client(role: str, k: int, dsn: str, table: str, work, tuple_, ready, go, go_wall, stop, finished, results):
+    """One client process of the equal-work run; a writer counts itself finished after its share."""
+    try:
+        with _connect_as(dsn, f"{role}{k}", tuple_) as c:
+            ready.put(None)
+            go.wait()
+            fn = {"writer": _equal_writer, "reader": _equal_reader, "standby": _standby_reader}[role]
+            out = fn(c, k, table, work, go_wall.value, stop)
+        if role == "writer":
+            with finished.get_lock():
+                finished.value += 1
+        results.put((role, k, out, None))
+    except Exception as e:  # noqa: BLE001 - the parent raises it
+        stop.set()
+        ready.put(f"{role} {k}: {e!r}")
+        results.put((role, k, None, f"{role} {k}: {e!r}"))
+
+
+def _tick_sampler(dsn: str, table: str, go_wall: float, stop, out: list[Tick], have, data_dir, standby: bool, errors: list):
+    try:
+        with _connect(dsn, "sampler") as c:
+            k = 0
+            while True:
+                out.append(sample_tick(c, table, time.time() - go_wall, have, data_dir, standby))
+                k += 1
+                if stop.wait(max(0.0, go_wall + k * SAMPLE_S - time.time())):
+                    break
+            out.append(sample_tick(c, table, time.time() - go_wall, have, data_dir, standby))
+    except Exception as e:  # noqa: BLE001 - the run raises it
+        errors.append(f"sampler: {e!r}")
+        stop.set()
+
+
+def _readers_only(dsn: str, table: str, seconds: float, readers: int, qs: list[str], tuple_) -> float:
+    """G1's reference: `readers` top-10 readers alone for `seconds`; their QPS."""
+    stop, n = threading.Event(), [0] * readers
+
+    def go(k):
+        with _connect_as(dsn, f"reference{k}", tuple_) as c:
+            sql, i = TOP10.format(t=table), k
+            while not stop.is_set():
+                c.execute(sql, [qs[i % len(qs)]]).fetchall()
+                n[k] += 1
+                i += 7
+
+    ts = [threading.Thread(target=go, args=(k,), daemon=True) for k in range(readers)]
+    for t in ts:
+        t.start()
+    time.sleep(seconds)
+    stop.set()
+    for t in ts:
+        t.join()
+    return sum(n) / seconds
+
+
+def run(dsn: str, *, work_rows: int = 960_000, max_seconds: int = 900, writers: int = 8, rate: int = 200, mix: Mix | None = None, rows: int = 500_000,
+        batch: int = 10, churn: float = 0.1, seed: int = 0, table: str = "writes_docs", index_options: str | None = ", tokenizer = 'whitespace'",
+        tuple_: tuples.Tuple | None = None, partition_by: str | None = None, standby_dsn: str | None = None, standby_readers: int = 0,
+        server_log: str | None = None, build: str = "release", binary: str = "w0", reference_seconds: float = 60.0) -> dict:
+    """The write-path gates' equal-work run on the server at `dsn` (its binary `binary`, a key of
+    `tuples.OBSERVERS`; `build` "measure" for W0m and head-m): a fresh table of `rows` rows and its
+    index (`index_ddl`), G1's readers-alone reference, then the writers' `work_rows` with `mix`'s
+    readers and the sampler, WAL attributed between the phase's insert positions, the debt and
+    autovacuum read before a manual VACUUM, and R18's accounting where the trace is on. Returns the
+    run's numbers, its validity and its settings read back."""
+    import multiprocessing as mp
+
+    from . import corpus, walattr
+
+    mix = mix or Mix()
+    have = tuples.OBSERVERS[binary]
+    if (build == "measure") != (binary in ("w0m",) or binary.startswith("head-m")):
+        raise ValueError(f"build {build!r} doesn't match binary {binary!r}")
+    shares(work_rows, writers, batch)
+    ddl = index_ddl(table, index_options, tuple_, binary, partition_by)
+    with _connect_as(dsn, "setup", tuple_) as c:
+        c.execute("CREATE EXTENSION IF NOT EXISTS pg_bitbm25")
+        c.execute("CREATE EXTENSION IF NOT EXISTS pg_walinspect")
+        if _pss(c):
+            c.execute("CREATE EXTENSION IF NOT EXISTS pg_stat_statements")
+        c.execute(f"DROP TABLE IF EXISTS {table}")
+        c.execute(table_ddl(table, partition_by))
+        for k, at in enumerate(range(0, rows, CHUNK)):
+            docs = corpus.synthetic(min(CHUNK, rows - at), seed=seed * 1000 + k)
+            with c.cursor().copy(f"COPY {table} (id, body) FROM STDIN") as cp:
+                for i, d in enumerate(docs):
+                    cp.write_row((at + i, d))
+        t = time.perf_counter()
+        c.execute(ddl)
+        built = time.perf_counter() - t
+        c.execute(f"VACUUM ANALYZE {table}")
+        settings = settings_read_back(c, table)
+        data_dir = c.execute("SHOW data_directory").fetchone()[0]
+        after_build = int(c.execute("SELECT bitbm25.segment_count(%s::regclass)", [_index(table)]).fetchone()[0]) if "segment_count" in have else None
+        loc = walattr.locator(c, _index(table))
+    qs = queries(seed=seed)
+    reference_qps = _readers_only(dsn, table, reference_seconds, max(1, mix.top10), qs, tuple_) if reference_seconds else None
+    log_at = _log_size(server_log)
+
+    ctx = mp.get_context("spawn")
+    ready, results = ctx.Queue(), ctx.Queue()
+    go, stop, go_wall, finished = ctx.Event(), ctx.Event(), ctx.Value("d", 0.0), ctx.Value("i", 0)
+    cfg = {"writers": writers, "rows": rows, "batch": batch, "churn": churn, "seed": seed, "rate": rate, "share": work_rows // writers, "have": have}
+    pools = [corpus.synthetic(POOL, seed=seed * 1000 + 500 + w) for w in range(writers)]
+    roles = [("writer", w, (cfg, pools[w])) for w in range(writers)]
+    roles += [("reader", k, {"cls": cls, "qs": qs, "have": have}) for k, cls in enumerate(mix.classes())]
+    roles += [("standby", k, {"qs": qs}) for k in range(standby_readers if standby_dsn else 0)]
+    procs = [ctx.Process(target=_eq_client, args=(role, k, standby_dsn if role == "standby" else dsn, table, work, tuple_, ready, go, go_wall, stop,
+                                                  finished, results), daemon=True) for role, k, work in roles]
+    for p in procs:
+        p.start()
+    errors = [e for e in (ready.get(timeout=300) for _ in procs) if e]
+    ticks: list[Tick] = []
+    sampled: list[str] = []
+    completed, end_s, start_lsn, end_lsn = False, 0.0, None, None
+    if not errors:
+        with _connect(dsn, "wal") as c:
+            if _pss(c):
+                c.execute("SELECT pg_stat_statements_reset()")
+            start_lsn = walattr.phase_bounds(c)
+        go_wall.value = time.time()
+        sampler = threading.Thread(target=_tick_sampler, args=(dsn, table, go_wall.value, stop, ticks, have, data_dir, bool(standby_dsn), sampled), daemon=True)
+        sampler.start()
+        go.set()
+        completed = wait_writers(lambda: finished.value, writers, stop, max_seconds)
+        end_s = time.time() - go_wall.value
+        with _connect(dsn, "wal") as c:
+            end_lsn = walattr.phase_bounds(c)
+        sampler.join()
+    stop.set()
+    go.set()
+    got = [results.get(timeout=600) for _ in procs]
+    for p in procs:
+        p.join()
+    errors += [e for _, _, _, e in got if e] + sampled
+    if errors:
+        raise RuntimeError("write benchmark: " + "; ".join(dict.fromkeys(errors)))
+    txns = [Txn(*x) for r, _, out, _ in got if r == "writer" for x in out]
+    readers_out = [out for r, _, out, _ in got if r == "reader"]
+    standby_out = [out for r, _, out, _ in got if r == "standby"]
+    query_lat = [ms for o in readers_out if o["cls"] == "top10" for _, ms in o["lat"]]
+    query_qps = len(query_lat) / end_s if end_s else None
+    invalid = {}
+    with _connect(dsn, "after") as c:
+        walattr.drain(c, end_lsn)
+        if not walattr.retained(c, start_lsn):
+            invalid["wal_not_retained"] = True
+        wal = walattr.index_wal_on(c, start_lsn, end_lsn, *loc)
+        plan_ms = plan_time_mean(c)
+        caught_up = None
+        if standby_dsn:
+            caught_up = _caught_up(c, end_lsn)
+        owed = debt(c, table, have)
+        log_text = _log_since(server_log, log_at)
+        av = autovacuum_runs(log_text, table) if server_log else None
+        c.execute(f"VACUUM {table}")
+        size_after = int(c.execute("SELECT pg_relation_size(%s::regclass)", [_index(table)]).fetchone()[0])
+        ref = None
+        if "measure_single_reference" in have:
+            with _connect_as(dsn, "reference", tuple_) as fresh:
+                ref = reference(fresh, have, table)
+    trace = None
+    if build == "measure" and "trace_swaps" in have and server_log:
+        try:
+            trace = [o._asdict() for o in accounting(log_text.splitlines(), ticks, require_ops=binary != "head-m@T7")]
+        except TraceGap as e:
+            invalid["trace_gaps"] = str(e)
+    if not completed:
+        invalid["incomplete"] = True
+    standby = None
+    if standby_dsn:
+        why = standby_validity(ticks, bool(caught_up))
+        if why:
+            invalid["standby_invalid"] = why
+        lags = [x.replay_lag for x in ticks if x.replay_lag is not None]
+        slat = [ms for o in standby_out for _, ms in o["lat"]]
+        standby = {"lag_p99_s": _p(lags, 99), "query_p99_s": (_p(slat, 99) or 0) / 1000 if slat else None, "caught_up": caught_up,
+                   "retries_40001": sum(o["retries"] for o in standby_out), "query_seconds": sum(o["exposure_s"] for o in standby_out)}
+    plan = {"work_rows": work_rows, "writers": writers, "batch": batch, "rate": rate, "max_seconds": max_seconds}
+    out = verdicts(txns, plan=plan, end_s=end_s, query_qps=query_qps, reference_qps=reference_qps, ticks=ticks)
+    out.update({
+        "binary": binary, "build": build, "tuple": dataclasses.asdict(tuple_) if tuple_ else None, "index": ddl, "settings": settings,
+        "build_s": built, "end_s": end_s, "completed": completed, "invalid": invalid, "wal": dataclasses.asdict(wal),
+        "wal_per_row": wal.index_bytes / out["rows"] if out["rows"] else None, "all_wal_per_row": wal.all_bytes / out["rows"] if out["rows"] else None,
+        "debt": owed, "segments_after_build": after_build, "size_after_vacuum": size_after,
+        "autovacuum": autovacuum_summary(av) if av is not None else None, "standby": standby, "reference": ref, "trace": trace,
+        "readers": _reader_rows(readers_out, end_s), "ticks": [x._asdict() for x in ticks], "query_qps": query_qps, "reference_qps": reference_qps,
+        "plan_time_mean_ms": plan_ms,
+        "observers": sorted(have), "plan": plan, "mix": dataclasses.asdict(mix),
+    })
+    return out
+
+
+def _reader_rows(readers_out: list[dict], end_s: float) -> dict:
+    """Per reader class: QPS, p99, read errors, count retries per statement, footprint deltas, cpu."""
+    out = {}
+    for cls in sorted({o["cls"] for o in readers_out}):
+        mine = [o for o in readers_out if o["cls"] == cls]
+        lat = [ms for o in mine for _, ms in o["lat"]]
+        n = len(lat)
+        out[cls] = {
+            "statements": n, "qps": n / end_s if end_s else None, "p99_ms": _p(lat, 99), "errors": sum(o["errors"] for o in mine),
+            "retries": sum(o["retries"] for o in mine), "corrections": sum(o["corrections"] for o in mine), "zero_passes": sum(o["zero_passes"] for o in mine),
+            "footprint_delta": [o["footprint_peak"] - o["footprint_baseline"] for o in mine],
+            "cpu_ns": [o["cpu_ns"][-1] - o["cpu_ns"][1] for o in mine],
+            "heap_peak_max": max((h["peak"] for o in mine for h in o["heap"]), default=None),
+            "peaks": [p for o in mine for p in o["peaks"]], "mappings": [o["mappings"] for o in mine if o["mappings"] is not None],
+        }
+    return out
+
+
+def _caught_up(conn, end_lsn: str, timeout_s: float = 120.0) -> bool:
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        r = conn.execute("SELECT replay_lsn >= %s::pg_lsn FROM pg_stat_replication LIMIT 1", [end_lsn]).fetchone()
+        if r and r[0]:
+            return True
+        time.sleep(0.2)
+    return False
+
+
+def _log_size(path: str | None) -> int:
+    import os
+
+    return os.path.getsize(path) if path and os.path.exists(path) else 0
+
+
+def _log_since(path: str | None, at: int) -> str:
+    if not path:
+        return ""
+    with open(path, "rb") as f:
+        f.seek(at)
+        return f.read().decode("utf-8", "replace")
 
 
 # ---- --pg-search-docker: pg_search beside ours in one container (lead decisions 22 and 25, D6) ----
@@ -558,17 +1508,41 @@ def _docker(a, settings: dict, lock, quiet) -> dict:
                 wave._cmd("sh", wave.PG_SH, "start")
 
 
+def parse_tuple(text: str) -> tuples.Tuple:
+    """A tuple as `a,r,m,t`: on/off switches and the threshold in MB, e.g. `on,on,off,4`."""
+    parts = [x.strip().lower() for x in text.split(",")]
+    if len(parts) != 4 or any(x not in ("on", "off") for x in parts[:3]):
+        raise SystemExit(f"--tuple {text!r}: a,r,m,t with a, r, m on or off and t in MB, e.g. on,on,off,4")
+    return tuples.Tuple(parts[0] == "on", parts[1] == "on", parts[2] == "on", float(parts[3]))
+
+
 def main(argv: list[str] | None = None, lock=None, quiet=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    ap.add_argument("--dsn", help="the server to run on (not with --pg-search-docker)")
-    ap.add_argument("--minutes", type=float, default=30)
+    ap.add_argument("--dsn", help="the server to run on: the write-path gates' equal-work run (not with --pg-search-docker)")
+    ap.add_argument("--minutes", type=float, default=30, help="--pg-search-docker: each phase's minutes (D2's duration run)")
     ap.add_argument("--writers", type=int, default=8)
     ap.add_argument("--rate", type=int, default=200, help="each writer's rows a second")
-    ap.add_argument("--readers", type=int, default=8)
+    ap.add_argument("--readers", type=int, default=8, help="top-10 readers")
+    ap.add_argument("--counts", type=int, default=0, help="count readers (equal-work run)")
+    ap.add_argument("--aggs", type=int, default=0, help="aggregate readers (equal-work run)")
+    ap.add_argument("--parallel-top10", type=int, default=0, help="parallel top-10 readers (equal-work run)")
     ap.add_argument("--rows", type=int, default=500_000)
+    ap.add_argument("--work-rows", type=int, default=960_000, help="the rows the writers commit between them (equal-work run)")
+    ap.add_argument("--max-seconds", type=int, default=900, help="the hard stop: reached first, the run is incomplete")
     ap.add_argument("--batch", type=int, default=10)
     ap.add_argument("--churn", type=float, default=0.1)
-    ap.add_argument("--index-options", default="", help="more of our index's WITH options, e.g. ', max_mutable_segment_size = 131072'")
+    ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--index-options", default=None,
+                    help="our index's WITH options, e.g. ', tokenizer = \'whitespace\''; 'none': optionless (the default as shipped)")
+    ap.add_argument("--tuple", help="the tuple's settings, set explicitly: a,r,m,t (e.g. on,on,off,4)")
+    ap.add_argument("--binary", default="w0", choices=sorted(tuples.OBSERVERS), help="the installed binary: what it can observe (tuples.OBSERVERS)")
+    ap.add_argument("--build", default="release", choices=("release", "measure"))
+    ap.add_argument("--partition-by", action="store_true", help="add a grp column and partition_by = 'grp'")
+    ap.add_argument("--standby-dsn")
+    ap.add_argument("--standby-readers", type=int, default=0)
+    ap.add_argument("--server-log", help="the server's log file: autovacuum runs and the swap trace")
+    ap.add_argument("--reference-seconds", type=float, default=60.0, help="G1's readers-alone reference")
+    ap.add_argument("--smoke", action="store_true", help=f"the smoke run: {SMOKE}")
     ap.add_argument("--pg-search-docker", action="store_true",
                     help="run on pg_search beside ours, in one container of ParadeDB's image with ours built in (Docker started by the user)")
     ap.add_argument("--commit", help="--pg-search-docker: our extension's commit (short), as the image's bitbm25.commit label carries it")
@@ -587,14 +1561,23 @@ def main(argv: list[str] | None = None, lock=None, quiet=None) -> int:
             raise SystemExit("--dsn is the native run's: --pg-search-docker runs on a container of its own")
         if not a.commit:
             raise SystemExit("--pg-search-docker: --commit names our extension's commit, which the image's bitbm25.commit label must carry")
+        a.index_options = a.index_options or ""
         out = _docker(a, settings, lock, quiet)
     else:
         if not a.dsn:
             raise SystemExit("--dsn (the server to run on) is required, or --pg-search-docker")
         if a.commit or settings:
             raise SystemExit("--commit and --ours-setting are --pg-search-docker's")
-        out = run(a.dsn, a.minutes, a.writers, a.rate, a.readers, rows=a.rows, batch=a.batch, churn=a.churn, index_options=a.index_options)
-    text = json.dumps(out, indent=2)
+        if a.smoke:
+            a.rows, a.work_rows, a.writers, a.readers, a.max_seconds = (SMOKE[k] for k in ("rows", "work_rows", "writers", "readers", "max_seconds"))
+            a.reference_seconds = min(a.reference_seconds, 10.0)
+        opts = None if a.index_options == "none" else (a.index_options if a.index_options is not None else ", tokenizer = 'whitespace'")
+        out = run(a.dsn, work_rows=a.work_rows, max_seconds=a.max_seconds, writers=a.writers, rate=a.rate,
+                  mix=Mix(a.readers, a.counts, a.aggs, a.parallel_top10), rows=a.rows, batch=a.batch, churn=a.churn, seed=a.seed,
+                  index_options=opts, tuple_=parse_tuple(a.tuple) if a.tuple else None, partition_by="grp" if a.partition_by else None,
+                  standby_dsn=a.standby_dsn, standby_readers=a.standby_readers, server_log=a.server_log, build=a.build, binary=a.binary,
+                  reference_seconds=a.reference_seconds)
+    text = json.dumps(out, indent=2, default=str)
     print(text)
     if a.out:
         with open(a.out, "w") as f:

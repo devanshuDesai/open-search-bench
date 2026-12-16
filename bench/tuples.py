@@ -1,0 +1,776 @@
+"""The write-path gates' verdicts and default selection (bitbm25 write-path plan, Task 5): R28's
+row verdicts, R17's choice of a default and a searches column over the 18 tuples, the evidence set
+both read, and the observer matrix (I18).
+
+A tuple is (a, r, m, t) = (`pending_analyzed`, `bitbm25.enable_pending_reuse`, `merge_on_insert`,
+`max_mutable_segment_size` in MB). Every number here is predeclared in the plan; nothing is derived
+from a run. `writes.py`, `writepath.py` and the gate scripts read `ROWS`, `OBSERVERS` and `decide`.
+
+Rulings made here (ledgered in progress.md):
+- rows whose baseline is not unadjusted W0 (merge-on WAL against its control, peak size against the
+  own after-VACUUM size, the reader heap against its own reference, the merge-lock wait against
+  head's own at-merge p99, the safety ceilings with a budget added) decide eligibility only; their
+  cost is classified by the matching row against W0 (R26, R27's direct W0 costs);
+- a decision with fewer pairs than n1 (screening's single pair) can only fail; it never removes K0
+  or K0r, whose screening members are ignored;
+- a "needs n2" verdict or cost on a tuple the choice depends on is a NeedJudging, not a verdict.
+"""
+
+import dataclasses
+import itertools
+import json
+import math
+from collections.abc import Callable
+from dataclasses import dataclass
+from pathlib import Path
+from typing import NamedTuple
+
+from bench import analyzers
+
+# ---- tuples (R17) ----
+
+
+@dataclass(frozen=True)
+class Tuple:
+    analyzed: bool
+    reuse: bool
+    merge: bool
+    threshold_mb: float
+
+
+K0 = Tuple(False, False, False, 4.0)
+K0R = Tuple(False, True, False, 4.0)
+THRESHOLDS = (8.0, 4.0, 2.0, 1.0)
+# switch sets (a, m, r) in priority order (R17); (on, off, off) and (off, off, off) only at 4 MB
+SETS = [(True, True, True), (False, True, True), (True, False, True), (False, False, True), (True, False, False), (False, False, False)]
+ORDER: list[Tuple] = [Tuple(a, r, m, t) for a, m, r in SETS for t in (THRESHOLDS if r else (4.0,))]
+assert len(ORDER) == 18 and len(set(ORDER)) == 18 and ORDER.count(K0R) == 1 and ORDER[-1] == K0
+ALL: list[Tuple] = [K0, K0R, Tuple(True, False, False, 4.0), Tuple(True, True, False, 4.0)] + [
+    Tuple(a, True, m, t) for a in (False, True) for m in (False, True) for t in THRESHOLDS if not (not m and t == 4.0)]
+assert set(ALL) == set(ORDER) and len(ALL) == 18
+
+
+def switch_set(t: Tuple) -> tuple[bool, bool, bool]:
+    return (t.analyzed, t.merge, t.reuse)
+
+
+def name_of(t: Tuple) -> str:
+    if t == K0:
+        return "K0"
+    if t == K0R:
+        return "K0r"
+    on = lambda b: "on" if b else "off"
+    return f"({on(t.analyzed)}, {on(t.reuse)}, {on(t.merge)}, {t.threshold_mb:g})"
+
+
+def threshold_bytes(t: Tuple) -> int:
+    return int(t.threshold_mb * 1048576)
+
+
+# options a neighbour may add (R17); the evidence keeps them apart from the tuple's own settings
+NEIGHBOUR_OPTIONS = {"": {}, "target_segment_count = 128": {"target_segment_count": "128"}, "partition_by": {"partition_by": "grp"}}
+OPTION_KEYS = {"target_segment_count", "partition_by"}
+
+
+def settings_of(t: Tuple, options: str = "") -> frozenset[tuple[str, str]]:
+    """The settings that read back for `t` (pg_settings and the index's effective reloptions)."""
+    s = {("pending_analyzed", "true" if t.analyzed else "false"), ("bitbm25.enable_pending_reuse", "on" if t.reuse else "off"),
+         ("merge_on_insert", "true" if t.merge else "false"), ("max_mutable_segment_size", str(threshold_bytes(t)))}
+    return frozenset(s | set(NEIGHBOUR_OPTIONS[options].items()))
+
+
+# ---- rows (R28) ----
+
+TAU: dict[str, float] = {"I": 0.005, "B": 0.01, "F": 0.02, "G": 0.03}
+SAMPLES: dict[str, tuple[int, int]] = {"I": (5, 10), "F": (5, 10), "G": (4, 8)}
+EPS = 1e-12  # float slack on every comparison against a limit
+
+
+def _always(_t: Tuple) -> bool:
+    return True
+
+
+def _a_on(t: Tuple) -> bool:
+    return t.analyzed
+
+
+def _a_off(t: Tuple) -> bool:
+    return not t.analyzed
+
+
+def _m_on(t: Tuple) -> bool:
+    return t.merge
+
+
+def _m_off_a_on(t: Tuple) -> bool:
+    return t.analyzed and not t.merge
+
+
+def _m_off_a_off(t: Tuple) -> bool:
+    return not t.analyzed and not t.merge
+
+
+def _m_on_a_on(t: Tuple) -> bool:
+    return t.merge and t.analyzed
+
+
+def _m_on_a_off(t: Tuple) -> bool:
+    return t.merge and not t.analyzed
+
+
+def _invalid(*extra: str) -> Callable[[dict], str | None]:
+    """A row's invalid-run condition: the checks every row has (an observer absent on the binary,
+    sampler gaps, over 10% invalid samples), then `extra`'s by name."""
+    checks = {
+        "flush": lambda r: "a flush in a no-flush row" if r.get("flushes") else None,
+        "incomplete": lambda r: "incomplete equal work" if r.get("incomplete") else None,
+        "standby": lambda r: f"standby: {r['standby_invalid']}" if r.get("standby_invalid") else None,
+        "wal": lambda r: "the phase's WAL was recycled" if r.get("wal_not_retained") else None,
+        "trace": lambda r: f"trace gaps: {r['trace_gaps']}" if r.get("trace_gaps") else None,
+        "zero_passes": lambda r: "a count statement with 0 passes" if r.get("zero_passes") else None,
+        "list": lambda r: f"the list missed its target: {r['list_invalid']}" if r.get("list_invalid") else None,
+    }
+    chosen = [checks[e] for e in extra]
+
+    def invalid(run: dict) -> str | None:
+        if run.get("observers_absent"):
+            return f"observer absent on this binary: {', '.join(run['observers_absent'])}"
+        if run.get("sampler_gaps"):
+            return f"sampler gaps: {run['sampler_gaps']}"
+        if run.get("invalid_samples", 0) > 0.10:
+            return "over 10% of samples invalid"
+        for c in chosen:
+            if (why := c(run)) is not None:
+                return why
+        return None
+
+    return invalid
+
+
+@dataclass(frozen=True)
+class Row:
+    name: str
+    cls: str  # I, B, F, G, C (R28)
+    lower_is_better: bool
+    kind: str  # "limit" | "rate" | "zero" | "cost"
+    limit: float | None  # the spec's L; None = n/c (L = 1)
+    applies: Callable[[Tuple], bool]
+    exposure: str
+    statistic: str
+    baseline: str  # "w0" | "w0-same" | "control" | "self"
+    invalid: Callable[[dict], str | None]
+    build: str = "release"  # the digest the row's members are read under: "release" (W0) or "measure" (W0m)
+    cases: tuple[str, ...] = ("",)  # one member per case: an analyzer, a reader class, a path count ...
+    fsyncs: tuple[bool, ...] = (False,)
+    samples: tuple[int, int] | None = None  # n1 -> n2 where the class follows its run (B, C)
+    classify_cost: bool = True  # False: eligibility only, the cost read from a row against W0
+
+
+def _r(name, cls, lower, kind, limit, applies, exposure, statistic, baseline, invalid=None, **kw) -> Row:
+    return Row(name, cls, lower, kind, limit, applies, exposure, statistic, baseline, invalid or _invalid(), **kw)
+
+
+OPS = ("insert", "update", "upsert")
+OTHER_ANALYZERS = tuple(a.name for a in analyzers.SHIPPED if a.name != "standard")
+EVERY_ANALYZER = tuple(a.name for a in analyzers.SHIPPED)
+READER_CLASSES = ("top10", "count", "aggregate", "ordered", "rescoring", "during_inserts")
+READS = ("top10", "count")
+OUTCOMES = ("merges", "no_run", "deferred_planning", "skipped_busy", "output_over_cap", "interrupted")
+PATHS = ("10", "100", "500", "1000")
+BOTH = (False, True)
+GOAL = {"fsyncs": BOTH, "samples": (4, 8)}  # a goal-run row: screened and judged at both fsync settings
+
+
+def cases(*parts: tuple[str, ...]) -> tuple[str, ...]:
+    return tuple(":".join(p) for p in itertools.product(*parts))
+
+
+ROWS: list[Row] = [
+    # instructions and builds
+    _r("a10_instructions", "I", True, "limit", 1.005, _always, "query", "count", "w0-same", cases=("query", "planning")),
+    _r("create_index_instructions", "I", True, "limit", 1.03, _always, "build", "count", "w0"),
+    _r("reindex_instructions", "I", True, "limit", 1.03, _always, "build", "count", "w0"),
+    _r("create_index_s", "F", True, "limit", 1.03, _always, "build", "wall clock", "w0"),
+    _r("reindex_s", "F", True, "limit", 1.03, _always, "build", "wall clock", "w0"),
+    # single-row statements, no-flush isolation (R26, I24)
+    _r("single_row_standard", "F", True, "limit", 1.5, _a_on, "statement", "p50", "w0", _invalid("flush"), cases=cases(OPS, ("standard",))),
+    _r("single_row_analyzers", "F", True, "limit", 3.0, _a_on, "statement", "p50", "w0", _invalid("flush"), cases=cases(OPS, OTHER_ANALYZERS)),
+    _r("single_row_off", "F", True, "limit", None, _a_off, "statement", "p50", "w0", _invalid("flush"), cases=cases(OPS, EVERY_ANALYZER)),
+    _r("sparse_insert_on", "F", True, "limit", 1.5, _a_on, "statement", "p50", "w0", cases=PATHS),
+    _r("sparse_insert_off", "F", True, "limit", None, _a_off, "statement", "p50", "w0", cases=PATHS),
+    _r("sparse_read", "F", True, "limit", None, _always, "statement", "p50", "w0", cases=PATHS),
+    _r("txn10_p50_on", "F", True, "limit", 1.15, _a_on, "transaction", "p50", "w0", _invalid("incomplete"), **GOAL),
+    _r("txn10_p50_off", "F", True, "limit", None, _a_off, "transaction", "p50", "w0", _invalid("incomplete"), **GOAL),
+    # the goal run (equal work)
+    _r("achieved_rows_s", "G", False, "limit", None, _always, "run", "rate", "w0", _invalid("incomplete"), **GOAL),
+    _r("lateness_p99", "G", True, "limit", None, _always, "transaction", "p99", "w0", _invalid("incomplete"), **GOAL),
+    _r("incomplete", "C", True, "zero", None, _always, "run", "count", "w0", **GOAL),
+    _r("backlog", "C", True, "zero", None, _always, "run", "rows", "w0", **GOAL),
+    _r("at_flush_p99", "G", True, "limit", None, _always, "transaction", "p99", "w0", _invalid("incomplete"), **GOAL),
+    _r("at_flush_max", "G", True, "limit", None, _always, "transaction", "max", "w0", _invalid("incomplete"), **GOAL),
+    _r("at_merge_p99", "G", True, "limit", None, _m_on, "transaction", "p99", "w0", _invalid("incomplete"), **GOAL),
+    _r("at_merge_max", "G", True, "limit", None, _m_on, "transaction", "max", "w0", _invalid("incomplete"), **GOAL),
+    _r("outcome_p99", "F", True, "limit", None, _m_on, "statement", "p99", "w0", cases=OUTCOMES),
+    _r("outcome_max", "F", True, "limit", None, _m_on, "statement", "max", "w0", cases=OUTCOMES),
+    _r("attempts_refused_errored", "C", True, "zero", None, _m_on, "attempt", "count", "w0"),
+    # waiting statements, matched contention (R29)
+    _r("waiting_threshold", "F", True, "limit", None, _always, "statement", "completion - release", "w0", build="measure", cases=("p50", "p99", "max")),
+    _r("waiting_extend", "F", True, "limit", None, _always, "statement", "completion - release", "w0", build="measure", cases=("p50", "p99", "max")),
+    _r("waiting_publication", "F", True, "limit", None, _m_on, "statement", "completion - release", "w0", build="measure", cases=("p50", "p99", "max")),
+    # index WAL per row (R26)
+    _r("index_wal_merge_off_on", "B", True, "limit", 1.10, _m_off_a_on, "row", "bytes", "w0", _invalid("wal"), samples=(4, 8)),
+    _r("index_wal_merge_off_on_positions", "B", True, "limit", 1.25, _m_off_a_on, "row", "bytes", "w0", _invalid("wal"), samples=(4, 8)),
+    _r("index_wal_merge_off_off", "B", True, "limit", None, _m_off_a_off, "row", "bytes", "w0", _invalid("wal"), samples=(4, 8), cases=("plain", "positions")),
+    _r("index_wal_merge_on_control", "B", True, "limit", 1.5, _m_on, "row", "bytes", "control", _invalid("wal"), samples=(4, 8), cases=("plain", "positions"),
+       classify_cost=False),
+    _r("index_wal_merge_on_w0", "B", True, "cost", 1.10, _m_on_a_on, "row", "bytes", "w0", _invalid("wal"), samples=(4, 8)),
+    _r("index_wal_merge_on_w0_positions", "B", True, "cost", 1.25, _m_on_a_on, "row", "bytes", "w0", _invalid("wal"), samples=(4, 8)),
+    _r("index_wal_merge_on_w0_off", "B", True, "cost", None, _m_on_a_off, "row", "bytes", "w0", _invalid("wal"), samples=(4, 8), cases=("plain", "positions")),
+    # sizes and bytes outside the relation
+    _r("size_after_vacuum", "B", True, "limit", 1.02, _always, "row", "bytes", "w0", samples=(4, 8)),
+    _r("peak_size", "B", True, "limit", 1.5, _always, "row", "bytes", "self", samples=(4, 8), classify_cost=False),
+    _r("outside_peak", "B", True, "limit", 1.5, _always, "row", "bytes", "w0", samples=(4, 8)),
+    _r("cache_after_vacuum", "B", True, "limit", 1.02, _always, "row", "bytes", "w0", samples=(4, 8)),
+    _r("orphan_files", "C", True, "zero", None, _m_on, "run", "count", "w0"),
+    # autovacuum
+    _r("autovacuum_run_median", "G", True, "limit", None, _always, "autovacuum run", "median s", "w0", _invalid("incomplete"), **GOAL),
+    _r("autovacuum_total_s", "G", True, "limit", None, _always, "run", "s", "w0", _invalid("incomplete"), **GOAL),
+    _r("autovacuum_debt", "G", True, "limit", None, _always, "run", "debt before cleanup", "w0", _invalid("incomplete"), **GOAL),
+    _r("autovacuum_cancellations", "C", True, "rate", None, _always, "autovacuum run", "events", "w0", **GOAL),
+    # standby (R13: both fsync settings)
+    _r("standby_lag_p99", "G", True, "limit", 1.1, _always, "run", "p99 s", "w0", _invalid("standby"), fsyncs=BOTH),
+    _r("standby_query_p99", "G", True, "limit", 1.1, _always, "standby query", "p99 s", "w0", _invalid("standby"), fsyncs=BOTH),
+    _r("standby_catchup", "G", True, "limit", 1.1, _always, "run", "s", "w0", _invalid("standby"), fsyncs=BOTH),
+    _r("standby_40001", "C", True, "rate", None, _always, "standby query second", "events", "w0", _invalid("standby"), fsyncs=BOTH),
+    # readers (R25, R11, R24)
+    _r("reader_memory_footprint", "B", True, "limit", 1.5, _always, "reader", "peak footprint delta", "w0", samples=(5, 10), cases=READER_CLASSES),
+    _r("reader_memory_heap", "B", True, "limit", 1.5, _always, "sampled query", "worst ratio", "self", build="measure", samples=(5, 10),
+       cases=cases(READER_CLASSES, ("peak", "live")), classify_cost=False),
+    _r("reads_qps", "G", False, "limit", None, _always, "reader", "qps", "w0", _invalid("incomplete"), cases=READS, **GOAL),
+    _r("reads_p99", "G", True, "limit", None, _always, "statement", "p99", "w0", _invalid("incomplete"), cases=READS, **GOAL),
+    _r("count_retries", "C", True, "rate", None, _always, "statement", "events", "w0", _invalid("zero_passes"), build="measure", **GOAL),
+    _r("read_errors", "C", True, "rate", None, _always, "statement", "events", "w0", **GOAL),
+    _r("plan_time_mean", "F", True, "limit", None, _always, "statement", "mean", "w0"),
+    # COPY
+    _r("copy_rows_s", "F", False, "limit", 1 / 0.95, _always, "run", "rate", "w0"),
+    _r("copy_segments", "B", True, "limit", None, _always, "run", "count", "w0", samples=(5, 10)),
+    _r("copy_clear_s", "G", True, "limit", None, _always, "run", "s", "w0"),
+    # the static list (no flush)
+    _r("static_p50", "F", True, "limit", None, _always, "statement", "p50", "w0", _invalid("flush", "list")),
+    _r("static_qps", "F", False, "limit", None, _always, "reader", "qps", "w0", _invalid("flush", "list")),
+    _r("static_first_query", "F", True, "limit", None, _always, "reader", "first query", "w0", _invalid("flush", "list"), cases=("warm", "fresh")),
+    # maintenance
+    _r("vacuum_s", "F", True, "limit", None, _always, "operation", "wall clock", "w0"),
+    _r("cic_s", "F", True, "limit", None, _always, "operation", "wall clock", "w0"),
+    _r("reindex_concurrently_s", "F", True, "limit", None, _always, "operation", "wall clock", "w0"),
+    _r("merge_lock_wait_p99", "F", True, "limit", None, _m_on, "operation", "p99", "self", cases=("vacuum", "cic", "reindex"), classify_cost=False),
+    _r("widevacuum_cleanup_s", "F", True, "limit", None, _always, "operation", "s", "w0", _invalid("trace")),
+    _r("widevacuum_segments_left", "C", True, "rate", None, _always, "operation", "count", "w0", _invalid("trace")),
+    _r("widevacuum_exclusions_left", "C", True, "rate", None, _always, "operation", "count", "w0", _invalid("trace")),
+    _r("widevacuum_next_read_p50", "F", True, "limit", None, _always, "statement", "p50", "w0", _invalid("trace")),
+    _r("concurrent_footprint", "B", True, "limit", None, _always, "writer", "peak", "w0+budget", samples=(4, 8), cases=("each", "summed"),
+       classify_cost=False),
+    _r("widewrite_at_merge_p99", "G", True, "limit", None, _m_on, "transaction", "p99", "w0"),
+    _r("widewrite_footprint", "B", True, "limit", None, _m_on, "writer", "peak", "w0+budget", samples=(4, 8), classify_cost=False),
+    _r("mapped_cache_storage", "B", True, "limit", None, _m_on, "backend", "bytes", "w0", samples=(4, 8)),
+    # direct W0 costs (R27, I24)
+    _r("direct_writers_footprint", "B", True, "cost", None, _always, "writer", "peak", "w0", samples=(4, 8), cases=("each", "summed")),
+    _r("direct_wide_footprint", "B", True, "cost", None, _always, "writer", "peak", "w0", samples=(4, 8)),
+    _r("direct_peak_size", "B", True, "cost", None, _always, "row", "bytes", "w0", samples=(4, 8)),
+    _r("direct_maintenance_s", "G", True, "cost", None, _always, "operation", "s", "w0", cases=("autovacuum", "vacuum", "cic")),
+    # cost rows (R27)
+    _r("firstuse_insert", "F", True, "cost", None, _always, "statement", "first statement", "w0", cases=EVERY_ANALYZER),
+    _r("all_rmgr_wal", "B", True, "cost", None, _always, "row", "bytes", "w0", _invalid("wal"), samples=(4, 8)),
+    _r("flush_merge_share_p99", "G", True, "cost", None, _always, "transaction", "share", "w0", _invalid("incomplete"), **GOAL),
+    _r("policy_single_row", "F", True, "cost", None, _always, "statement", "p50/p99", "w0", _invalid("list"), cases=cases(OPS, ("p50", "p99"))),
+    _r("policy_static", "F", True, "cost", None, _always, "statement", "p50", "w0", _invalid("list")),
+    _r("reader_cpu", "F", True, "cost", None, _always, "statement", "cpu", "w0", cases=READS),
+]
+ROW: dict[str, Row] = {r.name: r for r in ROWS}
+assert len(ROW) == len(ROWS)
+
+G2 = _r("G2", "G", True, "goal", None, _always, "transaction", "insert p99 ms", "self", fsyncs=BOTH)
+G2_MS = 50.0
+
+# the rows a merge-on tuple's merge-off control is judged on (R26)
+CONTROL_ROWS = ["index_wal_merge_off_on", "index_wal_merge_off_on_positions", "index_wal_merge_off_off"]
+# the neighbour rows (R17): the goal run at fsync off, single-row statements under the threshold
+# policy, the static list, a top-10 and a count read during inserts, manual VACUUM, COPY
+NEIGHBOUR_ROWS = ["achieved_rows_s", "lateness_p99", "incomplete", "backlog", "at_flush_p99", "at_flush_max", "policy_single_row", "static_p50",
+                  "static_qps", "reads_qps", "reads_p99", "vacuum_s", "copy_rows_s"]
+
+
+def keys(r: Row) -> list[str]:
+    """The member keys of a row: its name, or name:case per case."""
+    return [r.name] if r.cases == ("",) else [f"{r.name}:{c}" for c in r.cases]
+
+
+def row_of(key: str) -> Row:
+    name = key.split(":", 1)[0]
+    return G2 if name == "G2" else ROW[name]
+
+
+def stages(r: Row) -> tuple[int, int]:
+    return r.samples or SAMPLES.get(r.cls) or (4, 8)
+
+
+def baselines(r: Row, role: str, t: Tuple) -> list[str]:
+    """The comparisons a row needs for `t` in `role`: a candidate against both W0 baselines (R11,
+    R17), everything else against W0 at its own reuse setting; control and self rows as named."""
+    if r.baseline in ("control", "self"):
+        return [r.baseline]
+    same = "w0-reuse-on" if t.reuse else "w0-reuse-off"
+    return ["w0-reuse-off", "w0-reuse-on"] if role == "candidate" else [same]
+
+
+# ---- the verdict (R28) ----
+
+
+def q(base: float, head: float, lower_is_better: bool) -> float:
+    """The normalized ratio, q > 1 always worse; 0/0 = 1, x/0 = inf, 0/x = 0."""
+    num, den = (head, base) if lower_is_better else (base, head)
+    if den == 0:
+        return 1.0 if num == 0 else math.inf
+    return num / den
+
+
+def calibrate(cls: str, qs: list[float]) -> str:
+    """An A/A pair set's verdict: invalid when its noise max |q - 1| exceeds the class's tau (which
+    it never sets or widens)."""
+    tau = TAU.get(cls)
+    if tau is None or not qs:
+        return "valid" if qs else "invalid"
+    return "invalid" if max(abs(x - 1) for x in qs) > tau + EPS else "valid"
+
+
+@dataclass(frozen=True)
+class Decision:
+    L: float
+    tau: float
+    n: int
+    m: float | None
+    U: float | None
+    Lo: float | None
+    verdict: str  # "pass" | "fail" | "needs n2" | "ineligible" | "invalid"
+    cost: str  # "no cost" | "cost" | "needs n2" | "invalid"
+
+
+def false_pass_bound(n1: int, n2: int) -> float:
+    """The chance that a row whose true median is at the limit passes, over both stages (n1 pairs,
+    then n2): 2^-n1 + (n2 + 1) 2^-n2. It holds per decision, not across a whole selection."""
+    return 2.0**-n1 + (n2 + 1) * 2.0**-n2
+
+
+def _median(xs: list[float]) -> float:
+    n = len(xs)
+    return xs[n // 2] if n % 2 else (xs[n // 2 - 1] + xs[n // 2]) / 2
+
+
+def decide(row: Row, pairs, calibrated: str = "valid", limit: float | None = None) -> Decision:
+    """R28's verdict for `pairs` of (base, head) observations (rate and zero rows: ((base events,
+    base exposure), (head events, head exposure))). `limit` replaces the row's L (an Amendment)."""
+    L = limit if limit is not None else (row.limit if row.limit is not None else 1.0)
+    tau = TAU.get(row.cls, 0.0)
+    bad = Decision(L, tau, len(pairs), None, None, None, "invalid", "invalid")
+    if calibrated != "valid" or not pairs or any(b is None or h is None for b, h in pairs):
+        return bad
+    if row.kind in ("rate", "zero"):
+        if any(x is None for b, h in pairs for x in (*b, *h)):
+            return bad
+        be, bx = sum(b[0] for b, _ in pairs), sum(b[1] for b, _ in pairs)
+        he, hx = sum(h[0] for _, h in pairs), sum(h[1] for _, h in pairs)
+        if row.kind == "zero":
+            ok = he == 0
+        else:
+            ok = he == 0 or (bx > 0 and hx > 0 and he / hx <= be / bx + EPS)
+        r = q(be / bx if bx else 0.0, he / hx if hx else (math.inf if he else 0.0), True)
+        return Decision(1.0, 0.0, len(pairs), r, r, r, "pass" if ok else "fail", "no cost" if ok else "cost")
+    qs = sorted(q(b, h, row.lower_is_better) for b, h in pairs)
+    n, (n1, n2) = len(qs), stages(row)
+    Lp = L if L > 1 else 1 + tau
+    m = _median(qs)
+    over = m > Lp + EPS
+    if n < n1:  # screening: one pair only removes
+        return Decision(L, tau, n, m, qs[-1], qs[0], "fail" if over else "invalid", "cost" if over else "invalid")
+    second = n >= n2
+    U, Lo = (qs[-2], qs[1]) if second else (qs[-1], qs[0])
+    adverse = Lo > 1 + EPS
+    within = U <= Lp + EPS
+    small = U <= 1 + tau + EPS
+    if second:
+        verdict = "fail" if over else "pass" if within else "ineligible"
+        cost = "cost" if over or adverse else "no cost" if small else "cost"
+    else:
+        verdict = "fail" if over else "pass" if within and not adverse else "needs n2"
+        cost = "cost" if over else "no cost" if small and not adverse else "needs n2"
+    return Decision(L, tau, n, m, U, Lo, verdict, cost)
+
+
+# ---- the evidence set (I28) ----
+
+
+@dataclass(frozen=True)
+class Digests:
+    release: str
+    measure: str
+    w0: str
+    w0m: str
+
+
+@dataclass(frozen=True)
+class Member:
+    digests: Digests
+    settings: frozenset
+    workload: str
+    seed: int
+    baseline: str
+    fsync: bool
+    role: str  # "preservation" | "control" | "candidate" | "neighbour"
+    tuple_: Tuple
+    row: str
+    pairs: tuple
+    decision: Decision
+
+
+def _tup(x):
+    return tuple(_tup(y) for y in x) if isinstance(x, list) else x
+
+
+def _to_json(m: Member) -> str:
+    d = dataclasses.asdict(m)
+    d["settings"] = sorted(m.settings)
+    return json.dumps(d)
+
+
+def _from_json(line: str) -> Member:
+    d = json.loads(line)
+    return Member(digests=Digests(**d["digests"]), settings=frozenset(tuple(x) for x in d["settings"]), workload=d["workload"], seed=d["seed"],
+                  baseline=d["baseline"], fsync=d["fsync"], role=d["role"], tuple_=Tuple(**d["tuple_"]), row=d["row"], pairs=_tup(d["pairs"]),
+                  decision=Decision(**d["decision"]))
+
+
+class Evidence:
+    """One release candidate's evidence: members appended, never edited, kept as JSON lines when a
+    path is given. `get` returns the latest member for a key whose digests match the row's build
+    (release or measure, and the matching W0 package for a W0 baseline) and whose settings read
+    back as the tuple's."""
+
+    def __init__(self, digests: Digests, path: Path | str | None = None, members: list[Member] | None = None):
+        self.digests, self.path = digests, Path(path) if path else None
+        self.members: list[Member] = list(members or [])
+        self._index: dict = {}
+        self._n, self._last = -1, None
+
+    @classmethod
+    def load(cls, path: Path | str, digests: Digests) -> "Evidence":
+        p = Path(path)
+        ms = [_from_json(x) for x in p.read_text().splitlines() if x.strip()] if p.exists() else []
+        return cls(digests, p, ms)
+
+    def add(self, m: Member) -> None:
+        self.members.append(m)
+        if self.path:
+            with self.path.open("a") as f:
+                f.write(_to_json(m) + "\n")
+
+    def _sync(self) -> None:
+        if self._n == len(self.members) and (not self.members or self._last is self.members[-1]):
+            return
+        self._index = {}
+        for m in self.members:
+            self._index.setdefault((m.tuple_, m.row, m.role, m.baseline, m.fsync), []).append(m)
+        self._n, self._last = len(self.members), self.members[-1] if self.members else None
+
+    def _matches(self, m: Member, want: frozenset, build: str) -> bool:
+        d, mine = m.digests, self.digests
+        if build == "measure":
+            ok = d.measure == mine.measure and (not m.baseline.startswith("w0") or d.w0m == mine.w0m)
+        else:
+            ok = d.release == mine.release and (not m.baseline.startswith("w0") or d.w0 == mine.w0)
+        if not ok or not want <= m.settings:
+            return False
+        wanted_opts = {k for k, _ in want if k in OPTION_KEYS}
+        return {k for k, _ in m.settings if k in OPTION_KEYS} == wanted_opts
+
+    def get(self, t: Tuple, row: str, role: str, baseline: str, fsync: bool, options: str = "") -> Member | None:
+        self._sync()
+        want, build = settings_of(t, options), row_of(row).build
+        for m in reversed(self._index.get((t, row, role, baseline, fsync), ())):
+            if self._matches(m, want, build):
+                return m
+        return None
+
+
+@dataclass(frozen=True)
+class Approval:
+    tuple_: Tuple
+    row: str
+    baseline: str
+    statistic: str
+    max_U: float
+
+
+@dataclass(frozen=True)
+class Amendment:
+    row: str
+    limit: float
+
+
+# ---- eligibility and cost (R17) ----
+
+def _needs(t: Tuple, role: str):
+    """(row, key, baseline, fsync) for every member `t` needs in `role`."""
+    names = CONTROL_ROWS if role == "control" else NEIGHBOUR_ROWS if role == "neighbour" else None
+    for r in ROWS:
+        if not r.applies(t) or (names is not None and r.name not in names):
+            continue
+        for key in keys(r):
+            for b in baselines(r, role, t):
+                for f in (r.fsyncs if role != "neighbour" else (False,)):
+                    yield r, key, b, f
+
+
+def _amended(r: Row, key: str, amendments) -> float | None:
+    for a in amendments:
+        if a.row in (r.name, key):
+            return a.limit
+    return None
+
+
+def _approved(t: Tuple, r: Row, key: str, b: str, d: Decision, approvals) -> bool:
+    return any(a.tuple_ == t and a.row in (r.name, key) and a.baseline == b and a.statistic == r.statistic and d.U is not None and d.U <= a.max_U + EPS
+               for a in approvals)
+
+
+class _State(NamedTuple):
+    known: bool  # every member present and final (no "needs n2")
+    eligible: bool
+    cost_free: bool
+    failed: bool  # some present member fails its limit: out whatever else is missing
+
+
+def _state(ev: Evidence, t: Tuple, role: str, approvals=(), amendments=(), options: str = "") -> _State:
+    known, eligible, cost_free, failed = True, True, True, False
+    n1_floor = t in (K0, K0R)  # screening never removes K0 or K0r
+    for r, key, b, f in _needs(t, role):
+        m = ev.get(t, key, role, b, f, options)
+        if m is not None and n1_floor and r.kind in ("limit", "cost") and m.decision.n < stages(r)[0]:
+            m = None
+        if m is None:
+            known = cost_free = False
+            eligible = eligible and r.kind == "cost"  # cost rows decide no eligibility (R27)
+            continue
+        d = m.decision
+        lim = _amended(r, key, amendments)
+        if lim is not None:
+            d = decide(dataclasses.replace(r, limit=lim), list(m.pairs))
+        if r.kind != "cost":
+            if d.verdict in ("fail", "ineligible"):
+                eligible = cost_free = False
+                failed = True
+            elif d.verdict != "pass":
+                known = eligible = cost_free = False
+        if r.classify_cost and r.kind != "zero":
+            if d.cost in ("needs n2", "invalid"):
+                known = cost_free = False
+            elif d.cost == "cost" and not _approved(t, r, key, b, d, approvals):
+                cost_free = False
+    return _State(known, eligible, eligible and cost_free, failed)
+
+
+def _control(t: Tuple) -> Tuple:
+    return dataclasses.replace(t, merge=False)
+
+
+def eligible(ev: Evidence, t: Tuple, amendments=(), role: str = "candidate") -> bool:
+    """Every applicable row passes its limit as `role` on this evidence's binary (a merge-on
+    candidate's control passing its rows too)."""
+    if not _state(ev, t, role, amendments=amendments).eligible:
+        return False
+    return not (t.merge and role == "candidate") or _state(ev, _control(t), "control", amendments=amendments).eligible
+
+
+def cost_free(ev: Evidence, t: Tuple, approvals=(), role: str = "candidate", amendments=()) -> bool:
+    """Eligible, and every ratio row classified "no cost" (or an approved cost within its max U)."""
+    return eligible(ev, t, amendments, role) and _state(ev, t, role, approvals, amendments).cost_free
+
+
+def g2_met(ev: Evidence, t: Tuple) -> bool | None:
+    """G2 (insert p99 <= 50 ms) at both fsync settings; None until both are measured."""
+    out = True
+    for f in G2.fsyncs:
+        m = ev.get(t, "G2", "candidate", "self", f)
+        if m is None:
+            return None
+        out = out and all(h is not None and h <= G2_MS for _, h in m.pairs)
+    return out
+
+
+# ---- the choice (R17 steps 1-3, R10) ----
+
+
+@dataclass(frozen=True)
+class Choice:
+    default: Tuple | None
+    searches: Tuple | None
+    blocked: tuple[str, ...] = ()  # K0 / K0r not cost-free: shipping stops
+    removed: tuple[Tuple, ...] = ()  # fallbacks: tuples removed by a neighbour or a confirmation
+    g2_unmet: bool = False
+
+
+@dataclass(frozen=True)
+class NeedJudging:
+    tuples: tuple[tuple[Tuple, str], ...]  # (tuple, role) to judge first, in order
+    removed: tuple[Tuple, ...] = ()
+    default: None = None
+    searches: None = None
+
+
+class Planned(NamedTuple):
+    tuple_: Tuple
+    role: str
+    optionless: bool = False
+    options: str = ""
+
+
+def _candidate_state(ev, t, approvals, amendments) -> tuple[str, list]:
+    """("out" | "eligible" | "cost-free" | "unknown", needs) for `t` as a candidate."""
+    s = _state(ev, t, "candidate", approvals, amendments)
+    if s.failed:
+        return "out", []
+    need = [] if s.known else [(t, "candidate")]
+    if t.merge:
+        c = _state(ev, _control(t), "control", amendments=amendments)
+        if c.failed:
+            return "out", []
+        if not c.known:
+            need.append((_control(t), "control"))
+    if need:
+        return "unknown", need
+    if g2_met(ev, t) is None:
+        return "unknown", [(t, "candidate")]
+    return ("cost-free" if s.cost_free else "eligible" if s.eligible else "out"), []
+
+
+def _pick(ev, want: str, approvals, amendments, removed):
+    """R10 over the ordered set: within the first switch set holding a qualifying tuple, the first
+    (descending) meeting G2, else 4 MB when it qualifies, else the largest qualifying. Returns
+    (tuple or None, needs, g2 unmet)."""
+    ok = ("cost-free",) if want == "cost-free" else ("cost-free", "eligible")
+    for sw in SETS:
+        members = [t for t in ORDER if switch_set(t) == sw and t not in removed]
+        qualifying = []
+        for t in members:
+            st, need = _candidate_state(ev, t, approvals, amendments)
+            if st == "unknown":
+                return None, need, False
+            if st in ok:
+                if g2_met(ev, t):
+                    return t, [], False
+                qualifying.append(t)
+        if qualifying:
+            four = next((t for t in qualifying if t.threshold_mb == 4.0), None)
+            return four or qualifying[0], [], True
+    return None, [], False
+
+
+def neighbours(d: Tuple) -> list[Planned]:
+    """The configurations users with overrides land in after the flip (R17), each with the index
+    options too."""
+    other = dataclasses.replace(d, reuse=not d.reuse)
+    base = [other] + [dataclasses.replace(d, threshold_mb=x) for x in (4.0, 0.125, 64.0)] + [dataclasses.replace(other, threshold_mb=x) for x in (4.0, 0.125, 64.0)]
+    out, seen = [], set()
+    for opts in NEIGHBOUR_OPTIONS:
+        for t in base:
+            if (t, opts) not in seen:
+                seen.add((t, opts))
+                out.append(Planned(t, "neighbour", False, opts))
+    return out
+
+
+def _neighbour_cost(ev: Evidence, d: Tuple, approvals, amendments) -> bool:
+    """A neighbour of the default with any measured member failing or carrying a cost."""
+    for p in neighbours(d):
+        for r, key, b, f in _needs(p.tuple_, "neighbour"):
+            m = ev.get(p.tuple_, key, "neighbour", b, f, p.options)
+            if m is None:
+                continue
+            dd = m.decision
+            if r.kind != "cost" and dd.verdict in ("fail", "ineligible"):
+                return True
+            if r.classify_cost and dd.cost == "cost" and not _approved(p.tuple_, r, key, b, dd, approvals):
+                return True
+    return False
+
+
+def choose(ev: Evidence, approvals=(), amendments=(), removed=()) -> Choice | NeedJudging:
+    """R17 steps 1-3 with R10, G2 read per fsync from `ev`. Neighbours with a cost and removed
+    tuples fall back to the next choice."""
+    removed = tuple(removed)
+    need, blocked = [], []
+    for t, name in ((K0, "K0"), (K0R, "K0r")):
+        s = _state(ev, t, "preservation", approvals, amendments)
+        if not s.known and not s.failed:
+            need.append((t, "preservation"))
+        elif not s.cost_free:
+            blocked.append(name)
+    if need:
+        return NeedJudging(tuple(need), removed)
+    if blocked:
+        return Choice(None, None, tuple(blocked), removed)
+    while True:
+        default, need, unmet = _pick(ev, "cost-free", approvals, amendments, removed)
+        if need:
+            return NeedJudging(tuple(need), removed)
+        if default is not None and _neighbour_cost(ev, default, approvals, amendments):
+            removed += (default,)
+            continue
+        searches, need, _ = _pick(ev, "eligible", approvals, amendments, removed)
+        if need:
+            return NeedJudging(tuple(need), removed)
+        return Choice(default, searches, (), removed, unmet)
+
+
+def confirmation_set(choice: Choice, ev: Evidence) -> list[Planned]:
+    """What the confirmation measures on the final binary (R17): the default (optionless) and the
+    searches column as candidates, K0 and K0r as preservation, every tuple earlier in the order than
+    either (rejudged), the merge-off control of each merge-on tuple among them, and the default's
+    neighbours."""
+    plan: list[Planned] = []
+
+    def add(p: Planned):
+        if all((x.tuple_, x.role, x.options) != (p.tuple_, p.role, p.options) for x in plan):
+            plan.append(p)
+
+    chosen = [t for t in (choice.default, choice.searches) if t is not None]
+    if choice.default is not None:
+        add(Planned(choice.default, "candidate", True))
+    for t in chosen:
+        add(Planned(t, "candidate"))
+    add(Planned(K0, "preservation"))
+    add(Planned(K0R, "preservation"))
+    last = max((ORDER.index(t) for t in chosen), default=-1)
+    for t in ORDER[:last]:
+        add(Planned(t, "candidate"))
+    for p in plan:
+        if p.role == "candidate" and p.tuple_.merge:
+            add(Planned(_control(p.tuple_), "control"))
+    if choice.default is not None:
+        for p in neighbours(choice.default):
+            add(p)
+    return plan
+
+
+# ---- observers (I18) ----
+
+T3 = {"measure_count_passes", "measure_count_corrections", "measure_pending_counters", "measure_heap_scope", "measure_pending_ids",
+      "measure_page_accounting", "measure_manifest_state", "measure_waits", "measure_hold_structure_lock", "measure_scratch_peak"}
+T4 = {"measure_pending_peaks", "measure_single_reference"}
+OBSERVERS: dict[str, set[str]] = {
+    "w0": {"backend_flushes"},
+    "w0m": {"backend_flushes"} | T3 | T4 | {"measure_mappings"},
+    "head@T7": {"backend_flushes"},
+    "head-m@T7": {"backend_flushes", "trace_swaps"} | T3 | T4,
+    "head@T11": {"backend_flushes", "backend_merges", "segment_count"},
+    "head-m@T11": {"backend_flushes", "trace_swaps", "backend_merges", "segment_count", "measure_mappings"} | T3 | T4,
+}

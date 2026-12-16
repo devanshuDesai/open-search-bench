@@ -5,6 +5,7 @@ index, the sampler and the container's sequence), without a server or Docker."""
 import contextlib
 import json
 import math
+from typing import ClassVar
 
 import pytest
 
@@ -410,3 +411,399 @@ def test_a_sampler_error_stops_the_phase(monkeypatch):
     stop, errors, out = threading.Event(), [], []
     writes._sampler("pg://x", "t", time.time(), stop, out, "pg_search", errors)
     assert stop.is_set() and out == [] and len(errors) == 1 and "num_deleted" in errors[0]
+
+
+# ---- the write-path gates' equal-work runs (bitbm25 write-path plan, Task 5) ----
+
+from bench import tuples
+
+OUT = {c: 0 for c in writes.MERGE_COLUMNS}
+
+
+def txn(w, k, service_ms, *, interval=0.1, late_ms=1.0, flushes=0, merges=None, waits=None, wait_us=None, rows=10):
+    scheduled = k * interval
+    start = scheduled + late_ms / 1000
+    return writes.Txn(writer=w, scheduled=scheduled, start=start, commit=start + service_ms / 1000, rows=rows, flushes=flushes,
+                      merges=merges, waits=waits, wait_us=wait_us)
+
+
+def merged(**kw):
+    return {**OUT, "attempts": 1, **kw}
+
+
+def run_txns():
+    """Two writers, ten 10-row transactions each, every 0.1 s: 2 ms each but a flusher (30 ms), a
+    merger (40 ms), an attempt with no run (5 ms) and a waiting insert (6 ms, 3 ms of it waiting)."""
+    out = []
+    for w in (0, 1):
+        for k in range(10):
+            if (w, k) == (0, 5):
+                out.append(txn(w, k, 30.0, flushes=1, merges=dict(OUT), waits=0, wait_us=0))
+            elif (w, k) == (1, 7):
+                out.append(txn(w, k, 40.0, merges=merged(merges=1), waits=0, wait_us=0))
+            elif (w, k) == (1, 3):
+                out.append(txn(w, k, 5.0, merges=merged(no_run=1), waits=0, wait_us=0))
+            elif (w, k) == (0, 8):
+                out.append(txn(w, k, 6.0, merges=dict(OUT), waits=1, wait_us=3000))
+            else:
+                out.append(txn(w, k, 2.0, merges=dict(OUT), waits=0, wait_us=0))
+    return out
+
+
+PLAN = {"work_rows": 200, "writers": 2, "batch": 10, "rate": 100, "max_seconds": 900}
+
+
+def test_writes_verdicts():
+    txns = run_txns()
+    ticks = [writes.Tick(t=float(k), size=s) for k, s in enumerate([8192 * 100, 8192 * 130, 8192 * 120])]
+    end = max(x.commit for x in txns)
+    v = writes.verdicts(txns, plan=PLAN, end_s=end, query_qps=800.0, reference_qps=1000.0, ticks=ticks)
+    assert v["rows"] == 200 and v["incomplete"] is False and v["backlog_rows"] == 0
+    assert v["achieved_rows_s"] == pytest.approx(200 / 0.903)
+    # service sorted: [2] * 16, 5, 6, 30, 40; p99 at rank 18.81 (linear): 30 + 0.81 * 10
+    assert v["g2_p99_ms"] == pytest.approx(38.1)
+    assert v["txn10_p50_ms"] == pytest.approx(2.0)
+    # lateness = commit - scheduled = service + 1 ms
+    assert v["lateness_p99_ms"] == pytest.approx(39.1)
+    assert (v["at_flush_p99_ms"], v["at_flush_max_ms"], v["at_flush"]) == (pytest.approx(30.0), pytest.approx(30.0), 1)
+    assert (v["at_merge_p99_ms"], v["at_merge_max_ms"], v["at_merge"]) == (pytest.approx(40.0), pytest.approx(40.0), 1)
+    assert v["outcomes"]["merges"]["p99_ms"] == pytest.approx(40.0) and v["outcomes"]["no_run"]["p99_ms"] == pytest.approx(5.0)
+    assert v["outcomes"]["skipped_busy"] == {"statements": 0, "p99_ms": None, "max_ms": None}
+    assert v["attempts"] == 2
+    assert (v["waiting_inserts"], v["waiting_wait_ms"]) == (1, pytest.approx(3.0))
+    assert v["g1_ratio"] == pytest.approx(1.25)
+    assert v["peak_size_abs"] == 8192 * 130
+    assert v["flush_merge_share_p99"] == 1.0  # the one transaction at or past p99 merged
+
+    # W0: no backend_merges, release: no measure_waits -> not observed (None), never 0
+    w0 = [x._replace(merges=None, waits=None, wait_us=None) for x in txns]
+    v0 = writes.verdicts(w0, plan=PLAN, end_s=end, query_qps=800.0, reference_qps=1000.0, ticks=ticks)
+    assert v0["at_merge_p99_ms"] is None and v0["outcomes"] is None and v0["attempts"] is None
+    assert v0["waiting_inserts"] is None and v0["at_flush_p99_ms"] == pytest.approx(30.0)
+
+    # a run stopped at the hard stop with work uncommitted: incomplete, with its backlog
+    cut = [x for x in txns if not (x.writer == 1 and x.scheduled > 0.65)]
+    vi = writes.verdicts(cut, plan={**PLAN, "max_seconds": 0.7}, end_s=0.7, query_qps=800.0, reference_qps=1000.0, ticks=ticks)
+    assert vi["rows"] == 170 and vi["incomplete"] is True
+    assert vi["backlog_rows"] == 10  # writer 1: 8 scheduled by 0.7 s (k = 0..7), 7 committed
+    assert vi["achieved_rows_s"] == pytest.approx(170 / 0.7)
+
+
+class WriterConn:
+    """A writer's connection: counts transactions, raises backend_flushes() and measure_waits() as
+    told for chosen transactions."""
+
+    def __init__(self, flush_at=(), wait_at=(), stop_after=None, stop=None):
+        self.k, self.flushes, self.waits, self.wait_us, self.log = 0, 0, 0, 0, []
+        self.flush_at, self.wait_at, self.stop_after, self.stop, self.inside = set(flush_at), set(wait_at), stop_after, stop, False
+
+    def execute(self, sql, params=None):
+        self.log.append(("in " if self.inside else "out ") + sql.split()[0] + (" " + re.search(r"bitbm25\.(\w+)", sql).group(1) if "bitbm25." in sql else ""))
+        if sql.startswith("INSERT") and self.k in self.flush_at:
+            self.flushes += 1
+        if sql.startswith("INSERT") and self.k in self.wait_at:
+            self.waits, self.wait_us = self.waits + 1, self.wait_us + 2500
+        if "backend_flushes" in sql:
+            self.row, self.description = (self.flushes,), [types.SimpleNamespace(name="backend_flushes")]
+        elif "measure_waits" in sql:
+            self.row = (self.waits, self.wait_us, 0, 0)
+            self.description = [types.SimpleNamespace(name=n) for n in ("waits", "wait_us", "flushes", "flush_us")]
+        return self
+
+    def fetchone(self):
+        return self.row
+
+    @contextlib.contextmanager
+    def transaction(self):
+        self.inside = True
+        yield
+        self.inside = False
+        self.k += 1
+        if self.stop_after is not None and self.k >= self.stop_after:
+            self.stop.set()
+
+
+import re
+import types
+
+
+def writer_cfg(**kw):
+    return {"writers": 2, "rows": 100, "batch": 10, "churn": 0.0, "seed": 0, "rate": 10_000, "share": 30, "have": tuples.OBSERVERS["w0"], **kw}
+
+
+def test_equal_work_stop():
+    import threading
+    import time
+
+    assert writes.shares(960_000, 8, 10) == [120_000] * 8
+    assert writes.shares(20_000, 2, 10) == [10_000, 10_000]
+    with pytest.raises(ValueError, match="multiple"):
+        writes.shares(1005, 2, 10)
+    # a writer stops after its share, without being told
+    stop = threading.Event()
+    out = writes._equal_writer(WriterConn(), 0, "t", (writer_cfg(), ["a b", "c d"]), time.time(), stop)
+    assert len(out) == 3 and sum(writes.Txn(*x).rows for x in out) == 30 and not stop.is_set()
+    # the hard stop ends it first: fewer rows
+    stop = threading.Event()
+    out = writes._equal_writer(WriterConn(stop_after=2, stop=stop), 0, "t", (writer_cfg(), ["a b", "c d"]), time.time(), stop)
+    assert len(out) == 2
+    # readers stop with the writers: the phase ends once every writer has finished, else at the cap
+    done = iter([0, 1, 1, 2])
+    stop = threading.Event()
+    assert writes.wait_writers(lambda: next(done), 2, stop, max_seconds=5, poll_s=0) is True and stop.is_set()
+    stop = threading.Event()
+    assert writes.wait_writers(lambda: 1, 2, stop, max_seconds=0, poll_s=0) is False and stop.is_set()
+    # schedule: transaction k at k * batch / rate, not later for a slow one before it
+    t = [writes.Txn(*x) for x in writes._equal_writer(WriterConn(), 0, "t", (writer_cfg(rate=1000), ["a b"]), time.time(), threading.Event())]
+    assert [round(x.scheduled, 6) for x in t] == [0.0, 0.01, 0.02]
+
+
+def test_waiting_inserts():
+    import threading
+    import time
+
+    c = WriterConn(wait_at={2}, flush_at={1})
+    out = [writes.Txn(*x) for x in writes._equal_writer(c, 0, "t", (writer_cfg(have=tuples.OBSERVERS["w0m"], share=40), ["a b"]), time.time(), threading.Event())]
+    assert [x.waits for x in out] == [0, 0, 1, 0] and [x.wait_us for x in out] == [0, 0, 2500, 0]
+    assert [x.flushes for x in out] == [0, 1, 0, 0]
+    # the observers are read after each commit, outside the timed window
+    assert all(not s.startswith("in SELECT") for s in c.log)
+    v = writes.verdicts(out, plan={**PLAN, "work_rows": 40, "writers": 1}, end_s=max(x.commit for x in out), query_qps=1.0, reference_qps=1.0, ticks=[writes.Tick(0.0, 1)])
+    assert v["waiting_inserts"] == 1 and v["waiting_wait_ms"] == pytest.approx(2.5)
+    # a release build has no measure_waits: not read, not observed
+    c = WriterConn(wait_at={2})
+    out = [writes.Txn(*x) for x in writes._equal_writer(c, 0, "t", (writer_cfg(share=40), ["a b"]), time.time(), threading.Event())]
+    assert all(x.waits is None for x in out) and not any("measure_waits" in s for s in c.log)
+
+
+# trace lines as Postgres logs them (log_line_prefix included)
+P = "2026-12-16 10:00:00.000 PST [4242] LOG:  "
+
+
+def swap(g, kind, who, op, before, added=0, removed=0, index=16401, inc=1):
+    return f"{P}bitbm25 swap: index={index} incarnation={inc} generation={g} lsn=0/{g:X}00 kind={kind} who={who} op={op} before={before} added={added} removed={removed} manifest_claim_lsn=0/{g:X}00"
+
+
+def maint(op, phase, g, n, kind="vacuum", index=16401):
+    return f"{P}bitbm25 maintenance: index={index} op={op} kind={kind} phase={phase} generation={g} segments={n}"
+
+
+def trace():
+    return [
+        # op 1: two bulk deletes, a flush and a merge in cleanup
+        maint(1, "start", 10, 4), maint(1, "bulkdelete-start", 10, 4), swap(11, "exclusions", "vacuum", 1, 4), maint(1, "bulkdelete-end", 11, 4),
+        maint(1, "bulkdelete-start", 11, 4), swap(12, "exclusions", "vacuum", 1, 4), maint(1, "bulkdelete-end", 12, 4),
+        maint(1, "cleanup-start", 12, 4), swap(13, "flush", "vacuum", 1, 4, added=1), swap(14, "merge", "vacuum", 1, 5, added=1, removed=3),
+        maint(1, "cleanup-end", 14, 3), maint(1, "end", 14, 3),
+        # inserters between
+        swap(15, "flush", "inserter", 0, 3, added=1), swap(16, "flush", "inserter", 0, 4, added=1),
+        # op 2: cleanup only (no bulk delete)
+        maint(2, "start", 16, 5), maint(2, "cleanup-start", 16, 5), swap(17, "merge", "vacuum", 2, 5, added=1, removed=2), maint(2, "cleanup-end", 17, 4),
+        maint(2, "end", 17, 4),
+        # op 3: ordinary, one bulk delete
+        maint(3, "start", 17, 4), maint(3, "bulkdelete-start", 17, 4), swap(18, "exclusions", "vacuum", 3, 4), maint(3, "bulkdelete-end", 18, 4),
+        maint(3, "cleanup-start", 18, 4), maint(3, "cleanup-end", 18, 4), maint(3, "end", 18, 4),
+        # op 4: a VACUUM with no swap at all
+        maint(4, "start", 18, 4), maint(4, "cleanup-start", 18, 4), maint(4, "cleanup-end", 18, 4), maint(4, "end", 18, 4),
+        # op 5: CREATE INDEX CONCURRENTLY's validation pass: its flush counts, it's no VACUUM
+        maint(5, "start", 18, 4, kind="validate"), swap(19, "flush", "vacuum", 5, 4, added=1), maint(5, "end", 19, 5, kind="validate"),
+        # op 6: a VACUUM that aborted
+        maint(6, "start", 19, 5), maint(6, "abort", 19, 5),
+    ]
+
+
+def ticks(over=None):
+    over = over or {}
+    rows = [(0.0, 10, 4, 0), (1.0, 13, 5, 0), (2.0, 15, 4, 1), (3.0, 17, 4, 2), (4.0, 19, 5, 4)]
+    return [writes.Tick(t=t, size=0, generation=g, manifest_segments=over.get(t, s), vacuums=v) for t, g, s, v in rows]
+
+
+def test_accounting_identity():
+    ops = writes.accounting(trace(), ticks())
+    got = {o.op: (o.kind, o.start_segments, o.added, o.merged_away, o.end_segments, o.bulk_deletes, o.ended) for o in ops}
+    assert got == {1: ("vacuum", 4, 1, 2, 3, 2, "end"), 2: ("vacuum", 5, 0, 1, 4, 0, "end"), 3: ("vacuum", 4, 0, 0, 4, 1, "end"),
+                   4: ("vacuum", 4, 0, 0, 4, 0, "end"), 5: ("validate", 4, 1, 0, 5, 0, "end"), 6: ("vacuum", 5, 0, 0, None, 0, "abort")}
+    for o in ops:  # C_end = C_start + added by flushes - (inputs removed - outputs added) by merges
+        if o.end_segments is not None:
+            assert o.end_segments == o.start_segments + o.added - o.merged_away
+
+    def gap(lines, tk=None, match=""):
+        with pytest.raises(writes.TraceGap, match="trace_gaps_detected" + (".*" + match if match else "")):
+            writes.accounting(lines, tk or ticks())
+
+    t = trace()
+    gap([x for x in t if "generation=11 " not in x or "maintenance" in x], match="generation")  # a missing exclusion line
+    gap([x for x in t if not ("generation=15 " in x and "swap" in x) and not ("generation=17 " in x and "swap" in x)], match="generation")
+    gap([x for x in t if x != maint(1, "start", 10, 4)], match="start")
+    gap([x for x in t if x != maint(1, "end", 14, 3)], match="end")
+    gap([x for x in t if "op=2 " not in x], match="generation")  # all of one operation's lines (it swapped)
+    gap([x for x in t if "op=4 " not in x], match="census")  # a zero-swap VACUUM: no gap, the census fails
+    gap(t, ticks({3.0: 5}), match="replay")  # a sample whose count disagrees with the replayed trace
+    gap(t + [swap(19, "flush", "inserter", 0, 4, added=1)], match="generation")  # a generation twice
+    # P11 (Task 7): a VACUUM swap with no operation identity is accepted where operations aren't traced yet
+    t7 = [swap(11, "exclusions", "vacuum", 0, 4), swap(12, "flush", "inserter", 0, 4, added=1)]
+    t7k = [writes.Tick(t=0.0, size=0, generation=10, manifest_segments=4, vacuums=0), writes.Tick(t=1.0, size=0, generation=12, manifest_segments=5, vacuums=1)]
+    assert writes.accounting(t7, t7k, require_ops=False) == []
+    gap(t7, t7k, match="operation")
+
+
+AV_LOG = """\
+2026-12-16 10:00:01.000 PST [123] LOG:  automatic vacuum of table "postgres.public.writes_docs": index scans: 1
+\tpages: 0 removed, 120 remain, 120 scanned (100.00% of total), 0 eagerly scanned
+\tsystem usage: CPU: user: 0.10 s, system: 0.01 s, elapsed: 1.25 s
+2026-12-16 10:00:02.000 PST [124] LOG:  automatic analyze of table "postgres.public.writes_docs"
+\tsystem usage: CPU: user: 0.01 s, system: 0.00 s, elapsed: 0.20 s
+2026-12-16 10:00:05.000 PST [125] ERROR:  canceling autovacuum task
+2026-12-16 10:00:05.000 PST [125] CONTEXT:  while scanning block 3 of relation "public.writes_docs"
+\tautomatic vacuum of table "postgres.public.writes_docs"
+2026-12-16 10:00:09.000 PST [126] LOG:  automatic aggressive vacuum of table "postgres.public.writes_docs": index scans: 0
+\tsystem usage: CPU: user: 0.00 s, system: 0.00 s, elapsed: 0.50 s
+2026-12-16 10:00:10.000 PST [127] LOG:  automatic vacuum of table "postgres.public.other": index scans: 1
+\tsystem usage: CPU: user: 0.00 s, system: 0.00 s, elapsed: 9.00 s
+"""
+
+
+def test_autovacuum_runs():
+    runs = writes.autovacuum_runs(AV_LOG, "writes_docs")
+    assert runs == [writes.AutovacuumRun("completed", 1.25, 1), writes.AutovacuumRun("cancelled", None, None), writes.AutovacuumRun("completed", 0.5, 0)]
+    s = writes.autovacuum_summary(runs)
+    assert s == {"completed": 2, "cancelled": 1, "runs": 3, "total_s": pytest.approx(1.75), "median_s": pytest.approx(0.875)}
+    assert writes.autovacuum_summary([]) == {"completed": 0, "cancelled": 0, "runs": 0, "total_s": 0.0, "median_s": None}
+
+
+def test_standby_validity():
+    ok = [writes.Tick(t=float(k), size=0, replay_lag=0.01 * k, replay_lsn=f"0/{k:X}", streaming=True) for k in range(5)]
+    assert writes.standby_validity(ok, caught_up=True) is None
+    assert writes.standby_validity(ok, caught_up=False) == "the standby didn't catch up after the writers stopped"
+    off = ok[:2] + [ok[2]._replace(streaming=False)] + ok[3:]
+    assert writes.standby_validity(off, caught_up=True) == "the standby wasn't streaming at 2.0 s"
+    holey = ok[:2] + ok[4:]
+    assert writes.standby_validity(holey, caught_up=True) == "a sampler gap: 1.0 s to 4.0 s"
+    assert writes.standby_validity([], caught_up=True) == "no standby samples"
+
+
+def ev(path, k, gap_ms, confirmed=True):
+    release = 100.0 + k
+    return writes.WaitEvent(path=path, start=release - 0.05, completion=release + gap_ms / 1000, release=release, confirmed=confirmed, acquired_us=None)
+
+
+def test_waits_handshake():
+    events = [ev("threshold", k, 1.0 + k) for k in range(9)] + [ev("threshold", 9, 500.0, confirmed=False)]
+    events += [ev("extend", k, 10.0) for k in range(10)]
+    events += [ev("publication", k, 3.0) for k in range(4)] + [ev("publication", 4, 3.0, False), ev("publication", 5, 3.0, False)]
+    rows = writes.waits_rows(events)
+    # completion - release per path; the unconfirmed waiter is invalid, not a sample; never pooled
+    th = rows["threshold"]
+    assert (th["events"], th["invalid"], th["run_invalid"]) == (10, 1, False)  # 10% is not over 10%
+    assert th["p50_ms"] == pytest.approx(5.0) and th["max_ms"] == pytest.approx(9.0)
+    assert rows["extend"]["p50_ms"] == pytest.approx(10.0) and rows["extend"]["p99_ms"] == pytest.approx(10.0)
+    pub = rows["publication"]
+    assert (pub["events"], pub["invalid"], pub["run_invalid"]) == (6, 2, True)  # a third invalid
+    assert set(rows) == {"threshold", "extend", "publication"}
+    assert writes.waits_rows([])["threshold"]["events"] == 0
+
+
+class StubConn:
+    """A connection answering every query writes.py may make, recording the bitbm25 functions called."""
+
+    ROWS: ClassVar[dict] = {
+        "backend_flushes": ((3,), ["backend_flushes"]),
+        "backend_merges": (tuple(range(len(writes.MERGE_COLUMNS))), list(writes.MERGE_COLUMNS)),
+        "measure_waits": ((0, 0, 0, 0), ["waits", "wait_us", "flushes", "flush_us"]),
+        "segment_count": ((4,), ["segment_count"]),
+        "measure_manifest_state": ((7, 4), ["generation", "segments"]),
+        "measure_page_accounting": ((10, 2, 1, 0, 0), ["reachable", "free", "retired", "in_flight", "unaccounted"]),
+        "measure_scratch_peak": ((0,), ["measure_scratch_peak"]),
+        "measure_heap_scope": ((100, 100), ["live", "peak"]),
+        "measure_count_passes": ((1,), ["measure_count_passes"]),
+        "measure_count_corrections": ((0,), ["measure_count_corrections"]),
+        "measure_pending_counters": ((1, None, None, None, None, None, 5, None), ["builds", "part_builds", "rows_added", "compactions", "rows_rewritten", "expired", "build_us", "preflight_checked"]),
+        "measure_pending_peaks": ((0, 1, 200, 150, 90, True), ["participant", "pid", "peak", "live", "len", "complete"]),
+        "measure_single_reference": ((180, 120, True), ["peak", "retained", "complete"]),
+        "measure_mappings": ((3, 4096, 0), ["slots", "mapped_bytes", "unlinked"]),
+        "index_info": (({"pending": {"rows": 5, "bytes": 500}, "segments": {"count": 4}},), ["i"]),
+    }
+
+    def __init__(self):
+        self.called, self.sql = [], []
+
+    def execute(self, sql, params=None):
+        self.sql.append(sql)
+        names = re.findall(r"bitbm25\.(\w+)\(", sql)
+        self.called += names
+        hit = next((n for n in names if n in self.ROWS), None)
+        if hit:
+            self.row, cols = self.ROWS[hit]
+        else:
+            self.row, cols = (0,), ["x"]
+        self.description = [types.SimpleNamespace(name=c) for c in cols]
+        return self
+
+    def fetchone(self):
+        return self.row
+
+    def fetchall(self):
+        return [self.row]
+
+
+def test_observer_matrix():
+    every = set().union(*tuples.OBSERVERS.values())
+    assert tuples.OBSERVERS["w0"] == {"backend_flushes"} == tuples.OBSERVERS["head@T7"]
+    assert tuples.OBSERVERS["head@T11"] == {"backend_flushes", "backend_merges", "segment_count"}
+    t3 = {"measure_count_passes", "measure_count_corrections", "measure_pending_counters", "measure_heap_scope", "measure_pending_ids",
+          "measure_page_accounting", "measure_manifest_state", "measure_waits", "measure_hold_structure_lock", "measure_scratch_peak"}
+    t4 = {"measure_pending_peaks", "measure_single_reference"}
+    assert tuples.OBSERVERS["w0m"] == {"backend_flushes"} | t3 | t4 | {"measure_mappings"}
+    assert tuples.OBSERVERS["head-m@T7"] == {"backend_flushes", "trace_swaps"} | t3 | t4
+    assert tuples.OBSERVERS["head-m@T11"] == tuples.OBSERVERS["head-m@T7"] | {"backend_merges", "segment_count", "measure_mappings"}
+    for kind, have in tuples.OBSERVERS.items():
+        c = StubConn()
+        writes.observe_txn(c, have)
+        writes.sample_tick(c, "t", 1.0, have)
+        sampled = list(c.called)
+        writes.debt(c, "t", have)
+        writes.reader_open(c, have)
+        writes.reader_after(c, have, "t", "SELECT 1", sample=True)
+        writes.count_after(c, have)
+        writes.reference(c, have, "t")
+        writes.mappings(c, have, "t")
+        called = set(c.called) & every
+        assert called == have & writes.USES, (kind, called ^ (have & writes.USES))
+        assert "index_info" not in sampled  # the sampler opens no segment
+        assert "measure_hold_structure_lock" not in called  # the waits schedule's, not writes.py's
+
+
+def test_partitioned_index_covers_its_key():
+    """--partitioned: partition_by names a column the index covers (bitbm25 refuses one it doesn't),
+    and the table's grp is a declared int spreading every row, the writers' too, over 8 ranges."""
+    ddl = writes.index_ddl("t", None, None, "head@T7", "grp")
+    assert ddl == "CREATE INDEX t_idx ON t USING bitbm25 (body, grp) WITH (partition_by = 'grp')"
+    assert writes.index_ddl("t", None, None, "head@T7") == "CREATE INDEX t_idx ON t USING bitbm25 (body)"
+    assert writes.table_ddl("t", "grp") == "CREATE TABLE t (id bigint PRIMARY KEY, body text, grp int GENERATED ALWAYS AS ((id % 8)::int) STORED)"
+    assert writes.table_ddl("t", None) == "CREATE TABLE t (id bigint PRIMARY KEY, body text)"
+    from bench import writepath
+
+    assert writepath.index_columns("body", ["partition_by = 'grp'"]) == "body, grp"
+    assert writepath.index_columns("body", ["target_segment_count = 128"]) == "body"
+
+
+class _PlanConn:
+    """Answers plan_time_mean's two queries: whether pg_stat_statements is loaded, and its sums."""
+
+    def __init__(self, loaded, sums):
+        self.loaded, self.sums, self.sql = loaded, sums, []
+
+    def execute(self, sql, params=None):
+        self.sql.append(sql)
+        row = (self.loaded,) if "shared_preload_libraries" in sql else self.sums
+        return type("R", (), {"fetchone": lambda _s: row})()
+
+
+def test_plan_time_mean():
+    """plan_time_mean_ms: the readers' statements' planning, from pg_stat_statements; None (missing,
+    never 0) when the library isn't loaded or nothing was planned."""
+    c = _PlanConn(True, (12.0, 4))
+    assert writes.plan_time_mean(c) == 3.0
+    assert "==>" in c.sql[-1] and "pg_stat_statements" in c.sql[-1]
+    assert writes.plan_time_mean(_PlanConn(False, (12.0, 4))) is None
+    assert writes.plan_time_mean(_PlanConn(True, (None, 0))) is None
