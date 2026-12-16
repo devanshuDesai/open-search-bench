@@ -1,0 +1,4 @@
+# STDIN=/home/dev/wb/gate/sql/top10-and-clean.sql /home/dev/wb/gate/pg-d6off/bin/postgres --single -D /home/dev/wb/gate/data-d6off.2 gate STDIN=/home/dev/wb/gate/attr-sql/top10-and-clean-all.sql /home/dev/wb/gate/pg-d6off/bin/postgres --single -D /home/dev/wb/gate/data-d6off.2 gate STDIN=/home/dev/wb/gate/sql/top10-and-clean.open.sql /home/dev/wb/gate/pg-d6off/bin/postgres --single -D /home/dev/wb/gate/data-d6off.2 gate STDIN=/home/dev/wb/gate/attr-sql/top10-and-clean-all.open.sql /home/dev/wb/gate/pg-d6off/bin/postgres --single -D /home/dev/wb/gate/data-d6off.2 gate
+0 506,669,585 519,518,983 1.0254
+1 506,669,599 519,518,443 1.0254
+median A 506,669,592  B 519,518,713  B/A 1.0254

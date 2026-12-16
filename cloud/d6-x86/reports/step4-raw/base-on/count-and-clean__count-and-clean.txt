@@ -1,0 +1,4 @@
+# STDIN=/home/dev/wb/gate/sql/count-and-clean.sql /home/dev/wb/gate/pg-d6base/bin/postgres --single -D /home/dev/wb/gate/data-d6base gate STDIN=/home/dev/wb/gate/sql/count-and-clean.sql /home/dev/wb/gate/pg-d6on/bin/postgres --single -D /home/dev/wb/gate/data-d6on gate STDIN=/home/dev/wb/gate/sql/count-and-clean.open.sql /home/dev/wb/gate/pg-d6base/bin/postgres --single -D /home/dev/wb/gate/data-d6base gate STDIN=/home/dev/wb/gate/sql/count-and-clean.open.sql /home/dev/wb/gate/pg-d6on/bin/postgres --single -D /home/dev/wb/gate/data-d6on gate
+0 845,305,470 845,208,466 0.9999
+1 845,313,049 845,207,236 0.9999
+median A 845,309,260  B 845,207,851  B/A 0.9999

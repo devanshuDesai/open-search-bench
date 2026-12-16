@@ -1,0 +1,4 @@
+# STDIN=/home/dev/wb/gate/sql/plan-top10-or-churned.sql /home/dev/wb/gate/pg-d6off/bin/postgres --single -D /home/dev/wb/gate/data-d6off gate STDIN=/home/dev/wb/gate/attr-sql/plan-top10-or-churned-max_parallel_workers.sql /home/dev/wb/gate/pg-d6off/bin/postgres --single -D /home/dev/wb/gate/data-d6off gate STDIN=/home/dev/wb/gate/sql/plan-top10-or-churned.open.sql /home/dev/wb/gate/pg-d6off/bin/postgres --single -D /home/dev/wb/gate/data-d6off gate STDIN=/home/dev/wb/gate/attr-sql/plan-top10-or-churned-max_parallel_workers.open.sql /home/dev/wb/gate/pg-d6off/bin/postgres --single -D /home/dev/wb/gate/data-d6off gate
+0 1,326,523,969 1,327,028,174 1.0004
+1 1,326,523,822 1,327,013,605 1.0004
+median A 1,326,523,896  B 1,327,020,890  B/A 1.0004

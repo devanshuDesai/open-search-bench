@@ -1,0 +1,4 @@
+# STDIN=/home/dev/wb/gate/sql/two-field-order.sql /home/dev/wb/gate/pg-d6off/bin/postgres --single -D /home/dev/wb/gate/data-d6off gate STDIN=/home/dev/wb/gate/sql/two-field-order-enable_index_only.sql /home/dev/wb/gate/pg-d6off/bin/postgres --single -D /home/dev/wb/gate/data-d6off gate STDIN=/home/dev/wb/gate/sql/two-field-order.open.sql /home/dev/wb/gate/pg-d6off/bin/postgres --single -D /home/dev/wb/gate/data-d6off gate STDIN=/home/dev/wb/gate/sql/two-field-order-enable_index_only.open.sql /home/dev/wb/gate/pg-d6off/bin/postgres --single -D /home/dev/wb/gate/data-d6off gate
+0 642,725,053 646,491,007 1.0059
+1 642,723,807 646,491,055 1.0059
+median A 642,724,430  B 646,491,031  B/A 1.0059

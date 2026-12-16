@@ -1,0 +1,4 @@
+# STDIN=/home/dev/wb/gate/sql/plan-count-or-clean.sql /home/dev/wb/gate/pg-d6off/bin/postgres --single -D /home/dev/wb/gate/data-d6off.2 gate STDIN=/home/dev/wb/gate/attr-sql/plan-count-or-clean-max_parallel_workers.sql /home/dev/wb/gate/pg-d6off/bin/postgres --single -D /home/dev/wb/gate/data-d6off.2 gate STDIN=/home/dev/wb/gate/sql/plan-count-or-clean.open.sql /home/dev/wb/gate/pg-d6off/bin/postgres --single -D /home/dev/wb/gate/data-d6off.2 gate STDIN=/home/dev/wb/gate/attr-sql/plan-count-or-clean-max_parallel_workers.open.sql /home/dev/wb/gate/pg-d6off/bin/postgres --single -D /home/dev/wb/gate/data-d6off.2 gate
+0 1,070,722,342 1,070,722,559 1.0000
+1 1,070,722,533 1,070,721,962 1.0000
+median A 1,070,722,438  B 1,070,722,260  B/A 1.0000

@@ -1,0 +1,4 @@
+# STDIN=/home/dev/wb/gate/sql/top10-and-churned.sql /home/dev/wb/gate/pg-d6off/bin/postgres --single -D /home/dev/wb/gate/data-d6off.3 gate STDIN=/home/dev/wb/gate/sql/top10-and-churned-enable_join_limit_hint.sql /home/dev/wb/gate/pg-d6off/bin/postgres --single -D /home/dev/wb/gate/data-d6off.3 gate STDIN=/home/dev/wb/gate/sql/top10-and-churned.open.sql /home/dev/wb/gate/pg-d6off/bin/postgres --single -D /home/dev/wb/gate/data-d6off.3 gate STDIN=/home/dev/wb/gate/sql/top10-and-churned-enable_join_limit_hint.open.sql /home/dev/wb/gate/pg-d6off/bin/postgres --single -D /home/dev/wb/gate/data-d6off.3 gate
+0 529,661,551 529,661,936 1.0000
+1 529,669,857 529,662,196 1.0000
+median A 529,665,704  B 529,662,066  B/A 1.0000

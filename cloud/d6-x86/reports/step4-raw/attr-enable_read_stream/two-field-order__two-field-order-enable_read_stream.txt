@@ -1,0 +1,4 @@
+# STDIN=/home/dev/wb/gate/sql/two-field-order.sql /home/dev/wb/gate/pg-d6off/bin/postgres --single -D /home/dev/wb/gate/data-d6off.2 gate STDIN=/home/dev/wb/gate/sql/two-field-order-enable_read_stream.sql /home/dev/wb/gate/pg-d6off/bin/postgres --single -D /home/dev/wb/gate/data-d6off.2 gate STDIN=/home/dev/wb/gate/sql/two-field-order.open.sql /home/dev/wb/gate/pg-d6off/bin/postgres --single -D /home/dev/wb/gate/data-d6off.2 gate STDIN=/home/dev/wb/gate/sql/two-field-order-enable_read_stream.open.sql /home/dev/wb/gate/pg-d6off/bin/postgres --single -D /home/dev/wb/gate/data-d6off.2 gate
+0 642,744,646 655,430,813 1.0197
+1 642,744,457 655,438,636 1.0197
+median A 642,744,552  B 655,434,724  B/A 1.0197

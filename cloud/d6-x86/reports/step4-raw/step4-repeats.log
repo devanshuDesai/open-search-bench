@@ -1,0 +1,11 @@
+11:54:42 attr-enable_index_only top10-or-clean vs top10-or-clean-enable_index_only.repeat1: median A 778,778,164  B 782,542,220  B/A 1.0048 (40s, rc 0)
+11:54:42 base-on top10-or-clean vs top10-or-clean.repeat1: median A 794,067,690  B 798,106,802  B/A 1.0051 (40s, rc 0)
+11:55:24 base-on top10-or-churned vs top10-or-churned.repeat1: median A 828,295,563  B 831,647,658  B/A 1.0040 (41s, rc 0)
+11:55:24 attr-enable_index_only top10-or-churned vs top10-or-churned-enable_index_only.repeat1: median A 814,095,902  B 817,864,423  B/A 1.0046 (42s, rc 0)
+11:56:03 attr-enable_index_only two-field-order vs two-field-order-enable_index_only.repeat1: median A 642,724,430  B 646,491,031  B/A 1.0059 (39s, rc 0)
+11:56:44 attr-enable_index_only two-field-other vs two-field-other-enable_index_only.repeat1: median A 795,455,461  B 799,226,965  B/A 1.0047 (41s, rc 0)
+11:57:55 attr-enable_generic_order_pushdown plan-sparse vs plan-sparse-enable_generic_order_pushdown.repeat1: median A 1,333,976,809  B 1,339,522,950  B/A 1.0042 (71s, rc 0)
+11:59:06 attr-enable_generic_order_pushdown plan-top10-and-churned vs plan-top10-and-churned-enable_generic_order_pushdown.repeat1: median A 1,314,925,166  B 1,320,202,616  B/A 1.0040 (71s, rc 0)
+12:00:18 attr-enable_generic_order_pushdown plan-top10-or-churned vs plan-top10-or-churned-enable_generic_order_pushdown.repeat1: median A 1,326,764,876  B 1,332,588,282  B/A 1.0044 (72s, rc 0)
+12:01:31 attr-enable_generic_order_pushdown plan-two-field-other vs plan-two-field-other-enable_generic_order_pushdown.repeat1: median A 1,334,802,508  B 1,341,086,398  B/A 1.0047 (73s, rc 0)
+repeats done

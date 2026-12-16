@@ -1,0 +1,4 @@
+# STDIN=/home/dev/wb/gate/sql/two-field-order.sql /home/dev/wb/gate/pg-d6off/bin/postgres --single -D /home/dev/wb/gate/data-d6off.3 gate STDIN=/home/dev/wb/gate/sql/two-field-order-enable_pending_reuse.sql /home/dev/wb/gate/pg-d6off/bin/postgres --single -D /home/dev/wb/gate/data-d6off.3 gate STDIN=/home/dev/wb/gate/sql/two-field-order.open.sql /home/dev/wb/gate/pg-d6off/bin/postgres --single -D /home/dev/wb/gate/data-d6off.3 gate STDIN=/home/dev/wb/gate/sql/two-field-order-enable_pending_reuse.open.sql /home/dev/wb/gate/pg-d6off/bin/postgres --single -D /home/dev/wb/gate/data-d6off.3 gate
+0 642,735,741 642,730,714 1.0000
+1 642,737,279 642,730,540 1.0000
+median A 642,736,510  B 642,730,627  B/A 1.0000

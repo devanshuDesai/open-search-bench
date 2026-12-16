@@ -1,0 +1,4 @@
+# STDIN=/home/dev/wb/gate/sql/two-field-other.sql /home/dev/wb/gate/pg-d6base/bin/postgres --single -D /home/dev/wb/gate/data-d6base gate STDIN=/home/dev/wb/gate/sql/two-field-other.sql /home/dev/wb/gate/pg-d6on/bin/postgres --single -D /home/dev/wb/gate/data-d6on gate STDIN=/home/dev/wb/gate/sql/two-field-other.open.sql /home/dev/wb/gate/pg-d6base/bin/postgres --single -D /home/dev/wb/gate/data-d6base gate STDIN=/home/dev/wb/gate/sql/two-field-other.open.sql /home/dev/wb/gate/pg-d6on/bin/postgres --single -D /home/dev/wb/gate/data-d6on gate
+0 812,115,208 813,942,577 1.0023
+1 812,123,098 813,942,523 1.0022
+median A 812,119,153  B 813,942,550  B/A 1.0022

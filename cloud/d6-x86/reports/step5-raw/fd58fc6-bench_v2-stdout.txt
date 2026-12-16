@@ -1,0 +1,232 @@
+instructions	two-field/order-field/top10	17108548
+two-field/order-field    top10     20 queries      317.1 qps  p99    9.126 ms        855619 instr/query
+instructions	two-field/order-field/count	6490753
+two-field/order-field    count     20 queries      520.3 qps  p99    2.833 ms        324715 instr/query
+instructions	two-field/other-field/top10	17261945
+two-field/other-field    top10     20 queries      323.1 qps  p99    7.124 ms        863284 instr/query
+instructions	two-field/other-field/count	6434196
+two-field/other-field    count     20 queries      644.8 qps  p99    2.132 ms        321895 instr/query
+instructions	two-field/both/top10	34943945
+two-field/both           top10     20 queries      161.2 qps  p99   18.014 ms       1747378 instr/query
+instructions	two-field/both/count	11547323
+two-field/both           count     20 queries      412.2 qps  p99    4.904 ms        577549 instr/query
+ordered/limit10-hinted      20 queries     14.792 ms mean  p50   15.992 ms  p99   25.151 ms
+ordered/limit10-group-pull    20 queries     18.985 ms mean  p50   20.576 ms  p99   34.794 ms
+ordered/limit10-group-pull rows pulled per query 57.3
+ordered/50k-120k matches: 13 runs, hinted 18.397 ms, group pull 24.596 ms (1.34x), 81 rows pulled
+ordered/heaviest: 94697 matches, hinted 14.816 ms, group pull 20.576 ms (1.39x) for 97 rows
+ordered/heaviest: 91184 matches, hinted 17.333 ms, group pull 22.979 ms (1.33x) for 91 rows
+ordered/heaviest: 89295 matches, hinted 16.335 ms, group pull 30.043 ms (1.84x) for 95 rows
+ordered/heaviest: 85809 matches, hinted 25.151 ms, group pull 34.898 ms (1.39x) for 93 rows
+ordered/heaviest: 84159 matches, hinted 25.769 ms, group pull 34.794 ms (1.35x) for 83 rows
+instructions	covered/price<100.00/top10	39101817
+covered/price<100.00     top10     20 queries      150.3 qps  p99   16.317 ms       1955266 instr/query
+instructions	covered/price<100.00/count	373889394
+covered/price<100.00     count     20 queries       15.8 qps  p99  105.720 ms      18694654 instr/query
+instructions	covered/price-in/top10	2422364115
+covered/price-in         top10     20 queries        2.4 qps  p99  707.626 ms     121118402 instr/query
+instructions	covered/price-in/count	2402546340
+covered/price-in         count     20 queries        2.3 qps  p99  717.043 ms     120127505 instr/query
+covered/order-by-price      20 queries     11.700 ms mean  (200 results)
+covered/sum-min-max         20 queries    441.586 ms mean  (20 results)
+covered/group-by-int        20 queries   1383.001 ms mean  (661219 results)
+covered/group-by-price      20 queries   1828.644 ms mean  (1077610 results)
+instructions	sparse-field/top10	7037743
+sparse-field             top10     20 queries      694.9 qps  p99    2.998 ms        352078 instr/query
+instructions	sparse-field/count	4848560
+sparse-field             count     20 queries      743.2 qps  p99    2.130 ms        242616 instr/query
+instructions	filtered/leaf-and-int<100/top10	33729898
+filtered/leaf-and-int<100 top10     20 queries      163.4 qps  p99   13.888 ms       1686666 instr/query
+instructions	filtered/leaf-and-int<100/count	71671837
+filtered/leaf-and-int<100 count     20 queries       68.1 qps  p99   23.945 ms       3583792 instr/query
+instructions	filtered/leaf-and-int<1000/top10	17111654
+filtered/leaf-and-int<1000 top10     20 queries      304.2 qps  p99   10.169 ms        855767 instr/query
+instructions	filtered/leaf-and-int<1000/count	6496905
+filtered/leaf-and-int<1000 count     20 queries      647.9 qps  p99    2.010 ms        325024 instr/query
+instructions	one-field/or-of-leaves/top10	17103572
+one-field/or-of-leaves   top10     20 queries      325.4 qps  p99    8.924 ms        855358 instr/query
+instructions	one-field/or-of-leaves/count	6495265
+one-field/or-of-leaves   count     20 queries      648.5 qps  p99    2.006 ms        324945 instr/query
+instructions	one-field/and-leaf/top10	3630925
+one-field/and-leaf       top10     20 queries     1373.1 qps  p99    1.735 ms        181722 instr/query
+instructions	one-field/and-leaf/count	5150404
+one-field/and-leaf       count     20 queries      508.0 qps  p99    5.329 ms        257698 instr/query
+instructions	one-field/and-of-leaves/top10	3631079
+one-field/and-of-leaves  top10     20 queries     1231.3 qps  p99    1.673 ms        181732 instr/query
+instructions	one-field/and-of-leaves/count	5151985
+one-field/and-of-leaves  count     20 queries      529.5 qps  p99    4.341 ms        257778 instr/query
+instructions	tin/phrase2/top10	13909981
+tin/phrase2              top10     20 queries      402.0 qps  p99    7.655 ms        695686 instr/query
+instructions	tin/phrase2/count	101674507
+tin/phrase2              count     20 queries       63.2 qps  p99   31.596 ms       5083918 instr/query
+instructions	tin/phrase3/top10	21038071
+tin/phrase3              top10     16 queries      212.4 qps  p99   20.021 ms       1315070 instr/query
+instructions	tin/phrase3/count	79523414
+tin/phrase3              count     16 queries       52.3 qps  p99   21.684 ms       4970400 instr/query
+instructions	tin/slop2/top10	51826501
+tin/slop2                top10     20 queries       89.3 qps  p99   25.521 ms       2591523 instr/query
+instructions	tin/slop2/count	330802281
+tin/slop2                count     20 queries       17.8 qps  p99  139.288 ms      16540309 instr/query
+instructions	tin/near5/top10	60100374
+tin/near5                top10     20 queries       76.9 qps  p99   25.888 ms       3005217 instr/query
+instructions	tin/near5/count	429891539
+tin/near5                count     20 queries       13.2 qps  p99  148.109 ms      21494772 instr/query
+instructions	tin/then0-then3/top10	79575737
+tin/then0-then3          top10     16 queries       52.8 qps  p99   50.205 ms       4973689 instr/query
+instructions	tin/then0-then3/count	325271792
+tin/then0-then3          count     16 queries       14.6 qps  p99   75.076 ms      20329692 instr/query
+instructions	tin/near10-in-first100/top10	66846522
+tin/near10-in-first100   top10     20 queries       44.4 qps  p99   47.265 ms       3342531 instr/query
+instructions	tin/near10-in-first100/count	434497488
+tin/near10-in-first100   count     20 queries       11.8 qps  p99  150.998 ms      21725069 instr/query
+instructions	tin/enclosed-by-near20/top10	81870466
+tin/enclosed-by-near20   top10     16 queries       42.0 qps  p99   56.678 ms       5117100 instr/query
+instructions	tin/enclosed-by-near20/count	403724074
+tin/enclosed-by-near20   count     16 queries       10.8 qps  p99  184.886 ms      25232959 instr/query
+instructions	tin/phrase-prefix/top10	1195837373
+tin/phrase-prefix        top10     14 queries        2.8 qps  p99 1070.426 ms      85417161 instr/query
+instructions	tin/phrase-prefix/count	1592852244
+tin/phrase-prefix        count     14 queries        2.1 qps  p99  986.303 ms     113775364 instr/query
+instructions	tin/prefix4/top10	11429905
+tin/prefix4              top10     15 queries      190.8 qps  p99    9.708 ms        762191 instr/query
+instructions	tin/prefix4/count	10054203
+tin/prefix4              count     15 queries      216.9 qps  p99    9.018 ms        670476 instr/query
+instructions	tin/suffix3/top10	218942969
+tin/suffix3              top10     18 queries       24.7 qps  p99  107.758 ms      12163688 instr/query
+instructions	tin/suffix3/count	216594426
+tin/suffix3              count     18 queries       25.1 qps  p99  107.466 ms      12033212 instr/query
+instructions	tin/matches/top10	3337543
+tin/matches              top10     18 queries      734.8 qps  p99    1.859 ms        185598 instr/query
+instructions	tin/matches/count	1958938
+tin/matches              count     18 queries     1043.6 qps  p99    1.261 ms        109007 instr/query
+instructions	tin/range/top10	22341863
+tin/range                top10     20 queries      226.2 qps  p99   21.904 ms       1117261 instr/query
+instructions	tin/range/count	20639984
+tin/range                count     20 queries      244.7 qps  p99   22.392 ms       1032167 instr/query
+instructions	tin/fuzzy2~/top10	95071909
+tin/fuzzy2~              top10     15 queries       19.5 qps  p99  186.613 ms       6338329 instr/query
+instructions	tin/fuzzy2~/count	14864347
+tin/fuzzy2~              count     15 queries      288.7 qps  p99   11.778 ms        991149 instr/query
+instructions	tin/a*/top10	2679009145
+tin/a*                   top10     20 queries        2.2 qps  p99  788.535 ms     133950628 instr/query
+instructions	tin/a*/count	2675662025
+tin/a*                   count     20 queries        2.1 qps  p99  879.980 ms     133783270 instr/query
+instructions	tin/a*-and-b*/top10	89598378248
+tin/a*-and-b*            top10     14 queries        0.1 qps  p99 28506.907 ms    6399884366 instr/query
+instructions	tin/a*-and-b*/count	89596663582
+tin/a*-and-b*            count     14 queries        0.1 qps  p99 29149.918 ms    6399761888 instr/query
+instructions	tin/a*-near3-b*/top10	130188655097
+tin/a*-near3-b*          top10     14 queries        0.0 qps  p99 47325.246 ms    9299189868 instr/query
+instructions	tin/a*-near3-b*/count	130184683698
+tin/a*-near3-b*          count     14 queries        0.0 qps  p99 50223.385 ms    9298906196 instr/query
+instructions	tin/near5-chain-within30/top10	85886692
+tin/near5-chain-within30 top10     12 queries       33.2 qps  p99   61.686 ms       7157458 instr/query
+instructions	tin/near5-chain-within30/count	174642614
+tin/near5-chain-within30 count     12 queries       19.6 qps  p99   93.457 ms      14553781 instr/query
+instructions	tin/allof5-near10/top10	86863881
+tin/allof5-near10        top10     12 queries       34.9 qps  p99   67.387 ms       7238892 instr/query
+instructions	tin/allof5-near10/count	205682373
+tin/allof5-near10        count     12 queries       18.0 qps  p99  119.931 ms      17140432 instr/query
+instructions	tin/allof4-within20/top10	99944715
+tin/allof4-within20      top10     12 queries       36.3 qps  p99   54.032 ms       8328958 instr/query
+instructions	tin/allof4-within20/count	246256519
+tin/allof4-within20      count     12 queries       15.2 qps  p99  104.350 ms      20521616 instr/query
+instructions	tin/list5-near10-list3/top10	827285328
+tin/list5-near10-list3   top10     12 queries        3.7 qps  p99  958.775 ms      68940662 instr/query
+instructions	tin/list5-near10-list3/count	2392912963
+tin/list5-near10-list3   count     12 queries        1.4 qps  p99 1182.065 ms     199409636 instr/query
+instructions	qs-boost/w0^2-w1/top10	4855501
+qs-boost/w0^2-w1         top10     20 queries     1121.9 qps  p99    2.085 ms        242956 instr/query
+instructions	qs-boost/w0^2-w1/count	3774189
+qs-boost/w0^2-w1         count     20 queries      657.0 qps  p99    2.058 ms        188882 instr/query
+instructions	qs-boost/(w0-w1)^-0.5/top10	43169705
+qs-boost/(w0-w1)^-0.5    top10     20 queries      111.2 qps  p99   25.339 ms       2158672 instr/query
+instructions	qs-boost/(w0-w1)^-0.5/count	17547889
+qs-boost/(w0-w1)^-0.5    count     20 queries      271.0 qps  p99    7.315 ms        877574 instr/query
+instructions	qs-const/w0^=1/top10	3590191
+qs-const/w0^=1           top10     20 queries      415.6 qps  p99    5.642 ms        179684 instr/query
+instructions	qs-const/w0^=1/count	1994291
+qs-const/w0^=1           count     20 queries      647.5 qps  p99    4.916 ms         99894 instr/query
+instructions	qs-atleast/2-of-4/top10	41887614
+qs-atleast/2-of-4        top10     12 queries       68.8 qps  p99   20.550 ms       3490847 instr/query
+instructions	qs-atleast/2-of-4/count	19505520
+qs-atleast/2-of-4        count     12 queries      118.8 qps  p99    8.857 ms       1625677 instr/query
+instructions	qs-atleast/3-of-8/top10	27851869
+qs-atleast/3-of-8        top10      4 queries       37.2 qps  p99   32.308 ms       6963495 instr/query
+instructions	qs-atleast/3-of-8/count	10799424
+qs-atleast/3-of-8        count      4 queries       72.6 qps  p99   13.786 ms       2700376 instr/query
+instructions	qs-atleast/2-of-3-near10/top10	408295938
+qs-atleast/2-of-3-near10 top10     12 queries        7.5 qps  p99  226.747 ms      34024891 instr/query
+instructions	qs-atleast/2-of-3-near10/count	1283484049
+qs-atleast/2-of-3-near10 count     12 queries        2.8 qps  p99  642.426 ms     106957240 instr/query
+instructions	qs-cmp/w0-w1/top10	4834402
+qs-cmp/w0-w1             top10     20 queries     1121.2 qps  p99    1.864 ms        241904 instr/query
+instructions	qs-cmp/w0-w1/count	3771811
+qs-cmp/w0-w1             count     20 queries      615.7 qps  p99    2.354 ms        188762 instr/query
+instructions	qs-cmp/w0/top10	8289150
+qs-cmp/w0                top10     20 queries      602.0 qps  p99    8.792 ms        414636 instr/query
+instructions	qs-cmp/w0/count	143381
+qs-cmp/w0                count     20 queries    22184.7 qps  p99    0.067 ms          7363 instr/query
+instructions	qs-cmp/or4/top10	10933775
+qs-cmp/or4               top10     12 queries      314.2 qps  p99    6.379 ms        911356 instr/query
+instructions	qs-cmp/or4/count	3871058
+qs-cmp/or4               count     12 queries      621.1 qps  p99    1.922 ms        322808 instr/query
+covered build 450.324 s, 56952264 bytes
+instructions	covered/build	88388703490
+bytes	covered	56952264
+instructions	covered/int<100/top10	36798368
+covered/int<100                  top10     20 queries      165.8 qps
+instructions	covered/int<100/count	80174534
+covered/int<100                  count     20 queries       67.7 qps
+instructions	covered/ts-range/top10	27969290
+covered/ts-range                 top10     20 queries      187.7 qps
+instructions	covered/ts-range/count	105075904
+covered/ts-range                 count     20 queries       46.5 qps
+instructions	covered/keyword-in/top10	61466263
+covered/keyword-in               top10     20 queries       84.3 qps
+instructions	covered/keyword-in/count	188342259
+covered/keyword-in               count     20 queries       29.0 qps
+instructions	covered/order-by-ts/top10	38960631
+covered/order-by-ts              top10     20 queries      100.2 qps
+instructions	covered/order-by-ts/count	6217210
+covered/order-by-ts              count     20 queries      626.4 qps
+instructions	covered/order-by-price/top10	60909427
+covered/order-by-price           top10     20 queries       56.9 qps
+instructions	covered/order-by-price/count	67772239
+covered/order-by-price           count     20 queries       92.4 qps
+instructions	covered/tag-any/top10	138357917
+covered/tag-any                  top10     20 queries       39.9 qps
+instructions	covered/tag-any/count	581826651
+covered/tag-any                  count     20 queries        8.4 qps
+instructions	covered/tags-overlap/top10	111774137
+covered/tags-overlap             top10     20 queries       48.5 qps
+instructions	covered/tags-overlap/count	610186089
+covered/tags-overlap             count     20 queries        8.9 qps
+instructions	covered/during-overlaps/top10	185053773
+covered/during-overlaps          top10     20 queries       25.1 qps
+instructions	covered/during-overlaps/count	870430822
+covered/during-overlaps          count     20 queries        5.7 qps
+instructions	covered/order-by-during/top10	907150111
+covered/order-by-during          top10     20 queries        5.7 qps
+instructions	covered/order-by-during/count	6215871
+covered/order-by-during          count     20 queries      663.9 qps
+instructions	covered/count/agg	467453283
+covered/count                    agg       20 runs          13.6 qps
+instructions	covered/one-key-sum/agg	2828877811
+covered/one-key-sum              agg       20 runs           1.8 qps
+instructions	covered/group-keyword/agg	1570183339
+covered/group-keyword            agg       20 runs           3.5 qps
+instructions	covered/two-keys/agg	6682516049
+covered/two-keys                 agg       20 runs           0.7 qps
+instructions	covered/date-bin/agg	1970737957
+covered/date-bin                 agg       20 runs           2.6 qps
+instructions	covered/count-distinct/agg	4414294269
+covered/count-distinct           agg       20 runs           1.1 qps
+instructions	covered/percentile-cont/agg	2727307746
+covered/percentile-cont          agg       20 runs           1.9 qps
+instructions	covered/moments/agg	2917731574
+covered/moments                  agg       20 runs           1.6 qps
+instructions	covered/facet-tags/agg	2322002554
+covered/facet-tags               agg       20 runs           2.3 qps
+instructions	covered/facets-top10/top10	972983603
+covered/facets-top10             top10     20 queries        5.5 qps
