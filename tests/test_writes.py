@@ -712,7 +712,7 @@ class StubConn:
         "backend_merges": (tuple(range(len(writes.MERGE_COLUMNS))), list(writes.MERGE_COLUMNS)),
         "measure_waits": ((0, 0, 0, 0), ["waits", "wait_us", "flushes", "flush_us"]),
         "segment_count": ((4,), ["segment_count"]),
-        "measure_manifest_state": ((7, 4), ["generation", "segments"]),
+        "measure_manifest_state": ((7, 4, -5, 3 << 16, 4 << 16 | 120), ["generation", "segments", "incarnation", "head", "tail"]),
         "measure_page_accounting": ((10, 2, 1, 0, 0), ["reachable", "free", "retired", "in_flight", "unaccounted"]),
         "measure_scratch_peak": ((0,), ["measure_scratch_peak"]),
         "measure_heap_scope": ((100, 100), ["live", "peak"]),
@@ -924,8 +924,8 @@ def test_parallel_samples_checked(monkeypatch):
 
 
 class CaptureConn:
-    """A backend reading the capture (manifest generation, pending rows and bytes) from a shared
-    list of captures it walks through, and building the reference."""
+    """A backend reading the capture (incarnation, generation, head, tail: measure_manifest_state's
+    columns) from a shared list of captures it walks through, and building the reference."""
 
     def __init__(self, captures, complete=True):
         self.captures, self.complete, self.sql = captures, complete, []
@@ -933,11 +933,9 @@ class CaptureConn:
     def execute(self, sql, params=None):
         self.sql.append((sql, params))
         if "measure_manifest_state" in sql:
-            gen = self.captures[0][0]
-            self.row, self.description = (gen, 4), [types.SimpleNamespace(name=n) for n in ("generation", "segments")]
-        elif "index_info" in sql:
-            _, rows, b = self.captures.pop(0)
-            self.row = ({"pending": {"rows": rows, "bytes": b}},)
+            inc, gen, head, tail = self.captures.pop(0)
+            self.row = (gen, 4, inc, head, tail)
+            self.description = [types.SimpleNamespace(name=n) for n in ("generation", "segments", "incarnation", "head", "tail")]
         elif "measure_single_reference" in sql:
             self.row, self.description = (180, 120, self.complete), [types.SimpleNamespace(name=n) for n in ("peak", "retained", "complete")]
         return self
@@ -951,16 +949,18 @@ def test_reference_at_matched_capture():
     the first backend reads it unchanged after; a capture that moved is read again; never matched
     is invalid, never a guess."""
     have = tuples.OBSERVERS["head-m@T7"]
-    caps = [(5, 10, 100)] * 3
-    shared = list(caps)
+    cap = (-7, 5, 2 << 16 | 40, 9 << 16 | 300)
+    shared = [cap] * 3
     a, fresh = CaptureConn(shared), CaptureConn(shared)
     got = writes.matched_reference(a, fresh, have, "t")
-    assert got["invalid"] is None and got["capture"] == dict(zip(writes.CAPTURE_FIELDS, (5, 10, 100), strict=True)) and got["reference"]["complete"]
-    assert ("SELECT * FROM bitbm25.measure_single_reference(%s::regclass, %s, -1, -1)", ["t_idx", 5]) in fresh.sql
-    moved = [(5, 10, 100), (6, 11, 110), (6, 11, 110), (6, 11, 110), (6, 11, 110)]  # autovacuum moved it after the first read
+    assert got["invalid"] is None and got["capture"] == {"incarnation": -7, "generation": 5, "head": 2 << 16 | 40, "tail": 9 << 16 | 300}
+    assert got["reference"]["complete"]
+    assert ("SELECT * FROM bitbm25.measure_single_reference(%s::regclass, %s, %s, %s)", ["t_idx", 5, 2 << 16 | 40, 9 << 16 | 300]) in fresh.sql
+    later = (-7, 6, 9 << 16 | 300, 11 << 16 | 20)
+    moved = [cap, later, later, later, later]  # autovacuum moved it after the first read
     got = writes.matched_reference(CaptureConn(moved), CaptureConn(moved), have, "t")
-    assert got["invalid"] is None and got["capture"] == {"generation": 6, "pending_rows": 11, "pending_bytes": 110}
-    never = [(k, k, k) for k in range(20)]
+    assert got["invalid"] is None and got["capture"] == dict(zip(writes.CAPTURE_FIELDS, later, strict=True))
+    never = [(1, k, k, k) for k in range(20)]
     got = writes.matched_reference(CaptureConn(never), CaptureConn(never), have, "t")
     assert got["reference"] is None and got["invalid"] == "the reference's capture never matched in 3 tries"
 
@@ -1352,3 +1352,32 @@ def test_final_offer_not_counted(monkeypatch):
     assert c.statements < 100 and len(sc.starts) == 3  # no fifth offer; the fourth never ran
     assert (s["total"], s["invalid"], s["skipped"]) == (3, 0, 0), s
     assert tuples.ROW["reader_memory_heap"].invalid(summary._writes_ctx({"samples": s})) is None
+
+
+# ---- follow-up: capture identity ----
+
+
+def test_capture_is_r25_identity():
+    """R25: a capture is (incarnation, generation, head, tail), read alike on both measure builds.
+    Two captures differing only in the pending list's head, or only in its tail, are different
+    captures: the reference is never matched across them (rows and bytes alike don't make them
+    the same), and a different incarnation (the index reset) isn't the same capture either."""
+    have = tuples.OBSERVERS["w0m"]
+    assert writes.CAPTURE_FIELDS == ("incarnation", "generation", "head", "tail")
+    base = (-7, 5, 2 << 16 | 40, 9 << 16 | 300)
+    for i, other in ((2, 2 << 16 | 48), (3, 9 << 16 | 308), (3, 10 << 16 | 300), (0, 8)):
+        moved = list(base)
+        moved[i] = other
+        alternate = [base, tuple(moved)] * 10  # backend `a` reads one, the fresh backend the other
+        got = writes.matched_reference(CaptureConn(alternate), CaptureConn(alternate), have, "t")
+        assert got["reference"] is None and got["invalid"] == "the reference's capture never matched in 3 tries", (i, other)
+
+
+def test_capture_needs_the_capture_columns():
+    """A measure build whose measure_manifest_state lacks R25's columns (an install from before
+    them) is refused by name, never matched on fewer fields."""
+    c = CaptureConn([])
+    c.execute = lambda sql, params=None: types.SimpleNamespace(
+        fetchone=lambda: (5, 4), description=[types.SimpleNamespace(name=n) for n in ("generation", "segments")])
+    with pytest.raises(RuntimeError, match="incarnation, head, tail"):
+        writes.capture(c, "t")

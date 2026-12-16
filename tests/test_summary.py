@@ -54,7 +54,7 @@ def writes_record(binary="w0", *, tuple_text="off,off,off,4", positions=False, i
     rs = readers if readers is not None else [reader("top10"), reader("count")]
     out.update({
         "command": "writes", "positions": positions, "samples": samples or {"total": 10, "invalid": 0, "fraction": 0.0, "reasons": {}, "skipped": 0},
-        "quiesced": {"capture": {"generation": 3, "pending_rows": 10, "pending_bytes": 100}, "invalid": None, "pause_s": 1.0}, "binary": binary, "build": "measure" if "-m" in binary or binary == "w0m" else "release",
+        "quiesced": {"capture": {"incarnation": -7, "generation": 3, "head": 2 << 16, "tail": 4 << 16 | 120}, "invalid": None, "pause_s": 1.0}, "binary": binary, "build": "measure" if "-m" in binary or binary == "w0m" else "release",
         "tuple": tuple_text, "index": "CREATE INDEX ...", "settings": read_back(binary, tuple_text),
         "build_s": 1.0, "end_s": 0.2, "completed": True, "invalid": invalid or {}, "wal": {}, "wal_per_row": 100.0, "all_wal_per_row": 300.0,
         "debt": {"segments": 9, "pending_bytes": 10, "dead_tuples": 0}, "segments_after_build": 4, "size_after_vacuum": 8192 * 110,

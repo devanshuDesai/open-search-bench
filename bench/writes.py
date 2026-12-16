@@ -1079,28 +1079,29 @@ def count_after(conn, have: set[str]) -> dict:
     return out
 
 
-# R25 identifies a capture by (incarnation, generation, head, tail). Neither measure build's observers
-# expose the incarnation or the pending list's head and tail: measure_manifest_state gives generation
-# and segments on W0m and on head alike, index_info the pending list's rows and bytes. So both sides
-# identify it by what both give, alike: the generation and the pending list's rows and bytes (within
-# one generation the list only grows at its tail, and a flush or merge moves the generation).
-CAPTURE_FIELDS = ("generation", "pending_rows", "pending_bytes")
+# R25 identifies a capture by (incarnation, generation, head, tail): measure_manifest_state gives
+# them on both measure builds alike (W0m and head: the metapage's incarnation as an int8, the
+# pending list's head and tail as ordinal << 16 | offset).
+CAPTURE_FIELDS = ("incarnation", "generation", "head", "tail")
 
 
 def capture(conn, table: str) -> tuple:
-    """The capture a backend sees (R25), as CAPTURE_FIELDS (measure builds)."""
-    idx = _index(table)
-    gen = int(_cols(conn.execute("SELECT * FROM bitbm25.measure_manifest_state(%s::regclass)", [idx]))["generation"])
-    pend = conn.execute(INFO, [idx]).fetchone()[0]["pending"]
-    return (gen, int(pend["rows"]), int(pend["bytes"]))
+    """The capture a backend sees (R25), as CAPTURE_FIELDS (measure builds). A build whose
+    measure_manifest_state lacks them is refused, never matched on fewer fields."""
+    st = _cols(conn.execute("SELECT * FROM bitbm25.measure_manifest_state(%s::regclass)", [_index(table)]))
+    if missing := [f for f in CAPTURE_FIELDS if f not in st]:
+        raise RuntimeError(f"measure_manifest_state has no {', '.join(missing)}: a measure build from before R25's capture columns")
+    return tuple(int(st[f]) for f in CAPTURE_FIELDS)
 
 
-def reference(conn, have: set[str], table: str, generation: int = -1) -> dict | None:
-    """R25's reference, in a fresh backend: the single-segment build over the capture at
-    `generation` (head and tail -1: the metapage's own, so the writers must be paused)."""
+def reference(conn, have: set[str], table: str, at: tuple | None = None) -> dict | None:
+    """R25's reference, in a fresh backend: the single-segment build over the capture `at`
+    (CAPTURE_FIELDS), incomplete if the index is no longer at it; None: the metapage's own
+    generation, head and tail (-1), so the writers must be paused."""
     if "measure_single_reference" not in have:
         return None
-    return _cols(conn.execute("SELECT * FROM bitbm25.measure_single_reference(%s::regclass, %s, -1, -1)", [_index(table), generation]))
+    _, generation, head, tail = at or (None, -1, -1, -1)
+    return _cols(conn.execute("SELECT * FROM bitbm25.measure_single_reference(%s::regclass, %s, %s, %s)", [_index(table), generation, head, tail]))
 
 
 def matched_reference(a, fresh, have: set[str], table: str, tries: int = 3) -> dict:
@@ -1112,7 +1113,7 @@ def matched_reference(a, fresh, have: set[str], table: str, tries: int = 3) -> d
         before = capture(a, table)
         if capture(fresh, table) != before:
             continue
-        ref = reference(fresh, have, table, before[0])
+        ref = reference(fresh, have, table, before)
         if capture(a, table) == before and ref and ref.get("complete"):
             return {"capture": dict(zip(CAPTURE_FIELDS, before, strict=True)), "reference": ref, "invalid": None}
     return {"capture": None, "reference": None, "invalid": f"the reference's capture never matched in {tries} tries"}
