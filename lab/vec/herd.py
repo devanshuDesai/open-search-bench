@@ -3,7 +3,7 @@ the proven index, all released together right after `pg_ctl restart`. Reports ea
 server log (log_min_messages = debug1 for the run), how many backends read the cache file whole and how many
 waited for another's read.
 
-    python -I lab/vec/herd.py            (PORT 28900, TABLE cohere_1m, N 64; the pg-fold cluster)
+    python -I lab/vec/herd.py            (PORT 28900, TABLE cohere_1m_s, N 64; the pg-fold cluster)
 
 The table's other vector indexes are marked invalid for the run (as conns.py does) and valid again after it."""
 import os, re, subprocess, sys, threading, time
@@ -13,11 +13,16 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 PORT = int(os.environ.get("PORT", "28900"))
 DSN = f"host=localhost port={PORT} user=bench dbname=postgres"
-T = os.environ.get("TABLE", "cohere_1m")
+T = os.environ.get("TABLE", "cohere_1m_s")
 N = int(os.environ.get("N", "64"))
 PG = Path(os.environ.get("VECBENCH_PG", "/root/vecbench/pg-fold")).expanduser().resolve()
 BIN, DATA = PG / "18.7" / "bin", PG / "data-18"
 AS = ["runuser", "-u", "vecbench", "--"] if os.geteuid() == 0 else []
+
+
+def text(x):
+    """A name as str: pg-fold's databases are SQL_ASCII, so psycopg returns bytes."""
+    return x.decode() if isinstance(x, (bytes, bytearray)) else x
 
 
 def pg_ctl(*args):
@@ -27,15 +32,15 @@ def pg_ctl(*args):
 def main():
     log_path = DATA / "server.log"
     with psycopg.connect(DSN, autocommit=True) as c:
-        idx = c.execute("SELECT x.relname, a.amname FROM pg_index i JOIN pg_class x ON x.oid = i.indexrelid JOIN pg_am a ON a.oid = x.relam "
-                        "WHERE i.indrelid = %s::regclass", (T,)).fetchall()
+        idx = [(text(a), text(b)) for a, b in c.execute("SELECT x.relname, a.amname FROM pg_index i JOIN pg_class x ON x.oid = i.indexrelid "
+                                                        "JOIN pg_am a ON a.oid = x.relam WHERE i.indrelid = %s::regclass ORDER BY x.relname", (T,)).fetchall()]
         own = [r[0] for r in idx if r[1] == "proven"][0]
-        others = [r[0] for r in idx if r[1] in ("hnsw", "ivfflat", "vchordrq", "diskann")]
-        qs = [r[0] for r in c.execute(f"SELECT embedding::text FROM {T} ORDER BY id LIMIT %s OFFSET 1000", (N,)).fetchall()]
-        typ = c.execute("SELECT format_type(atttypid, atttypmod) FROM pg_attribute WHERE attrelid = %s::regclass AND attname = 'embedding'", (T,)).fetchone()[0]
+        others = [r[0] for r in idx if r[0] != own and r[1] in ("proven", "hnsw", "ivfflat", "vchordrq", "diskann")]
+        qs = [text(r[0]) for r in c.execute(f"SELECT embedding::text FROM {T} ORDER BY id LIMIT %s OFFSET 1000", (N,)).fetchall()]
+        typ = text(c.execute("SELECT format_type(atttypid, atttypmod) FROM pg_attribute WHERE attrelid = %s::regclass AND attname = 'embedding'", (T,)).fetchone()[0])
         flip = "UPDATE pg_index SET indisvalid = %s WHERE indexrelid = ANY(%s::regclass[])"
         c.execute(flip, (False, others))
-        preload = c.execute("SHOW proven.preload").fetchone()[0]
+        preload = text(c.execute("SELECT current_setting('proven.preload', true)").fetchone()[0])
     try:
         sql = f"SELECT id FROM {T} ORDER BY embedding <=> %s::{typ} LIMIT 10"
         pg_ctl("-m", "fast", "-w", "stop")
