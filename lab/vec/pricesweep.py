@@ -6,10 +6,10 @@ filter, a bitmap scan of the rows that pass and a sort can be far faster. Does t
 On pg-fold's `cohere_1m_s` (Cohere 1M as halfvec(768); the proven index on (embedding, tenant, tags) is the only
 vector index left valid, as in tenantmix.py), inside one transaction that is rolled back at the end:
 
-  served    (id * 7919) % 1000003 < X, with a B-tree on that expression made in the transaction and the table
+  served    (id::int8 * 7919) % 1000003 < X, with a B-tree on that expression made in the transaction and the table
             analyzed, so the planner's row estimate comes from statistics. The rows that pass are spread over the
             table, as a tenant's or a category's are.
-  unserved  (id * 7907) % 1000003 < X, no index: the planner guesses a third of the rows.
+  unserved  (id::int8 * 7907) % 1000003 < X, no index: the planner guesses a third of the rows.
 
 For X of 100 (0.01%) to 100,000 (10%), LIMIT 10, each plan is timed: the planner's own (auto), the proven scan
 (enable_bitmapscan, enable_seqscan and enable_sort off) and the rest (enable_indexscan off: a bitmap scan and a sort, or a
@@ -60,7 +60,7 @@ def run(a, own):
     lib = subprocess.run(["md5sum", str(tm.PG / "18.7/lib/postgresql/pg_proven.so")], capture_output=True, text=True).stdout[:8]
     with psycopg.connect(tm.DSN, autocommit=False) as c:
         qs = [tm.text(r[0]) for r in c.execute(f"SELECT embedding::text FROM {tm.T} WHERE id %% 400 = 9 LIMIT %s", (a.nq + 1,)).fetchall()]
-        c.execute(f"CREATE INDEX sweep_h ON {tm.T} (((id * 7919) % 1000003))")
+        c.execute(f"CREATE INDEX sweep_h ON {tm.T} (((id::int8 * 7919) % 1000003))")
         c.execute(f"ANALYZE {tm.T}")
         print(f"table {tm.T}, index {own} (library {lib}); {a.nq} timed queries a plan; LIMIT 10; "
               f"{'plans only' if a.explain else 'timed'}", flush=True)
@@ -71,7 +71,7 @@ def run(a, own):
                   f"{'other':6s} {'cost':>9s} {'ms':>8s} | best  differ")
             for kind_f, mult in (("served", 7919), ("unserved", 7907)):
                 for x in LEVELS if kind_f == "served" else LEVELS[1::2]:
-                    where = f"(id * {mult}) % 1000003 < {x}"
+                    where = f"(id::int8 * {mult}) % 1000003 < {x}"
                     sql1 = (f"SELECT id, embedding <=> %(q)s::halfvec(768) AS d FROM {tm.T} WHERE {where.replace('%', '%%')} "
                             f"ORDER BY embedding <=> %(q)s::halfvec(768) LIMIT 10")
                     rows = c.execute(f"SELECT count(*) FROM {tm.T} WHERE {where}").fetchone()[0]
