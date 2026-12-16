@@ -1228,21 +1228,41 @@ def reader_settings(c, cls: str, binary: str) -> None:
             c.execute("SET " + x)
 
 
-SAMPLE_BACKLOG = 64  # statements a reader's sampler may hold queued; one offered beyond is skipped and counted
+SAMPLE_BACKLOG = 64  # statements a reader's sampler may hold queued; one offered beyond is skipped
 
 
 class _Sampler:
     """A reader's sampler (R24, R25): its own thread and its own connection `sc`, so a sample never
     runs on the reader's clock or its connection. The reader offers every SAMPLE_EVERY-th statement
-    without waiting; the sampler runs them in order, and one offered with SAMPLE_BACKLOG already
-    queued is skipped and counted (`samples_skipped`)."""
+    without waiting and the sampler runs them in order, but only while the run lasts (`stop`, or
+    the reader's end): a sample never runs against the index after the write phase. A sample that
+    doesn't run is skipped: offered with SAMPLE_BACKLOG already queued (the sampler fell behind) or
+    still queued when the run ended. A skipped sample counts as an invalid one (R25's 10% rule),
+    since samples are skipped exactly when they're slow (S1)."""
 
-    def __init__(self, sc, have: set[str], table: str, sql: str, cls: str, out: dict):
-        self.sc, self.have, self.table, self.sql, self.cls, self.out = sc, have, table, sql, cls, out
+    BEHIND = "skipped: the sampler was behind"
+    ENDED = "skipped: not started before the run ended"
+
+    def __init__(self, sc, have: set[str], table: str, sql: str, cls: str, out: dict, stop=None):
+        self.sc, self.have, self.table, self.sql, self.cls, self.out, self.stop = sc, have, table, sql, cls, out, stop
         self.q: queue.Queue = queue.Queue(maxsize=SAMPLE_BACKLOG)
+        self.lock = threading.Lock()  # the reader's thread counts skips, this one samples
+        self.ended = threading.Event()
         self.error: Exception | None = None
         self.thread = threading.Thread(target=self._run, daemon=True)
         self.thread.start()
+
+    def _count(self, invalid: str | None, peaks=None) -> None:
+        with self.lock:
+            out = self.out
+            out["samples"] += 1
+            if invalid:
+                out["invalid_samples"] += 1
+                out["sample_reasons"][invalid] = out["sample_reasons"].get(invalid, 0) + 1
+            if invalid in (self.BEHIND, self.ENDED):
+                out["samples_skipped"] += 1
+            if peaks is not None:
+                out["peaks"].append(peaks)
 
     def offer(self, q: str) -> None:
         if self.error is not None:
@@ -1250,13 +1270,15 @@ class _Sampler:
         try:
             self.q.put_nowait(q)
         except queue.Full:
-            self.out["samples_skipped"] += 1
+            self._count(self.BEHIND)
 
     def idle(self) -> None:
-        """Returns once no sample is queued or running (the reader's pause, the end)."""
+        """Returns once no sample is queued or running (the reader's pause)."""
         self.q.join()
 
     def close(self) -> None:
+        """Ends the run's sampling: what is still queued is skipped, not run."""
+        self.ended.set()
         self.q.put(None)
         self.thread.join()
         if self.error is not None:
@@ -1268,15 +1290,11 @@ class _Sampler:
             try:
                 if q is None:
                     return
-                if self.error is None:
+                if self.ended.is_set() or (self.stop is not None and self.stop.is_set()):
+                    self._count(self.ENDED)
+                elif self.error is None:
                     got = sample_query(self.sc, self.have, self.table, self.sql, q, self.cls)
-                    out = self.out
-                    out["samples"] += 1
-                    if got["invalid"]:
-                        out["invalid_samples"] += 1
-                        out["sample_reasons"][got["invalid"]] = out["sample_reasons"].get(got["invalid"], 0) + 1
-                    if got["peaks"] is not None:
-                        out["peaks"].append(got["peaks"])
+                    self._count(got["invalid"], got["peaks"])
             except Exception as e:  # noqa: BLE001 - raised by close()
                 self.error = e
             finally:
@@ -1310,8 +1328,8 @@ def _equal_reader(c, k: int, table: str, work, go_wall: float, stop, sc=None) ->
     thread with its own connection `sc` (_Sampler), so samples stay off the reader's clock and the
     pass counter a count reader reads after each statement on its own connection counts only that
     statement (R24). Count readers drain the counter after warm-up and after a failed statement.
-    At the driver's quiesced point (`work["pause"]`) the reader idles once its sampler is idle; the
-    seconds held are `paused_s`, outside its clock."""
+    At the driver's quiesced point (`work["pause"]`) the reader waits for its sampler to go idle,
+    then holds; both are `paused_s`, outside its clock."""
     from . import footprint
 
     cls, qs, have, warmup = work["cls"], work["qs"], work["have"], work.get("warmup", 20)
@@ -1332,7 +1350,7 @@ def _equal_reader(c, k: int, table: str, work, go_wall: float, stop, sc=None) ->
     if sc is not None and sampled(cls, have):
         reader_settings(sc, cls, work.get("binary", "w0"))
         reader_open(sc, have)
-        sampler = _Sampler(sc, have, table, sql, cls, out)
+        sampler = _Sampler(sc, have, table, sql, cls, out, stop)
     i = k
     for _ in range(warmup):
         c.execute(sql, [qs[i % len(qs)]]).fetchall()
@@ -1343,10 +1361,12 @@ def _equal_reader(c, k: int, table: str, work, go_wall: float, stop, sc=None) ->
     n = 0
     try:
         while not stop.is_set():
-            if pause is not None and pause.is_set():
+            if pause is not None and pause.is_set():  # waiting for the sampler, then the hold: both off the clock
+                t0 = time.perf_counter()
                 if sampler is not None:
                     sampler.idle()
-                out["paused_s"] += _hold(pause, resume, paused, stop)
+                _hold(pause, resume, paused, stop)
+                out["paused_s"] += time.perf_counter() - t0
                 continue
             q = qs[i % len(qs)]
             i += 7
@@ -1629,9 +1649,9 @@ def reader_qps(readers_out: list[dict], end_s: float) -> float | None:
 
 
 def sample_summary(readers_out: list[dict]) -> dict:
-    """The run's sampled queries (sample_query): how many, how many invalid and why, and how many
-    offered while the sampler was still busy (skipped); over 10% invalid makes the run invalid
-    (R25, the parallel top-10 check)."""
+    """The run's sampled queries (sample_query): how many were offered, how many invalid and why,
+    a skipped sample (the sampler behind, or not started before the run ended) counting as invalid;
+    over 10% invalid makes the run invalid (R25, the parallel top-10 check)."""
     total, bad = sum(o["samples"] for o in readers_out), sum(o["invalid_samples"] for o in readers_out)
     reasons: dict[str, int] = {}
     for o in readers_out:

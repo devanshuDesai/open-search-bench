@@ -5,6 +5,7 @@ index, the sampler and the container's sequence), without a server or Docker."""
 import contextlib
 import json
 import math
+import time
 from typing import ClassVar
 
 import pytest
@@ -817,7 +818,10 @@ class CountServer:
     """Count readers' backends: each execution of the count statement adds one pass to the backend
     that ran it (also under EXPLAIN ANALYZE or measure_pending_peaks, which run it once);
     measure_count_passes() swaps that backend's passes to 0. `stop` is set after `iterations`
-    heap reads on the reader's backend (one per reader iteration)."""
+    heap reads on the reader's backend (one per reader iteration), each taking `iteration_s`, so a
+    sampler of instant samples keeps pace (a sample still queued at stop is skipped, not run)."""
+
+    iteration_s = 0.0005
 
     def __init__(self, stop, iterations):
         self.stop, self.iterations, self.heap_reads = stop, iterations, 0
@@ -847,6 +851,7 @@ class CountConn:
         elif "measure_heap_scope(false)" in sql:
             self.row, self.description = (100, 120), [types.SimpleNamespace(name=n) for n in ("live", "peak")]
             if self.name == "reader":
+                time.sleep(self.server.iteration_s)
                 self.server.heap_reads += 1
                 if self.server.heap_reads >= self.server.iterations:
                     self.server.stop.set()
@@ -909,7 +914,7 @@ def test_parallel_samples_checked(monkeypatch):
     s = srv.conn("s", gather)
     writes.sample_query(s, have, "t", sql, "it's", "parallel_top10")
     assert "'it''s'" in s.sql[0] and s.sql[0].startswith("EXPLAIN (ANALYZE, FORMAT JSON) SELECT")
-    out, c, sc = _reader_run(monkeypatch, cls="parallel_top10", iterations=200, plan=serial)
+    out, c, sc = _reader_run(monkeypatch, cls="parallel_top10", iterations=210, plan=serial)
     assert (out["samples"], out["invalid_samples"], out["sample_reasons"]) == (10, 10, {"no Gather or Gather Merge": 10})
     assert any("max_parallel_workers_per_gather" in x for x in sc.sql) and any("bitbm25.max_parallel_workers" in x for x in c.sql)
     s = writes.sample_summary([out, {**out, "samples": 10, "invalid_samples": 0, "sample_reasons": {}}])
@@ -1063,10 +1068,13 @@ class SlowConn:
 
     GATHER: ClassVar[list] = [{"Plan": {"Node Type": "Gather", "Workers Launched": 2, "Plans": []}}]
 
-    def __init__(self, ms):
+    def __init__(self, ms, samples_ms=()):
+        import threading
         import types
 
-        self.ms, self.statements, self.sql = ms, 0, []
+        self.ms, self.statements, self.sql, self.starts = ms, 0, [], []
+        self.samples_ms = list(samples_ms)  # the first samples' own durations, then `ms`
+        self.busy = threading.Event()  # set while a sample runs
         self.description = [types.SimpleNamespace(name="x")]
 
     def execute(self, sql, params=None):
@@ -1075,7 +1083,10 @@ class SlowConn:
         self.sql.append(sql)
         self.row = (1,)
         if sql.startswith("EXPLAIN (ANALYZE"):
-            time.sleep(self.ms / 1000)
+            self.starts.append(time.monotonic())
+            self.busy.set()
+            time.sleep((self.samples_ms.pop(0) if self.samples_ms else self.ms) / 1000)
+            self.busy.clear()
             self.row = (self.GATHER,)
         elif sql.startswith("EXPLAIN"):
             self.row = (self.GATHER,)
@@ -1103,16 +1114,25 @@ def test_samples_off_the_readers_clock(monkeypatch):
     monkeypatch.setattr(footprint, "cpu_ns", lambda pid: 0)
     monkeypatch.setattr(footprint, "footprint", lambda pid: (1, 2))
 
-    def run(sample_ms, cls="parallel_top10"):
-        stop = threading.Event()
+    def run(sample_ms, cls="parallel_top10", stop=None):
+        stop = stop or threading.Event()
         threading.Timer(1.0, stop.set).start()
         sc = SlowConn(sample_ms)
         out = writes._equal_reader(SlowConn(2.0), 0, "t", {"cls": cls, "qs": ["a"], "have": set(), "warmup": 0, "binary": "w0"}, 0.0, stop, sc)
         return out, sc
 
-    (one, _), (four, _) = run(2.0), run(8.0)
-    assert one["samples"] > 10 and four["samples"] > 10 and one["samples_skipped"] == four["samples_skipped"] == 0
-    assert abs(len(four["lat"]) / len(one["lat"]) - 1) < 0.05, (len(one["lat"]), len(four["lat"]))
+    # side by side, so the machine's load falls on both: inline, an 8x sample would cost the reader
+    # a quarter of its statements (16 ms per 20 statements of 2-3 ms)
+    got, stop = {}, threading.Event()
+    ths = [threading.Thread(target=lambda m=m: got.update({m: run(m, stop=stop)[0]})) for m in (2.0, 16.0)]
+    for th in ths:
+        th.start()
+    for th in ths:
+        th.join()
+    one, eight = got[2.0], got[16.0]
+    assert one["samples"] > 10 and eight["samples"] > 10
+    assert one["samples_skipped"] <= 1 and eight["samples_skipped"] <= 1  # at most one offered as the run ended, never run
+    assert abs(len(eight["lat"]) / len(one["lat"]) - 1) < 0.10, (len(one["lat"]), len(eight["lat"]))
     serial, sc = run(8.0, "top10")
     assert serial["samples"] == 0 and sc.sql == [] and not writes.sampled("top10", set()) and writes.sampled("top10", tuples.OBSERVERS["w0m"])
 
@@ -1191,3 +1211,71 @@ def test_no_per_transaction_scratch_peak():
     writes.observe_txn(c, tuples.OBSERVERS["w0m"])
     assert "measure_scratch_peak" not in c.called and "scratch_peak" not in writes.Txn._fields
     assert "measure_scratch_peak" not in writes.USES
+
+
+# ---- fix round 3 ----
+
+
+def test_sampler_behind_invalidates_the_run(monkeypatch):
+    """S1 (R25): a sampler that falls behind loses samples exactly when they're slow, so a skipped
+    sample counts as an invalid one (R25's 10% rule), and a sample still queued when the reader's
+    run ends is never run against the index after the write phase: it counts as skipped. The
+    re-review's stub shape: 0.5 ms statements, 40 ms samples, a 2 s run skipped 20 samples, stayed
+    valid, and drained its backlog for 3 s after stop."""
+    import threading
+    import time
+
+    from bench import footprint
+
+    monkeypatch.setattr(footprint, "cpu_ns", lambda pid: 0)
+    monkeypatch.setattr(footprint, "footprint", lambda pid: (1, 2))
+    stop, stopped = threading.Event(), []
+
+    def fire():
+        stopped.append(time.monotonic())
+        stop.set()
+
+    threading.Timer(2.0, fire).start()
+    sc = SlowConn(40.0)
+    out = writes._equal_reader(SlowConn(0.5), 0, "t", {"cls": "parallel_top10", "qs": ["a"], "have": set(), "warmup": 0, "binary": "w0"}, 0.0, stop, sc)
+    returned = time.monotonic() - stopped[0]
+    s = writes.sample_summary([out])
+    assert s["skipped"] > 0 and s["fraction"] > 0.10, s
+    assert tuples.ROW["reads_qps"].invalid({"invalid_samples": s["fraction"]}) == "over 10% of samples invalid"
+    assert all(t < stopped[0] for t in sc.starts)  # nothing sampled after the run
+    assert returned < 0.5  # at most the sample in flight at stop, no backlog drained
+    assert s["total"] == len(sc.starts) + s["skipped"]  # every offer counted, run or skipped
+
+
+def test_sampler_idle_wait_is_paused(monkeypatch):
+    """W3: at the quiesced point a reader waits for its sampler to go idle before holding; that wait
+    is off its clock too (paused_s), like the hold."""
+    import multiprocessing
+    import threading
+    import time
+
+    from bench import footprint
+
+    monkeypatch.setattr(footprint, "cpu_ns", lambda pid: 0)
+    monkeypatch.setattr(footprint, "footprint", lambda pid: (1, 2))
+    pause, resume, paused, stop = threading.Event(), threading.Event(), multiprocessing.Value("i", 0), threading.Event()
+    sc, got = SlowConn(1.0, samples_ms=[400.0]), {}
+    work = {"cls": "parallel_top10", "qs": ["a"], "have": set(), "warmup": 0, "binary": "w0", "pause": (pause, resume, paused)}
+    th = threading.Thread(target=lambda: got.update(out=writes._equal_reader(SlowConn(2.0), 0, "t", work, 0.0, stop, sc)))
+    th.start()
+    assert sc.busy.wait(5)  # the first sample (400 ms) is running
+    t_pause = time.monotonic()
+    pause.set()
+    while paused.value < 1:
+        time.sleep(0.005)
+    t_held = time.monotonic()
+    time.sleep(0.2)
+    pause.clear()
+    resume.set()
+    t_resume = time.monotonic()
+    time.sleep(0.1)
+    stop.set()
+    th.join(5)
+    out = got["out"]
+    assert t_held - t_pause > 0.2  # the reader waited for its sampler before holding
+    assert out["paused_s"] >= (t_resume - t_pause) - 0.05, (out["paused_s"], t_resume - t_pause)

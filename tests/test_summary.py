@@ -295,13 +295,22 @@ def test_members_refuse_settings_that_dont_stand_for_the_side():
 
 def test_publication_waits_w0_side_needs_no_merges():
     """N7: W0's side of the publication waits has no merges to read, as with the at-merge rows: it
-    needs the waits observers only, never backend_merges."""
+    needs the waits observers only, never backend_merges. W2: the W0m record as cmd_waits writes it
+    today skips publication (it runs only with merge_on_insert and backend_merges, from Task 10), so
+    W0's side is missing for that reason, never for an absent observer."""
     assert summary.needs("waiting_publication", "w0m") == {"measure_waits", "measure_hold_structure_lock"}
     assert "backend_merges" in summary.needs("waiting_publication", "head-m@T11")
+    empty = {"events": 0, "invalid": 0, "run_invalid": False, "p50_ms": None, "p99_ms": None, "max_ms": None}
+    waited = {"events": 10, "invalid": 0, "run_invalid": False, "p50_ms": 1.0, "p99_ms": 2.0, "max_ms": 3.0}
     rec = {"command": "waits", "binary": "w0m", "settings": read_back("w0m", "off,on,off,4"),
-           "rows": {"publication": {"p50_ms": 1.0, "p99_ms": 2.0, "max_ms": 3.0, "run_invalid": False}}}
+           "events": [{"path": p, "start": 0.0, "completion": 1.0, "release": 0.5, "confirmed": True, "acquired_us": 10}
+                      for p in ("threshold", "extend") for _ in range(10)],
+           "rows": {"threshold": waited, "extend": waited, "publication": empty},
+           "skipped": "publication: needs merge_on_insert and backend_merges (Task 10)", "invalid": None}
     got = summary.observe([rec], tuples.ROW["waiting_publication"])
-    assert all(o.valid for o in got.values()), got
+    assert {o.invalid for o in got.values()} == {"missing: publication: needs merge_on_insert and backend_merges (Task 10)"}, got
+    for path in ("threshold", "extend"):
+        assert all(o.valid for o in summary.observe([rec], tuples.ROW[f"waiting_{path}"]).values())
 
 
 def test_single_row_refuses_several_runs():
