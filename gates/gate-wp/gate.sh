@@ -8,9 +8,16 @@
 #   gate.sh build create|reindex [--smoke] [--tuple a,r,m,t]
 #                              CREATE INDEX / REINDEX over data-build-<side> (setup.sh data-build),
 #                              BASE on 29710 vs HEAD on 29711 (bench/det/backend_ab.py), one row each
-# --smoke: one pair (judged: the first workload and its planning).
+#   gate.sh g4 [--smoke] [--analyzer a,b,...]
+#                              G4 (Task 6): instructions per single-row INSERT per shipped analyzer,
+#                              pending_analyzed off (data-g4-off, 29710) vs on (data-g4-on, 29711), both
+#                              on pg-$G4_PG (default head; setup.sh data-g4 makes the data), through
+#                              backend_ab.py with each side's own files (gate-wp/g4/g4_<analyzer>_off.sql,
+#                              _on.sql, each its side a literal) and the reversed check first
+# --smoke: one pair (judged: the first workload and its planning; g4: 200 INSERTs, 2 analyzers).
+# BITBM25=<worktree> takes backend_ab.py and target/det from another bitbm25 worktree.
 set -e
-G=/Volumes/ExternalData/exp/gate-wp H=/Volumes/ExternalData/exp/bitbm25-wp OSB=/Volumes/ExternalData/exp/osb-wp
+G=/Volumes/ExternalData/exp/gate-wp H=${BITBM25:-/Volumes/ExternalData/exp/bitbm25-wp} OSB=/Volumes/ExternalData/exp/osb-wp
 S=$G/sql PORT=29707
 BASE=${BASE:-base:base} HEAD=${HEAD:-head:head}
 REPS=${REPS:-5}
@@ -19,14 +26,15 @@ L=/Volumes/ExternalData/bench.lock
 UV="env UV_CACHE_DIR=/Volumes/ExternalData/XDG/uv-cache uv run --offline python"
 JUDGED="top10-or-clean top10-or-churned top10-and-clean top10-and-churned count-or-clean count-or-churned count-and-clean count-and-churned two-field-order two-field-other sparse"
 log() { echo "[$(date +%H:%M:%S)] $*"; }
-usage() { echo "usage: gate.sh sql | judged [--smoke] | build create|reindex [--smoke] [--tuple a,r,m,t]"; exit 2; }
-SMOKE= TUPLE=
+usage() { echo "usage: gate.sh sql | judged [--smoke] | build create|reindex [--smoke] [--tuple a,r,m,t] | g4 [--smoke] [--analyzer a,b,...]"; exit 2; }
+SMOKE= TUPLE= ANALYZERS=all
 cmd=$1; [ -n "$cmd" ] || usage; shift
 sub=
 while [ $# -gt 0 ]; do
   case $1 in
     --smoke) SMOKE=1 ;;
     --tuple) TUPLE=$2; shift ;;
+    --analyzer) ANALYZERS=$2; shift ;;
     create|reindex) sub=$1 ;;
     *) usage ;;
   esac
@@ -38,6 +46,9 @@ waitquiet() {
   while [ $(/bin/df -k / | awk 'NR==2{print $4}') -lt 8388608 ]; do log "waiting: under 8 GB free on /"; sleep 60; done
 }
 lock() {
+  # a caller holding bench.lock through lockf(1) on the file (BENCH_LOCKF=1 /usr/bin/lockf -k
+  # $L sh gate.sh ...) has it already: the directory lock can't be taken at a file's path
+  if [ -n "$BENCH_LOCKF" ]; then log "bench.lock: held by the caller (lockf)"; return; fi
   until mkdir $L 2>/dev/null; do log "bench.lock held: $(cat $L/owner.txt 2>/dev/null)"; sleep 60; done
   echo "bitbm25 write-path gate $1 (gate-wp, $BASE vs $HEAD), pid $$, $(date)" > $L/owner.txt
   trap '/bin/rm -f $L/owner.txt; rmdir $L' EXIT; trap 'exit 143' INT TERM
@@ -89,6 +100,56 @@ build_files() { # side: the build workloads for that side, in $G/build-<side>/ (
   printf '%s\n' "DROP INDEX IF EXISTS docs_idx;" > $d/prepare-create.sql
   printf '%s\n' "DROP INDEX IF EXISTS docs_idx;" "CREATE INDEX docs_idx ON docs USING bitbm25 (body) WITH ($o);" > $d/prepare-reindex.sql
 }
+g4_files() { # dir analyzers statements warmup: per analyzer, the off and on sides' work and open
+  # files (I19): the side is a literal in each, asserted against wp.analyzed (ALTER DATABASE gate SET)
+  # and the index's reloptions; each wrong state raises `bab assertion: ...` (backend_ab.py)
+  mkdir -p $1
+  (cd $OSB && $UV - "$@" <<'PY'
+import sys
+from bench import analyzers, writepath_rows
+
+out, names, statements, warmup = sys.argv[1], sys.argv[2], int(sys.argv[3]), int(sys.argv[4])
+chosen = analyzers.SHIPPED if names == "all" else [analyzers.BY_NAME[n] for n in names.split(",")]
+
+
+def lit(s):
+    return "'" + s.replace("'", "''") + "'"
+
+
+def check(cond, msg, *args):
+    return f"IF {cond} THEN RAISE EXCEPTION 'bab assertion: {msg}'{''.join(', ' + a for a in args)}; END IF;"
+
+
+def tail(rows):
+    return ("DO $g4$ DECLARE f bigint := bitbm25.backend_flushes(); c bigint := (SELECT count(*) FROM t); "
+            "p bigint := (bitbm25.index_info('t_idx')->'pending'->>'rows')::bigint; BEGIN "
+            + check(f"f <> 0 OR c <> {rows} OR p IS DISTINCT FROM {rows}", f"flushes %, rows %, pending rows %, not 0, {rows}, {rows}", "f", "c", "p")
+            + " END $g4$;")
+
+
+for an in chosen:
+    texts = writepath_rows.rows(an.corpus, warmup + statements, seed=0)
+    for side in ("off", "on"):
+        opt = f"pending_analyzed={side}"
+        head = [
+            "DROP TABLE IF EXISTS t;",
+            "CREATE TABLE t (id bigint PRIMARY KEY, body text);",
+            f"CREATE INDEX t_idx ON t USING bitbm25 (body) WITH ({an.sql_options}, max_mutable_segment_size = 67108864, pending_analyzed = {side});",
+            "DO $g4$ DECLARE s text := current_setting('wp.analyzed', true); o text[] := (SELECT reloptions FROM pg_class WHERE oid = 't_idx'::regclass); BEGIN "
+            + check(f"s IS DISTINCT FROM '{side}'", f"wp.analyzed is %, this file is {side}", "s")
+            + check(f"NOT coalesce('{opt}' = ANY (o), false)", f"t_idx has reloptions %, not {opt}", "o")
+            + " END $g4$;",
+        ]
+        warm = [f"DO $g4$ DECLARE n bigint; BEGIN INSERT INTO t (id, body) VALUES ({10_000_001 + k}, {lit(texts[k])}); GET DIAGNOSTICS n = ROW_COUNT; "
+                + check("n <> 1", f"warm-up insert {k}: % rows", "n") + " END $g4$;" for k in range(warmup)]
+        timed = [f"INSERT INTO t (id, body) VALUES ({k + 1}, {lit(texts[warmup + k])});" for k in range(statements)]
+        for name, lines in ((f"g4_{an.name}_{side}.sql", head + warm + timed + [tail(warmup + statements)]), (f"g4_{an.name}_{side}.open.sql", head + warm + [tail(warmup)])):
+            with open(f"{out}/{name}", "w") as f:
+                f.write("\n".join(lines) + "\n")
+    print(an.name)
+PY
+  )
+}
 case $cmd in
   sql)
     /bin/rm -rf $S
@@ -115,6 +176,25 @@ case $cmd in
     PGDATABASE=gate $BAB $REPS "A $(pg $A) $(data $A) 29710" "B $(pg $B) $(data $B) 29711" \
       --work-a $G/build-${A%%:*}/$sub.sql --open-a $G/build-${A%%:*}/open.sql \
       --work-b $G/build-${B%%:*}/$sub.sql --open-b $G/build-${B%%:*}/open.sql ;;
+  g4)
+    P=$G/pg-${G4_PG:-head} D=$G/g4 n=2000
+    [ -x $P/bin/postgres ] || { echo "no install at $P"; exit 2; }
+    for s in off on; do [ -d $G/data-g4-$s ] || { echo "no $G/data-g4-$s: setup.sh data-g4"; exit 2; }; done
+    [ -n "$SMOKE" ] && { n=200; [ "$ANALYZERS" = all ] && ANALYZERS=standard,whitespace; }
+    /bin/rm -rf $D
+    set -- $(g4_files $D $ANALYZERS $n 200)
+    [ $# -gt 0 ] || { echo "g4: no workload files written"; exit 2; }
+    git -C $OSB rev-parse HEAD > $D/osb.commit
+    lock "g4 ($(cat $P/wp.commit 2>/dev/null))"
+    [ -x $H/target/det/measure ] || sh $H/bench/det/build.sh
+    for a in "$@"; do
+      waitquiet
+      log "g4 $a: off (A, data-g4-off) vs on (B, data-g4-on), $n INSERTs, pg-${G4_PG:-head}"
+      r=$(PGDATABASE=gate $BAB $REPS "A $P $G/data-g4-off 29710" "B $P $G/data-g4-on 29711" --reversed-check \
+        --work-a $D/g4_${a}_off.sql --open-a $D/g4_${a}_off.open.sql --work-b $D/g4_${a}_on.sql --open-b $D/g4_${a}_on.open.sql)
+      echo "$r"
+      echo "$r" | tail -1 | tr -d , | awk -v a=$a -v n=$n '$1 == "median" { printf "g4 %s: off %.0f, on %.0f instructions per INSERT, on/off %s\n", a, $3 / n, $5 / n, $7 }'
+    done ;;
   *) usage ;;
 esac
 log done

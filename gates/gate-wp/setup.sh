@@ -10,6 +10,9 @@
 #   install prev           Task 2's pgrx-prev (W0 with injection points on pgrx's 18.7), if missing
 #   data base|head         A10's data directory data-<side> (bench.scale det-setup) on port 29707
 #   data-build base|head   the build rows' data directory data-build-<side> (gate.sh build)
+#   data-g4                G4's pair (gate.sh g4) from pg-$G4_PG (default head): data-g4-off (port
+#                          29710) and data-g4-on (29711), each a database gate with pg_bitbm25 and
+#                          wp.analyzed set to its side (ALTER DATABASE)
 #   digest base|head|base-m|head-m   the installed package's SHA-256 (I28), also written at install
 #                          to pg-<side>/wp.sha256: the library and the extension's control and SQL files
 # Every subcommand takes --smoke (data-build: 20,000 rows, not 500,000; the others are the same).
@@ -24,7 +27,7 @@ PORT=29707 BUILD_PORT=29710
 UV="env UV_CACHE_DIR=/Volumes/ExternalData/XDG/uv-cache uv run --offline python"
 LOCK=/Volumes/ExternalData/exp/bitbm25-wp/.superpowers/sdd/2026-12-14-write-path/build.lock
 log() { echo "[$(date +%H:%M:%S)] $*"; }
-usage() { echo "usage: setup.sh install base|head|base-m|head-m <rev> | install prev | data base|head | data-build base|head | digest <side>  [--smoke]"; exit 2; }
+usage() { echo "usage: setup.sh install base|head|base-m|head-m <rev> | install prev | data base|head | data-build base|head | data-g4 | digest <side>  [--smoke]"; exit 2; }
 digest() { # side: SHA-256 over the installed package's files (name and content), I28's digest
   P=$G/pg-$1/bin/pg_config
   [ -x $P ] || { echo "no install at pg-$1" >&2; return 2; }
@@ -106,5 +109,18 @@ for i, d in enumerate(corpus.synthetic($rows, seed=0)):
     $B/psql -X -q -h localhost -p $BUILD_PORT -d gate -v ON_ERROR_STOP=1 -c "VACUUM ANALYZE docs"
     echo $rows > $D/build.rows
     log "data-build $side: $rows rows" ;;
+  data-g4)
+    P=$G/pg-${G4_PG:-head}
+    [ -x $P/bin/postgres ] || { echo "no install at $P" >&2; exit 2; }
+    for s in off on; do
+      port=29710; [ $s = on ] && port=29711
+      D=$G/data-g4-$s
+      initdb_side $P $D $port
+      $P/bin/pg_ctl -D $D -l $G/server-g4-$s.log -w start > /dev/null
+      $P/bin/createdb -h localhost -p $port gate
+      $P/bin/psql -X -q -h localhost -p $port -d gate -v ON_ERROR_STOP=1 -c "CREATE EXTENSION pg_bitbm25" -c "ALTER DATABASE gate SET wp.analyzed = '$s'"
+      $P/bin/pg_ctl -D $D -m fast -w stop > /dev/null
+      log "data-g4-$s: port $port, wp.analyzed = $s, pg-${G4_PG:-head} ($(cat $P/wp.commit 2>/dev/null))"
+    done ;;
   *) usage ;;
 esac
