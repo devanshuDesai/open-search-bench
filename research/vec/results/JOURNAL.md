@@ -12563,3 +12563,171 @@ plan) are documented and not fixed.
 
 Commits: pg_proven `31a2782` (the fixes, X47 to X52), `1793b00` (X17); open-search-bench `0741339` (round 24's
 critique, REPORT corrections, herd.py), the herd.py fixes and the log rows.
+
+## P137. Red team round 25: the rebuild queue, cache_dir ownership, a pgvector check, inner-product room after a rebuild, a view of scans that read the table, and tenants that change on every query (2026-12-16)
+
+Round 25's critique is `research/vec/critics/08-round25.md`: eight objections (A1 to A8) and seven overclaims (B1
+to B7). This entry covers the fixes in pg_proven branch c2 (from `1793b00`), the tests that check them, and the
+two measurements the critique asked for.
+
+**Fixes (pg_proven c2).**
+- *A rebuild queue (A1).* One automatic REINDEX runs at a time on a server. A request that found the worker busy
+  was dropped, and nothing asked again for an index with nothing more written: a partitioned table loaded in one
+  statement had one partition's index rebuilt, and the other partitions read their tables at every search. Now
+  such a request takes a free slot as `queued` (of 16; 64 since the review below), and the worker starts the oldest
+  queued one as it ends.
+  A scan that reads the table because its index is too big to grow also asks again, at its transaction's end.
+  `tests/once.py` X54: 4 partitions of 45,000 rows of 384 dimensions, tables, index and one INSERT in one
+  transaction: all 4 indexes rebuilt within 11.9 s, searches exact before and after.
+- *A monitoring query that failed during a rebuild (found by X54).* `REINDEX CONCURRENTLY`, the worker's too,
+  makes the new index (`_ccnew`) in the catalog first and builds it in a later transaction; its file is empty
+  meanwhile. `proven_index_info` read that index's metapage past the end of the file and raised "could not read
+  blocks 0..0". A query over every proven index of the catalog, as a dashboard runs, failed whenever a rebuild
+  ran, and so did one that met a partitioned table's index (no storage). Now `proven_index_info` gives format 0
+  and zeros for an index with no pages, and the other functions name the index as "not built yet".
+- *cache_dir ownership (A4).* `proven.cache_dir` is used only if this cluster's directory under it is owned by the
+  server's OS user, not writable by other users, and under a parent that other users cannot write or that is
+  sticky (`/dev/shm`, `/tmp`). Otherwise the server warns once a backend and keeps the cache files in
+  `$PGDATA/pg_proven`. Before, another login that made the directory first (its name is predictable) could delete
+  the cache files, put others in their place or plant links. The README's example is now a systemd
+  `RuntimeDirectory` of mode 0700. X55.
+- *A pgvector version check (round 22, C2).* `CREATE INDEX` warns, once a backend, when the installed pgvector is
+  not of the series the tests ran (0.8.x), and names `proven_verify` to check the index. X53.
+- *Inner-product room after a rebuild (A5).* An inner-product index admits rows up to M long. The worker's REINDEX
+  set M from the rows then (1.1 times the longest), so a row the old index admitted (2 times, for an index given its
+  segment by an insert) could be refused after it, and a refused row stops a logical replication subscriber. Now
+  the worker's build keeps at least the old M, and an index with no segment gets the room an insert's segment gets
+  (2 times the longest). X56.
+- *A view of indexes that do not answer from themselves (A8).* `proven_table_reads` lists the current database's
+  indexes in either state on this node: with no cache yet, the planner prices the index out and queries take other
+  plans (often a sequential scan; a scan planned before reads the table); with too many rows kept as vectors, its
+  scans read the table while EXPLAIN still shows an Index Scan. Each row has the reason, since when, when last, and
+  how often a plan or scan met it. A scan that answers from the index takes it off. `proven_reindexes` lists the
+  automatic REINDEXes: queued, starting, running, or failed with the time of the next try. X57 (the cache's rebuild
+  held by a pause file: listed; let go: off), X51 (15 scans listed after a one-transaction load; off after the
+  rebuild), X54 (`queued` and `running` seen). The first version noted only scans that read the table, and X57 found
+  it listed nothing after a restart: the planner had priced the index out, so no scan ran.
+
+**A new tenant on every query, and OR filters (A2, A3; `lab/vec/tenantmix.py`, pg-fold's `cohere_1m_s`: Cohere 1M
+as halfvec(768), 2,000 tenants, tenants 1,000 to 2,000 holding 40 to 86 rows; one proven index on (embedding,
+tenant, tags), a B-tree on tenant and a GIN index on tags beside it; 2,000 exact searches a form from one
+connection, LIMIT 10; library ecef7904, before this round's fixes).**
+
+| form | median | p95 | plan |
+|---|---|---|---|
+| tenant 1500 on every query | 0.335 ms | 0.461 | proven |
+| tenants 1001 to 1009 in turn (one more than a backend keeps) | 0.664 ms | 0.941 | proven |
+| a new tenant on each query | 0.924 ms | 1.231 | proven |
+| a new tenant and tag on each query | 2.571 ms | 3.211 | B-tree and GIN, sort |
+| a new tenant, through the B-tree and a sort (proven hidden) | 0.294 ms | 1.010 | B-tree |
+| tenant = 1500 OR tenant = 1600 | 0.341 ms | 0.446 | proven (`= ANY`) |
+| tenant = 1500 OR tags @> {450} (1,283 rows) | 120.5 ms | 150.5 | proven, reading on through about 6,000 rows |
+| the same as a UNION ALL of two searches | 1.692 ms | 2.190 | proven, twice |
+| the same through the B-tree and GIN (proven hidden) | 1.500 ms | 1.849 | BitmapOr, sort |
+
+All exact (30 queries a form against a sequential scan). The critic was right, and more than predicted: a tenant
+the backend has not seen cost 0.59 ms at 1M rows, the pass over the 8-byte filter column, so a pool that serves a
+new tenant on each query ran proven 3 times slower than the B-tree plan for small tenants; and an OR across two
+columns, which 1,283 rows pass (tag 450 is on 1,225), was planned through the proven index, which read on through
+about 6,000 rows it then dropped, each fetched from the table: 80 times slower than the BitmapOr the planner passed
+over.
+
+- *Column orders (A2).* Once a backend's scans of a cache have met 4 sets of filter values not in its bitmap cache
+  on a column with at most one distinct value for 8 rows, the backend groups that column's rows by value (4 bytes
+  a row and 12 a value, within `proven.filter_order_memory`, 64 MB a backend by default; made from passes whose
+  sums checked before and after); a
+  comparison other than `<>` that keeps at most one row in 8 then takes its rows from the runs, with no pass. X58:
+  56 forms (new tenants, IN lists, ranges, two columns, NULLs, a mask) exact against a sequential scan; V8 and V9
+  (damaged column bytes) still caught.
+- *The scan's reads priced (A3).* A filter the executor checks on the rows an ordered scan hands out makes the scan
+  fetch from the table each row it drops, about a page each, and one that keeps almost none ends in a pass over the
+  table. The first version priced only the pass, where the scan would hand out a tenth of the table to reach the
+  LIMIT. X59 (b), an OR that 20 of 50,000 rows pass, then planned the BitmapOr; but the Cohere 1M OR above did not
+  change plan, as its scan hands out about 6,000 rows, under the tenth. The rows it reads were priced as Postgres
+  prices them: the table pages of every row the index can hand out (about every page of the table once, with
+  effective_cache_size), of which the LIMIT takes its share by rows, 1,311 pages where the 6,500 rows it takes are on
+  about 6,450. Now the pages short of that are added, at Postgres's price of a page read at random, for an
+  unparameterized path under a known LIMIT. X59 (d): an OR that about 200 of 50,000 rows pass (2,500 rows fetched, no
+  pass) plans the BitmapOr; it planned the proven scan on the library before (5c7c12cb). The drain and plan tests (X13,
+  X15 to X21, X23, X24, X29, X35, X37, X42, X46, X49, Q4, Q9, V8) pass unchanged. The review below found two faults in this term; 08b1037 fixes them.
+
+**After the fixes (pg_proven 08b1037, library 1175df81; the same run as the table above).**
+
+| form | before (ecef7904) | after | plan after |
+|---|---|---|---|
+| tenant 1500 on every query | 0.335 ms | 0.403 ms | proven |
+| tenants 1001 to 1009 in turn | 0.664 ms | 0.485 ms | proven |
+| a new tenant on each query | 0.924 ms | 0.653 ms | proven, from the column's runs |
+| a new tenant and tag on each query | 2.571 ms | 3.078 ms | B-tree and GIN, sort |
+| a new tenant, through the B-tree and a sort | 0.294 ms | 0.532 ms | B-tree |
+| tenant = 1500 OR tenant = 1600 | 0.341 ms | 0.448 ms | proven (`= ANY`) |
+| tenant = 1500 OR tags @> {450} | 120.5 ms | 1.578 ms | BitmapOr, sort |
+| the same as a UNION ALL of two searches | 1.692 ms | 1.928 ms | proven, twice |
+| the same through the B-tree and GIN | 1.500 ms | 1.807 ms | BitmapOr, sort |
+
+All exact (30 queries a form). The OR across two columns now plans the BitmapOr: 76 times faster, and no rewrite
+is needed. A new tenant on each query costs 0.25 ms over a tenant the backend keeps (0.59 ms before). It is still
+0.12 ms slower than the B-tree plan's time in the earlier run (0.294 ms), but faster than the B-tree plan in this
+run. This run was noisy: the B-tree plan, which does not touch the proven index, took 0.532 ms against 0.294 ms
+before. So the rise of the fixed tenant (0.335 to 0.403 ms) and of the other forms by 0.1 to 0.5 ms is within this
+run's noise, and the speed check in P138 measures the build against the release scorecard's build on one host.
+
+**A review of the price (a sub-agent read 8fb1e24; pg_proven 08b1037 fixes the first two items).**
+- *Partitions (high).* A partition's path took the whole LIMIT, as Postgres gives every child the parent's
+  `limit_tuples`. A Merge Append of 16 partitions under LIMIT 100 was charged 16 times the fetches it makes, and the
+  planner took a sequential scan of every partition where the merge reads about 100 rows' pages. Now a partition is
+  priced for its share, about L times its rows over the parent's, plus one, as the Merge Append takes it. X61:
+  16 hash partitions of 20,000 rows (vector(32) and a 992-byte column, 53,338 pages), a filter on `id % 60` that
+  no index holds, LIMIT 100: a Merge Append of the proven scans, exact. It planned a sequential scan on 8fb1e24.
+- *Joins (medium to low).* Under a join the LIMIT is not this scan's, and the term charged the scan for rows the
+  join may never ask for. Now the term applies only when the scan's relation is the whole query (its top parent's
+  relids equal the query's) and the path is not parameterized.
+- *Not fixed (low; a known limit).* Where the scan will not drain (volatile quals, a SubPlan, a table that is not
+  heap, a parallel scan, a set-returning index), the price still assumes a pass at a tenth of the table. The plan
+  then leans to other paths there. No test found a slower plan from it.
+
+**Partitions on real rows (`lab/vec/partlimit.py`: Cohere 1M's rows as halfvec(768) in 16 hash partitions, 200,006
+pages, a proven index on each, `g = id % 60` in no index; `WHERE g = 3 ORDER BY embedding <=> q LIMIT k`; 8 timed
+queries a plan, so the times are rough).**
+
+| LIMIT | plan chosen, 1175df81 (price) | its time | proven merge forced | parallel sequential scan | serial sequential scan |
+|---|---|---|---|---|---|
+| 10 | merge of the proven scans (6,370) | 151.2 ms | 147.7 ms | 155.9 ms | 129.9 ms |
+| 100 | merge of the proven scans (27,768) | 293.8 ms | 275.5 ms | 259.9 ms | 258.4 ms |
+
+The rows were exact. On 5c7c12cb, the last gated library before the price changes, both LIMITs planned the merge
+(price 550 and 85,368). On 8fb1e24 (no share yet), LIMIT 100 planned the parallel sequential scan (the merge was
+priced 241,457). So against the last gated library, no plan changed. But the fix to the review's high item moved
+LIMIT 100 back to the merge, which is 8% to 14% slower than a sequential scan here. X61 shows the same: 101.6 ms
+against 88.6 ms in the Postgres 18 gate (85 against 79 ms when it was written). The share is right on paper; the
+merge's real cost is higher than its price, about 8 times against the sequential scan's price per millisecond.
+Where it goes is not yet known (16 exact searches and their first rows, or the fetches of 768-dimension rows).
+Task 218. A filter that the index holds, or a B-tree on the column, avoids both plans; that was not timed here.
+
+**The gate.** Whole `tests/once.py` on pg_proven 08b1037: Postgres 18.7, 280 passed, 0 failed; Postgres 17.12,
+275 passed, 0 failed, 1 skipped (P3/P4 across Postgres versions).
+
+**A review of the new code (a sub-agent read d4912f2 and dfc9639; pg_proven 6214385 fixes what it found).** It
+confirmed that the column orders give exactly the rows the column passes give (NULLs, IN lists, range bounds,
+several quals, masks) and that the damage checks hold. It found:
+- *cache_dir:* the parent's owner was not checked. Another user who made a sticky directory first could rename
+  the cluster's directory in it, as its owner. Now every directory above `proven.cache_dir`, up to `/`, must
+  belong to the server's user or root and be writable by no other user unless it is sticky (X55 (d)).
+- *The queue:* a queued index could be left in a second slot and started again and again, a worker that could
+  not be registered or ended abnormally dropped the queue, and past 15 requests they were dropped. Now the queued
+  slot itself starts, one slot an index, a worker that exits abnormally hands on, one that cannot start stays
+  queued, and the queue holds 63 (X60: 20 partitions loaded in one statement, the first worker terminated: the
+  other 19 rebuilt in 10 s, none twice).
+- *Column order memory:* bounded per backend by a setting, `proven.filter_order_memory` (64 MB by default; 256 MB
+  fixed before), counted at its largest size before it is made; at most 2^20 distinct values; interrupts checked
+  while it is made; a failed allocation leaves the column to its passes.
+- *The pass price:* it treated an unknown LIMIT (a generic plan's `LIMIT $1`, a subquery) as none, and so priced a
+  pass for any post-filter there. Now only a known LIMIT, and the rows the scan can hand out are capped by those
+  its index quals keep.
+- Smaller: a race that could leave `proven_table_reads` listing an index after it answered; an ERROR, not "no
+  index", when a monitoring query met a table dropped meanwhile; two doc comments on the wrong items.
+
+**Overclaims corrected (B1 to B7).** README: only comparisons joined by AND are answered in the index; OR, IS
+NULL and expressions go to the executor, with a UNION ALL of one ordered search a branch as the way to keep each
+term in the index (B3). The cache_dir example (B5). M after an automatic REINDEX (B6). REPORT: row 87's tenant
+stream, row 83 (no MaxSim), row 112 (hybrid relevance not measured), row 92 (the queue).
