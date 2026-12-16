@@ -26,7 +26,9 @@ update, the largest pg_proven directory on each node, the standby's seconds with
 proven_table_reads, its bad seconds (a timeout or a p99 over 50 ms) and p50/p99, and the index's size at the end.
 
 Servers: as gaptest.py (VECBENCH_PG, OS user vecbench, 127.0.0.1 ports 28950-28951, data under /root/vecbench/gap,
-stopped and removed at the end). Knobs: UPD_ROWS, UPD_SECONDS, UPD_CLIENTS, UPD_FILL.
+stopped and removed at the end). Knobs: UPD_ROWS, UPD_SECONDS, UPD_CLIENTS, UPD_FILL; UPD_RATE (updates a second in all,
+paced across the clients; 0, the default, runs them closed-loop) and UPD_RECALL (proven.recall for the standby's queries,
+set on the database; HNSW keeps ef_search 40).
 
 Usage, as root: .venv/bin/python -I lab/vec/updates.py proven_in proven_out hnsw
 """
@@ -46,6 +48,8 @@ ROWS = int(os.environ.get("UPD_ROWS", "200000"))
 SECONDS = float(os.environ.get("UPD_SECONDS", "600"))
 CLIENTS = int(os.environ.get("UPD_CLIENTS", "4"))
 FILL = int(os.environ.get("UPD_FILL", "100"))
+RATE = float(os.environ.get("UPD_RATE", "0"))  # updates a second in all, paced (0: closed loop)
+RECALL = os.environ.get("UPD_RECALL", "")  # proven.recall for the standby's queries ('' leaves exact search)
 VARIANTS = ("proven_in", "proven_out", "hnsw")
 P, S = g.P, g.S
 T = "docs"
@@ -74,6 +78,8 @@ def setup(variant, ds):
             c.execute(f"CREATE INDEX docs_ix ON {T} USING hnsw (embedding halfvec_cosine_ops)")
             c.execute(f"CREATE INDEX docs_ts ON {T} (tenant, status)")
         build_s = time.time() - t0
+        if RECALL and variant != "hnsw":
+            c.execute(f"ALTER DATABASE postgres SET proven.recall = {float(RECALL)}")  # (in the catalog: the standby has it)
         c.execute(f"VACUUM ANALYZE {T}")
         c.execute("CHECKPOINT")
     g.pg("pg_basebackup", "-h", "127.0.0.1", "-p", P[1], "-U", "bench", "-D", S[0], "-X", "stream", "-c", "fast",
@@ -86,14 +92,19 @@ def setup(variant, ds):
         sys.exit("the standby did not replay the primary's WAL within 600 s")
     with mn.connect(g.ci(S)) as c:
         c.execute(g.SQL, (LITS[0],)).fetchall()
-    g.say(f"[{variant}] {ROWS} rows, fillfactor {FILL}, indexes built in {build_s:.1f} s; standby streaming")
+    g.say(f"[{variant}] {ROWS} rows, fillfactor {FILL}, indexes built in {build_s:.1f} s; standby streaming; "
+          f"updates {'%g a second' % RATE if RATE else 'closed loop'}; standby queries {'proven.recall ' + RECALL if RECALL and variant != 'hnsw' else 'as set'}")
 
 
 def updater(stop_at, counts, i):
     rnd = random.Random(1000 + i)
+    gap = CLIENTS / RATE if RATE else 0.0
     with psycopg.connect(g.ci(P), autocommit=True, prepare_threshold=0) as c:
+        start = time.time()
         while time.time() < stop_at:
-            c.execute(f"UPDATE {T} SET status = (status + 1) % 5 WHERE id = %s", (rnd.randrange(ROWS),))
+            if gap:
+                time.sleep(max(0.0, start + counts[i] * gap - time.time()))
+            c.execute(f"UPDATE {T} SET status = (status + 1) %% 5 WHERE id = %s", (rnd.randrange(ROWS),))
             counts[i] += 1
 
 
@@ -120,6 +131,8 @@ def sampler(variant, stop_at, out):
 
 def run(variant, ds):
     g.clean()
+    g.DIR.mkdir(parents=True)  # (as gaptest.py's main: the servers' OS user cannot make it under /root)
+    ops.own(g.DIR)
     setup(variant, ds)
     since = len(g.log_text(P))
     t0 = time.time() + 2
