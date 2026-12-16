@@ -12468,3 +12468,98 @@ Commits: pg_proven `ad27898` (round 23's A1, A2, A5, measure_recall, fuzzer form
 X41), `df5e360` (A6), `94c3c74` (Postgres 17 build), `ba410b3` (X16), `005e30f` (V8 to V11, X25 on 17), `a1b44d7`
 (enum filter columns), `ffeab06` (P3/P4 skip, the shared node); open-search-bench `c59c2bf`, `672b84a`, `f85a7d0`,
 `311f6c5`, `444cbcc`, `0741339` and the log rows.
+
+## P136. Red team round 24, and the rest of round 23: first reads after a restart, one-transaction loads, standby conflicts, drains for every index shape, rebuild workers (2026-12-16)
+
+**Red team round 24 (`research/vec/critics/07-round24.md`).** A sub-agent read the README, the code, once.py,
+REPORT and rounds 21 to 23, ran nothing, and ranked seven objections by harm. Three were outages or wrong results
+that it found in the code: A1, round 23's own fix for the first read made it stoppable but kept nothing of a
+cancelled read, so under a `statement_timeout` shorter than the read (about 2 s at 10M rows) no query after a
+restart could finish it; A2, a load in the transaction that created or truncated the index left every row as a
+vector, and the fold worker then held all of them to make the segment (15.5 GB at 5M rows of 768 dimensions); A5,
+my first fix for round 23's A7 ran the standby's pass without a subtransaction, so a qual's error ended a query on
+a standby that the primary answered. It also listed eight overclaims, now corrected in REPORT and the README
+(below). This entry records the fixes for those three, for A6 (rebuild workers took every background worker slot),
+and for round 23's A2, A3 and A7, all in pg_proven branch `a2`.
+
+**What changed, and the test of each (once.py on Postgres 18.7, library `ecef7904`; "before" is the same test on
+the gate's library `11c88f9b`).**
+
+| | before | after |
+|---|---|---|
+| X47, round 23 A2: 12 backends search at once after a restart, the first reader held at its first tick | each read the cache file whole: 12 reads, 0 waits | 1 read, 11 waited for its note; a waiter with `statement_timeout` 300 ms cancelled in 0.30 s; the reader cancelled, a waiter took its place; the same after a SIGKILL reinit (1 read, 7 waits); all exact |
+| X48, round 23 A7 and round 24 A5: a standby with `hot_standby_feedback` off and `max_standby_streaming_delay` 0, 40 s of searches that drain while the primary updates and vacuums | 107 connections lost to recovery conflicts (FATAL inside the pass's subtransaction), 6 queries cancelled | 0 lost, 119 cancelled (the control, a sequential scan: 0 lost, 146 cancelled); a qual's error on the farthest row gives the primary's 5 rows on the standby too |
+| X49, round 23 A3: drains on an index on `(e::halfvec(32))` and a partial index `WHERE coll = 3` | 0 passes: both shapes handed out every row | 10 passes in each of the four cases (two shapes, under a filter that keeps no row and one that keeps 3 or 6); the partial index gave rows of its own collection only, though the filter alone keeps 3 of another; all as a sequential scan |
+| X50, round 24 A1: a 75 MB cache, the first reader held at its second tick (32 MB) | a read had no progress to keep: a cancelled read started again from its first byte (the test's hold, at the second tick, does not exist there) | the reader cancelled, the waiter went on from its 32 MB, 1 whole read; a waiter that saw no progress for 10.0 s read the file itself, from the same 32 MB; all exact |
+| X51, round 24 A2: 60,000 rows of 384 dimensions loaded in the transaction that created the index (89 MB of vectors), and again after `TRUNCATE` in one transaction | each searching backend grew by 89.9 MB (it read every vector), the fold worker made the segment from all the vectors in memory, and the index file stayed at 91 MB | searches read the table (the backend grew 0.6 MB), the rebuild worker rebuilt the index in 2.2 s at the commit, its file from 89 MB to 1 MB, no segment made from the vectors; exact |
+| X52, round 24 A6: 6 indexes whose caches were removed while the server was down | 3 rebuild workers at once on these small indexes (one an index, up to every free slot) | at most 2 rebuild workers at once (`proven.max_rebuild_workers`), all 6 caches back in 0.9 s, exact |
+
+**How each works.**
+
+- *One reader at a time, and a read that keeps its progress (round 23 A2, round 24 A1).* After a restart the
+  shared notes of sound cache files are gone. The first backend that maps a file now takes an advisory lock on
+  its device and inode (in `pg_locks`: locktype advisory, objsubid 20566) while it reads the file whole. The
+  others poll every 10 ms, answering a cancel and `statement_timeout`, until the file is noted; then they map it
+  without reading it. The checksum is four 64-bit lanes over 32-byte chunks, so the lanes after n chunks depend
+  only on the file's first n chunks: every 32 MB the reader keeps the chunk count and the lanes in shared memory,
+  under the file's identity (device, inode, size, times, checksum, name). A reader that is cancelled leaves them,
+  and the next reader goes on from there. A waiter waits as long as that progress moves, and reads the file
+  itself only after 10 s without progress (a fixed 10 s cap, as first written, would have sent every waiter to
+  the disk where a cold read takes longer).
+- *Interrupts during the pass (round 23 A7, round 24 A5).* Postgres ends the session, not the query, for a
+  recovery conflict taken inside a subtransaction. The pass over the table now holds interrupts off inside its
+  subtransaction and looks for one every 1,024 rows; when one has come it leaves the subtransaction, and the
+  interrupt is taken outside it: a cancel, a timeout or a recovery conflict ends the query as it would without
+  the pass. A qual's error is still rolled back, on a primary and on a standby alike.
+- *Drains for an index on an expression and a partial index (round 23 A3).* The pass makes each row's indexed
+  value with the index's expression, and checks each row against the index's predicate, which the plan's quals
+  leave out where they imply it. Only an index of sets is left out.
+- *One-transaction loads (round 24 A2).* An index with no segment whose vectors pass both `maintenance_work_mem`
+  and 4 x 10,000 rows is too big to make a segment from in memory. The inserting backend asks the rebuild worker
+  for it at commit; the worker runs `REINDEX CONCURRENTLY`, which spools as `CREATE INDEX` does. Until then a
+  scan reads the table rather than every vector.
+- *Rebuild workers (round 24 A6).* `proven.max_rebuild_workers` (default 2) caps the rebuilds that start or run
+  at once, as `proven.max_fold_workers` does for folds. An index past the cap is read from the table, and its next
+  scan asks again.
+
+**A pool that reconnects at once after a restart (`lab/vec/herd.py`, pg-fold's `cohere_1m_s`: Cohere 1M as
+halfvec, a 608 MB cache; its HNSW and VectorChord indexes marked invalid for the run; `proven.preload` off).**
+N backends connect, then all run one exact search at the same moment right after `pg_ctl restart`.
+
+| | library | median first search | slowest | whole reads in the log | waited |
+|---|---|---|---|---|---|
+| 64 backends | 11c88f9b (before) | 26.1 s | 26.2 s | 64 | 0 |
+| 16 backends | 11c88f9b (before) | 413 ms | 451 ms | 16 | 0 |
+| 64 backends | ecef7904 (after) | 785 ms | 948 ms | 1 | 63 |
+| 16 backends | ecef7904 (after) | 275 ms | 342 ms | 1 | 15 |
+
+Before, 64 backends each read the 608 MB file whole at once, and every one of them answered after about 26 s: 64
+whole reads of a file that fits in the page cache cost each backend its own page faults over the whole map. After,
+one backend read the file and 63 waited for its note: all 64 answered within 0.95 s, 33 times sooner at the
+median. With 16 backends the gain is smaller (413 to 275 ms), as 16 reads still fit the 4 cores. (herd.py counted
+the waiters' notes as reads at first; the counts above are of the reads alone.)
+
+**The gate on 31a2782 (Postgres 18.7, the whole `tests/once.py`, 129 tests).** 269 checks passed and 1 failed:
+X17, a test of the share check on a partial index, which it used because a partial index never read the table.
+With round 23's A3 fix it drains, so the search took the pass and never read every list (its answers were right:
+0 rows short, 0 other rows). X17's query now carries `random() < 2`, which is always true and volatile, so the
+scan stays on the lists, and it passes again on 18.7 and 17.12. The whole suite on 17.12 at 31a2782: 266 checks passed, 0 failed, P3/P4 skipped. Library `ecef7904` is
+installed in every Postgres build of the benchmarks.
+
+**Overclaims corrected (round 24, B1 to B8).** REPORT: the Patroni run was at 100,000 rows, its rejoin needed no
+pg_rewind, and the killed leader left about 20 s without writes; a dropped cache's disk comes back when no backend
+maps it, not at commit; `proven_verify` reads through the page cache; the filter types include floats, `numeric`,
+enums and `jsonb`; the 3-minute rebuild at 10M was measured once, on an early build. README: the drain's limits
+(a SubPlan in the quals, a filter above the scan in a join or semi-join); what an index keeps as vectors before
+its first segment; cache files ignore the index's tablespace (A4); page tables grow with the part of the cache a
+backend touches (A7: 1.6 MB a backend at 1M, P70; about 14 to 19 MB at 10M, scaled).
+
+**Still open.** Round 24 A3: a permission filter through a join, or an `IN (SELECT ...)` the executor keeps as a
+SubPlan, is not the scan's, so the pass never runs for it, and such a filter that keeps fewer rows than the LIMIT
+makes the scan hand out every row (documented; not measured). A4 (the cache in the index's tablespace) and A7
+(huge pages for the cache map) are design limits, documented. Round 23 A8 (the automatic REINDEX against a
+migration's short `lock_timeout`) and A11 (a NULL query vector returns no row through the index under a generic
+plan) are documented and not fixed.
+
+Commits: pg_proven `31a2782` (the fixes, X47 to X52), `1793b00` (X17); open-search-bench `0741339` (round 24's
+critique, REPORT corrections, herd.py), the herd.py fixes and the log rows.

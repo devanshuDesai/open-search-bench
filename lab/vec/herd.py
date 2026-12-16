@@ -81,7 +81,7 @@ def main():
               f"{subprocess.run(['md5sum', str(BIN.parent / 'lib/postgresql/pg_proven.so')], capture_output=True, text=True).stdout[:8]}")
         print(f"first search: median {q(0.5) * 1e3:.0f} ms, p90 {q(0.9) * 1e3:.0f} ms, most {times[-1] * 1e3 if times else float('nan'):.0f} ms; "
               f"all {N} done in {wall:.2f} s; errors {len(errors)} {errors[:2]}")
-        print(f"log: read whole {log.count('read it whole and found it sound')}, waited for another {log.count('while this one waited')}, "
+        print(f"log: read whole {log.count('read it whole and found it sound in ')}, waited for another {log.count('while this one waited')}, "
               f"gave up waiting {len(re.findall('reads it whole itself', log))}, mapped as noted before {log.count('this server found it sound before')}")
     finally:
         pg_ctl("-m", "fast", "-w", "stop")
