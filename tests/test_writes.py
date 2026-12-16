@@ -763,7 +763,8 @@ def test_observer_matrix():
         sampled = list(c.called)
         writes.debt(c, "t", have)
         writes.reader_open(c, have)
-        writes.reader_after(c, have, "t", "SELECT 1", sample=True)
+        writes.reader_after(c, have)
+        writes.sample_query(c, have, "t", "SELECT 1 WHERE %s", "q", "top10")
         writes.count_after(c, have)
         writes.reference(c, have, "t")
         writes.mappings(c, have, "t")
@@ -807,3 +808,247 @@ def test_plan_time_mean():
     assert "==>" in c.sql[-1] and "pg_stat_statements" in c.sql[-1]
     assert writes.plan_time_mean(_PlanConn(False, (12.0, 4))) is None
     assert writes.plan_time_mean(_PlanConn(True, (None, 0))) is None
+
+
+# ---- fix round 1: sampling on its own connection, the quiesced reference, gaps, debt, settings ----
+
+
+class CountServer:
+    """Count readers' backends: each execution of the count statement adds one pass to the backend
+    that ran it (also under EXPLAIN ANALYZE or measure_pending_peaks, which run it once);
+    measure_count_passes() swaps that backend's passes to 0. `stop` is set after `iterations`
+    heap reads on the reader's backend (one per reader iteration)."""
+
+    def __init__(self, stop, iterations):
+        self.stop, self.iterations, self.heap_reads = stop, iterations, 0
+
+    def conn(self, name, plan=None, peaks_complete=True):
+        return CountConn(self, name, plan, peaks_complete)
+
+
+class CountConn:
+    def __init__(self, server, name, plan, peaks_complete):
+        self.server, self.name, self.passes, self.sql = server, name, 0, []
+        self.plan = plan or [{"Plan": {"Node Type": "Aggregate", "Plans": [{"Node Type": "Custom Scan", "Custom Plan Provider": "bitbm25 count"}]}}]
+        self.peaks_complete = peaks_complete
+
+    def execute(self, sql, params=None):
+        self.sql.append(sql)
+        self.description, self.row = [types.SimpleNamespace(name="x")], (0,)
+        runs = "count(*)" in sql and (not sql.startswith("EXPLAIN") or sql.startswith("EXPLAIN (ANALYZE")) or "measure_pending_peaks" in sql
+        if runs:
+            self.passes += 1
+        if sql.startswith("EXPLAIN"):
+            self.row = (self.plan,)
+        elif "pg_backend_pid" in sql:
+            self.row = (hash(self.name) % 10_000,)
+        elif "measure_count_passes" in sql:
+            self.row, self.passes = (self.passes,), 0
+        elif "measure_heap_scope(false)" in sql:
+            self.row, self.description = (100, 120), [types.SimpleNamespace(name=n) for n in ("live", "peak")]
+            if self.name == "reader":
+                self.server.heap_reads += 1
+                if self.server.heap_reads >= self.server.iterations:
+                    self.server.stop.set()
+        elif "measure_pending_peaks" in sql:
+            self.description = [types.SimpleNamespace(name=n) for n in ("participant", "pid", "peak", "live", "len", "complete")]
+            self.row = (0, 1, 200, 150, 90, self.peaks_complete)
+        return self
+
+    def fetchone(self):
+        return self.row
+
+    def fetchall(self):
+        return [self.row]
+
+
+def _reader_run(monkeypatch, cls="count", iterations=999, plan=None, peaks_complete=True, binary="head-m@T7"):
+    import inspect
+    import threading
+
+    from bench import footprint
+
+    monkeypatch.setattr(footprint, "cpu_ns", lambda pid: 0)
+    monkeypatch.setattr(footprint, "footprint", lambda pid: (1000, 2000))
+    stop = threading.Event()
+    srv = CountServer(stop, iterations)
+    c, sc = srv.conn("reader"), srv.conn("sampler", plan, peaks_complete)
+    work = {"cls": cls, "qs": ["alpha", "beta"], "have": tuples.OBSERVERS[binary], "warmup": 2, "binary": binary}
+    kw = {"sc": sc} if "sc" in inspect.signature(writes._equal_reader).parameters else {}
+    return writes._equal_reader(c, 0, "t", work, 0.0, stop, **kw), c, sc
+
+
+def test_count_retries_not_phantom(monkeypatch):
+    """R24 (Important 2): the reviewer's stub, one pass per execution. A sampled query run on the
+    reader's own connection put its pass into the next statement's read: 49 retries over 950
+    statements. Sampled on the sampling connection, the reader counts its own statements only."""
+    out, c, sc = _reader_run(monkeypatch)
+    assert out["retries"] == 0 and out["zero_passes"] == 0
+    assert len(out["lat"]) == 999  # every iteration runs and times the reader's statement
+    assert out["samples"] == 49 and out["invalid_samples"] == 0
+    assert not any("measure_pending_peaks" in x or "ANALYZE" in x for x in c.sql)  # nothing sampled on the reader's backend
+    assert sum("measure_pending_peaks" in x for x in sc.sql) == 49 and sum(x.startswith("EXPLAIN (ANALYZE, FORMAT JSON)") for x in sc.sql) == 49
+    assert "measure_heap_scope(true)" in " ".join(sc.sql)  # the sampling backend's own scope, opened before its first sample
+    assert out["peaks"] and all(p[0]["complete"] for p in out["peaks"])
+
+
+def test_parallel_samples_checked(monkeypatch):
+    """Important 3: a parallel top-10 sample without Gather or Gather Merge, without a launched
+    worker, or with incomplete accounting is invalid; the run's fraction is counted."""
+    gather = [{"Plan": {"Node Type": "Gather", "Workers Launched": 2, "Plans": [{"Node Type": "Custom Scan"}]}}]
+    no_workers = [{"Plan": {"Node Type": "Gather Merge", "Workers Launched": 0, "Plans": []}}]
+    serial = [{"Plan": {"Node Type": "Limit", "Plans": [{"Node Type": "Custom Scan"}]}}]
+    have = tuples.OBSERVERS["head-m@T7"]
+    sql = writes._reader_sql("parallel_top10", "t")
+    srv = CountServer(None, 0)
+    assert writes.sample_query(srv.conn("s", gather), have, "t", sql, "a", "parallel_top10")["invalid"] is None
+    assert writes.sample_query(srv.conn("s", serial), have, "t", sql, "a", "parallel_top10")["invalid"] == "no Gather or Gather Merge"
+    assert writes.sample_query(srv.conn("s", no_workers), have, "t", sql, "a", "parallel_top10")["invalid"] == "no worker launched"
+    assert writes.sample_query(srv.conn("s", gather, peaks_complete=False), have, "t", sql, "a", "parallel_top10")["invalid"] == "incomplete accounting"
+    assert writes.sample_query(srv.conn("s", serial), have, "t", sql, "a", "top10")["invalid"] is None  # a serial class needs no Gather
+    s = srv.conn("s", gather)
+    writes.sample_query(s, have, "t", sql, "it's", "parallel_top10")
+    assert "'it''s'" in s.sql[0] and s.sql[0].startswith("EXPLAIN (ANALYZE, FORMAT JSON) SELECT")
+    out, c, sc = _reader_run(monkeypatch, cls="parallel_top10", iterations=200, plan=serial)
+    assert (out["samples"], out["invalid_samples"], out["sample_reasons"]) == (10, 10, {"no Gather or Gather Merge": 10})
+    assert any("max_parallel_workers_per_gather" in x for x in sc.sql) and any("bitbm25.max_parallel_workers" in x for x in c.sql)
+    s = writes.sample_summary([out, {**out, "samples": 10, "invalid_samples": 0, "sample_reasons": {}}])
+    assert s == {"total": 20, "invalid": 10, "fraction": 0.5, "reasons": {"no Gather or Gather Merge": 10}}
+    w0, _, _ = _reader_run(monkeypatch, cls="parallel_top10", iterations=40, plan=gather, binary="w0m")
+    assert w0["samples"] == 2  # W0 sets PostgreSQL's parallel costs only (it has no bitbm25 parallel controls)
+
+
+class CaptureConn:
+    """A backend reading the capture (manifest generation, pending rows and bytes) from a shared
+    list of captures it walks through, and building the reference."""
+
+    def __init__(self, captures, complete=True):
+        self.captures, self.complete, self.sql = captures, complete, []
+
+    def execute(self, sql, params=None):
+        self.sql.append((sql, params))
+        if "measure_manifest_state" in sql:
+            gen = self.captures[0][0]
+            self.row, self.description = (gen, 4), [types.SimpleNamespace(name=n) for n in ("generation", "segments")]
+        elif "index_info" in sql:
+            _, rows, b = self.captures.pop(0)
+            self.row = ({"pending": {"rows": rows, "bytes": b}},)
+        elif "measure_single_reference" in sql:
+            self.row, self.description = (180, 120, self.complete), [types.SimpleNamespace(name=n) for n in ("peak", "retained", "complete")]
+        return self
+
+    def fetchone(self):
+        return self.row
+
+
+def test_reference_at_matched_capture():
+    """Important 4 (R25): the reference is built at the generation both backends read alike, and
+    the first backend reads it unchanged after; a capture that moved is read again; never matched
+    is invalid, never a guess."""
+    have = tuples.OBSERVERS["head-m@T7"]
+    caps = [(5, 10, 100)] * 3
+    shared = list(caps)
+    a, fresh = CaptureConn(shared), CaptureConn(shared)
+    got = writes.matched_reference(a, fresh, have, "t")
+    assert got["invalid"] is None and got["capture"] == [5, 10, 100] and got["reference"]["complete"]
+    assert ("SELECT * FROM bitbm25.measure_single_reference(%s::regclass, %s, -1, -1)", ["t_idx", 5]) in fresh.sql
+    moved = [(5, 10, 100), (6, 11, 110), (6, 11, 110), (6, 11, 110), (6, 11, 110)]  # autovacuum moved it after the first read
+    got = writes.matched_reference(CaptureConn(moved), CaptureConn(moved), have, "t")
+    assert got["invalid"] is None and got["capture"] == [6, 11, 110]
+    never = [(k, k, k) for k in range(20)]
+    got = writes.matched_reference(CaptureConn(never), CaptureConn(never), have, "t")
+    assert got["reference"] is None and got["invalid"] == "the reference's capture never matched in 3 tries"
+
+
+def test_writers_pause_at_quiesced_point():
+    """The driver's quiesced point: writers idle between transactions while paused and resume on
+    their schedule shifted by the pause, so the pause adds no lateness."""
+    import threading
+    import time
+
+    class Value:
+        def __init__(self):
+            self.value, self._lock = 0, threading.Lock()
+
+        def get_lock(self):
+            return self._lock
+
+    pause, resume, paused, stop = threading.Event(), threading.Event(), Value(), threading.Event()
+    pause.set()
+    out = []
+    th = threading.Thread(target=lambda: out.extend(writes._equal_writer(WriterConn(), 0, "t", (writer_cfg(rate=1000, share=50), ["a b"], (pause, resume, paused)),
+                                                                          time.time(), stop)))
+    th.start()
+    deadline = time.monotonic() + 5
+    while paused.value < 1 and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert paused.value == 1 and not out  # idle before its first transaction
+    time.sleep(0.3)
+    pause.clear()
+    resume.set()
+    th.join(5)
+    t = [writes.Txn(*x) for x in out]
+    assert len(t) == 5 and paused.value == 0
+    assert max(x.commit - x.scheduled for x in t) < 0.2  # the 0.3 s pause isn't lateness
+
+
+def test_sampler_gaps():
+    """Every equal-work run checks its sampler (R28: sampler gaps make the run invalid)."""
+    ticks = [writes.Tick(t=float(k), size=1) for k in (0.2, 1.1, 2.0, 3.0)]
+    assert writes.sampler_gaps(ticks, end_s=3.5) is None
+    assert writes.sampler_gaps([*ticks[:2], writes.Tick(t=4.0, size=1)], end_s=4.2) == "1.1 s to 4.0 s"
+    assert writes.sampler_gaps(ticks, end_s=9.0) == "3.0 s to the end at 9.0 s"
+    assert writes.sampler_gaps([], end_s=1.0) == "no sampler readings"
+
+
+def test_debt_segments_on_every_binary():
+    """Minor h: the debt's segments come from segment_count(), else the manifest state (measure
+    builds), else index_info: never None on a binary that has an index."""
+    for kind, want in (("head@T11", 4), ("head-m@T7", 4), ("w0", 4)):
+        c = StubConn()
+        d = writes.debt(c, "t", tuples.OBSERVERS[kind])
+        assert d["segments"] == want, kind
+    c = StubConn()
+    writes.debt(c, "t", tuples.OBSERVERS["head-m@T7"])
+    assert "measure_manifest_state" in c.called and "segment_count" not in c.called
+
+
+class SettingsConn:
+    def __init__(self, reloptions, threshold):
+        self.reloptions, self.threshold = reloptions, threshold
+
+    def execute(self, sql, params=None):
+        if "pg_settings" in sql:
+            self.rows = [("bitbm25.enable_pending_reuse", "on")]
+        elif "reloptions" in sql:
+            self.rows = [(self.reloptions,)]
+        elif "index_info" in sql:
+            self.rows = [({"pending": {"max_mutable_segment_size": self.threshold}},)]
+        return self
+
+    def fetchone(self):
+        return self.rows[0]
+
+    def fetchall(self):
+        return self.rows
+
+
+def test_settings_read_back_optionless():
+    """Important 9: an optionless index reads back "default" for the switches, its effective
+    threshold from index_info, and ("optionless", "true"); an explicit one its options; W0 has no
+    switches to read."""
+    got = dict(writes.settings_read_back(SettingsConn([], 8 << 20), "t", "head@T11"))
+    assert got == {"bitbm25.enable_pending_reuse": "on", "pending_analyzed": "default", "merge_on_insert": "default",
+                   "max_mutable_segment_size": str(8 << 20), "optionless": "true"}
+    d = tuples.Tuple(True, True, True, 8.0)
+    ev = tuples.Evidence(tuples.Digests("r", "", "w", ""), defaults={"pending_analyzed": "true", "merge_on_insert": "true"})
+    m = tuples.Member(digests=tuples.Digests("r", "", "w", ""), settings=frozenset(got.items()), workload="", seed=0, baseline="w0-reuse-on", fsync=False,
+                      role="candidate", tuple_=d, row="vacuum_s", pairs=((1.0, 1.0),) * 5, decision=tuples.decide(tuples.ROW["vacuum_s"], [(1.0, 1.0)] * 5))
+    ev.add(m)
+    assert ev.get(d, "vacuum_s", "candidate", "w0-reuse-on", False, optionless=True) is m
+    explicit = dict(writes.settings_read_back(SettingsConn(["pending_analyzed=true", "merge_on_insert=false", "max_mutable_segment_size=4194304",
+                                                            "tokenizer=whitespace"], 4 << 20), "t", "head@T11"))
+    assert "optionless" not in explicit and explicit["merge_on_insert"] == "false" and explicit["tokenizer"] == "whitespace"
+    assert tuples.settings_of(tuples.Tuple(True, True, False, 4.0)) <= set(explicit.items())
+    w0 = dict(writes.settings_read_back(SettingsConn(["max_mutable_segment_size=4194304"], 4 << 20), "t", "w0"))
+    assert "pending_analyzed" not in w0 and "optionless" not in w0

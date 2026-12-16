@@ -72,10 +72,17 @@ NEIGHBOUR_OPTIONS = {"": {}, "target_segment_count = 128": {"target_segment_coun
 OPTION_KEYS = {"target_segment_count", "partition_by"}
 
 
-def settings_of(t: Tuple, options: str = "") -> frozenset[tuple[str, str]]:
-    """The settings that read back for `t` (pg_settings and the index's effective reloptions)."""
+# the thresholds some rows' runs fix on both sides instead of the tuple's (writepath.py): the
+# no-flush isolation's 64 MB (R28) and max_mutable_segment_size's minimum
+NO_FLUSH = 64 << 20
+MIN_THRESHOLD = 131_072
+
+
+def settings_of(t: Tuple, options: str = "", threshold: int | None = None) -> frozenset[tuple[str, str]]:
+    """The settings that read back for `t` (pg_settings and the index's effective reloptions);
+    `threshold` replaces the tuple's where a row's runs fix it."""
     s = {("pending_analyzed", "true" if t.analyzed else "false"), ("bitbm25.enable_pending_reuse", "on" if t.reuse else "off"),
-         ("merge_on_insert", "true" if t.merge else "false"), ("max_mutable_segment_size", str(threshold_bytes(t)))}
+         ("merge_on_insert", "true" if t.merge else "false"), ("max_mutable_segment_size", str(threshold if threshold is not None else threshold_bytes(t)))}
     return frozenset(s | set(NEIGHBOUR_OPTIONS[options].items()))
 
 
@@ -119,8 +126,9 @@ def _m_on_a_off(t: Tuple) -> bool:
 
 
 def _invalid(*extra: str) -> Callable[[dict], str | None]:
-    """A row's invalid-run condition: the checks every row has (an observer absent on the binary,
-    sampler gaps, over 10% invalid samples), then `extra`'s by name."""
+    """A row's invalid-run condition over the run's context (`summary.observe` builds it from the
+    records the commands emit): the checks every row has (an observer absent on the binary, sampler
+    gaps, over 10% invalid samples), then `extra`'s by name, then the command's own check."""
     checks = {
         "flush": lambda r: "a flush in a no-flush row" if r.get("flushes") else None,
         "incomplete": lambda r: "incomplete equal work" if r.get("incomplete") else None,
@@ -137,11 +145,13 @@ def _invalid(*extra: str) -> Callable[[dict], str | None]:
             return f"observer absent on this binary: {', '.join(run['observers_absent'])}"
         if run.get("sampler_gaps"):
             return f"sampler gaps: {run['sampler_gaps']}"
-        if run.get("invalid_samples", 0) > 0.10:
+        if (run.get("invalid_samples") or 0) > 0.10:
             return "over 10% of samples invalid"
         for c in chosen:
             if (why := c(run)) is not None:
                 return why
+        if run.get("record_invalid"):
+            return str(run["record_invalid"])
         return None
 
     return invalid
@@ -164,6 +174,7 @@ class Row:
     fsyncs: tuple[bool, ...] = (False,)
     samples: tuple[int, int] | None = None  # n1 -> n2 where the class follows its run (B, C)
     classify_cost: bool = True  # False: eligibility only, the cost read from a row against W0
+    threshold: int | None = None  # the threshold the row's runs fix on both sides (read back instead of the tuple's)
 
 
 def _r(name, cls, lower, kind, limit, applies, exposure, statistic, baseline, invalid=None, **kw) -> Row:
@@ -193,12 +204,12 @@ ROWS: list[Row] = [
     _r("create_index_s", "F", True, "limit", 1.03, _always, "build", "wall clock", "w0"),
     _r("reindex_s", "F", True, "limit", 1.03, _always, "build", "wall clock", "w0"),
     # single-row statements, no-flush isolation (R26, I24)
-    _r("single_row_standard", "F", True, "limit", 1.5, _a_on, "statement", "p50", "w0", _invalid("flush"), cases=cases(OPS, ("standard",))),
-    _r("single_row_analyzers", "F", True, "limit", 3.0, _a_on, "statement", "p50", "w0", _invalid("flush"), cases=cases(OPS, OTHER_ANALYZERS)),
-    _r("single_row_off", "F", True, "limit", None, _a_off, "statement", "p50", "w0", _invalid("flush"), cases=cases(OPS, EVERY_ANALYZER)),
-    _r("sparse_insert_on", "F", True, "limit", 1.5, _a_on, "statement", "p50", "w0", cases=PATHS),
-    _r("sparse_insert_off", "F", True, "limit", None, _a_off, "statement", "p50", "w0", cases=PATHS),
-    _r("sparse_read", "F", True, "limit", None, _always, "statement", "p50", "w0", cases=PATHS),
+    _r("single_row_standard", "F", True, "limit", 1.5, _a_on, "statement", "p50", "w0", _invalid("flush"), cases=cases(OPS, ("standard",)), threshold=NO_FLUSH),
+    _r("single_row_analyzers", "F", True, "limit", 3.0, _a_on, "statement", "p50", "w0", _invalid("flush"), cases=cases(OPS, OTHER_ANALYZERS), threshold=NO_FLUSH),
+    _r("single_row_off", "F", True, "limit", None, _a_off, "statement", "p50", "w0", _invalid("flush"), cases=cases(OPS, EVERY_ANALYZER), threshold=NO_FLUSH),
+    _r("sparse_insert_on", "F", True, "limit", 1.5, _a_on, "statement", "p50", "w0", _invalid("flush"), cases=PATHS, threshold=NO_FLUSH),
+    _r("sparse_insert_off", "F", True, "limit", None, _a_off, "statement", "p50", "w0", _invalid("flush"), cases=PATHS, threshold=NO_FLUSH),
+    _r("sparse_read", "F", True, "limit", None, _always, "statement", "p50", "w0", _invalid("flush"), cases=PATHS, threshold=NO_FLUSH),
     _r("txn10_p50_on", "F", True, "limit", 1.15, _a_on, "transaction", "p50", "w0", _invalid("incomplete"), **GOAL),
     _r("txn10_p50_off", "F", True, "limit", None, _a_off, "transaction", "p50", "w0", _invalid("incomplete"), **GOAL),
     # the goal run (equal work)
@@ -214,9 +225,9 @@ ROWS: list[Row] = [
     _r("outcome_max", "F", True, "limit", None, _m_on, "statement", "max", "w0", cases=OUTCOMES),
     _r("attempts_refused_errored", "C", True, "zero", None, _m_on, "attempt", "count", "w0"),
     # waiting statements, matched contention (R29)
-    _r("waiting_threshold", "F", True, "limit", None, _always, "statement", "completion - release", "w0", build="measure", cases=("p50", "p99", "max")),
-    _r("waiting_extend", "F", True, "limit", None, _always, "statement", "completion - release", "w0", build="measure", cases=("p50", "p99", "max")),
-    _r("waiting_publication", "F", True, "limit", None, _m_on, "statement", "completion - release", "w0", build="measure", cases=("p50", "p99", "max")),
+    _r("waiting_threshold", "F", True, "limit", None, _always, "statement", "completion - release", "w0", build="measure", cases=("p50", "p99", "max"), threshold=MIN_THRESHOLD),
+    _r("waiting_extend", "F", True, "limit", None, _always, "statement", "completion - release", "w0", build="measure", cases=("p50", "p99", "max"), threshold=MIN_THRESHOLD),
+    _r("waiting_publication", "F", True, "limit", None, _m_on, "statement", "completion - release", "w0", build="measure", cases=("p50", "p99", "max"), threshold=MIN_THRESHOLD),
     # index WAL per row (R26)
     _r("index_wal_merge_off_on", "B", True, "limit", 1.10, _m_off_a_on, "row", "bytes", "w0", _invalid("wal"), samples=(4, 8)),
     _r("index_wal_merge_off_on_positions", "B", True, "limit", 1.25, _m_off_a_on, "row", "bytes", "w0", _invalid("wal"), samples=(4, 8)),
@@ -229,9 +240,9 @@ ROWS: list[Row] = [
     # sizes and bytes outside the relation
     _r("size_after_vacuum", "B", True, "limit", 1.02, _always, "row", "bytes", "w0", samples=(4, 8)),
     _r("peak_size", "B", True, "limit", 1.5, _always, "row", "bytes", "self", samples=(4, 8), classify_cost=False),
-    _r("outside_peak", "B", True, "limit", 1.5, _always, "row", "bytes", "w0", samples=(4, 8)),
-    _r("cache_after_vacuum", "B", True, "limit", 1.02, _always, "row", "bytes", "w0", samples=(4, 8)),
-    _r("orphan_files", "C", True, "zero", None, _m_on, "run", "count", "w0"),
+    _r("outside_peak", "B", True, "limit", 1.5, _always, "row", "bytes", "w0", build="measure", samples=(4, 8), threshold=MIN_THRESHOLD),
+    _r("cache_after_vacuum", "B", True, "limit", 1.02, _always, "row", "bytes", "w0", samples=(4, 8), threshold=MIN_THRESHOLD),
+    _r("orphan_files", "C", True, "zero", None, _m_on, "run", "count", "w0", threshold=MIN_THRESHOLD),
     # autovacuum
     _r("autovacuum_run_median", "G", True, "limit", None, _always, "autovacuum run", "median s", "w0", _invalid("incomplete"), **GOAL),
     _r("autovacuum_total_s", "G", True, "limit", None, _always, "run", "s", "w0", _invalid("incomplete"), **GOAL),
@@ -245,10 +256,10 @@ ROWS: list[Row] = [
     # readers (R25, R11, R24)
     _r("reader_memory_footprint", "B", True, "limit", 1.5, _always, "reader", "peak footprint delta", "w0", samples=(5, 10), cases=READER_CLASSES),
     _r("reader_memory_heap", "B", True, "limit", 1.5, _always, "sampled query", "worst ratio", "self", build="measure", samples=(5, 10),
-       cases=cases(READER_CLASSES, ("peak", "live")), classify_cost=False),
+       cases=cases(READER_CLASSES, ("peak", "live")), classify_cost=False, invalid=_invalid("incomplete", "trace")),
     _r("reads_qps", "G", False, "limit", None, _always, "reader", "qps", "w0", _invalid("incomplete"), cases=READS, **GOAL),
     _r("reads_p99", "G", True, "limit", None, _always, "statement", "p99", "w0", _invalid("incomplete"), cases=READS, **GOAL),
-    _r("count_retries", "C", True, "rate", None, _always, "statement", "events", "w0", _invalid("zero_passes"), build="measure", **GOAL),
+    _r("count_retries", "C", True, "rate", None, _always, "statement", "events", "w0", _invalid("zero_passes", "trace"), build="measure", **GOAL),
     _r("read_errors", "C", True, "rate", None, _always, "statement", "events", "w0", **GOAL),
     _r("plan_time_mean", "F", True, "limit", None, _always, "statement", "mean", "w0"),
     # COPY
@@ -256,34 +267,34 @@ ROWS: list[Row] = [
     _r("copy_segments", "B", True, "limit", None, _always, "run", "count", "w0", samples=(5, 10)),
     _r("copy_clear_s", "G", True, "limit", None, _always, "run", "s", "w0"),
     # the static list (no flush)
-    _r("static_p50", "F", True, "limit", None, _always, "statement", "p50", "w0", _invalid("flush", "list")),
-    _r("static_qps", "F", False, "limit", None, _always, "reader", "qps", "w0", _invalid("flush", "list")),
-    _r("static_first_query", "F", True, "limit", None, _always, "reader", "first query", "w0", _invalid("flush", "list"), cases=("warm", "fresh")),
+    _r("static_p50", "F", True, "limit", None, _always, "statement", "p50", "w0", _invalid("flush"), cases=("warm", "fresh"), threshold=NO_FLUSH),
+    _r("static_qps", "F", False, "limit", None, _always, "reader", "qps", "w0", _invalid("flush"), cases=("warm", "fresh"), threshold=NO_FLUSH),
+    _r("static_first_query", "F", True, "limit", None, _always, "reader", "first query", "w0", _invalid("flush"), cases=("warm", "fresh"), threshold=NO_FLUSH),
     # maintenance
     _r("vacuum_s", "F", True, "limit", None, _always, "operation", "wall clock", "w0"),
     _r("cic_s", "F", True, "limit", None, _always, "operation", "wall clock", "w0"),
     _r("reindex_concurrently_s", "F", True, "limit", None, _always, "operation", "wall clock", "w0"),
     _r("merge_lock_wait_p99", "F", True, "limit", None, _m_on, "operation", "p99", "self", cases=("vacuum", "cic", "reindex"), classify_cost=False),
-    _r("widevacuum_cleanup_s", "F", True, "limit", None, _always, "operation", "s", "w0", _invalid("trace")),
-    _r("widevacuum_segments_left", "C", True, "rate", None, _always, "operation", "count", "w0", _invalid("trace")),
-    _r("widevacuum_exclusions_left", "C", True, "rate", None, _always, "operation", "count", "w0", _invalid("trace")),
-    _r("widevacuum_next_read_p50", "F", True, "limit", None, _always, "statement", "p50", "w0", _invalid("trace")),
+    _r("widevacuum_cleanup_s", "F", True, "limit", None, _always, "operation", "s", "w0", threshold=MIN_THRESHOLD),
+    _r("widevacuum_segments_left", "C", True, "rate", None, _always, "operation", "count", "w0", threshold=MIN_THRESHOLD),
+    _r("widevacuum_exclusions_left", "C", True, "rate", None, _always, "operation", "count", "w0", threshold=MIN_THRESHOLD),
+    _r("widevacuum_next_read_p50", "F", True, "limit", None, _always, "statement", "p50", "w0", threshold=MIN_THRESHOLD),
     _r("concurrent_footprint", "B", True, "limit", None, _always, "writer", "peak", "w0+budget", samples=(4, 8), cases=("each", "summed"),
        classify_cost=False),
     _r("widewrite_at_merge_p99", "G", True, "limit", None, _m_on, "transaction", "p99", "w0"),
     _r("widewrite_footprint", "B", True, "limit", None, _m_on, "writer", "peak", "w0+budget", samples=(4, 8), classify_cost=False),
-    _r("mapped_cache_storage", "B", True, "limit", None, _m_on, "backend", "bytes", "w0", samples=(4, 8)),
+    _r("mapped_cache_storage", "B", True, "limit", None, _m_on, "backend", "bytes", "w0", build="measure", samples=(4, 8), threshold=MIN_THRESHOLD),
     # direct W0 costs (R27, I24)
     _r("direct_writers_footprint", "B", True, "cost", None, _always, "writer", "peak", "w0", samples=(4, 8), cases=("each", "summed")),
     _r("direct_wide_footprint", "B", True, "cost", None, _always, "writer", "peak", "w0", samples=(4, 8)),
     _r("direct_peak_size", "B", True, "cost", None, _always, "row", "bytes", "w0", samples=(4, 8)),
     _r("direct_maintenance_s", "G", True, "cost", None, _always, "operation", "s", "w0", cases=("autovacuum", "vacuum", "cic")),
     # cost rows (R27)
-    _r("firstuse_insert", "F", True, "cost", None, _always, "statement", "first statement", "w0", cases=EVERY_ANALYZER),
+    _r("firstuse_insert", "F", True, "cost", None, _always, "statement", "first statement", "w0", cases=EVERY_ANALYZER, threshold=NO_FLUSH),
     _r("all_rmgr_wal", "B", True, "cost", None, _always, "row", "bytes", "w0", _invalid("wal"), samples=(4, 8)),
     _r("flush_merge_share_p99", "G", True, "cost", None, _always, "transaction", "share", "w0", _invalid("incomplete"), **GOAL),
     _r("policy_single_row", "F", True, "cost", None, _always, "statement", "p50/p99", "w0", _invalid("list"), cases=cases(OPS, ("p50", "p99"))),
-    _r("policy_static", "F", True, "cost", None, _always, "statement", "p50", "w0", _invalid("list")),
+    _r("policy_static", "F", True, "cost", None, _always, "statement", "p50", "w0", _invalid("list"), cases=("warm", "fresh")),
     _r("reader_cpu", "F", True, "cost", None, _always, "statement", "cpu", "w0", cases=READS),
 ]
 ROW: dict[str, Row] = {r.name: r for r in ROWS}
@@ -315,11 +326,15 @@ def stages(r: Row) -> tuple[int, int]:
 
 
 def baselines(r: Row, role: str, t: Tuple) -> list[str]:
-    """The comparisons a row needs for `t` in `role`: a candidate against both W0 baselines (R11,
-    R17), everything else against W0 at its own reuse setting; control and self rows as named."""
+    """The comparisons a row needs for `t` in `role`, as the row declares them (ruling, Important
+    10): a "w0" row against both W0 baselines for a candidate (R11, R17) and W0 at the tuple's own
+    reuse setting otherwise; a "w0-same" row (A10's instructions, which differ by reuse mode by
+    design) against W0 at the tuple's own reuse setting in every role; control and self rows as named."""
     if r.baseline in ("control", "self"):
         return [r.baseline]
     same = "w0-reuse-on" if t.reuse else "w0-reuse-off"
+    if r.baseline == "w0-same":
+        return [same]
     return ["w0-reuse-off", "w0-reuse-on"] if role == "candidate" else [same]
 
 
@@ -449,25 +464,44 @@ def _from_json(line: str) -> Member:
                   decision=Decision(**d["decision"]))
 
 
+def member_digests(d: Digests, build: str, baseline: str) -> Digests:
+    """The digests a member records (the convention `Evidence.add` enforces): its own build's
+    package and, against a W0 baseline, that build's W0 package; every other digest blank. So a
+    release member blanks the measure digests, and a measure member the release ones."""
+    w0 = baseline.startswith("w0")
+    if build == "measure":
+        return Digests(release="", measure=d.measure, w0="", w0m=d.w0m if w0 else "")
+    return Digests(release=d.release, measure="", w0=d.w0 if w0 else "", w0m="")
+
+
+OPTIONLESS = ("optionless", "true")  # read back for an index created with none of the tuple's options
+
+
 class Evidence:
     """One release candidate's evidence: members appended, never edited, kept as JSON lines when a
     path is given. `get` returns the latest member for a key whose digests match the row's build
     (release or measure, and the matching W0 package for a W0 baseline) and whose settings read
-    back as the tuple's."""
+    back as the tuple's. `defaults` are the binary's compiled reloption defaults (e.g.
+    {"pending_analyzed": "true"}): an optionless run reads back "default" for an option it didn't
+    set, and only `defaults` resolve it; without them an optionless member matches nothing."""
 
-    def __init__(self, digests: Digests, path: Path | str | None = None, members: list[Member] | None = None):
+    def __init__(self, digests: Digests, path: Path | str | None = None, members: list[Member] | None = None, defaults: dict[str, str] | None = None):
         self.digests, self.path = digests, Path(path) if path else None
+        self.defaults = dict(defaults or {})
         self.members: list[Member] = list(members or [])
         self._index: dict = {}
         self._n, self._last = -1, None
 
     @classmethod
-    def load(cls, path: Path | str, digests: Digests) -> "Evidence":
+    def load(cls, path: Path | str, digests: Digests, defaults: dict[str, str] | None = None) -> "Evidence":
         p = Path(path)
         ms = [_from_json(x) for x in p.read_text().splitlines() if x.strip()] if p.exists() else []
-        return cls(digests, p, ms)
+        return cls(digests, p, ms, defaults)
 
     def add(self, m: Member) -> None:
+        build = row_of(m.row).build
+        if m.digests != member_digests(m.digests, build, m.baseline):
+            raise ValueError(f"{m.row} ({build} build, baseline {m.baseline}): a member records only its build's digests (member_digests), not {m.digests}")
         self.members.append(m)
         if self.path:
             with self.path.open("a") as f:
@@ -481,22 +515,26 @@ class Evidence:
             self._index.setdefault((m.tuple_, m.row, m.role, m.baseline, m.fsync), []).append(m)
         self._n, self._last = len(self.members), self.members[-1] if self.members else None
 
-    def _matches(self, m: Member, want: frozenset, build: str) -> bool:
+    def _matches(self, m: Member, want: frozenset, build: str, optionless: bool) -> bool:
         d, mine = m.digests, self.digests
         if build == "measure":
             ok = d.measure == mine.measure and (not m.baseline.startswith("w0") or d.w0m == mine.w0m)
         else:
             ok = d.release == mine.release and (not m.baseline.startswith("w0") or d.w0 == mine.w0)
-        if not ok or not want <= m.settings:
+        if not ok or (OPTIONLESS in m.settings) != optionless:
+            return False
+        settings = {(k, self.defaults.get(k, v) if v == "default" else v) for k, v in m.settings}
+        if not want <= settings:
             return False
         wanted_opts = {k for k, _ in want if k in OPTION_KEYS}
         return {k for k, _ in m.settings if k in OPTION_KEYS} == wanted_opts
 
-    def get(self, t: Tuple, row: str, role: str, baseline: str, fsync: bool, options: str = "") -> Member | None:
+    def get(self, t: Tuple, row: str, role: str, baseline: str, fsync: bool, options: str = "", optionless: bool = False) -> Member | None:
         self._sync()
-        want, build = settings_of(t, options), row_of(row).build
+        r = row_of(row)
+        want = settings_of(t, options, r.threshold)
         for m in reversed(self._index.get((t, row, role, baseline, fsync), ())):
-            if self._matches(m, want, build):
+            if self._matches(m, want, r.build, optionless):
                 return m
         return None
 
@@ -624,6 +662,7 @@ class NeedJudging:
     removed: tuple[Tuple, ...] = ()
     default: None = None
     searches: None = None
+    neighbours: tuple = ()  # the Planned neighbour configurations (with their options) to judge
 
 
 class Planned(NamedTuple):
@@ -688,19 +727,28 @@ def neighbours(d: Tuple) -> list[Planned]:
     return out
 
 
-def _neighbour_cost(ev: Evidence, d: Tuple, approvals, amendments) -> bool:
-    """A neighbour of the default with any measured member failing or carrying a cost."""
+def _neighbours_state(ev: Evidence, d: Tuple, approvals) -> tuple[str, list]:
+    """("cost" | "unresolved" | "cost-free", the neighbours to judge) for the default `d` (R17: each
+    neighbour must be cost-free). A failing or costly member is a cost; a missing member, "needs n2"
+    or an invalid decision is unresolved (R28: unresolved is never free), and names its neighbour."""
+    need: list = []
     for p in neighbours(d):
+        unresolved = False
         for r, key, b, f in _needs(p.tuple_, "neighbour"):
             m = ev.get(p.tuple_, key, "neighbour", b, f, p.options)
             if m is None:
+                unresolved = True
                 continue
             dd = m.decision
             if r.kind != "cost" and dd.verdict in ("fail", "ineligible"):
-                return True
-            if r.classify_cost and dd.cost == "cost" and not _approved(p.tuple_, r, key, b, dd, approvals):
-                return True
-    return False
+                return "cost", []
+            if r.classify_cost and r.kind != "zero" and dd.cost == "cost" and not _approved(p.tuple_, r, key, b, dd, approvals):
+                return "cost", []
+            if (r.kind != "cost" and dd.verdict != "pass") or (r.classify_cost and r.kind != "zero" and dd.cost in ("needs n2", "invalid")):
+                unresolved = True
+        if unresolved:
+            need.append(p)
+    return ("unresolved", need) if need else ("cost-free", [])
 
 
 def choose(ev: Evidence, approvals=(), amendments=(), removed=()) -> Choice | NeedJudging:
@@ -722,9 +770,13 @@ def choose(ev: Evidence, approvals=(), amendments=(), removed=()) -> Choice | Ne
         default, need, unmet = _pick(ev, "cost-free", approvals, amendments, removed)
         if need:
             return NeedJudging(tuple(need), removed)
-        if default is not None and _neighbour_cost(ev, default, approvals, amendments):
-            removed += (default,)
-            continue
+        if default is not None:
+            st, todo = _neighbours_state(ev, default, approvals)
+            if st == "cost":
+                removed += (default,)
+                continue
+            if st == "unresolved":
+                return NeedJudging(tuple(dict.fromkeys((p.tuple_, p.role) for p in todo)), removed, neighbours=tuple(todo))
         searches, need, _ = _pick(ev, "eligible", approvals, amendments, removed)
         if need:
             return NeedJudging(tuple(need), removed)

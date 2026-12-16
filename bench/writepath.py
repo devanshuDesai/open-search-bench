@@ -40,8 +40,8 @@ from . import analyzers, tuples, writepath_rows, writes
 
 COMMANDS = ("insert", "update", "upsert", "firstuse", "sparse", "copy", "build", "static", "policy", "vacuum", "widevacuum", "waits",
             "outcomes", "neighbours", "concurrent", "disk")
-NO_FLUSH = 64 << 20  # the no-flush isolation's threshold, both sides (R28)
-MIN_THRESHOLD = 131_072  # max_mutable_segment_size's minimum
+NO_FLUSH = tuples.NO_FLUSH  # the no-flush isolation's threshold, both sides (R28)
+MIN_THRESHOLD = tuples.MIN_THRESHOLD  # max_mutable_segment_size's minimum
 ROW_TRIGGER = writepath_rows.ROW_TRIGGER
 N_ANALYZERS = len(analyzers.SHIPPED)
 OPS_DEFAULT = {"writers": 8, "seconds": 300, "operations": 20}
@@ -50,8 +50,8 @@ OPS_SMOKE = {"writers": 2, "seconds": 30, "operations": 2}
 
 def params(command: str, smoke: bool) -> dict:
     """The command's sizes: the gate's (full) or the smoke's."""
-    if command in ("insert", "update", "upsert"):
-        return {"runs": 1, "statements": 200, "analyzers": 2, "warmup": 200} if smoke else {"runs": 5, "statements": 2000, "analyzers": N_ANALYZERS, "warmup": 200}
+    if command in ("insert", "update", "upsert"):  # one cold run per call: R28's pair is one call per side, interleaved h, b, b, h
+        return {"runs": 1, "statements": 200, "analyzers": 2, "warmup": 200} if smoke else {"runs": 1, "statements": 2000, "analyzers": N_ANALYZERS, "warmup": 200}
     if command == "firstuse":
         return {"backends": 2, "analyzers": 2} if smoke else {"backends": 20, "analyzers": N_ANALYZERS}
     if command == "sparse":
@@ -73,7 +73,9 @@ def params(command: str, smoke: bool) -> dict:
     elif command == "waits":
         p.update(events=n if smoke else 100)
     elif command == "disk":
-        p.update(cancelled=n if smoke else 20, cycles=n if smoke else 200)
+        p.update(cancelled=n if smoke else 20, cycles=n if smoke else 200, vacuum_every_s=5 if smoke else 30)
+    elif command == "concurrent":
+        p.update(rows=2_000 if smoke else 100_000)  # each writer's share (I19: equal work); `seconds` caps it
     return p
 
 
@@ -89,6 +91,7 @@ def parse(argv: list[str]) -> argparse.Namespace:
     ap.add_argument("--analyzer", action="append", default=[], help="only these analyzers (names in analyzers.SHIPPED)")
     ap.add_argument("--fts", action="store_true", help="insert/update/upsert: the FTS reference (tsvector GENERATED column, GIN)")
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--runs", type=int, help="insert/update/upsert: runs in this call (default 1: one side of one R28 pair, cold)")
     return ap.parse_args(argv)
 
 
@@ -104,6 +107,9 @@ class Ctx:
         self.tuple_ = writes.parse_tuple(a.tuple) if a.tuple else None
         self.options = a.options
         self.p = params(a.command, a.smoke)
+        if getattr(a, "runs", None):
+            self.p["runs"] = a.runs
+        self.settings = None  # the settings read back for the command's index (read_back)
 
     def connect(self, name: str):
         return writes._connect_as(self.dsn, name, self.tuple_)
@@ -130,6 +136,14 @@ class Ctx:
 
     def threshold(self) -> int:
         return tuples.threshold_bytes(self.tuple_) if self.tuple_ else 4 << 20
+
+    def read_back(self, c, name: str) -> list:
+        """The command's index's settings as the evidence keys them (writes.settings_read_back); the
+        first index a command reads back is its record's."""
+        got = writes.settings_read_back(c, name, self.binary, f"{name}_idx")
+        if self.settings is None:
+            self.settings = got
+        return got
 
 
 def table(c, name: str, column: str = "body text", autovacuum: bool = False) -> None:
@@ -229,6 +243,7 @@ def single_row(ctx: Ctx, op: str, an: analyzers.Analyzer, statements: int, warmu
             create_index(c, t, ctx.index_options(split_options(an.sql_options), threshold))
         c.execute(f"VACUUM ANALYZE {t}")
         effective = None if fts else info(c, t)["fields"][0]["analyzer"]
+        settings = None if fts else ctx.read_back(c, t)
         f0 = flushes(c, ctx.have)
         body = iter(texts[2_200:])
         for k in range(warmup):
@@ -255,7 +270,7 @@ def single_row(ctx: Ctx, op: str, an: analyzers.Analyzer, statements: int, warmu
         invalid = f"a flush in a no-flush row: {d1} in warm-up, {d2} timed"
     return {"op": op, "analyzer": an.name, "run": run, "p50_us": pct(lat, 50), "p99_us": pct(lat, 99), "statements": statements,
             "flushes_warmup": d1, "flushes_timed": d2, "effective_form": effective, "effective_form_ok": None if fts else effective == an.effective_form,
-            "pending": pending, "invalid": invalid, "fts": fts}
+            "pending": pending, "invalid": invalid, "fts": fts, "settings": settings}
 
 
 def cmd_single(ctx: Ctx, op: str) -> dict:
@@ -277,6 +292,7 @@ def cmd_firstuse(ctx: Ctx) -> dict:
         with ctx.connect("firstuse-setup") as c:
             table(c, t)
             create_index(c, t, ctx.index_options(split_options(an.sql_options), NO_FLUSH))
+            settings = ctx.read_back(c, t)
         pids, lat = set(), []
         for k in range(ctx.p["backends"]):
             with ctx.connect(f"firstuse{k}") as c:
@@ -289,7 +305,7 @@ def cmd_firstuse(ctx: Ctx) -> dict:
                 s = time.perf_counter_ns()
                 c.execute(SQL["insert"].format(t=t), [k + 1, texts[k]])
                 lat.append((time.perf_counter_ns() - s) / 1000)
-        out.append({"analyzer": an.name, "median_us": statistics.median(lat), "max_us": max(lat), "backends": len(lat)})
+        out.append({"analyzer": an.name, "median_us": statistics.median(lat), "max_us": max(lat), "backends": len(lat), "settings": settings})
     return {"analyzers": out}
 
 
@@ -309,6 +325,7 @@ def cmd_sparse(ctx: Ctx) -> dict:
         with ctx.connect(f"sparse{paths}") as c:
             table(c, t, "meta jsonb")
             create_index(c, t, ctx.index_options([], NO_FLUSH), column="meta")
+            ctx.read_back(c, t)
             for i in range(200):
                 c.execute(f"INSERT INTO {t} (id, meta) VALUES (%s, %s::jsonb)", [i, _doc(rng, 10, 10)])
             c.execute(f"INSERT INTO {t} (id, meta) VALUES (%s, %s::jsonb)", [1_000, json.dumps({f"k{j}": "grow" for j in range(paths)})])
@@ -334,14 +351,24 @@ def cmd_sparse(ctx: Ctx) -> dict:
 # ---- copy, build ----
 
 
-def _fill(c, t: str, rows: int, seed: int, start: int = 0) -> None:
+def _docs(rows: int, seed: int, start: int = 0) -> list[list[str]]:
+    """The documents of a fill, chunk by chunk (corpus.synthetic), generated before any timing."""
     from . import corpus
 
-    for k, at in enumerate(range(0, rows, writes.CHUNK)):
-        docs = corpus.synthetic(min(writes.CHUNK, rows - at), seed=seed * 1000 + k + start)
+    return [corpus.synthetic(min(writes.CHUNK, rows - at), seed=seed * 1000 + k + start) for k, at in enumerate(range(0, rows, writes.CHUNK))]
+
+
+def _copy(c, t: str, chunks: list[list[str]], start: int = 0) -> None:
+    at = start
+    for docs in chunks:
         with c.cursor().copy(f"COPY {t} (id, body) FROM STDIN") as cp:
-            for i, d in enumerate(docs):
-                cp.write_row((start + at + i, d))
+            for d in docs:
+                cp.write_row((at, d))
+                at += 1
+
+
+def _fill(c, t: str, rows: int, seed: int, start: int = 0) -> None:
+    _copy(c, t, _docs(rows, seed, start), start)
 
 
 def cmd_copy(ctx: Ctx) -> dict:
@@ -352,10 +379,12 @@ def cmd_copy(ctx: Ctx) -> dict:
         table(c, t, autovacuum=True)
         _fill(c, t, p["base_rows"], ctx.seed)
         create_index(c, t, ctx.index_options([]))
+        ctx.read_back(c, t)
         c.execute(f"VACUUM ANALYZE {t}")
         level = segments(c, ctx, t)
+        docs = _docs(p["copy_rows"], ctx.seed + 1, start=p["base_rows"])  # generated outside the timed COPY
         s = time.perf_counter()
-        _fill(c, t, p["copy_rows"], ctx.seed + 1, start=p["base_rows"])
+        _copy(c, t, docs, start=p["base_rows"])
         took = time.perf_counter() - s
         after = segments(c, ctx, t)
         s, cleared, limit = time.perf_counter(), None, 120 if ctx.smoke else 1800
@@ -375,6 +404,7 @@ def cmd_build(ctx: Ctx) -> dict:
         _fill(c, t, ctx.p["rows"], ctx.seed)
         c.execute(f"VACUUM ANALYZE {t}")
         create = create_index(c, t, ctx.index_options([]))
+        ctx.read_back(c, t)
         s = time.perf_counter()
         c.execute(f"REINDEX INDEX {t}_idx")
         reindex = time.perf_counter() - s
@@ -428,14 +458,16 @@ def _readers(ctx: Ctx, t: str, qs: list[str], conns: list | None, n: int) -> lis
     return out
 
 
-def static_list(ctx: Ctx, rows: list[str], threshold: int, allow_flush: bool, readers: int, queries: int) -> dict:
+def static_list(ctx: Ctx, rows: list[str], threshold: int, allow_flush: bool, readers: int, queries: int, check=None) -> dict:
     """One writer inserts `rows` in 10-row transactions (the same boundaries on both sides) while
-    warm readers read; then warm and fresh readers each run `queries` queries."""
+    warm readers read; then warm and fresh readers each run `queries` queries. `check(pending)`
+    runs before any reading: a reason it returns makes the list invalid, and nothing is read."""
     t = "wp_static"
     qs = _queries(queries, ctx.seed)
     with ctx.connect("static-writer") as c:
         table(c, t)
         create_index(c, t, ctx.index_options([], threshold))
+        settings = ctx.read_back(c, t)
         warm = [ctx.connect(f"warm{k}") for k in range(readers)]
         try:
             f0 = flushes(c, ctx.have)
@@ -448,11 +480,12 @@ def static_list(ctx: Ctx, rows: list[str], threshold: int, allow_flush: bool, re
             f1 = flushes(c, ctx.have)
             pend = info(c, t)["pending"]
             ids = _pending_ids_digest(c, ctx, t)
-            warm_out = _readers(ctx, t, qs, warm, readers)
+            list_invalid = check(pend) if check else None
+            warm_out = None if list_invalid else _readers(ctx, t, qs, warm, readers)
         finally:
             for w in warm:
                 w.close()
-        fresh_out = _readers(ctx, t, qs, None, readers)
+        fresh_out = None if list_invalid else _readers(ctx, t, qs, None, readers)
     d = None if f0 is None else f1 - f0
     invalid = None
     if not allow_flush and d is None:
@@ -463,10 +496,13 @@ def static_list(ctx: Ctx, rows: list[str], threshold: int, allow_flush: bool, re
         invalid = f"pending.rows {pend['rows']} != {len(rows)} rows inserted"
 
     def agg(xs):
+        if xs is None:
+            return None
         return {"p50_us": pct([x["p50_us"] for x in xs], 50), "qps": sum(x["qps"] for x in xs), "first_us": pct([x["first_us"] for x in xs], 50)}
 
     return {"rows": len(rows), "raw_bytes": sum(len(r.encode()) for r in rows), "pending_rows": pend["rows"], "pending_bytes": pend["bytes"],
-            "flushes": d, "pending_ids_digest": ids, "warm": agg(warm_out), "fresh": agg(fresh_out), "invalid": invalid}
+            "flushes": d, "pending_ids_digest": ids, "warm": agg(warm_out), "fresh": agg(fresh_out), "invalid": invalid, "list_invalid": list_invalid,
+            "settings": settings}
 
 
 def cmd_static(ctx: Ctx) -> dict:
@@ -482,25 +518,38 @@ def cmd_policy(ctx: Ctx) -> dict:
     p = ctx.p
     threshold = ctx.threshold() if p["list_bytes"] is None else max(MIN_THRESHOLD, math.ceil(p["list_bytes"] / 0.9))
     rows = writepath_rows.policy_rows(threshold, ctx.seed)
-    st = static_list(ctx, rows, threshold, True, p["readers"], p["queries"])
-    bad = None
-    if st["pending_bytes"] < 0.9 * threshold or st["pending_rows"] >= ROW_TRIGGER:
-        bad = f"the list reached {st['pending_bytes']} bytes in {st['pending_rows']} rows: not 0.9 x {threshold} under {ROW_TRIGGER} rows"
-    an = analyzers.BY_NAME["standard"]
-    single = [single_row(ctx, op, an, p["statements"], 200, threshold=threshold, allow_flush=True) for op in ("insert", "update", "upsert")]
-    return {"threshold": threshold, "static": st, "single_row": single, "invalid": bad or st["invalid"]}
+
+    def target(pend: dict) -> str | None:  # asserted on the list before any reading
+        if pend["bytes"] < 0.9 * threshold or pend["rows"] >= ROW_TRIGGER:
+            return f"the list reached {pend['bytes']} bytes in {pend['rows']} rows: not 0.9 x {threshold} under {ROW_TRIGGER} rows"
+        return None
+
+    st = static_list(ctx, rows, threshold, True, p["readers"], p["queries"], check=target)
+    single = []
+    if not st["list_invalid"]:
+        an = analyzers.BY_NAME["standard"]
+        single = [single_row(ctx, op, an, p["statements"], 200, threshold=threshold, allow_flush=True) for op in ("insert", "update", "upsert")]
+    return {"threshold": threshold, "static": st, "single_row": single, "list_invalid": st["list_invalid"], "invalid": st["list_invalid"] or st["invalid"]}
 
 
 # ---- operations during writes ----
 
 
+def scratch_peak(c, have) -> int | None:
+    """This backend's scratch high-water since its last read (measure builds; None elsewhere)."""
+    return int(c.execute("SELECT bitbm25.measure_scratch_peak()").fetchone()[0]) if "measure_scratch_peak" in have else None
+
+
 class Writers:
-    """`n` writer threads committing 10-row transactions with a delete each into `t` until stopped."""
+    """`n` writer threads committing 10-row transactions with a delete each into `t` until stopped.
+    In measure builds each reads its own scratch high-water after each commit (inserter merges run
+    in the writers): `scratch` holds each writer's largest."""
 
     def __init__(self, ctx: Ctx, t: str, n: int, rows: int, rate: int = 200):
         from . import corpus
 
         self.ctx, self.t, self.stop, self.errors = ctx, t, threading.Event(), []
+        self.scratch: list[int | None] = [None] * n
         self.pool = corpus.synthetic(writes.POOL, seed=ctx.seed * 1000 + 900)
         self.threads = [threading.Thread(target=self._go, args=(w, n, rows, rate), daemon=True) for w in range(n)]
 
@@ -515,6 +564,8 @@ class Writers:
                         c.execute(f"INSERT INTO {self.t} (id, body) SELECT * FROM unnest(%s::bigint[], %s::text[])",
                                   [ids, [self.pool[(k * 10 + j) % len(self.pool)] for j in range(10)]])
                         c.execute(f"DELETE FROM {self.t} WHERE id = %s", [rng.randrange(rows)])
+                    if (sp := scratch_peak(c, self.ctx.have)) is not None:
+                        self.scratch[w] = max(self.scratch[w] or 0, sp)
                     k += 1
                     self.stop.wait(10 / rate)
         except Exception as e:  # noqa: BLE001 - raised on exit
@@ -564,6 +615,7 @@ def cmd_vacuum(ctx: Ctx) -> dict:
         table(c, t)
         _fill(c, t, rows, ctx.seed)
         create_index(c, t, ctx.index_options([]))
+        ctx.read_back(c, t)
         c.execute(f"VACUUM ANALYZE {t}")
     out = {k: [] for k in ("vacuum", "cic", "reindex")}
     opts = ctx.index_options([])
@@ -593,6 +645,7 @@ def cmd_widevacuum(ctx: Ctx) -> dict:
     with ctx.connect("widevacuum") as c:
         table(c, t, "meta jsonb")
         create_index(c, t, ctx.index_options([], MIN_THRESHOLD), column="meta")
+        ctx.read_back(c, t)
         c.execute(f"INSERT INTO {t} (id, meta) VALUES (0, %s::jsonb)", [json.dumps({f"k{j}": "grow" for j in range(p["paths"])})])
         n, base = 1, segments(c, ctx, t)
         while segments(c, ctx, t) < base + p["segments"]:
@@ -688,6 +741,7 @@ def cmd_waits(ctx: Ctx) -> dict:
     with ctx.connect("waits-setup") as c:
         table(c, t)
         create_index(c, t, ctx.index_options([], MIN_THRESHOLD))
+        ctx.read_back(c, t)
         table(c, tj, "meta jsonb")
         create_index(c, tj, ctx.index_options([], NO_FLUSH), column="meta")
     big, n = "x " * 2_000, [0]
@@ -722,16 +776,20 @@ def cmd_waits(ctx: Ctx) -> dict:
 def cmd_outcomes(ctx: Ctx) -> dict:
     """Inserter-merge outcomes reached deliberately; each statement timed, its backend_merges()
     delta read after it (in a new statement when it aborted: the counters survive the abort). An
-    outcome the schedule must reach and didn't is listed missing, never zero."""
-    if "backend_merges" not in ctx.have or not (ctx.tuple_ and ctx.tuple_.merge):
-        raise SystemExit(f"outcomes needs backend_merges and merge_on_insert on (head@T11 with --tuple a,r,on,t), not {ctx.binary}")
+    outcome the schedule must reach and didn't is listed missing, never zero. On W0 the same
+    schedule runs and each statement's backend_flushes() delta is read: R28's baseline is W0's
+    flushing statements."""
+    w0 = ctx.binary in writes.W0_KINDS
+    if not w0 and ("backend_merges" not in ctx.have or not (ctx.tuple_ and ctx.tuple_.merge)):
+        raise SystemExit(f"outcomes needs backend_merges and merge_on_insert on (head@T11 with --tuple a,r,on,t), or W0, not {ctx.binary}")
     t, out = "wp_out", {}
     with ctx.connect("outcomes") as c:
         table(c, t)
         create_index(c, t, ctx.index_options([], MIN_THRESHOLD))
+        ctx.read_back(c, t)
 
         def stmt(name, sql, args=(), timeout_ms=None):
-            before = writes.observe_txn(c, ctx.have)["merges"]
+            before = writes.observe_txn(c, ctx.have)
             s, err = time.perf_counter(), None
             try:
                 if timeout_ms:
@@ -742,8 +800,9 @@ def cmd_outcomes(ctx: Ctx) -> dict:
             finally:
                 c.execute("SET statement_timeout = 0")
             ms = (time.perf_counter() - s) * 1000
-            after = writes.observe_txn(c, ctx.have)["merges"]
-            out.setdefault(name, []).append({"ms": ms, "delta": {k: after[k] - before.get(k, 0) for k in after}, "error": err})
+            after = writes.observe_txn(c, ctx.have)
+            out.setdefault(name, []).append({"ms": ms, "delta": writes._delta(before, after, "merges"), "flushes": writes._delta(before, after, "flushes"),
+                                             "error": err})
 
         big = "y " * 4_000
         for i in range(400):  # merged and no_run: ordinary flushes and their merges
@@ -752,9 +811,13 @@ def cmd_outcomes(ctx: Ctx) -> dict:
             lo = 100_000 + i * 200
             stmt("timeout", f"INSERT INTO {t} (id, body) SELECT g, %s || g FROM generate_series(%s, %s) g", [big, lo, lo + 199],
                  timeout_ms=random.Random(i).randint(5, 200))
-    total = lambda o: sum(x["delta"].get(o, 0) for v in out.values() for x in v)
+    if w0:
+        flushing = sum(1 for v in out.values() for x in v if (x["flushes"] or 0) > 0)
+        return {"statements": out, "flushing": flushing, "reached": None, "missing": None, "refused": None, "errored": None, "attempts": None}
+    total = lambda o: sum((x["delta"] or {}).get(o, 0) for v in out.values() for x in v)
     reached = {o: total(o) for o in writes.OUTCOMES}
-    return {"statements": out, "reached": reached, "missing": [o for o, n in reached.items() if n == 0], "refused": total("refused"), "errored": total("errored")}
+    return {"statements": out, "reached": reached, "missing": [o for o, n in reached.items() if n == 0], "refused": total("refused"), "errored": total("errored"),
+            "attempts": total("attempts")}
 
 
 # ---- neighbours ----
@@ -780,7 +843,7 @@ def cmd_neighbours(ctx: Ctx) -> dict:
             sctx = Ctx(sub)
             if cmd == "vacuum":
                 sctx.p.update(vacuums=1, cic=0, reindex=0)
-            rec[cmd] = HANDLERS[cmd](sctx)
+            rec[cmd] = {**HANDLERS[cmd](sctx), "settings": sctx.settings}
         out.append(rec)
     return {"default": tuples.name_of(ctx.tuple_), "neighbours": out}
 
@@ -788,7 +851,10 @@ def cmd_neighbours(ctx: Ctx) -> dict:
 # ---- concurrent ----
 
 
-def _concurrent_writer(dsn: str, tuple_, opts: list[str], w: int, seconds: float, rows: list[str], q):
+def _concurrent_writer(dsn: str, tuple_, opts: list[str], w: int, share: int, seconds: float, rows: list[str], q):
+    """One concurrent writer: its own table and index, `share` rows in 10-row transactions (equal
+    work, I19), stopping at `seconds` if it hasn't finished (the run is then incomplete); its
+    footprint after its first row and its lifetime peak."""
     from . import footprint
 
     try:
@@ -799,21 +865,22 @@ def _concurrent_writer(dsn: str, tuple_, opts: list[str], w: int, seconds: float
         pid = int(c.execute("SELECT pg_backend_pid()").fetchone()[0])
         c.execute(f"INSERT INTO {t} (id, body) VALUES (0, %s)", [rows[0]])
         base = footprint.footprint(pid)[0]
-        end, k = time.time() + seconds, 1
-        while time.time() < end:
+        end, k = time.monotonic() + seconds, 1
+        while k <= share and time.monotonic() < end:
             with c.transaction():
                 c.execute(f"INSERT INTO {t} (id, body) SELECT * FROM unnest(%s::bigint[], %s::text[])", [list(range(k, k + 10)), [rows[(k + j) % len(rows)] for j in range(10)]])
             k += 10
         peak = footprint.footprint(pid)[1]
         c.close()
-        q.put((w, base, peak, None))
+        q.put((w, base, peak, k - 1, None))
     except Exception as e:  # noqa: BLE001 - raised by the parent
-        q.put((w, None, None, repr(e)))
+        q.put((w, None, None, 0, repr(e)))
 
 
 def cmd_concurrent(ctx: Ctx) -> dict:
-    """`writers` writers, each on its own table and index with the tuple's options: each one's
-    footprint delta and lifetime peak, and their sums (against W0 plus the budget, the safety
+    """`writers` writers, each on its own table and index with the tuple's options, each committing
+    the same share of rows (equal work, I19) under a time cap that marks the run incomplete: each
+    one's footprint delta and lifetime peak, and their sums (against W0 plus the budget, the safety
     ceiling, and against unadjusted W0, the direct cost, R27)."""
     import multiprocessing as mp
 
@@ -821,7 +888,7 @@ def cmd_concurrent(ctx: Ctx) -> dict:
     rows = writepath_rows.rows("english", 2_000, seed=ctx.seed)
     opts = ctx.index_options([])
     q = mpc.Queue()
-    procs = [mpc.Process(target=_concurrent_writer, args=(ctx.dsn, ctx.tuple_, opts, w, p["seconds"], rows, q)) for w in range(p["writers"])]
+    procs = [mpc.Process(target=_concurrent_writer, args=(ctx.dsn, ctx.tuple_, opts, w, p["rows"], p["seconds"], rows, q)) for w in range(p["writers"])]
     for pr in procs:
         pr.start()
     got = [q.get(timeout=p["seconds"] + 600) for _ in procs]
@@ -831,8 +898,11 @@ def cmd_concurrent(ctx: Ctx) -> dict:
         raise RuntimeError("concurrent: " + "; ".join(errors))
     with ctx.connect("concurrent") as c:
         mwm = c.execute("SELECT setting::bigint * 1024 FROM pg_settings WHERE name = 'maintenance_work_mem'").fetchone()[0]
-    each = [{"writer": w, "delta": peak - base, "peak": peak} for w, base, peak, _ in sorted(got)]
-    return {"each": each, "summed_delta": sum(x["delta"] for x in each), "summed_peak": sum(x["peak"] for x in each), "maintenance_work_mem": mwm}
+        ctx.read_back(c, "wp_conc0")
+    each = [{"writer": w, "delta": peak - base, "peak": peak, "rows": done} for w, base, peak, done, _ in sorted(got)]
+    incomplete = any(x["rows"] < p["rows"] for x in each)
+    return {"each": each, "summed_delta": sum(x["delta"] for x in each), "summed_peak": sum(x["peak"] for x in each), "maintenance_work_mem": mwm,
+            "share": p["rows"], "incomplete": incomplete, "invalid": "incomplete equal work: a writer hit the time cap" if incomplete else None}
 
 
 # ---- disk ----
@@ -850,16 +920,24 @@ def _leftovers(data: str) -> dict:
 
 
 def cmd_disk(ctx: Ctx) -> dict:
-    """Peak scratch (measure_scratch_peak: every file's growth counted where it is written) during a
-    write run with merges, the 1 s filesystem sample beside it; the cache after the final VACUUM;
-    VACUUMs cancelled at random points leaving no scratch or unpublished cache file; a pooled
-    writer-only backend's mapped storage after each VACUUM (m on, C18)."""
+    """Peak scratch during a write run with merges, measured on the processes that merge
+    (measure_scratch_peak, every scratch file's growth counted where it is written): the manual
+    VACUUMs run every `vacuum_every_s` on their own connection, each read right after it, and the
+    writers (inserter merges, head with merge_on_insert), each after its commits. The table has
+    autovacuum off, so no autovacuum merge is outside the meter. The per-process high-waters are the
+    server's only where merges never overlap: true on W0 and with merge_on_insert off (VACUUMs one
+    at a time); with it on, writers merge concurrently and the record says the peak isn't
+    server-wide (a server-wide meter is the head side's to add). The 1 s filesystem sample is kept as
+    a cross-check. Then the cache after the final VACUUM; VACUUMs cancelled at random points leaving
+    no scratch or unpublished cache file; a pooled writer-only backend's mapped storage after each
+    VACUUM (C18), on both sides where measure_mappings exists."""
     t, p = "wp_disk", ctx.p
     rows = 20_000 if ctx.smoke else 200_000
     with ctx.connect("disk") as c:
-        table(c, t)
+        table(c, t)  # autovacuum off for this table
         _fill(c, t, rows, ctx.seed)
         create_index(c, t, ctx.index_options([], MIN_THRESHOLD))
+        ctx.read_back(c, t)
         data = _data_dir(c)
     cache, fs, stop = os.path.join(data, "bitbm25_cache"), [], threading.Event()
 
@@ -869,19 +947,21 @@ def cmd_disk(ctx: Ctx) -> dict:
 
     th = threading.Thread(target=sample, daemon=True)
     th.start()
-    peak_scratch = None
+    vacuums: list[int | None] = []
     try:
-        with Writers(ctx, t, p["writers"], rows), ctx.connect("disk-probe") as c:
-            end, k = time.time() + p["seconds"], 0
-            while time.time() < end:
-                c.execute(f"INSERT INTO {t} (id, body) VALUES (%s, %s)", [90_000_000 + k, "probe " * 100])
-                k += 1
-                if "measure_scratch_peak" in ctx.have:
-                    peak_scratch = max(peak_scratch or 0, int(c.execute("SELECT bitbm25.measure_scratch_peak()").fetchone()[0]))
-                time.sleep(0.5)
+        with Writers(ctx, t, p["writers"], rows) as wr, ctx.connect("disk-vacuum") as v:
+            end = time.monotonic() + p["seconds"]
+            while time.monotonic() < end:
+                time.sleep(min(p["vacuum_every_s"], max(0.0, end - time.monotonic())))
+                v.execute(f"VACUUM {t}")
+                vacuums.append(scratch_peak(v, ctx.have))
+            writers_peak = list(wr.scratch)
     finally:
         stop.set()
         th.join()
+    measured = [x for x in vacuums + writers_peak if x is not None]
+    peak_scratch = max(measured) if "measure_scratch_peak" in ctx.have and measured else None
+    concurrent = ctx.binary not in writes.W0_KINDS and bool(ctx.tuple_ and ctx.tuple_.merge)
     with ctx.connect("disk-after") as c:
         c.execute(f"VACUUM {t}")
         cache_after = writes._dir_bytes(cache)
@@ -895,7 +975,7 @@ def cmd_disk(ctx: Ctx) -> dict:
             c.execute("SET statement_timeout = 0")
     left = _leftovers(data)
     mapped = None
-    if ctx.tuple_ and ctx.tuple_.merge and "measure_mappings" in ctx.have:
+    if "measure_mappings" in ctx.have:
         mapped = []
         with ctx.connect("pooled") as w, ctx.connect("vacuumer") as v:
             for k in range(p["cycles"]):
@@ -903,8 +983,11 @@ def cmd_disk(ctx: Ctx) -> dict:
                 w.execute(f"INSERT INTO {t} (id, body) SELECT g, %s || g FROM generate_series(%s, %s) g", ["cycle " * 200, lo, lo + 99])
                 v.execute(f"VACUUM {t}")
                 mapped.append(writes.mappings(w, ctx.have, t))
-    return {"scratch_peak": peak_scratch, "fs_peak_cache": max((x["cache"] for x in fs), default=None), "fs_peak_scratch": max((x["scratch"] for x in fs), default=None),
-            "cache_after_vacuum": cache_after, "orphans": len(left["scratch"]) + len(left["unpublished"]), "orphan_files": left,
+    return {"scratch_peak": peak_scratch, "scratch_by": {"vacuums": vacuums, "writers": writers_peak}, "scratch_server_wide": not concurrent,
+            "scratch_scope": ("per-process high-water of concurrent inserter merges: not the server's (needs a server-wide meter on head)" if concurrent
+                              else "the manual VACUUMs' own high-water, one at a time; autovacuum off for this table"),
+            "fs_peak_cache": max((x["cache"] for x in fs), default=None), "fs_peak_scratch": max((x["scratch"] for x in fs), default=None),
+            "cache_after_vacuum": cache_after, "orphans": len(left["scratch"]) + len(left["unpublished"]), "orphan_files": left, "cancelled": p["cancelled"],
             "mappings": mapped, "mapped_after_last_vacuum": mapped[-1] if mapped else None}
 
 
@@ -921,7 +1004,8 @@ def main(argv: list[str] | None = None) -> int:
     a = parse(sys.argv[1:] if argv is None else argv)
     ctx = Ctx(a)
     rec = HANDLERS[a.command](ctx)
-    rec = {"command": a.command, "binary": a.binary, "tuple": a.tuple, "options": a.options, "smoke": a.smoke, "params": ctx.p, "seed": a.seed, **rec}
+    rec = {"command": a.command, "binary": a.binary, "tuple": a.tuple, "options": a.options, "smoke": a.smoke, "params": ctx.p, "seed": a.seed,
+           "settings": ctx.settings, **rec}
     text = json.dumps(rec, indent=2, default=str)
     with open(a.out, "w") as f:
         f.write(text + "\n")

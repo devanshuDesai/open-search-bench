@@ -178,7 +178,7 @@ def test_smoke_args():
                                        "widevacuum", "waits", "outcomes", "neighbours", "concurrent", "disk"}
     for c in ("insert", "update", "upsert"):
         assert smoke[c] == {"runs": 1, "statements": 200, "analyzers": 2, "warmup": 200}
-        assert full[c] == {"runs": 5, "statements": 2000, "analyzers": len(analyzers.SHIPPED), "warmup": 200}
+        assert full[c] == {"runs": 1, "statements": 2000, "analyzers": len(analyzers.SHIPPED), "warmup": 200}  # one cold run per call (R28's pair)
     assert smoke["firstuse"] == {"backends": 2, "analyzers": 2} and full["firstuse"] == {"backends": 20, "analyzers": len(analyzers.SHIPPED)}
     assert smoke["sparse"]["paths"] == (10, 100) and full["sparse"]["paths"] == (10, 100, 500, 1000)
     assert smoke["copy"] == {"copy_rows": 20_000, "base_rows": 20_000} and full["copy"] == {"copy_rows": 200_000, "base_rows": 500_000}
@@ -191,7 +191,11 @@ def test_smoke_args():
         assert (smoke[c]["writers"], smoke[c]["seconds"], smoke[c]["operations"]) == (2, 30, 2), c
     assert (full["vacuum"]["vacuums"], full["vacuum"]["cic"], full["vacuum"]["reindex"]) == (20, 10, 10)
     assert (full["disk"]["cancelled"], full["disk"]["cycles"]) == (20, 200)
-    assert full["concurrent"]["writers"] == 8
+    assert full["concurrent"]["writers"] == 8 and (full["concurrent"]["rows"], smoke["concurrent"]["rows"]) == (100_000, 2_000)  # each writer's share
+    # one side of one pair per call by default (R28: a pair is one cold run per side, interleaved h, b, b, h); --runs overrides
+    a = writepath.parse(["insert", "--dsn", "d", "--out", "/tmp/x.json"])
+    assert writepath.Ctx(a).p["runs"] == 1
+    assert writepath.Ctx(writepath.parse(["insert", "--dsn", "d", "--out", "/tmp/x.json", "--runs", "3"])).p["runs"] == 3
     # the CLI: every subcommand takes --dsn, --out and --smoke
     for c in writepath.COMMANDS:
         a = writepath.parse([c, "--dsn", "postgresql://localhost:29706/postgres", "--out", "/tmp/x.json", "--smoke"])
@@ -401,8 +405,8 @@ DIG = tuples.Digests(release="r1", measure="m1", w0="w0", w0m="w0m")
 
 def member(t, key, role, baseline, fsync, pairs, digests=DIG, settings=None):
     r = tuples.row_of(key)
-    return tuples.Member(digests=digests, settings=settings if settings is not None else tuples.settings_of(t), workload="synthetic", seed=0,
-                         baseline=baseline, fsync=fsync, role=role, tuple_=t, row=key, pairs=tuple(pairs),
+    return tuples.Member(digests=tuples.member_digests(digests, r.build, baseline), settings=settings if settings is not None else tuples.settings_of(t, threshold=r.threshold),
+                         workload="synthetic", seed=0, baseline=baseline, fsync=fsync, role=role, tuple_=t, row=key, pairs=tuple(pairs),
                          decision=tuples.decide(r, pairs))
 
 
@@ -432,6 +436,28 @@ def judge(ev, t, role="candidate", q=None, digests=DIG, rows=None):
             ev.add(member(t, "G2", role, "self", f, [(100.0, 40.0)] * 4, digests))
     if t.merge and role == "candidate":
         judge(ev, dataclasses.replace(t, merge=False), "control", digests=digests, rows=tuples.CONTROL_ROWS)
+
+
+def judge_neighbour(ev, p, q=None, digests=DIG):
+    """Neighbour configuration `p` (a Planned, with its index option) on every neighbour row."""
+    for r in tuples.ROWS:
+        if r.name not in tuples.NEIGHBOUR_ROWS or not r.applies(p.tuple_):
+            continue
+        for key in tuples.keys(r):
+            for b in tuples.baselines(r, "neighbour", p.tuple_):
+                ev.add(member(p.tuple_, key, "neighbour", b, False, good_pairs(r, (q or {}).get(key, 1.0)), digests,
+                              settings=tuples.settings_of(p.tuple_, p.options, r.threshold)))
+
+
+def settle(ev, approvals=(), amendments=(), digests=DIG):
+    """choose(), judging the default's neighbours cost-free whenever it asks for only them."""
+    while True:
+        c = tuples.choose(ev, approvals, amendments)
+        if isinstance(c, tuples.NeedJudging) and c.neighbours and all(role == "neighbour" for _, role in c.tuples):
+            for p in c.neighbours:
+                judge_neighbour(ev, p, digests=digests)
+            continue
+        return c
 
 
 def g2(ev, t, p99, digests=DIG):
@@ -471,7 +497,7 @@ def test_tuples_choose(tmp_path):
     judge(ev, K0, "preservation")
     judge(ev, K0R, "preservation", q={"lateness_p99": 1.10})
     every_other(ev, [])
-    c = tuples.choose(ev)
+    c = settle(ev)
     assert isinstance(c, tuples.Choice) and c.blocked and "K0r" in c.blocked
     # a K0 preservation result never counts as a candidate result
     ev = tuples.Evidence(DIG)
@@ -479,7 +505,7 @@ def test_tuples_choose(tmp_path):
     assert not tuples.eligible(ev, K0) and tuples.cost_free(ev, K0, role="preservation")
     # screening never removes K0 or K0r: with every other tuple screened out, K0r must be judged
     every_other(ev, [])
-    c = tuples.choose(ev)
+    c = settle(ev)
     assert isinstance(c, tuples.NeedJudging) and c.tuples == ((K0R, "candidate"),)
 
     # the first eligible tuple carrying a cost: the searches column and the default differ
@@ -489,7 +515,7 @@ def test_tuples_choose(tmp_path):
     judge(ev, a8, q={"lateness_p99": 1.02})  # within its n/c limit (U <= 1.03), reproducibly adverse at n2
     judge(ev, k0r8)
     every_other(ev, [a8, k0r8])
-    c = tuples.choose(ev)
+    c = settle(ev)
     assert tuples.eligible(ev, a8) and not tuples.cost_free(ev, a8)
     assert c.searches == a8 and c.default == k0r8
 
@@ -500,9 +526,9 @@ def test_tuples_choose(tmp_path):
     judge(ev, d1)
     judge(ev, d2)
     every_other(ev, [d1, d2])
-    assert tuples.choose(ev).default == d1
+    assert settle(ev).default == d1
     judge(ev, d1, q={"reads_qps": 1.02}, rows=["reads_qps"])
-    c = tuples.choose(ev)
+    c = settle(ev)
     assert tuples.eligible(ev, d1) and not tuples.cost_free(ev, d1)
     assert c.default == d2 and c.searches == d1
 
@@ -515,25 +541,25 @@ def test_tuples_choose(tmp_path):
     judge(ev, t4, digests=old)
     for t in ORDER[2:]:
         screen_out(ev, t, old)
-    c = tuples.choose(ev)
+    c = settle(ev)
     assert c.default == t4
     plan = tuples.confirmation_set(c, ev)
     assert (t8, "candidate") in [(p.tuple_, p.role) for p in plan]
     ev2 = tuples.Evidence(new, members=ev.members)  # the same set, read for the confirmation binary
-    assert isinstance(tuples.choose(ev2), tuples.NeedJudging)  # nothing from the old binary counts
+    assert isinstance(settle(ev2, digests=new), tuples.NeedJudging)  # nothing from the old binary counts
     preserved(ev2, new)
     judge(ev2, t8, digests=new)
     judge(ev2, t4, digests=new)
     for t in ORDER[2:]:
         screen_out(ev2, t, new)
-    assert tuples.choose(ev2).default == t8
+    assert settle(ev2, digests=new).default == t8
 
     # a fallback needing a tuple without a result on the final binary: NeedJudging
     ev = tuples.Evidence(DIG)
     preserved(ev)
     first, later = ORDER[0], ORDER[1]
     judge(ev, first, q={"txn10_p50_on": 1.5})  # fails its 1.15 limit
-    c = tuples.choose(ev)
+    c = settle(ev)
     assert isinstance(c, tuples.NeedJudging) and (later, "candidate") in c.tuples
 
     # thresholds within a set: 8 (cost-free, misses G2), 4 (cost-free, meets G2) -> 4
@@ -544,14 +570,14 @@ def test_tuples_choose(tmp_path):
         judge(ev, t)
     g2(ev, s8, 60.0)
     every_other(ev, [s8, s4, s2, s1])
-    assert tuples.choose(ev).default == s4
+    assert settle(ev).default == s4
     # none meets G2: 4 when cost-free
     for t in (s4, s2, s1):
         g2(ev, t, 60.0)
-    assert tuples.choose(ev).default == s4
+    assert settle(ev).default == s4
     # ... else the largest cost-free
     judge(ev, s4, q={"lateness_p99": 1.10})
-    assert tuples.choose(ev).default == s8
+    assert settle(ev).default == s8
 
     # a missing row: not eligible
     ev = tuples.Evidence(DIG)
@@ -569,11 +595,11 @@ def test_tuples_choose(tmp_path):
     judge(ev, m_on)
     ev.members[:] = [x for x in ev.members if not (x.role == "control" and x.tuple_ == ctrl)]
     screen_out(ev, ctrl)
-    c = tuples.choose(ev)
+    c = settle(ev)
     assert isinstance(c, tuples.NeedJudging) and (ctrl, "control") in c.tuples
     judge(ev, ctrl, "control", rows=tuples.CONTROL_ROWS)
     every_other(ev, [m_on])
-    assert tuples.choose(ev).default == m_on
+    assert settle(ev).default == m_on
 
     # merge-on within 1.5x its control but over 1.10x W0: eligible, never the default without an Approval
     ev = tuples.Evidence(DIG)
@@ -581,11 +607,11 @@ def test_tuples_choose(tmp_path):
     judge(ev, m_on, q={"index_wal_merge_on_control": 1.4, "index_wal_merge_on_w0": 1.2})
     judge(ev, k0r8)
     every_other(ev, [m_on, k0r8])
-    c = tuples.choose(ev)
+    c = settle(ev)
     assert tuples.eligible(ev, m_on) and c.default == k0r8 and c.searches == m_on
     u = [x.decision.U for x in ev.members if x.tuple_ == m_on and x.row == "index_wal_merge_on_w0"]
     ok = [tuples.Approval(m_on, "index_wal_merge_on_w0", b, tuples.ROW["index_wal_merge_on_w0"].statistic, 1.25) for b in ("w0-reuse-off", "w0-reuse-on")]
-    assert max(u) == pytest.approx(1.2) and tuples.choose(ev, approvals=ok).default == m_on
+    assert max(u) == pytest.approx(1.2) and settle(ev, approvals=ok).default == m_on
 
     # an Approval covers its U only: 1.03 under max_U 1.04 is approved; at 1.06 a cost again; a
     # second costly row still blocks
@@ -649,7 +675,7 @@ def test_tuples_choose(tmp_path):
     judge(ev, a8, q={"lateness_p99": 1.02})
     judge(ev, k0r8)
     every_other(ev, [a8, k0r8])
-    c = tuples.choose(ev)
+    c = settle(ev)
     plan = tuples.confirmation_set(c, ev)
     assert [p.tuple_ for p in plan if p.optionless] == [c.default]
     roles = {(p.tuple_, p.role) for p in plan}
@@ -667,12 +693,84 @@ def test_tuples_choose(tmp_path):
     judge(ev, d1)
     judge(ev, d2)
     every_other(ev, [d1, d2])
-    c = tuples.choose(ev)
+    c = settle(ev)
     assert c.default == d1
     other = dataclasses.replace(d1, reuse=False)
     assert tuples.Planned(other, "neighbour", False, "") in tuples.confirmation_set(c, ev)
     ev.add(member(other, "vacuum_s", "neighbour", "w0-reuse-off", False, pairs_of([1.2] * 5)))
-    c2 = tuples.choose(ev)
+    c2 = settle(ev)
     assert c2.default == d2 and c2.removed == (d1,)
     # a neighbour measured with an index option is a different configuration from the plain one
-    assert ev.get(other, "vacuum_s", "neighbour", "w0-reuse-off", False, options="partition_by") is None
+    assert ev.get(other, "vacuum_s", "neighbour", "w0-reuse-off", False, options="partition_by").decision.m == 1.0  # not the plain one's 1.2
+
+
+def test_neighbours_block_until_cost_free():
+    """R17: each neighbour of the default must be cost-free; R28: unresolved is never free. A
+    missing neighbour member, one at "needs n2", and an invalid one each block the default
+    (NeedJudging naming that neighbour, with its index option), never pass silently."""
+    ev = tuples.Evidence(DIG)
+    preserved(ev)
+    d1 = T(ON, ON, ON, 8)
+    judge(ev, d1)
+    every_other(ev, [d1])
+    c = tuples.choose(ev)
+    assert isinstance(c, tuples.NeedJudging) and set(c.neighbours) == set(tuples.neighbours(d1))  # missing
+    assert all(role == "neighbour" for _, role in c.tuples)
+    assert settle(ev).default == d1
+    p = next(x for x in tuples.neighbours(d1) if x.options == "partition_by")
+    r = tuples.ROW["vacuum_s"]
+    b = tuples.baselines(r, "neighbour", p.tuple_)[0]
+    st = tuples.settings_of(p.tuple_, p.options)
+    ev.add(member(p.tuple_, "vacuum_s", "neighbour", b, False, pairs_of([1.01] * 5), settings=st))  # every pair worse at n1: needs n2
+    c = tuples.choose(ev)
+    assert isinstance(c, tuples.NeedJudging) and c.neighbours == (p,)
+    ev.add(member(p.tuple_, "vacuum_s", "neighbour", b, False, [(None, None)] * 5, settings=st))  # an invalid run
+    assert tuples.choose(ev).neighbours == (p,)
+    ev.add(member(p.tuple_, "vacuum_s", "neighbour", b, False, pairs_of([1.0] * 5), settings=st))
+    assert tuples.choose(ev).default == d1
+
+
+def test_optionless_default_found():
+    """The optionless default (R17's confirmation) reads back "default" for the options it didn't
+    set and ("optionless", "true"): the evidence finds it only with the binary's compiled defaults,
+    and only for an optionless lookup."""
+    d = T(ON, ON, ON, 8)
+    optionless = frozenset({("bitbm25.enable_pending_reuse", "on"), ("pending_analyzed", "default"), ("merge_on_insert", "default"),
+                            ("max_mutable_segment_size", str(8 << 20)), ("optionless", "true")})
+    ev = tuples.Evidence(DIG, defaults={"pending_analyzed": "true", "merge_on_insert": "true"})
+    m = member(d, "vacuum_s", "candidate", "w0-reuse-on", False, pairs_of([1.0] * 5), settings=optionless)
+    ev.add(m)
+    assert ev.get(d, "vacuum_s", "candidate", "w0-reuse-on", False, optionless=True) is m
+    assert ev.get(d, "vacuum_s", "candidate", "w0-reuse-on", False) is None  # the explicit tuple's member is another
+    assert tuples.Evidence(DIG, members=ev.members).get(d, "vacuum_s", "candidate", "w0-reuse-on", False, optionless=True) is None  # no defaults
+    other = tuples.Evidence(DIG, members=ev.members, defaults={"pending_analyzed": "false", "merge_on_insert": "true"})
+    assert other.get(d, "vacuum_s", "candidate", "w0-reuse-on", False, optionless=True) is None
+    explicit = member(d, "vacuum_s", "candidate", "w0-reuse-on", False, pairs_of([1.0] * 5))
+    ev.add(explicit)
+    assert ev.get(d, "vacuum_s", "candidate", "w0-reuse-on", False) is explicit
+    assert ev.get(d, "vacuum_s", "candidate", "w0-reuse-on", False, optionless=True) is m
+
+
+def test_member_digest_convention():
+    """A member records only its build's digests (Minor e): a release member blanks the measure
+    digests and a measure member the release ones; the evidence refuses any other."""
+    assert tuples.member_digests(DIG, "release", "w0-reuse-off") == tuples.Digests("r1", "", "w0", "")
+    assert tuples.member_digests(DIG, "measure", "w0-reuse-off") == tuples.Digests("", "m1", "", "w0m")
+    assert tuples.member_digests(DIG, "release", "self") == tuples.Digests("r1", "", "", "")
+    ev = tuples.Evidence(DIG)
+    m = member(K0, "lateness_p99", "candidate", "w0-reuse-off", False, pairs_of([1.0] * 4))
+    with pytest.raises(ValueError, match="only its build's digests"):
+        ev.add(dataclasses.replace(m, digests=DIG))
+    ev.add(m)
+    assert ev.get(K0, "lateness_p99", "candidate", "w0-reuse-off", False) is m
+
+
+def test_rows_declared_baseline_governs():
+    """Ruling (Important 10): A10's instructions ("w0-same") are judged against W0 at the
+    candidate's own reuse setting; a "w0" row against both for a candidate."""
+    a10, late = tuples.ROW["a10_instructions"], tuples.ROW["lateness_p99"]
+    assert tuples.baselines(a10, "candidate", T(ON, OFF, OFF, 4)) == ["w0-reuse-off"]
+    assert tuples.baselines(a10, "candidate", K0R) == ["w0-reuse-on"]
+    assert tuples.baselines(a10, "preservation", K0) == ["w0-reuse-off"]
+    assert tuples.baselines(late, "candidate", K0R) == ["w0-reuse-off", "w0-reuse-on"]
+    assert tuples.baselines(late, "preservation", K0R) == ["w0-reuse-on"]

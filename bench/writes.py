@@ -505,7 +505,7 @@ USES = {"backend_flushes", "backend_merges", "segment_count", "measure_waits", "
         "measure_count_corrections", "measure_single_reference", "measure_mappings"}
 SMOKE = {"rows": 20_000, "work_rows": 20_000, "writers": 2, "readers": 2, "max_seconds": 60}
 G2_MS = tuples.G2_MS
-SAMPLE_EVERY = 20  # every 20th reader query runs through measure_pending_peaks (R25)
+SAMPLE_EVERY = 20  # every 20th reader query is sampled on the reader's sampling connection (R24, R25)
 COUNT = "SELECT count(*) FROM {t} WHERE body ==> %s"
 AGG = "SELECT sum(id) FROM {t} WHERE body ==> %s"
 
@@ -618,7 +618,8 @@ def _equal_writer(c, w: int, table: str, work, go_wall: float, stop) -> list[Txn
     phase's start (a slow one doesn't move the schedule), its own deletes and rewrites, until its
     `share` of rows is committed or `stop` (the hard stop). Its observers are read after each
     commit, outside the timed window."""
-    cfg, pool = work
+    cfg, pool = work[0], work[1]
+    pause, resume, paused = work[2] if len(work) > 2 else (None, None, None)
     have = cfg["have"]
     writers, rows, batch, churn = cfg["writers"], cfg["rows"], cfg["batch"], cfg["churn"]
     rng = random.Random(cfg["seed"] * 100 + w)
@@ -630,6 +631,15 @@ def _equal_writer(c, w: int, table: str, work, go_wall: float, stop) -> list[Txn
     while k * batch < cfg["share"] and not stop.is_set():
         if (wait := anchor + k * interval - time.perf_counter()) > 0 and stop.wait(wait):
             break
+        if pause is not None and pause.is_set():  # the driver's quiesced point (R25): idle until resumed
+            held = time.perf_counter()
+            with paused.get_lock():
+                paused.value += 1
+            while not resume.wait(0.05) and not stop.is_set():
+                pass
+            with paused.get_lock():
+                paused.value -= 1
+            anchor += time.perf_counter() - held  # the schedule resumes where it paused: no lateness from the pause
         ids = list(range(next_id, next_id + writers * batch, writers))
         next_id += writers * batch
         s = time.perf_counter()
@@ -882,6 +892,19 @@ def autovacuum_summary(runs: list[AutovacuumRun]) -> dict:
             "total_s": float(sum(done)), "median_s": median}
 
 
+def sampler_gaps(ticks: list[Tick], end_s: float | None = None) -> str | None:
+    """The sampler's gaps (R28: they make the run invalid): no samples, two samples more than 1.5 x
+    SAMPLE_S apart, or none within 1.5 x SAMPLE_S of the phase's start or end."""
+    if not ticks:
+        return "no sampler readings"
+    gaps = [f"{a.t:.1f} s to {b.t:.1f} s" for a, b in itertools.pairwise(ticks) if b.t - a.t > 1.5 * SAMPLE_S]
+    if ticks[0].t > 1.5 * SAMPLE_S:
+        gaps.insert(0, f"start to {ticks[0].t:.1f} s")
+    if end_s is not None and end_s - ticks[-1].t > 1.5 * SAMPLE_S:
+        gaps.append(f"{ticks[-1].t:.1f} s to the end at {end_s:.1f} s")
+    return "; ".join(gaps) or None
+
+
 def standby_validity(ticks: list[Tick], caught_up: bool) -> str | None:
     """Why the standby rows are invalid, or None: no samples, a sample not streaming, a sampler
     gap, or no catch-up after the writers stopped."""
@@ -963,10 +986,21 @@ def sample_tick(conn, table: str, t: float, have: set[str], data_dir: str | None
     return Tick(t, size, segs, gen, msegs, cache, scratch, int(vac) if vac is not None else None, lag, lsn, streaming)
 
 
+def segment_total(conn, table: str, have: set[str]) -> int:
+    """The index's segment count outside the measured window: segment_count() where the binary has
+    it, else the manifest state (measure builds), else index_info's count."""
+    idx = _index(table)
+    if "segment_count" in have:
+        return int(conn.execute("SELECT bitbm25.segment_count(%s::regclass)", [idx]).fetchone()[0])
+    if "measure_manifest_state" in have:
+        return int(_cols(conn.execute("SELECT * FROM bitbm25.measure_manifest_state(%s::regclass)", [idx]))["segments"])
+    return int(conn.execute(INFO, [idx]).fetchone()[0]["segments"]["count"])
+
+
 def debt(conn, table: str, have: set[str]) -> dict:
     """The debt left for cleanup, read once after the run and before any manual VACUUM."""
     idx = _index(table)
-    out = {"segments": int(conn.execute("SELECT bitbm25.segment_count(%s::regclass)", [idx]).fetchone()[0]) if "segment_count" in have else None}
+    out = {"segments": segment_total(conn, table, have)}
     info = conn.execute(INFO, [idx]).fetchone()[0]
     out["pending_bytes"] = int(info["pending"]["bytes"]) if isinstance(info, dict) else None
     out["dead_tuples"] = conn.execute("SELECT n_dead_tup FROM pg_stat_user_tables WHERE relid = %s::regclass", [table]).fetchone()[0]
@@ -981,18 +1015,59 @@ def reader_open(conn, have: set[str]) -> None:
         conn.execute("SELECT * FROM bitbm25.measure_heap_scope(true)").fetchall()
 
 
-def reader_after(conn, have: set[str], table: str, query: str, sample: bool = False) -> dict:
-    """What a reader reads after a query (measure builds): its scope's (live, peak), its pending
-    counters and, for a sampled query, the per-participant peaks of running it again."""
+def reader_after(conn, have: set[str]) -> dict:
+    """What a reader reads after each query on its own connection (measure builds): its scope's
+    (live, peak) and its pending counters."""
     out = {}
     if "measure_heap_scope" in have:
         out["heap"] = _cols(conn.execute("SELECT * FROM bitbm25.measure_heap_scope(false)"))
     if "measure_pending_counters" in have:
         out["pending"] = _cols(conn.execute("SELECT * FROM bitbm25.measure_pending_counters()"))
-    if sample and "measure_pending_peaks" in have:
-        cur = conn.execute("SELECT * FROM bitbm25.measure_pending_peaks(%s::regclass, %s)", [_index(table), query])
+    return out
+
+
+def literal_sql(sql: str, q: str) -> str:
+    """`sql` with its one %s parameter as a SQL string literal (standard_conforming_strings on)."""
+    if sql.count("%s") != 1:
+        raise ValueError(f"one parameter expected in {sql!r}")
+    return sql.replace("%s", "'" + q.replace("'", "''") + "'")
+
+
+def _plan_nodes(plan):
+    stack = [plan]
+    while stack:
+        x = stack.pop()
+        if isinstance(x, list):
+            stack += x
+        elif isinstance(x, dict):
+            if "Node Type" in x:
+                yield x
+            stack += [v for v in x.values() if isinstance(v, (list, dict))]
+
+
+def sample_query(sc, have: set[str], table: str, sql: str, q: str, cls: str) -> dict:
+    """One sampled query (1 in SAMPLE_EVERY), on the reader's sampling connection so the reader's
+    own counters see only its own statements (R24): EXPLAIN (ANALYZE, FORMAT JSON) of it (the
+    Gather and launched workers a parallel top-10 sample must show), and in measure builds its
+    per-participant peaks through measure_pending_peaks, inside the sampling connection's scope
+    (R25). Invalid: a parallel sample without Gather or Gather Merge or without a launched worker,
+    or a participant's accounting incomplete."""
+    text = literal_sql(sql, q)
+    plan = sc.execute("EXPLAIN (ANALYZE, FORMAT JSON) " + text).fetchone()[0]
+    nodes = list(_plan_nodes(plan))
+    gather = any(n["Node Type"] in ("Gather", "Gather Merge") for n in nodes)
+    launched = sum(int(n.get("Workers Launched") or 0) for n in nodes)
+    out = {"cls": cls, "gather": gather, "launched": launched, "peaks": None, "invalid": None}
+    if "measure_pending_peaks" in have:
+        cur = sc.execute("SELECT * FROM bitbm25.measure_pending_peaks(%s::regclass, %s)", [_index(table), text])
         cols = [d.name for d in cur.description]
         out["peaks"] = [dict(zip(cols, r)) for r in cur.fetchall()]
+    if cls == "parallel_top10" and not gather:
+        out["invalid"] = "no Gather or Gather Merge"
+    elif cls == "parallel_top10" and launched == 0:
+        out["invalid"] = "no worker launched"
+    elif out["peaks"] is not None and not (out["peaks"] and all(p["complete"] for p in out["peaks"])):
+        out["invalid"] = "incomplete accounting"
     return out
 
 
@@ -1006,15 +1081,36 @@ def count_after(conn, have: set[str]) -> dict:
     return out
 
 
-def reference(conn, have: set[str], table: str) -> dict | None:
-    """R25's reference, in a fresh backend at a quiesced capture: the single-segment build over the
-    current pending list (head and tail -1: the current ones)."""
+def capture(conn, table: str) -> tuple:
+    """The capture a backend sees (R25): the manifest's generation and the pending list's rows and
+    bytes (measure builds)."""
+    idx = _index(table)
+    gen = int(_cols(conn.execute("SELECT * FROM bitbm25.measure_manifest_state(%s::regclass)", [idx]))["generation"])
+    pend = conn.execute(INFO, [idx]).fetchone()[0]["pending"]
+    return (gen, int(pend["rows"]), int(pend["bytes"]))
+
+
+def reference(conn, have: set[str], table: str, generation: int = -1) -> dict | None:
+    """R25's reference, in a fresh backend: the single-segment build over the capture at
+    `generation` (head and tail -1: the metapage's own, so the writers must be paused)."""
     if "measure_single_reference" not in have:
         return None
-    gen = -1
-    if "measure_manifest_state" in have:
-        gen = int(_cols(conn.execute("SELECT * FROM bitbm25.measure_manifest_state(%s::regclass)", [_index(table)]))["generation"])
-    return _cols(conn.execute("SELECT * FROM bitbm25.measure_single_reference(%s::regclass, %s, -1, -1)", [_index(table), gen]))
+    return _cols(conn.execute("SELECT * FROM bitbm25.measure_single_reference(%s::regclass, %s, -1, -1)", [_index(table), generation]))
+
+
+def matched_reference(a, fresh, have: set[str], table: str, tries: int = 3) -> dict:
+    """The reference at a quiesced, matched capture (R25), writers paused: backend `a` and the fresh
+    backend read the same capture, the fresh one builds the reference at it, and `a` reads it
+    unchanged after. A capture that moved (autovacuum) is read again, `tries` times; never matched
+    is an invalid reference, never a guess."""
+    for _ in range(tries):
+        before = capture(a, table)
+        if capture(fresh, table) != before:
+            continue
+        ref = reference(fresh, have, table, before[0])
+        if capture(a, table) == before and ref and ref.get("complete"):
+            return {"capture": list(before), "reference": ref, "invalid": None}
+    return {"capture": None, "reference": None, "invalid": f"the reference's capture never matched in {tries} tries"}
 
 
 def mappings(conn, have: set[str], table: str) -> dict | None:
@@ -1083,14 +1179,27 @@ def _connect_as(dsn: str, name: str, tuple_):
     return c
 
 
-def settings_read_back(conn, table: str) -> list[tuple[str, str]]:
-    """The effective settings (bitbm25's GUCs and the index's reloptions), as the evidence keys them."""
-    out = [(n, s) for n, s in conn.execute("SELECT name, setting FROM pg_settings WHERE name LIKE 'bitbm25.%'").fetchall()]
-    rel = conn.execute("SELECT coalesce(reloptions, '{}') FROM pg_class WHERE oid = %s::regclass", [_index(table)]).fetchone()[0]
-    for o in rel:
-        k, _, v = o.partition("=")
-        out.append((k, v))
-    return sorted(out)
+TUPLE_OPTIONS = ("pending_analyzed", "merge_on_insert", "max_mutable_segment_size")
+
+
+def settings_read_back(conn, table: str, binary: str = "head@T7", index: str | None = None) -> list[tuple[str, str]]:
+    """The settings as the evidence keys them: bitbm25's GUCs, the index's reloptions, and the
+    effective threshold from index_info. An option the index doesn't set reads back "default"
+    (W0 has no pending_analyzed or merge_on_insert), and an index setting none of the tuple's
+    options reads back ("optionless", "true"); the evidence resolves "default" with the binary's
+    compiled defaults (tuples.Evidence)."""
+    idx = index or _index(table)
+    out = dict(conn.execute("SELECT name, setting FROM pg_settings WHERE name LIKE 'bitbm25.%'").fetchall())
+    rel = conn.execute("SELECT coalesce(reloptions, '{}') FROM pg_class WHERE oid = %s::regclass", [idx]).fetchone()[0]
+    explicit = dict(o.partition("=")[::2] for o in rel)
+    out |= explicit
+    if binary not in W0_KINDS:
+        for k in ("pending_analyzed", "merge_on_insert"):
+            out.setdefault(k, "default")
+    out["max_mutable_segment_size"] = str(conn.execute(INFO, [idx]).fetchone()[0]["pending"]["max_mutable_segment_size"])
+    if not any(k in explicit for k in TUPLE_OPTIONS):
+        out["optionless"] = "true"
+    return sorted(out.items())
 
 
 def _reader_sql(cls: str, table: str) -> str:
@@ -1102,28 +1211,42 @@ def _explain_counts(conn, sql: str, q: str) -> int:
     return json.dumps(plan).count("bitbm25 count")
 
 
-def _equal_reader(c, k: int, table: str, work, go_wall: float, stop) -> dict:
+PARALLEL = ("max_parallel_workers_per_gather = 2", "parallel_setup_cost = 0", "parallel_tuple_cost = 0", "min_parallel_index_scan_size = 0")
+PARALLEL_HEAD = ("bitbm25.max_parallel_workers = 2", "bitbm25.parallel_min_matches = 0")  # Task 4's controls (W0 has neither)
+
+
+def reader_settings(c, cls: str, binary: str) -> None:
+    """A parallel top-10 reader's settings: PostgreSQL's parallel costs and, on head, Task 4's
+    parallel controls; on both the reader's connection and its sampling connection."""
+    if cls == "parallel_top10":
+        for x in PARALLEL + (() if binary in W0_KINDS else PARALLEL_HEAD):
+            c.execute("SET " + x)
+
+
+def _equal_reader(c, k: int, table: str, work, go_wall: float, stop, sc=None) -> dict:
     """A reader of the equal-work run (R24, R25): its class's statement back to back until `stop`;
     its footprint after connecting and its EXPLAIN, and its lifetime peak at the end (release row);
-    cpu at connect, after warm-up and at the end; in measure builds the heap scope across the whole
-    sequence and every SAMPLE_EVERY-th query through measure_pending_peaks; count readers drain
-    their pass counter after warm-up and read it after each statement."""
+    cpu at connect, after warm-up and at the end; in measure builds its heap scope across the whole
+    sequence. Every SAMPLE_EVERY-th statement is also sampled on `sc`, its own sampling connection
+    (sample_query), so the pass counter a count reader reads after each statement on its own
+    connection counts only that statement (R24). Count readers drain the counter after warm-up."""
     from . import footprint
 
     cls, qs, have, warmup = work["cls"], work["qs"], work["have"], work.get("warmup", 20)
     sql = _reader_sql(cls, table)
     pid = int(c.execute("SELECT pg_backend_pid()").fetchone()[0])
     out = {"cls": cls, "k": k, "pid": pid, "lat": [], "errors": 0, "retries": 0, "corrections": 0, "zero_passes": 0, "heap": [], "peaks": [],
-           "pending": [], "cpu_ns": [footprint.cpu_ns(pid)]}
-    if cls == "parallel_top10":
-        for s in ("max_parallel_workers_per_gather = 2", "parallel_setup_cost = 0", "parallel_tuple_cost = 0", "min_parallel_index_scan_size = 0"):
-            c.execute("SET " + s)
+           "pending": [], "samples": 0, "invalid_samples": 0, "sample_reasons": {}, "cpu_ns": [footprint.cpu_ns(pid)]}
+    reader_settings(c, cls, work.get("binary", "w0"))
     counted = cls in ("count", "aggregate")
     if counted and (n := _explain_counts(c, sql, qs[0])) != 1:
         raise RuntimeError(f"a {cls} reader's statement runs {n} bitbm25 count nodes, not exactly one (R24)")
     c.execute("EXPLAIN " + sql, [qs[0]]).fetchall()
     out["footprint_baseline"] = footprint.footprint(pid)[0]
     reader_open(c, have)
+    if sc is not None:
+        reader_settings(sc, cls, work.get("binary", "w0"))
+        reader_open(sc, have)
     i = k
     for _ in range(warmup):
         c.execute(sql, [qs[i % len(qs)]]).fetchall()
@@ -1136,30 +1259,32 @@ def _equal_reader(c, k: int, table: str, work, go_wall: float, stop) -> dict:
         q = qs[i % len(qs)]
         i += 7
         n += 1
-        sampled = n % SAMPLE_EVERY == 0 and "measure_pending_peaks" in have
         s = time.perf_counter()
         try:
-            if not sampled:
-                c.execute(sql, [q]).fetchall()
+            c.execute(sql, [q]).fetchall()
         except Exception:  # noqa: BLE001 - a read error is a count row (R28), not a crash
             out["errors"] += 1
             continue
-        took = (time.perf_counter() - s) * 1000
-        if not sampled:
-            out["lat"].append((time.time() - go_wall, took))
+        out["lat"].append((time.time() - go_wall, (time.perf_counter() - s) * 1000))
         if counted and "measure_count_passes" in have:
             got = count_after(c, have)
-            if got["passes"] == 0 and not sampled:
+            if got["passes"] == 0:
                 out["zero_passes"] += 1
             out["retries"] += max(0, got["passes"] - 1)
             out["corrections"] += got.get("corrections", 0)
-        after = reader_after(c, have, table, q, sample=sampled)
+        after = reader_after(c, have)
         if "heap" in after:
             out["heap"].append(after["heap"])
         if "pending" in after:
             out["pending"].append(after["pending"])
-        if "peaks" in after:
-            out["peaks"].append(after["peaks"])
+        if sc is not None and n % SAMPLE_EVERY == 0:
+            got = sample_query(sc, have, table, sql, q, cls)
+            out["samples"] += 1
+            if got["invalid"]:
+                out["invalid_samples"] += 1
+                out["sample_reasons"][got["invalid"]] = out["sample_reasons"].get(got["invalid"], 0) + 1
+            if got["peaks"] is not None:
+                out["peaks"].append(got["peaks"])
     out["cpu_ns"].append(footprint.cpu_ns(pid))
     out["footprint_peak"] = footprint.footprint(pid)[1]
     out["mappings"] = mappings(c, have, table)
@@ -1189,13 +1314,19 @@ def _standby_reader(c, k: int, table: str, work, go_wall: float, stop) -> dict:
 
 
 def _eq_client(role: str, k: int, dsn: str, table: str, work, tuple_, ready, go, go_wall, stop, finished, results):
-    """One client process of the equal-work run; a writer counts itself finished after its share."""
+    """One client process of the equal-work run; a writer counts itself finished after its share.
+    A reader also holds its sampling connection (R24)."""
+    import contextlib
+
     try:
-        with _connect_as(dsn, f"{role}{k}", tuple_) as c:
+        with _connect_as(dsn, f"{role}{k}", tuple_) as c, contextlib.ExitStack() as more:
+            sc = more.enter_context(_connect_as(dsn, f"sampler{k}", tuple_)) if role == "reader" else None
             ready.put(None)
             go.wait()
-            fn = {"writer": _equal_writer, "reader": _equal_reader, "standby": _standby_reader}[role]
-            out = fn(c, k, table, work, go_wall.value, stop)
+            if role == "reader":
+                out = _equal_reader(c, k, table, work, go_wall.value, stop, sc)
+            else:
+                out = {"writer": _equal_writer, "standby": _standby_reader}[role](c, k, table, work, go_wall.value, stop)
         if role == "writer":
             with finished.get_lock():
                 finished.value += 1
@@ -1279,9 +1410,9 @@ def run(dsn: str, *, work_rows: int = 960_000, max_seconds: int = 900, writers: 
         c.execute(ddl)
         built = time.perf_counter() - t
         c.execute(f"VACUUM ANALYZE {table}")
-        settings = settings_read_back(c, table)
+        settings = settings_read_back(c, table, binary)
         data_dir = c.execute("SHOW data_directory").fetchone()[0]
-        after_build = int(c.execute("SELECT bitbm25.segment_count(%s::regclass)", [_index(table)]).fetchone()[0]) if "segment_count" in have else None
+        after_build = segment_total(c, table, have)
         loc = walattr.locator(c, _index(table))
     qs = queries(seed=seed)
     reference_qps = _readers_only(dsn, table, reference_seconds, max(1, mix.top10), qs, tuple_) if reference_seconds else None
@@ -1290,10 +1421,11 @@ def run(dsn: str, *, work_rows: int = 960_000, max_seconds: int = 900, writers: 
     ctx = mp.get_context("spawn")
     ready, results = ctx.Queue(), ctx.Queue()
     go, stop, go_wall, finished = ctx.Event(), ctx.Event(), ctx.Value("d", 0.0), ctx.Value("i", 0)
+    pause, resume, paused = ctx.Event(), ctx.Event(), ctx.Value("i", 0)
     cfg = {"writers": writers, "rows": rows, "batch": batch, "churn": churn, "seed": seed, "rate": rate, "share": work_rows // writers, "have": have}
     pools = [corpus.synthetic(POOL, seed=seed * 1000 + 500 + w) for w in range(writers)]
-    roles = [("writer", w, (cfg, pools[w])) for w in range(writers)]
-    roles += [("reader", k, {"cls": cls, "qs": qs, "have": have}) for k, cls in enumerate(mix.classes())]
+    roles = [("writer", w, (cfg, pools[w], (pause, resume, paused))) for w in range(writers)]
+    roles += [("reader", k, {"cls": cls, "qs": qs, "have": have, "binary": binary}) for k, cls in enumerate(mix.classes())]
     roles += [("standby", k, {"qs": qs}) for k in range(standby_readers if standby_dsn else 0)]
     procs = [ctx.Process(target=_eq_client, args=(role, k, standby_dsn if role == "standby" else dsn, table, work, tuple_, ready, go, go_wall, stop,
                                                   finished, results), daemon=True) for role, k, work in roles]
@@ -1303,6 +1435,7 @@ def run(dsn: str, *, work_rows: int = 960_000, max_seconds: int = 900, writers: 
     ticks: list[Tick] = []
     sampled: list[str] = []
     completed, end_s, start_lsn, end_lsn = False, 0.0, None, None
+    quiesced = {"capture": None, "reference": None, "invalid": None, "pause_s": 0.0}
     if not errors:
         with _connect(dsn, "wal") as c:
             if _pss(c):
@@ -1312,7 +1445,10 @@ def run(dsn: str, *, work_rows: int = 960_000, max_seconds: int = 900, writers: 
         sampler = threading.Thread(target=_tick_sampler, args=(dsn, table, go_wall.value, stop, ticks, have, data_dir, bool(standby_dsn), sampled), daemon=True)
         sampler.start()
         go.set()
-        completed = wait_writers(lambda: finished.value, writers, stop, max_seconds)
+        if "measure_single_reference" in have:  # R25's reference, at the write phase's midpoint, writers paused
+            quiesced = quiesce(dsn, table, have, tuple_, (pause, resume, paused), lambda: finished.value, writers, stop,
+                               at_s=cfg["share"] / rate / 2, go_wall=go_wall.value)
+        completed = wait_writers(lambda: finished.value, writers, stop, max(0.0, max_seconds - (time.time() - go_wall.value)))
         end_s = time.time() - go_wall.value
         with _connect(dsn, "wal") as c:
             end_lsn = walattr.phase_bounds(c)
@@ -1345,10 +1481,14 @@ def run(dsn: str, *, work_rows: int = 960_000, max_seconds: int = 900, writers: 
         av = autovacuum_runs(log_text, table) if server_log else None
         c.execute(f"VACUUM {table}")
         size_after = int(c.execute("SELECT pg_relation_size(%s::regclass)", [_index(table)]).fetchone()[0])
-        ref = None
-        if "measure_single_reference" in have:
-            with _connect_as(dsn, "reference", tuple_) as fresh:
-                ref = reference(fresh, have, table)
+    ref = quiesced["reference"]
+    if quiesced["invalid"]:
+        invalid["reference"] = quiesced["invalid"]
+    if (gaps := sampler_gaps(ticks, end_s)) is not None:
+        invalid["sampler_gaps"] = gaps
+    samples = sample_summary(readers_out)
+    if samples["fraction"] is not None and samples["fraction"] > 0.10:
+        invalid["invalid_samples"] = samples["fraction"]
     trace = None
     if build == "measure" and "trace_swaps" in have and server_log:
         try:
@@ -1359,16 +1499,20 @@ def run(dsn: str, *, work_rows: int = 960_000, max_seconds: int = 900, writers: 
         invalid["incomplete"] = True
     standby = None
     if standby_dsn:
-        why = standby_validity(ticks, bool(caught_up))
+        why = standby_validity(ticks, caught_up is not None)
         if why:
             invalid["standby_invalid"] = why
         lags = [x.replay_lag for x in ticks if x.replay_lag is not None]
         slat = [ms for o in standby_out for _, ms in o["lat"]]
-        standby = {"lag_p99_s": _p(lags, 99), "query_p99_s": (_p(slat, 99) or 0) / 1000 if slat else None, "caught_up": caught_up,
+        standby = {"lag_p99_s": _p(lags, 99), "query_p99_s": (_p(slat, 99) or 0) / 1000 if slat else None, "caught_up": caught_up is not None,
+                   "catchup_s": caught_up,
                    "retries_40001": sum(o["retries"] for o in standby_out), "query_seconds": sum(o["exposure_s"] for o in standby_out)}
     plan = {"work_rows": work_rows, "writers": writers, "batch": batch, "rate": rate, "max_seconds": max_seconds}
-    out = verdicts(txns, plan=plan, end_s=end_s, query_qps=query_qps, reference_qps=reference_qps, ticks=ticks)
+    pause_s = quiesced["pause_s"]
+    out = verdicts(txns, plan=plan, end_s=end_s - pause_s, query_qps=query_qps, reference_qps=reference_qps, ticks=ticks)
     out.update({
+        "command": "writes", "positions": bool(re.search(r"positions\s*=\s*(true|on)", ddl)), "samples": samples,
+        "quiesced": {k: v for k, v in quiesced.items() if k != "reference"},
         "binary": binary, "build": build, "tuple": dataclasses.asdict(tuple_) if tuple_ else None, "index": ddl, "settings": settings,
         "build_s": built, "end_s": end_s, "completed": completed, "invalid": invalid, "wal": dataclasses.asdict(wal),
         "wal_per_row": wal.index_bytes / out["rows"] if out["rows"] else None, "all_wal_per_row": wal.all_bytes / out["rows"] if out["rows"] else None,
@@ -1379,6 +1523,17 @@ def run(dsn: str, *, work_rows: int = 960_000, max_seconds: int = 900, writers: 
         "observers": sorted(have), "plan": plan, "mix": dataclasses.asdict(mix),
     })
     return out
+
+
+def sample_summary(readers_out: list[dict]) -> dict:
+    """The run's sampled queries (sample_query): how many, how many invalid and why; over 10%
+    invalid makes the run invalid (R25, the parallel top-10 check)."""
+    total, bad = sum(o["samples"] for o in readers_out), sum(o["invalid_samples"] for o in readers_out)
+    reasons: dict[str, int] = {}
+    for o in readers_out:
+        for k, n in o["sample_reasons"].items():
+            reasons[k] = reasons.get(k, 0) + n
+    return {"total": total, "invalid": bad, "fraction": bad / total if total else None, "reasons": reasons}
 
 
 def _reader_rows(readers_out: list[dict], end_s: float) -> dict:
@@ -1394,19 +1549,50 @@ def _reader_rows(readers_out: list[dict], end_s: float) -> dict:
             "footprint_delta": [o["footprint_peak"] - o["footprint_baseline"] for o in mine],
             "cpu_ns": [o["cpu_ns"][-1] - o["cpu_ns"][1] for o in mine],
             "heap_peak_max": max((h["peak"] for o in mine for h in o["heap"]), default=None),
+            "heap_live_max": max((h["live"] for o in mine for h in o["heap"]), default=None),
             "peaks": [p for o in mine for p in o["peaks"]], "mappings": [o["mappings"] for o in mine if o["mappings"] is not None],
         }
     return out
 
 
-def _caught_up(conn, end_lsn: str, timeout_s: float = 120.0) -> bool:
-    deadline = time.monotonic() + timeout_s
-    while time.monotonic() < deadline:
+def _caught_up(conn, end_lsn: str, timeout_s: float = 120.0) -> float | None:
+    """The standby's catch-up: seconds until it replayed past `end_lsn`, or None if it didn't."""
+    t0 = time.monotonic()
+    while time.monotonic() < t0 + timeout_s:
         r = conn.execute("SELECT replay_lsn >= %s::pg_lsn FROM pg_stat_replication LIMIT 1", [end_lsn]).fetchone()
         if r and r[0]:
-            return True
+            return time.monotonic() - t0
         time.sleep(0.2)
-    return False
+    return None
+
+
+def quiesce(dsn: str, table: str, have: set[str], tuple_, ctl, finished, writers: int, stop, *, at_s: float, go_wall: float,
+            timeout_s: float = 60.0) -> dict:
+    """R25's quiesced point: at `at_s` into the write phase the writers pause between transactions,
+    the reference is built at a capture two backends read alike (matched_reference), and the
+    writers resume, their schedules shifted by the pause. Returns the capture, the reference, the
+    pause's seconds and why the reference is invalid, if it is."""
+    pause, resume, paused = ctl
+    out = {"capture": None, "reference": None, "invalid": None, "pause_s": 0.0}
+    if stop.wait(max(0.0, go_wall + at_s - time.time())):
+        out["invalid"] = "the run stopped before its quiesced point"
+        return out
+    t0 = time.time()
+    pause.set()
+    try:
+        deadline = time.monotonic() + timeout_s
+        while paused.value + finished() < writers:
+            if time.monotonic() > deadline or stop.is_set():
+                out["invalid"] = "the writers never all paused"
+                return out
+            time.sleep(0.01)
+        with _connect_as(dsn, "capture", tuple_) as a, _connect_as(dsn, "reference", tuple_) as fresh:
+            out.update(matched_reference(a, fresh, have, table))
+    finally:
+        pause.clear()
+        resume.set()
+        out["pause_s"] = time.time() - t0
+    return out
 
 
 def _log_size(path: str | None) -> int:

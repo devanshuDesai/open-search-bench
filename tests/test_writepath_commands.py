@@ -1,0 +1,213 @@
+"""bench.writepath's commands against a fake server (bitbm25 write-path plan, Task 5, fix round 1):
+COPY timed without generating its documents, the policy list checked before any reading, the
+concurrent writers' equal shares under a time cap, the disk command's scratch high-water read on the
+processes that merge, W0's outcome workload, and every record carrying its settings read back and
+summarizing into rows. No server: FakeConn answers each statement the commands send."""
+
+import contextlib
+import re
+import threading
+import time
+import types
+
+import pytest
+
+from bench import summary, tuples, writepath, writes
+
+
+class Server:
+    """State shared by a fake server's connections."""
+
+    def __init__(self, binary="w0", data_dir="/nonexistent", flush_every=None, scratch=None, reuse="off"):
+        self.binary, self.data_dir, self.flush_every, self.reuse = binary, data_dir, flush_every, reuse
+        self.reloptions, self.rows, self.bytes, self.flushes, self.events = {}, 0, 0, 0, []
+        self.scratch = scratch or {}  # application name prefix -> measure_scratch_peak() value
+        self.lock = threading.Lock()
+
+
+class FakeConn:
+    def __init__(self, server: Server, name: str):
+        self.s, self.name, self.row, self.rowcount = server, name, (0,), 0
+        self.description = [types.SimpleNamespace(name="x")]
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def close(self):
+        pass
+
+    @contextlib.contextmanager
+    def transaction(self):
+        yield
+
+    def cursor(self):
+        return self
+
+    @contextlib.contextmanager
+    def copy(self, sql):
+        s = self.s
+
+        class Cp:
+            def write_row(self, row):
+                with s.lock:
+                    s.events.append(("copy_row", row[0]))
+                    s.rows += 1
+
+        yield Cp()
+
+    def execute(self, sql, params=None, prepare=None):
+        s, self.row, self.rowcount = self.s, (0,), 0
+        self.description = [types.SimpleNamespace(name="x")]
+        with s.lock:
+            s.events.append(("sql", self.name, sql.split()[0]))
+            if sql.startswith("CREATE INDEX") and " WITH (" in sql:
+                body = sql[sql.index(" WITH (") + 7:-1]
+                s.reloptions = {k.strip(): v.strip().strip("'") for k, _, v in (o.partition("=") for o in writepath.split_options(body))}
+            if sql.startswith(("INSERT", "UPDATE")):
+                n = len(params[0]) if params and isinstance(params[0], list) else 1
+                s.rows += n
+                s.bytes += sum(len(x) for x in params[1]) if params and len(params) > 1 and isinstance(params[1], list) else 100
+                self.rowcount = 1
+                if s.flush_every and s.rows % s.flush_every == 0:
+                    s.flushes += 1
+            if "pg_backend_pid" in sql:
+                self.row = (abs(hash(self.name)) % 100_000,)
+            elif "backend_flushes" in sql:
+                self.row = (s.flushes,)
+            elif "index_info" in sql:
+                self.row = ({"pending": {"rows": s.rows, "bytes": s.bytes, "max_mutable_segment_size": int(s.reloptions.get("max_mutable_segment_size", 4 << 20))},
+                             "fields": [{"analyzer": "standard-form"}], "segments": {"count": 3, "excluded": 0}},)
+            elif "FROM pg_settings WHERE name LIKE" in sql:
+                self.rows = [("bitbm25.enable_pending_reuse", s.reuse)]
+            elif "reloptions" in sql:
+                self.row = ([f"{k}={v}" for k, v in s.reloptions.items()],)
+            elif "maintenance_work_mem" in sql:
+                self.row = (1 << 30,)
+            elif "measure_scratch_peak" in sql:
+                self.row = (next((v for k, v in s.scratch.items() if self.name.startswith(k)), 0),)
+            elif "SHOW data_directory" in sql:
+                self.row = (s.data_dir,)
+        return self
+
+    def fetchone(self):
+        return self.row
+
+    def fetchall(self):
+        return getattr(self, "rows", [self.row])
+
+
+def ctx_for(monkeypatch, server: Server, command: str, *extra) -> writepath.Ctx:
+    monkeypatch.setattr(writes, "_connect_as", lambda dsn, name, tuple_: FakeConn(server, name))
+    return writepath.Ctx(writepath.parse([command, "--dsn", "fake", "--out", "/dev/null", "--smoke", "--binary", server.binary, *extra]))
+
+
+def test_copy_documents_generated_before_the_timer(monkeypatch):
+    """Important 12: COPY's documents are generated before its timer starts."""
+    srv = Server()
+    ctx = ctx_for(monkeypatch, srv, "copy")
+    from bench import corpus
+
+    real = corpus.synthetic
+    clock = iter(range(10_000_000))
+    monkeypatch.setattr(corpus, "synthetic", lambda n, seed: (srv.events.append(("gen",)), real(n, seed=seed))[1])
+    monkeypatch.setattr(time, "perf_counter", lambda: (srv.events.append(("clock",)), float(next(clock)))[1])
+    rec = writepath.cmd_copy(ctx)
+    ev = srv.events
+    first = next(i for i, e in enumerate(ev) if e[0] == "copy_row" and e[1] >= ctx.p["base_rows"])
+    start = max(i for i, e in enumerate(ev[:first]) if e == ("clock",))
+    assert not [e for e in ev[start:] if e == ("gen",)]  # nothing generated inside the timed COPY
+    assert rec["copy_rows_s"] > 0 and dict(ctx.settings)["max_mutable_segment_size"] == str(4 << 20)  # main() puts it in the record
+
+
+def test_policy_checks_the_list_before_reading(monkeypatch):
+    """Minor b: the policy list's target (>= 0.9 T bytes under 16,384 rows) is asserted before any
+    reader reads; a list that misses it reads nothing and is invalid."""
+    srv = Server()
+    ctx = ctx_for(monkeypatch, srv, "policy")
+    reads = []
+    monkeypatch.setattr(writepath, "_readers", lambda *a, **k: reads.append(a) or [{"k": 0, "first_us": 1.0, "p50_us": 1.0, "qps": 10.0}])
+    monkeypatch.setattr(writepath.writepath_rows, "policy_rows", lambda threshold, seed: ["x" * 10] * 20)  # 200 bytes: far under 0.9 T
+    rec = writepath.cmd_policy(ctx)
+    assert rec["list_invalid"].startswith("the list reached") and rec["invalid"] == rec["list_invalid"]
+    assert not reads and rec["single_row"] == [] and rec["static"]["warm"] is None
+    got = summary.observe([{"command": "policy", "binary": "w0", **rec}], tuples.ROW["policy_static"])["policy_static:warm"]
+    assert got.invalid.startswith("the list missed its target")
+
+
+def test_concurrent_writers_equal_share(monkeypatch):
+    """Important 11: each concurrent writer commits the same share of rows; one cut by the time cap
+    marks the run incomplete."""
+    from bench import footprint
+
+    srv = Server()
+    monkeypatch.setattr(writes, "_connect_as", lambda dsn, name, tuple_: FakeConn(srv, name))
+    monkeypatch.setattr(footprint, "footprint", lambda pid: (1000, 3000))
+
+    class Q(list):
+        put = list.append
+
+    q = Q()
+    writepath._concurrent_writer("fake", None, [], 0, 200, 60.0, ["a b"] * 10, q)
+    assert q[0] == (0, 1000, 3000, 200, None)
+    q.clear()
+    writepath._concurrent_writer("fake", None, [], 1, 10**9, 0.05, ["a b"] * 10, q)
+    _, _, _, done, err = q[0]
+    assert err is None and 0 < done < 10**9  # stopped by the cap
+
+
+def test_disk_scratch_on_the_merging_processes(monkeypatch, tmp_path):
+    """Important 5: the scratch high-water is read on the processes that merge: each manual VACUUM's
+    own connection right after it, and the writers after their commits; autovacuum is off for the
+    table. W0's VACUUMs run one at a time, so their high-water is the server's; head with
+    merge_on_insert merges in concurrent writers, and the record says it isn't server-wide."""
+    srv = Server("w0m", str(tmp_path), scratch={"disk-vacuum": 7000, "writer": 0})
+    ctx = ctx_for(monkeypatch, srv, "disk")
+    ctx.p.update(seconds=0.3, vacuum_every_s=0.1, cancelled=1, cycles=1)
+    monkeypatch.setattr(writes, "mappings", lambda c, have, t: {"slots": 1, "mapped_bytes": 4096, "unlinked": 0})
+    rec = writepath.cmd_disk(ctx)
+    assert rec["scratch_peak"] == 7000 and rec["scratch_server_wide"] is True and len(rec["scratch_by"]["vacuums"]) >= 2
+    assert "autovacuum off" in rec["scratch_scope"]
+    sql = [e for e in srv.events if e[0] == "sql" and e[1] == "disk-vacuum"]
+    assert [x[2] for x in sql[:2]] == ["VACUUM", "SELECT"]  # the peak read right after its VACUUM, on its connection
+    assert rec["mapped_after_last_vacuum"]["mapped_bytes"] == 4096  # W0m runs the pooled cycle too (both sides of the row)
+    head = Server("head-m@T11", str(tmp_path), scratch={"writer": 9000, "disk-vacuum": 100})
+    hctx = ctx_for(monkeypatch, head, "disk", "--tuple", "on,on,on,4")
+    hctx.p.update(seconds=0.3, vacuum_every_s=0.1, cancelled=1, cycles=1)
+    hrec = writepath.cmd_disk(hctx)
+    assert hrec["scratch_peak"] == 9000 and hrec["scratch_server_wide"] is False
+    obs = summary.observe([{"command": "disk", "binary": "head-m@T11", **hrec}], tuples.ROW["outside_peak"])["outside_peak"]
+    assert obs.invalid.startswith("per-process high-water")
+
+
+def test_outcomes_on_w0_reads_flushing_statements(monkeypatch):
+    """R28's outcome baseline is W0's flushing statements: on W0 the same schedule runs and each
+    statement's backend_flushes() delta is kept; summarize reads their p99 and max."""
+    srv = Server("w0", flush_every=7)
+    ctx = ctx_for(monkeypatch, srv, "outcomes", "--tuple", "off,off,off,4")
+    rec = writepath.cmd_outcomes(ctx)
+    assert rec["flushing"] > 0 and rec["reached"] is None
+    r = {"command": "outcomes", "binary": "w0", **rec}
+    got = summary.observe([r], tuples.ROW["outcome_p99"])
+    flushing = [x["ms"] for v in rec["statements"].values() for x in v if x["flushes"]]
+    assert got["outcome_p99:merges"].value == pytest.approx(summary._pct(flushing, 99)) and got["outcome_p99:interrupted"].valid
+    with pytest.raises(SystemExit):
+        writepath.cmd_outcomes(ctx_for(monkeypatch, Server("head@T7"), "outcomes", "--tuple", "on,on,on,4"))
+
+
+def test_single_row_records_settings(monkeypatch):
+    """Every writepath run records its settings read back (the evidence matches on them): a
+    single-row run reads back its no-flush threshold and its analyzer's options."""
+    srv = Server("head@T7", reuse="on")
+    ctx = ctx_for(monkeypatch, srv, "insert", "--tuple", "on,on,off,4")
+    from bench import analyzers
+
+    run = writepath.single_row(ctx, "insert", analyzers.BY_NAME["standard"], 5, 5, threshold=writepath.NO_FLUSH, allow_flush=False)
+    st = dict(run["settings"])
+    assert st["max_mutable_segment_size"] == str(tuples.NO_FLUSH) and st["pending_analyzed"] == "true" and "optionless" not in st
+    assert tuples.settings_of(tuples.Tuple(True, True, False, 4.0), threshold=tuples.ROW["single_row_standard"].threshold) <= set(run["settings"])
+    rec = {"command": "insert", "binary": "head@T7", "runs": [run]}
+    assert summary.observe([rec], tuples.ROW["single_row_standard"])["single_row_standard:insert:standard"].settings == frozenset(run["settings"])
+    assert re.search("max_mutable_segment_size", str(srv.reloptions))
