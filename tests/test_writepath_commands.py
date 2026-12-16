@@ -211,3 +211,37 @@ def test_single_row_records_settings(monkeypatch):
     rec = {"command": "insert", "binary": "head@T7", "runs": [run]}
     assert summary.observe([rec], tuples.ROW["single_row_standard"])["single_row_standard:insert:standard"].settings == frozenset(run["settings"])
     assert re.search("max_mutable_segment_size", str(srv.reloptions))
+
+
+def test_neighbour_records_summarize(monkeypatch):
+    """N8: cmd_neighbours' nested record reshapes into one side's records per neighbour
+    (summary.neighbour_records), each sub-record a command record observe reads, so a neighbour's
+    policy, static, copy and vacuum rows aren't missing. The four commands are stubbed with their
+    records' shapes; each reads back its own settings."""
+    srv = Server(binary="head@T7", reuse="on")
+
+    def stub(cmd):
+        def run(ctx):
+            ctx.settings = [["bitbm25.enable_pending_reuse", "on"], ["max_mutable_segment_size", str(ctx.threshold())]]
+            return {"policy": {"threshold": ctx.threshold(), "list_invalid": None, "invalid": None, "static": {c: {"p50_us": 9.0} for c in ("warm", "fresh")},
+                               "single_row": [{"op": op, "p50_us": 5.0, "p99_us": 8.0} for op in ("insert", "update", "upsert")]},
+                    "static": {"warm": {"p50_us": 7.0, "qps": 100.0, "first_us": 30.0}, "fresh": {"p50_us": 8.0, "qps": 90.0, "first_us": 40.0}, "flushes": 0,
+                               "invalid": None},
+                    "copy": {"copy_rows_s": 1000.0, "segments_after_copy": 3, "clear_s": 1.0, "invalid": None},
+                    "vacuum": {"summary": {k: {"s": [1.0], "wait_p50_ms": 0.1, "wait_p99_ms": 0.2} for k in ("vacuum", "cic", "reindex")}}}[cmd]
+        return run
+
+    for cmd in ("policy", "static", "copy", "vacuum"):
+        monkeypatch.setitem(writepath.HANDLERS, cmd, stub(cmd))
+    ctx = ctx_for(monkeypatch, srv, "neighbours", "--tuple", "on,on,off,4")
+    rec = {"command": "neighbours", "binary": "head@T7", "smoke": True, "settings": None, **writepath.cmd_neighbours(ctx)}
+    sides = summary.neighbour_records(rec)
+    assert len(sides) == len(rec["neighbours"]) > 1
+    for (name, options), records in sides.items():
+        assert [r["command"] for r in records] == ["policy", "static", "copy", "vacuum"] and all(r["binary"] == "head@T7" for r in records)
+        assert all(r["options"] == options for r in records)
+        for row in ("static_p50", "policy_static", "copy_rows_s", "vacuum_s"):
+            got = summary.observe(records, tuples.ROW[row])
+            assert all(o.valid for o in got.values()), (name, options, row, got)
+    with pytest.raises(ValueError, match="a neighbours record"):
+        summary.neighbour_records({"command": "static"})

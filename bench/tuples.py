@@ -76,6 +76,7 @@ OPTION_KEYS = {"target_segment_count", "partition_by"}
 # no-flush isolation's 64 MB (R28) and max_mutable_segment_size's minimum
 NO_FLUSH = 64 << 20
 MIN_THRESHOLD = 131_072
+W0_THRESHOLD = 4 << 20  # W0's own max_mutable_segment_size: its side of the threshold policy (R27, writepath cmd_policy)
 
 
 def settings_of(t: Tuple, options: str = "", threshold: int | None = None) -> frozenset[tuple[str, str]]:
@@ -125,13 +126,15 @@ def _m_on_a_off(t: Tuple) -> bool:
     return t.merge and not t.analyzed
 
 
-def _invalid(*extra: str) -> Callable[[dict], str | None]:
+def _invalid(*extra: str, own_incompleteness: bool = False) -> Callable[[dict], str | None]:
     """A row's invalid-run condition over the run's context (`summary.observe` builds it from the
     records the commands emit): the checks every row has (an observer absent on the binary, sampler
-    gaps, over 10% invalid samples), then `extra`'s by name, then the command's own check."""
+    gaps, over 10% invalid samples, and incomplete equal work in the run the row reads, R28), then
+    `extra`'s by name, then the command's own check. `own_incompleteness`: the row's observation is
+    the incompleteness itself (the incomplete and backlog rows), so an incomplete run is its event,
+    not a reason to discard it."""
     checks = {
         "flush": lambda r: "a flush in a no-flush row" if r.get("flushes") else None,
-        "incomplete": lambda r: "incomplete equal work" if r.get("incomplete") else None,
         "standby": lambda r: f"standby: {r['standby_invalid']}" if r.get("standby_invalid") else None,
         "wal": lambda r: "the phase's WAL was recycled" if r.get("wal_not_retained") else None,
         "trace": lambda r: f"trace gaps: {r['trace_gaps']}" if r.get("trace_gaps") else None,
@@ -147,6 +150,8 @@ def _invalid(*extra: str) -> Callable[[dict], str | None]:
             return f"sampler gaps: {run['sampler_gaps']}"
         if (run.get("invalid_samples") or 0) > 0.10:
             return "over 10% of samples invalid"
+        if run.get("incomplete") and not own_incompleteness:
+            return "incomplete equal work"
         for c in chosen:
             if (why := c(run)) is not None:
                 return why
@@ -210,20 +215,20 @@ ROWS: list[Row] = [
     _r("sparse_insert_on", "F", True, "limit", 1.5, _a_on, "statement", "p50", "w0", _invalid("flush"), cases=PATHS, threshold=NO_FLUSH),
     _r("sparse_insert_off", "F", True, "limit", None, _a_off, "statement", "p50", "w0", _invalid("flush"), cases=PATHS, threshold=NO_FLUSH),
     _r("sparse_read", "F", True, "limit", None, _always, "statement", "p50", "w0", _invalid("flush"), cases=PATHS, threshold=NO_FLUSH),
-    _r("txn10_p50_on", "F", True, "limit", 1.15, _a_on, "transaction", "p50", "w0", _invalid("incomplete"), **GOAL),
-    _r("txn10_p50_off", "F", True, "limit", None, _a_off, "transaction", "p50", "w0", _invalid("incomplete"), **GOAL),
+    _r("txn10_p50_on", "F", True, "limit", 1.15, _a_on, "transaction", "p50", "w0", **GOAL),
+    _r("txn10_p50_off", "F", True, "limit", None, _a_off, "transaction", "p50", "w0", **GOAL),
     # the goal run (equal work)
-    _r("achieved_rows_s", "G", False, "limit", None, _always, "run", "rate", "w0", _invalid("incomplete"), **GOAL),
-    _r("lateness_p99", "G", True, "limit", None, _always, "transaction", "p99", "w0", _invalid("incomplete"), **GOAL),
-    _r("incomplete", "C", True, "zero", None, _always, "run", "count", "w0", **GOAL),
-    _r("backlog", "C", True, "zero", None, _always, "run", "rows", "w0", **GOAL),
-    _r("at_flush_p99", "G", True, "limit", None, _always, "transaction", "p99", "w0", _invalid("incomplete"), **GOAL),
-    _r("at_flush_max", "G", True, "limit", None, _always, "transaction", "max", "w0", _invalid("incomplete"), **GOAL),
-    _r("at_merge_p99", "G", True, "limit", None, _m_on, "transaction", "p99", "w0", _invalid("incomplete"), **GOAL),
-    _r("at_merge_max", "G", True, "limit", None, _m_on, "transaction", "max", "w0", _invalid("incomplete"), **GOAL),
-    _r("outcome_p99", "F", True, "limit", None, _m_on, "statement", "p99", "w0", cases=OUTCOMES),
-    _r("outcome_max", "F", True, "limit", None, _m_on, "statement", "max", "w0", cases=OUTCOMES),
-    _r("attempts_refused_errored", "C", True, "zero", None, _m_on, "attempt", "count", "w0"),
+    _r("achieved_rows_s", "G", False, "limit", None, _always, "run", "rate", "w0", **GOAL),
+    _r("lateness_p99", "G", True, "limit", None, _always, "transaction", "p99", "w0", **GOAL),
+    _r("incomplete", "C", True, "zero", None, _always, "run", "count", "w0", _invalid(own_incompleteness=True), **GOAL),
+    _r("backlog", "C", True, "zero", None, _always, "run", "rows", "w0", _invalid(own_incompleteness=True), **GOAL),
+    _r("at_flush_p99", "G", True, "limit", None, _always, "transaction", "p99", "w0", **GOAL),
+    _r("at_flush_max", "G", True, "limit", None, _always, "transaction", "max", "w0", **GOAL),
+    _r("at_merge_p99", "G", True, "limit", None, _m_on, "transaction", "p99", "w0", **GOAL),
+    _r("at_merge_max", "G", True, "limit", None, _m_on, "transaction", "max", "w0", **GOAL),
+    _r("outcome_p99", "F", True, "limit", None, _m_on, "statement", "p99", "w0", cases=OUTCOMES, threshold=MIN_THRESHOLD),
+    _r("outcome_max", "F", True, "limit", None, _m_on, "statement", "max", "w0", cases=OUTCOMES, threshold=MIN_THRESHOLD),
+    _r("attempts_refused_errored", "C", True, "zero", None, _m_on, "attempt", "count", "w0", threshold=MIN_THRESHOLD),
     # waiting statements, matched contention (R29)
     _r("waiting_threshold", "F", True, "limit", None, _always, "statement", "completion - release", "w0", build="measure", cases=("p50", "p99", "max"), threshold=MIN_THRESHOLD),
     _r("waiting_extend", "F", True, "limit", None, _always, "statement", "completion - release", "w0", build="measure", cases=("p50", "p99", "max"), threshold=MIN_THRESHOLD),
@@ -244,9 +249,9 @@ ROWS: list[Row] = [
     _r("cache_after_vacuum", "B", True, "limit", 1.02, _always, "row", "bytes", "w0", samples=(4, 8), threshold=MIN_THRESHOLD),
     _r("orphan_files", "C", True, "zero", None, _m_on, "run", "count", "w0", threshold=MIN_THRESHOLD),
     # autovacuum
-    _r("autovacuum_run_median", "G", True, "limit", None, _always, "autovacuum run", "median s", "w0", _invalid("incomplete"), **GOAL),
-    _r("autovacuum_total_s", "G", True, "limit", None, _always, "run", "s", "w0", _invalid("incomplete"), **GOAL),
-    _r("autovacuum_debt", "G", True, "limit", None, _always, "run", "debt before cleanup", "w0", _invalid("incomplete"), **GOAL),
+    _r("autovacuum_run_median", "G", True, "limit", None, _always, "autovacuum run", "median s", "w0", **GOAL),
+    _r("autovacuum_total_s", "G", True, "limit", None, _always, "run", "s", "w0", **GOAL),
+    _r("autovacuum_debt", "G", True, "limit", None, _always, "run", "debt before cleanup", "w0", **GOAL),
     _r("autovacuum_cancellations", "C", True, "rate", None, _always, "autovacuum run", "events", "w0", **GOAL),
     # standby (R13: both fsync settings)
     _r("standby_lag_p99", "G", True, "limit", 1.1, _always, "run", "p99 s", "w0", _invalid("standby"), fsyncs=BOTH),
@@ -256,9 +261,9 @@ ROWS: list[Row] = [
     # readers (R25, R11, R24)
     _r("reader_memory_footprint", "B", True, "limit", 1.5, _always, "reader", "peak footprint delta", "w0", samples=(5, 10), cases=READER_CLASSES),
     _r("reader_memory_heap", "B", True, "limit", 1.5, _always, "sampled query", "worst ratio", "self", build="measure", samples=(5, 10),
-       cases=cases(READER_CLASSES, ("peak", "live")), classify_cost=False, invalid=_invalid("incomplete", "trace")),
-    _r("reads_qps", "G", False, "limit", None, _always, "reader", "qps", "w0", _invalid("incomplete"), cases=READS, **GOAL),
-    _r("reads_p99", "G", True, "limit", None, _always, "statement", "p99", "w0", _invalid("incomplete"), cases=READS, **GOAL),
+       cases=cases(READER_CLASSES, ("peak", "live")), classify_cost=False, invalid=_invalid("trace")),
+    _r("reads_qps", "G", False, "limit", None, _always, "reader", "qps", "w0", cases=READS, **GOAL),
+    _r("reads_p99", "G", True, "limit", None, _always, "statement", "p99", "w0", cases=READS, **GOAL),
     _r("count_retries", "C", True, "rate", None, _always, "statement", "events", "w0", _invalid("zero_passes", "trace"), build="measure", **GOAL),
     _r("read_errors", "C", True, "rate", None, _always, "statement", "events", "w0", **GOAL),
     _r("plan_time_mean", "F", True, "limit", None, _always, "statement", "mean", "w0"),
@@ -292,7 +297,7 @@ ROWS: list[Row] = [
     # cost rows (R27)
     _r("firstuse_insert", "F", True, "cost", None, _always, "statement", "first statement", "w0", cases=EVERY_ANALYZER, threshold=NO_FLUSH),
     _r("all_rmgr_wal", "B", True, "cost", None, _always, "row", "bytes", "w0", _invalid("wal"), samples=(4, 8)),
-    _r("flush_merge_share_p99", "G", True, "cost", None, _always, "transaction", "share", "w0", _invalid("incomplete"), **GOAL),
+    _r("flush_merge_share_p99", "G", True, "cost", None, _always, "transaction", "share", "w0", **GOAL),
     _r("policy_single_row", "F", True, "cost", None, _always, "statement", "p50/p99", "w0", _invalid("list"), cases=cases(OPS, ("p50", "p99"))),
     _r("policy_static", "F", True, "cost", None, _always, "statement", "p50", "w0", _invalid("list"), cases=("warm", "fresh")),
     _r("reader_cpu", "F", True, "cost", None, _always, "statement", "cpu", "w0", cases=READS),

@@ -36,6 +36,16 @@ def reader(cls, statements=100, retries=0, zero=0, errors=0, peaks=(150,), live=
             "footprint_baseline": 1000, "footprint_peak": 5000, "mappings": None}
 
 
+def read_back(binary, tuple_text, threshold=None):
+    """The tuple settings settings_read_back gives for an index of `tuple_text` on `binary` (W0 has
+    neither switch)."""
+    t = writes.parse_tuple(tuple_text)
+    out = {k: v for k, v in tuples.settings_of(t, threshold=threshold)}
+    if binary in summary.W0_KINDS:
+        del out["pending_analyzed"], out["merge_on_insert"]
+    return sorted([k, v] for k, v in out.items())
+
+
 def writes_record(binary="w0", *, tuple_text="off,off,off,4", positions=False, invalid=None, readers=None, reference=None, samples=None, **over):
     """A writes.run record: verdicts() and _reader_rows() as run() calls them, and run()'s own keys."""
     merges = binary not in summary.W0_KINDS and "backend_merges" in tuples.OBSERVERS[binary]
@@ -43,9 +53,9 @@ def writes_record(binary="w0", *, tuple_text="off,off,off,4", positions=False, i
     out = writes.verdicts(txns(merges=merges), plan=PLAN, end_s=0.2, query_qps=800.0, reference_qps=1000.0, ticks=ticks)
     rs = readers if readers is not None else [reader("top10"), reader("count")]
     out.update({
-        "command": "writes", "positions": positions, "samples": samples or {"total": 10, "invalid": 0, "fraction": 0.0, "reasons": {}},
-        "quiesced": {"capture": [3, 10, 100], "invalid": None, "pause_s": 1.0}, "binary": binary, "build": "measure" if "-m" in binary or binary == "w0m" else "release",
-        "tuple": tuple_text, "index": "CREATE INDEX ...", "settings": [["bitbm25.enable_pending_reuse", "off"], ["max_mutable_segment_size", "4194304"]],
+        "command": "writes", "positions": positions, "samples": samples or {"total": 10, "invalid": 0, "fraction": 0.0, "reasons": {}, "skipped": 0},
+        "quiesced": {"capture": {"generation": 3, "pending_rows": 10, "pending_bytes": 100}, "invalid": None, "pause_s": 1.0}, "binary": binary, "build": "measure" if "-m" in binary or binary == "w0m" else "release",
+        "tuple": tuple_text, "index": "CREATE INDEX ...", "settings": read_back(binary, tuple_text),
         "build_s": 1.0, "end_s": 0.2, "completed": True, "invalid": invalid or {}, "wal": {}, "wal_per_row": 100.0, "all_wal_per_row": 300.0,
         "debt": {"segments": 9, "pending_bytes": 10, "dead_tuples": 0}, "segments_after_build": 4, "size_after_vacuum": 8192 * 110,
         "autovacuum": writes.autovacuum_summary([writes.AutovacuumRun("completed", 2.0, 1), writes.AutovacuumRun("cancelled", None, None)]),
@@ -140,12 +150,13 @@ def test_baselines_of_r28():
     ml = summary.observe([head, vac], tuples.ROW["merge_lock_wait_p99"])["merge_lock_wait_p99:vacuum"]
     assert (ml.base, ml.value) == (head["at_merge_p99_ms"], 4.0)
     conc = {"command": "concurrent", "binary": "head@T11", "tuple": "on,on,on,4", "each": [{"writer": 0, "delta": 10, "peak": 20, "rows": 100}] * 2,
-            "summed_delta": 20, "summed_peak": 40, "maintenance_work_mem": 1000, "incomplete": False}
+            "summed_delta": 20, "summed_peak": 40, "maintenance_work_mem": 1000, "incomplete": False, "settings": read_back("head@T11", "on,on,on,4")}
     got = summary.observe([conc], tuples.ROW["concurrent_footprint"])
     assert (got["concurrent_footprint:each"].budget, got["concurrent_footprint:summed"].budget) == (1000, 2000)
     assert summary.observe([{**conc, "incomplete": True}], tuples.ROW["concurrent_footprint"])["concurrent_footprint:each"].invalid == "incomplete equal work"
     m_on = Tuple(ON, ON, ON, 4.0)
-    ms = summary.members([[{**conc, "binary": "w0", "tuple": "off,on,off,4"}]], [[conc]], m_on, role="candidate", baseline="w0-reuse-on", digests=DIG,
+    ms = summary.members([[{**conc, "binary": "w0", "tuple": "off,on,off,4", "settings": read_back("w0", "off,on,off,4")}]], [[conc]], m_on,
+                         role="candidate", baseline="w0-reuse-on", digests=DIG,
                          rows=["concurrent_footprint"])
     assert [m.pairs for m in ms] == [((1010, 10),), ((2020, 20),)]
 
@@ -160,7 +171,7 @@ def test_members_from_runs():
     ms = {m.row: m for m in summary.members(base, head, t, role="candidate", baseline="w0-reuse-on", digests=DIG)}
     m = ms["lateness_p99"]
     assert len(m.pairs) == 5 and all(h == pytest.approx(b * x) for (b, h), x in zip(m.pairs, qs, strict=True))
-    assert m.decision.verdict == "pass" and m.settings == frozenset({("bitbm25.enable_pending_reuse", "off"), ("max_mutable_segment_size", "4194304")})
+    assert m.decision.verdict == "pass" and m.settings == tuples.settings_of(t)
     assert m.digests == tuples.Digests(release="r1", measure="", w0="w0", w0m="")
     assert ms["copy_rows_s"].decision.verdict == "invalid"  # no copy record on either side: missing, never a pass
     assert "a10_instructions:query" not in ms  # instruction pairs come from the det harness
@@ -169,8 +180,8 @@ def test_members_from_runs():
     assert m2.pairs[2] == (None, None) and m2.decision.verdict == "invalid"
     with pytest.raises(ValueError, match="a pair is one run per side"):
         summary.members(base[:4], head, t, role="candidate", baseline="w0-reuse-on", digests=DIG)
-    g2 = summary.g2_member(head, t, digests=DIG, fsync=True)
-    assert g2.row == "G2" and all(b == tuples.G2_MS for b, _ in g2.pairs)
+    g2 = summary.g2_member(head, t, digests=DIG, fsync=True)  # run 2 is incomplete: its G2 pair is invalid too (N2)
+    assert g2.row == "G2" and g2.pairs[2] == (None, None) and all(b == tuples.G2_MS for i, (b, _) in enumerate(g2.pairs) if i != 2)
 
 
 def test_det_record():
@@ -196,3 +207,108 @@ def test_rows_read_their_fixed_threshold():
     ev.add(m)
     assert ev.get(t, "single_row_standard:insert:standard", "candidate", "w0-reuse-on", False) is m
     assert dataclasses.replace(r, threshold=None).threshold is None
+
+
+# ---- fix round 2 ----
+
+
+def test_g2_member_runs_the_invalid_checks():
+    """N2: G2's member goes through G2's invalid-run checks like any row. The re-review's stub: four
+    head runs with incomplete equal work or sampler gaps gave G2 "pass"; now each pair is invalid."""
+    t = Tuple(ON, ON, OFF, 4.0)
+    bad = [[writes_record("head@T7", tuple_text="on,on,off,4", invalid=inv)] for inv in
+           ({"incomplete": True}, {"sampler_gaps": "3 s to 9 s"}, {"incomplete": True}, {"sampler_gaps": "x"})]
+    g2 = summary.g2_member(bad, t, digests=DIG, fsync=False)
+    assert g2.pairs == ((None, None),) * 4 and g2.decision.verdict == "invalid"
+    good = [[writes_record("head@T7", tuple_text="on,on,off,4")] for _ in range(4)]
+    assert summary.g2_member(good, t, digests=DIG, fsync=False).decision.verdict == "pass"
+    over = [[writes_record("head@T7", tuple_text="on,on,off,4", samples={"total": 10, "invalid": 2, "fraction": 0.2, "reasons": {}})]] * 4
+    assert summary.g2_member(over, t, digests=DIG, fsync=False).decision.verdict == "invalid"
+
+
+def test_incomplete_invalidates_every_writes_row():
+    """N3 (R28): incomplete equal work invalidates every row read from that run, not only the rows
+    that declared it; only the incomplete and backlog rows, whose events are the incompleteness,
+    stay. On either side: an incomplete W0 run doesn't pair as equal work."""
+    for recs, t in (([writes_record("head-m@T7", invalid={"incomplete": True})], K0),
+                    ([writes_record("head@T11", tuple_text="on,on,on,4", invalid={"incomplete": True})], Tuple(ON, ON, ON, 4.0)),
+                    ([writes_record("w0", invalid={"incomplete": True})], K0)):
+        got = summary.summarize(recs, t)
+        valid = {k.split(":")[0] for k, o in got.items() if o.valid}
+        assert valid <= {"incomplete", "backlog"}, valid
+        writes_keys = {k for k, o in got.items() if o.invalid == "incomplete equal work"}
+        assert {"size_after_vacuum", "reader_memory_footprint:top10", "standby_lag_p99", "all_rmgr_wal", "read_errors", "plan_time_mean"} <= writes_keys
+    t = Tuple(ON, ON, OFF, 4.0)
+    base = [[writes_record("w0", tuple_text="off,on,off,4", invalid={"incomplete": True} if i == 1 else None)] for i in range(5)]
+    head = [[writes_record("head@T7", tuple_text="on,on,off,4")] for _ in range(5)]
+    ms = {m.row: m for m in summary.members(base, head, t, role="candidate", baseline="w0-reuse-on", digests=DIG)}
+    for key in ("reader_memory_footprint:top10", "standby_lag_p99", "count_retries", "lateness_p99"):
+        assert ms[key].pairs[1] == (None, None) and ms[key].decision.verdict == "invalid", key
+
+
+def test_members_refuse_settings_that_dont_stand_for_the_side():
+    """N4: each side's read-back settings must stand for its side, or the pairing is refused. The
+    re-review's stub: base records at reuse off and 8 MB passed as "w0-reuse-on" for a 4 MB tuple.
+    A head side whose settings aren't the tuple's is refused too; "default" resolves through the
+    head binary's compiled defaults; W0's side of the threshold policy runs at W0's own 4 MB."""
+    t = Tuple(ON, ON, OFF, 4.0)
+    wrong = [[writes_record("w0", tuple_text="off,off,off,8")] for _ in range(5)]
+    head = [[writes_record("head@T7", tuple_text="on,on,off,4")] for _ in range(5)]
+    with pytest.raises(ValueError, match=r"base run 0 doesn't stand for the W0 baseline w0-reuse-on: bitbm25.enable_pending_reuse read back 'off'"):
+        summary.members(wrong, head, t, role="candidate", baseline="w0-reuse-on", digests=DIG)
+    right = [[writes_record("w0", tuple_text="off,on,off,4")] for _ in range(5)]
+    assert summary.members(right, head, t, role="candidate", baseline="w0-reuse-on", digests=DIG)
+    off = [[writes_record("w0", tuple_text="off,off,off,4")] for _ in range(5)]
+    assert summary.members(off, head, t, role="candidate", baseline="w0-reuse-off", digests=DIG)
+    not_t = [[writes_record("head@T7", tuple_text="on,on,on,4")] for _ in range(5)]
+    with pytest.raises(ValueError, match="head run 0 doesn't stand for the head of"):
+        summary.members(right, not_t, t, role="candidate", baseline="w0-reuse-on", digests=DIG)
+    optionless = [[writes_record("head@T7", tuple_text="on,on,off,4",
+                                 settings=[[k, "default" if k in ("pending_analyzed", "merge_on_insert") else v] for k, v in read_back("head@T7", "on,on,off,4")])]
+                  for _ in range(5)]
+    with pytest.raises(ValueError, match="compiled defaults"):
+        summary.members(right, optionless, t, role="candidate", baseline="w0-reuse-on", digests=DIG)
+    assert summary.members(right, optionless, t, role="candidate", baseline="w0-reuse-on", digests=DIG,
+                           defaults={"pending_analyzed": "true", "merge_on_insert": "false"})
+    t8 = Tuple(ON, ON, OFF, 8.0)
+
+    def policy(binary, tuple_text, threshold):
+        return {"command": "policy", "binary": binary, "smoke": False, "threshold": threshold, "list_invalid": None, "invalid": None,
+                "settings": read_back(binary, tuple_text, threshold),
+                "static": {c: {"p50_us": 10.0} for c in ("warm", "fresh")},
+                "single_row": [{"op": op, "p50_us": 5.0, "p99_us": 9.0} for op in ("insert", "update", "upsert")]}
+
+    heads = [[policy("head@T7", "on,on,off,8", 8 << 20)]] * 5
+    with pytest.raises(ValueError, match="max_mutable_segment_size read back '8388608', needs '4194304'"):
+        summary.members([[policy("w0", "off,on,off,8", 8 << 20)]] * 5, heads, t8, role="candidate", baseline="w0-reuse-on", digests=DIG,
+                        rows=["policy_static"])
+    ms = summary.members([[policy("w0", "off,on,off,8", 4 << 20)]] * 5, heads, t8, role="candidate", baseline="w0-reuse-on", digests=DIG,
+                         rows=["policy_static", "policy_single_row"])
+    assert ms and all(m.decision.verdict != "invalid" for m in ms)
+    smoke = lambda b, tt, thr: {**policy(b, tt, thr), "smoke": True}  # the smoke list sets both sides' threshold
+    assert summary.members([[smoke("w0", "off,on,off,8", 222_223)]] * 5, [[smoke("head@T7", "on,on,off,8", 222_223)]] * 5, t8, role="candidate",
+                           baseline="w0-reuse-on", digests=DIG, rows=["policy_static"])
+    with pytest.raises(ValueError, match="smoke policy runs at different thresholds"):
+        summary.members([[smoke("w0", "off,on,off,8", 4 << 20)]] * 5, [[smoke("head@T7", "on,on,off,8", 222_223)]] * 5, t8, role="candidate",
+                        baseline="w0-reuse-on", digests=DIG, rows=["policy_static"])
+
+
+def test_publication_waits_w0_side_needs_no_merges():
+    """N7: W0's side of the publication waits has no merges to read, as with the at-merge rows: it
+    needs the waits observers only, never backend_merges."""
+    assert summary.needs("waiting_publication", "w0m") == {"measure_waits", "measure_hold_structure_lock"}
+    assert "backend_merges" in summary.needs("waiting_publication", "head-m@T11")
+    rec = {"command": "waits", "binary": "w0m", "settings": read_back("w0m", "off,on,off,4"),
+           "rows": {"publication": {"p50_ms": 1.0, "p99_ms": 2.0, "max_ms": 3.0, "run_invalid": False}}}
+    got = summary.observe([rec], tuples.ROW["waiting_publication"])
+    assert all(o.valid for o in got.values()), got
+
+
+def test_single_row_refuses_several_runs():
+    """N9: with --runs N > 1 the runs after the first are warm and R28 pairs one cold run per side
+    per call, so summary refuses several matching runs instead of reading the first."""
+    run = {"op": "insert", "analyzer": "standard", "p50_us": 5.0, "flushes_warmup": 0, "flushes_timed": 0, "settings": [], "invalid": None}
+    rec = {"command": "insert", "binary": "w0", "runs": [run, {**run, "p50_us": 4.0}]}
+    with pytest.raises(ValueError, match="2 insert runs for standard in one side's run"):
+        summary.observe([rec], tuples.ROW["single_row_standard"])
+    assert summary.observe([{**rec, "runs": [run]}], tuples.ROW["single_row_standard"])["single_row_standard:insert:standard"].valid

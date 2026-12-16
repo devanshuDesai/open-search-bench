@@ -516,7 +516,8 @@ def cmd_policy(ctx: Ctx) -> dict:
     asserted before reading; then single-row statements for `standard` with flushes allowed, and
     the static reads."""
     p = ctx.p
-    threshold = ctx.threshold() if p["list_bytes"] is None else max(MIN_THRESHOLD, math.ceil(p["list_bytes"] / 0.9))
+    own = tuples.W0_THRESHOLD if ctx.binary in writes.W0_KINDS else ctx.threshold()
+    threshold = own if p["list_bytes"] is None else max(MIN_THRESHOLD, math.ceil(p["list_bytes"] / 0.9))
     rows = writepath_rows.policy_rows(threshold, ctx.seed)
 
     def target(pend: dict) -> str | None:  # asserted on the list before any reading
@@ -843,7 +844,8 @@ def cmd_neighbours(ctx: Ctx) -> dict:
             sctx = Ctx(sub)
             if cmd == "vacuum":
                 sctx.p.update(vacuums=1, cic=0, reindex=0)
-            rec[cmd] = {**HANDLERS[cmd](sctx), "settings": sctx.settings}
+            rec[cmd] = {"command": cmd, "binary": ctx.binary, "tuple": sub.tuple, "options": nb.options, "smoke": ctx.smoke, **HANDLERS[cmd](sctx),
+                        "settings": sctx.settings}
         out.append(rec)
     return {"default": tuples.name_of(ctx.tuple_), "neighbours": out}
 

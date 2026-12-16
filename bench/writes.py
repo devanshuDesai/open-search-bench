@@ -63,6 +63,7 @@ import itertools
 import json
 import math
 import multiprocessing
+import queue
 import random
 import re
 import sys
@@ -498,14 +499,15 @@ MERGE_COLUMNS = ("attempts", "merges", "no_run", "deferred_planning", "skipped_b
                  "plan_ms", "merge_lock_wait_ms", "flushed_segments", "flushed_bytes", "structure_waits", "structure_wait_ms")
 OUTCOMES = ("merges", "no_run", "deferred_planning", "skipped_busy", "output_over_cap", "interrupted")
 WAIT_PATHS = ("threshold", "extend", "publication")
-# the observers writes.py itself calls (the waits schedule calls measure_hold_structure_lock;
-# measure_pending_ids and trace_swaps are read by the gate's checks, not here)
-USES = {"backend_flushes", "backend_merges", "segment_count", "measure_waits", "measure_scratch_peak", "measure_manifest_state",
+# the observers writes.py itself calls (the waits schedule calls measure_hold_structure_lock and
+# writepath's disk and concurrent read measure_scratch_peak; measure_pending_ids and trace_swaps are
+# read by the gate's checks, not here)
+USES = {"backend_flushes", "backend_merges", "segment_count", "measure_waits", "measure_manifest_state",
         "measure_page_accounting", "measure_heap_scope", "measure_pending_counters", "measure_pending_peaks", "measure_count_passes",
         "measure_count_corrections", "measure_single_reference", "measure_mappings"}
 SMOKE = {"rows": 20_000, "work_rows": 20_000, "writers": 2, "readers": 2, "max_seconds": 60}
 G2_MS = tuples.G2_MS
-SAMPLE_EVERY = 20  # every 20th reader query is sampled on the reader's sampling connection (R24, R25)
+SAMPLE_EVERY = 20  # every 20th reader statement is sampled by the reader's sampler, off its clock (R24, R25)
 COUNT = "SELECT count(*) FROM {t} WHERE body ==> %s"
 AGG = "SELECT sum(id) FROM {t} WHERE body ==> %s"
 
@@ -531,7 +533,6 @@ class Txn(NamedTuple):
     merges: dict | None  # backend_merges() deltas, by column; None on a binary without it (W0)
     waits: int | None  # measure_waits() delta (measure builds); None on release builds
     wait_us: int | None
-    scratch_peak: int | None = None  # measure_scratch_peak() after the commit (measure builds)
 
 
 class Tick(NamedTuple):
@@ -600,8 +601,6 @@ def observe_txn(conn, have: set[str]) -> dict:
     if "measure_waits" in have:
         w = _cols(conn.execute("SELECT * FROM bitbm25.measure_waits()"))
         out["waits"], out["wait_us"] = int(w["waits"]), int(w["wait_us"])
-    if "measure_scratch_peak" in have:
-        out["scratch_peak"] = int(conn.execute("SELECT bitbm25.measure_scratch_peak()").fetchone()[0])
     return out
 
 
@@ -653,7 +652,7 @@ def _equal_writer(c, w: int, table: str, work, go_wall: float, stop) -> list[Txn
         e = time.perf_counter()
         after = observe_txn(c, have)
         out.append(Txn(w, k * interval, s - anchor, e - anchor, batch, _delta(before, after, "flushes"), _delta(before, after, "merges"),
-                       _delta(before, after, "waits"), _delta(before, after, "wait_us"), after.get("scratch_peak")))
+                       _delta(before, after, "waits"), _delta(before, after, "wait_us")))
         before = after
         owned += ids
         k += 1
@@ -734,7 +733,6 @@ def verdicts(txns: list[Txn], *, plan: dict, end_s: float, query_qps: float | No
         "g1_ratio": reference_qps / query_qps if query_qps and reference_qps is not None else None,
         "peak_size_abs": max((x.size for x in ticks), default=None),
         "flush_merge_share_p99": share,
-        "scratch_peak_max": max((x.scratch_peak for x in txns if x.scratch_peak is not None), default=None),
     }
 
 
@@ -1081,9 +1079,16 @@ def count_after(conn, have: set[str]) -> dict:
     return out
 
 
+# R25 identifies a capture by (incarnation, generation, head, tail). Neither measure build's observers
+# expose the incarnation or the pending list's head and tail: measure_manifest_state gives generation
+# and segments on W0m and on head alike, index_info the pending list's rows and bytes. So both sides
+# identify it by what both give, alike: the generation and the pending list's rows and bytes (within
+# one generation the list only grows at its tail, and a flush or merge moves the generation).
+CAPTURE_FIELDS = ("generation", "pending_rows", "pending_bytes")
+
+
 def capture(conn, table: str) -> tuple:
-    """The capture a backend sees (R25): the manifest's generation and the pending list's rows and
-    bytes (measure builds)."""
+    """The capture a backend sees (R25), as CAPTURE_FIELDS (measure builds)."""
     idx = _index(table)
     gen = int(_cols(conn.execute("SELECT * FROM bitbm25.measure_manifest_state(%s::regclass)", [idx]))["generation"])
     pend = conn.execute(INFO, [idx]).fetchone()[0]["pending"]
@@ -1109,7 +1114,7 @@ def matched_reference(a, fresh, have: set[str], table: str, tries: int = 3) -> d
             continue
         ref = reference(fresh, have, table, before[0])
         if capture(a, table) == before and ref and ref.get("complete"):
-            return {"capture": list(before), "reference": ref, "invalid": None}
+            return {"capture": dict(zip(CAPTURE_FIELDS, before, strict=True)), "reference": ref, "invalid": None}
     return {"capture": None, "reference": None, "invalid": f"the reference's capture never matched in {tries} tries"}
 
 
@@ -1223,20 +1228,99 @@ def reader_settings(c, cls: str, binary: str) -> None:
             c.execute("SET " + x)
 
 
+SAMPLE_BACKLOG = 64  # statements a reader's sampler may hold queued; one offered beyond is skipped and counted
+
+
+class _Sampler:
+    """A reader's sampler (R24, R25): its own thread and its own connection `sc`, so a sample never
+    runs on the reader's clock or its connection. The reader offers every SAMPLE_EVERY-th statement
+    without waiting; the sampler runs them in order, and one offered with SAMPLE_BACKLOG already
+    queued is skipped and counted (`samples_skipped`)."""
+
+    def __init__(self, sc, have: set[str], table: str, sql: str, cls: str, out: dict):
+        self.sc, self.have, self.table, self.sql, self.cls, self.out = sc, have, table, sql, cls, out
+        self.q: queue.Queue = queue.Queue(maxsize=SAMPLE_BACKLOG)
+        self.error: Exception | None = None
+        self.thread = threading.Thread(target=self._run, daemon=True)
+        self.thread.start()
+
+    def offer(self, q: str) -> None:
+        if self.error is not None:
+            return
+        try:
+            self.q.put_nowait(q)
+        except queue.Full:
+            self.out["samples_skipped"] += 1
+
+    def idle(self) -> None:
+        """Returns once no sample is queued or running (the reader's pause, the end)."""
+        self.q.join()
+
+    def close(self) -> None:
+        self.q.put(None)
+        self.thread.join()
+        if self.error is not None:
+            raise RuntimeError(f"sampler: {self.error!r}") from self.error
+
+    def _run(self) -> None:
+        while True:
+            q = self.q.get()
+            try:
+                if q is None:
+                    return
+                if self.error is None:
+                    got = sample_query(self.sc, self.have, self.table, self.sql, q, self.cls)
+                    out = self.out
+                    out["samples"] += 1
+                    if got["invalid"]:
+                        out["invalid_samples"] += 1
+                        out["sample_reasons"][got["invalid"]] = out["sample_reasons"].get(got["invalid"], 0) + 1
+                    if got["peaks"] is not None:
+                        out["peaks"].append(got["peaks"])
+            except Exception as e:  # noqa: BLE001 - raised by close()
+                self.error = e
+            finally:
+                self.q.task_done()
+
+
+def sampled(cls: str, have: set[str]) -> bool:
+    """Whether a reader class is sampled: a parallel top-10 always (its Gather and launched workers),
+    every class in measure builds (per-participant peaks, R25). Other release readers aren't."""
+    return cls == "parallel_top10" or "measure_pending_peaks" in have
+
+
+def _hold(pause, resume, paused, stop) -> float:
+    """Idles at the driver's quiesced point (R25) until resumed; counted in `paused` meanwhile.
+    Returns the seconds held."""
+    held = time.perf_counter()
+    with paused.get_lock():
+        paused.value += 1
+    while not resume.wait(0.05) and not stop.is_set():
+        pass
+    with paused.get_lock():
+        paused.value -= 1
+    return time.perf_counter() - held
+
+
 def _equal_reader(c, k: int, table: str, work, go_wall: float, stop, sc=None) -> dict:
     """A reader of the equal-work run (R24, R25): its class's statement back to back until `stop`;
     its footprint after connecting and its EXPLAIN, and its lifetime peak at the end (release row);
     cpu at connect, after warm-up and at the end; in measure builds its heap scope across the whole
-    sequence. Every SAMPLE_EVERY-th statement is also sampled on `sc`, its own sampling connection
-    (sample_query), so the pass counter a count reader reads after each statement on its own
-    connection counts only that statement (R24). Count readers drain the counter after warm-up."""
+    sequence. A sampled class (`sampled`) offers every SAMPLE_EVERY-th statement to its sampler, a
+    thread with its own connection `sc` (_Sampler), so samples stay off the reader's clock and the
+    pass counter a count reader reads after each statement on its own connection counts only that
+    statement (R24). Count readers drain the counter after warm-up and after a failed statement.
+    At the driver's quiesced point (`work["pause"]`) the reader idles once its sampler is idle; the
+    seconds held are `paused_s`, outside its clock."""
     from . import footprint
 
     cls, qs, have, warmup = work["cls"], work["qs"], work["have"], work.get("warmup", 20)
+    pause, resume, paused = work.get("pause") or (None, None, None)
     sql = _reader_sql(cls, table)
     pid = int(c.execute("SELECT pg_backend_pid()").fetchone()[0])
     out = {"cls": cls, "k": k, "pid": pid, "lat": [], "errors": 0, "retries": 0, "corrections": 0, "zero_passes": 0, "heap": [], "peaks": [],
-           "pending": [], "samples": 0, "invalid_samples": 0, "sample_reasons": {}, "cpu_ns": [footprint.cpu_ns(pid)]}
+           "pending": [], "samples": 0, "invalid_samples": 0, "samples_skipped": 0, "sample_reasons": {}, "paused_s": 0.0,
+           "cpu_ns": [footprint.cpu_ns(pid)]}
     reader_settings(c, cls, work.get("binary", "w0"))
     counted = cls in ("count", "aggregate")
     if counted and (n := _explain_counts(c, sql, qs[0])) != 1:
@@ -1244,9 +1328,11 @@ def _equal_reader(c, k: int, table: str, work, go_wall: float, stop, sc=None) ->
     c.execute("EXPLAIN " + sql, [qs[0]]).fetchall()
     out["footprint_baseline"] = footprint.footprint(pid)[0]
     reader_open(c, have)
-    if sc is not None:
+    sampler = None
+    if sc is not None and sampled(cls, have):
         reader_settings(sc, cls, work.get("binary", "w0"))
         reader_open(sc, have)
+        sampler = _Sampler(sc, have, table, sql, cls, out)
     i = k
     for _ in range(warmup):
         c.execute(sql, [qs[i % len(qs)]]).fetchall()
@@ -1255,36 +1341,41 @@ def _equal_reader(c, k: int, table: str, work, go_wall: float, stop, sc=None) ->
         count_after(c, have)  # drained after warm-up
     out["cpu_ns"].append(footprint.cpu_ns(pid))
     n = 0
-    while not stop.is_set():
-        q = qs[i % len(qs)]
-        i += 7
-        n += 1
-        s = time.perf_counter()
-        try:
-            c.execute(sql, [q]).fetchall()
-        except Exception:  # noqa: BLE001 - a read error is a count row (R28), not a crash
-            out["errors"] += 1
-            continue
-        out["lat"].append((time.time() - go_wall, (time.perf_counter() - s) * 1000))
-        if counted and "measure_count_passes" in have:
-            got = count_after(c, have)
-            if got["passes"] == 0:
-                out["zero_passes"] += 1
-            out["retries"] += max(0, got["passes"] - 1)
-            out["corrections"] += got.get("corrections", 0)
-        after = reader_after(c, have)
-        if "heap" in after:
-            out["heap"].append(after["heap"])
-        if "pending" in after:
-            out["pending"].append(after["pending"])
-        if sc is not None and n % SAMPLE_EVERY == 0:
-            got = sample_query(sc, have, table, sql, q, cls)
-            out["samples"] += 1
-            if got["invalid"]:
-                out["invalid_samples"] += 1
-                out["sample_reasons"][got["invalid"]] = out["sample_reasons"].get(got["invalid"], 0) + 1
-            if got["peaks"] is not None:
-                out["peaks"].append(got["peaks"])
+    try:
+        while not stop.is_set():
+            if pause is not None and pause.is_set():
+                if sampler is not None:
+                    sampler.idle()
+                out["paused_s"] += _hold(pause, resume, paused, stop)
+                continue
+            q = qs[i % len(qs)]
+            i += 7
+            n += 1
+            s = time.perf_counter()
+            try:
+                c.execute(sql, [q]).fetchall()
+            except Exception:  # noqa: BLE001 - a read error is a count row (R28), not a crash
+                out["errors"] += 1
+                if counted:
+                    count_after(c, have)  # the failed statement's passes go with it, not into the next statement's
+                continue
+            out["lat"].append((time.time() - go_wall, (time.perf_counter() - s) * 1000))
+            if counted and "measure_count_passes" in have:
+                got = count_after(c, have)
+                if got["passes"] == 0:
+                    out["zero_passes"] += 1
+                out["retries"] += max(0, got["passes"] - 1)
+                out["corrections"] += got.get("corrections", 0)
+            after = reader_after(c, have)
+            if "heap" in after:
+                out["heap"].append(after["heap"])
+            if "pending" in after:
+                out["pending"].append(after["pending"])
+            if sampler is not None and n % SAMPLE_EVERY == 0:
+                sampler.offer(q)
+    finally:
+        if sampler is not None:
+            sampler.close()
     out["cpu_ns"].append(footprint.cpu_ns(pid))
     out["footprint_peak"] = footprint.footprint(pid)[1]
     out["mappings"] = mappings(c, have, table)
@@ -1293,12 +1384,16 @@ def _equal_reader(c, k: int, table: str, work, go_wall: float, stop, sc=None) ->
 
 def _standby_reader(c, k: int, table: str, work, go_wall: float, stop) -> dict:
     """A standby reader: top-10 statements on the standby, each 40001 retried until it completes
-    (each retry counted), exposure in standby query seconds."""
+    (each retry counted), exposure in standby query seconds, the quiesced point's hold excluded."""
     import psycopg
 
     qs, sql = work["qs"], TOP10.format(t=table)
-    out, i, t0 = {"lat": [], "retries": 0}, k, time.perf_counter()
+    pause, resume, paused = work.get("pause") or (None, None, None)
+    out, i, t0 = {"lat": [], "retries": 0, "paused_s": 0.0}, k, time.perf_counter()
     while not stop.is_set():
+        if pause is not None and pause.is_set():  # the quiesced point: no exposure while held
+            out["paused_s"] += _hold(pause, resume, paused, stop)
+            continue
         q = qs[i % len(qs)]
         i += 7
         s = time.perf_counter()
@@ -1309,18 +1404,18 @@ def _standby_reader(c, k: int, table: str, work, go_wall: float, stop) -> dict:
             except psycopg.errors.SerializationFailure:
                 out["retries"] += 1
         out["lat"].append((time.time() - go_wall, (time.perf_counter() - s) * 1000))
-    out["exposure_s"] = time.perf_counter() - t0
+    out["exposure_s"] = time.perf_counter() - t0 - out["paused_s"]
     return out
 
 
 def _eq_client(role: str, k: int, dsn: str, table: str, work, tuple_, ready, go, go_wall, stop, finished, results):
     """One client process of the equal-work run; a writer counts itself finished after its share.
-    A reader also holds its sampling connection (R24)."""
+    A reader also holds its sampler's connection (R24)."""
     import contextlib
 
     try:
         with _connect_as(dsn, f"{role}{k}", tuple_) as c, contextlib.ExitStack() as more:
-            sc = more.enter_context(_connect_as(dsn, f"sampler{k}", tuple_)) if role == "reader" else None
+            sc = more.enter_context(_connect_as(dsn, f"sampler{k}", tuple_)) if role == "reader" and sampled(work["cls"], work["have"]) else None
             ready.put(None)
             go.wait()
             if role == "reader":
@@ -1421,12 +1516,13 @@ def run(dsn: str, *, work_rows: int = 960_000, max_seconds: int = 900, writers: 
     ctx = mp.get_context("spawn")
     ready, results = ctx.Queue(), ctx.Queue()
     go, stop, go_wall, finished = ctx.Event(), ctx.Event(), ctx.Value("d", 0.0), ctx.Value("i", 0)
-    pause, resume, paused = ctx.Event(), ctx.Event(), ctx.Value("i", 0)
+    pause, resume, paused, rpaused = ctx.Event(), ctx.Event(), ctx.Value("i", 0), ctx.Value("i", 0)
     cfg = {"writers": writers, "rows": rows, "batch": batch, "churn": churn, "seed": seed, "rate": rate, "share": work_rows // writers, "have": have}
     pools = [corpus.synthetic(POOL, seed=seed * 1000 + 500 + w) for w in range(writers)]
     roles = [("writer", w, (cfg, pools[w], (pause, resume, paused))) for w in range(writers)]
-    roles += [("reader", k, {"cls": cls, "qs": qs, "have": have, "binary": binary}) for k, cls in enumerate(mix.classes())]
-    roles += [("standby", k, {"qs": qs}) for k in range(standby_readers if standby_dsn else 0)]
+    held = (pause, resume, rpaused)  # readers hold at the quiesced point too (R25), off their clocks
+    roles += [("reader", k, {"cls": cls, "qs": qs, "have": have, "binary": binary, "pause": held}) for k, cls in enumerate(mix.classes())]
+    roles += [("standby", k, {"qs": qs, "pause": held}) for k in range(standby_readers if standby_dsn else 0)]
     procs = [ctx.Process(target=_eq_client, args=(role, k, standby_dsn if role == "standby" else dsn, table, work, tuple_, ready, go, go_wall, stop,
                                                   finished, results), daemon=True) for role, k, work in roles]
     for p in procs:
@@ -1447,7 +1543,7 @@ def run(dsn: str, *, work_rows: int = 960_000, max_seconds: int = 900, writers: 
         go.set()
         if "measure_single_reference" in have:  # R25's reference, at the write phase's midpoint, writers paused
             quiesced = quiesce(dsn, table, have, tuple_, (pause, resume, paused), lambda: finished.value, writers, stop,
-                               at_s=cfg["share"] / rate / 2, go_wall=go_wall.value)
+                               at_s=cfg["share"] / rate / 2, go_wall=go_wall.value, readers=(rpaused, len(roles) - writers))
         completed = wait_writers(lambda: finished.value, writers, stop, max(0.0, max_seconds - (time.time() - go_wall.value)))
         end_s = time.time() - go_wall.value
         with _connect(dsn, "wal") as c:
@@ -1464,8 +1560,7 @@ def run(dsn: str, *, work_rows: int = 960_000, max_seconds: int = 900, writers: 
     txns = [Txn(*x) for r, _, out, _ in got if r == "writer" for x in out]
     readers_out = [out for r, _, out, _ in got if r == "reader"]
     standby_out = [out for r, _, out, _ in got if r == "standby"]
-    query_lat = [ms for o in readers_out if o["cls"] == "top10" for _, ms in o["lat"]]
-    query_qps = len(query_lat) / end_s if end_s else None
+    query_qps = reader_qps([o for o in readers_out if o["cls"] == "top10"], end_s)
     invalid = {}
     with _connect(dsn, "after") as c:
         walattr.drain(c, end_lsn)
@@ -1525,15 +1620,25 @@ def run(dsn: str, *, work_rows: int = 960_000, max_seconds: int = 900, writers: 
     return out
 
 
+def reader_qps(readers_out: list[dict], end_s: float) -> float | None:
+    """Readers' statements per second, each on its own clock: the phase less its hold at the
+    quiesced point."""
+    if not readers_out or not end_s:
+        return None
+    return sum(len(o["lat"]) / (end_s - o.get("paused_s", 0.0)) for o in readers_out)
+
+
 def sample_summary(readers_out: list[dict]) -> dict:
-    """The run's sampled queries (sample_query): how many, how many invalid and why; over 10%
-    invalid makes the run invalid (R25, the parallel top-10 check)."""
+    """The run's sampled queries (sample_query): how many, how many invalid and why, and how many
+    offered while the sampler was still busy (skipped); over 10% invalid makes the run invalid
+    (R25, the parallel top-10 check)."""
     total, bad = sum(o["samples"] for o in readers_out), sum(o["invalid_samples"] for o in readers_out)
     reasons: dict[str, int] = {}
     for o in readers_out:
         for k, n in o["sample_reasons"].items():
             reasons[k] = reasons.get(k, 0) + n
-    return {"total": total, "invalid": bad, "fraction": bad / total if total else None, "reasons": reasons}
+    return {"total": total, "invalid": bad, "fraction": bad / total if total else None, "reasons": reasons,
+            "skipped": sum(o.get("samples_skipped", 0) for o in readers_out)}
 
 
 def _reader_rows(readers_out: list[dict], end_s: float) -> dict:
@@ -1544,7 +1649,7 @@ def _reader_rows(readers_out: list[dict], end_s: float) -> dict:
         lat = [ms for o in mine for _, ms in o["lat"]]
         n = len(lat)
         out[cls] = {
-            "statements": n, "qps": n / end_s if end_s else None, "p99_ms": _p(lat, 99), "errors": sum(o["errors"] for o in mine),
+            "statements": n, "qps": reader_qps(mine, end_s), "p99_ms": _p(lat, 99), "errors": sum(o["errors"] for o in mine),
             "retries": sum(o["retries"] for o in mine), "corrections": sum(o["corrections"] for o in mine), "zero_passes": sum(o["zero_passes"] for o in mine),
             "footprint_delta": [o["footprint_peak"] - o["footprint_baseline"] for o in mine],
             "cpu_ns": [o["cpu_ns"][-1] - o["cpu_ns"][1] for o in mine],
@@ -1567,12 +1672,14 @@ def _caught_up(conn, end_lsn: str, timeout_s: float = 120.0) -> float | None:
 
 
 def quiesce(dsn: str, table: str, have: set[str], tuple_, ctl, finished, writers: int, stop, *, at_s: float, go_wall: float,
-            timeout_s: float = 60.0) -> dict:
-    """R25's quiesced point: at `at_s` into the write phase the writers pause between transactions,
-    the reference is built at a capture two backends read alike (matched_reference), and the
-    writers resume, their schedules shifted by the pause. Returns the capture, the reference, the
-    pause's seconds and why the reference is invalid, if it is."""
+            timeout_s: float = 60.0, readers: tuple = (None, 0)) -> dict:
+    """R25's quiesced point: at `at_s` into the write phase the writers pause between transactions
+    and the readers between statements (`readers`: their paused count and number), the reference
+    is built at a capture two backends read alike (matched_reference), and all resume, the
+    writers' schedules shifted by the pause and the readers' clocks excluding it. Returns the
+    capture, the reference, the pause's seconds and why the reference is invalid, if it is."""
     pause, resume, paused = ctl
+    rpaused, nreaders = readers
     out = {"capture": None, "reference": None, "invalid": None, "pause_s": 0.0}
     if stop.wait(max(0.0, go_wall + at_s - time.time())):
         out["invalid"] = "the run stopped before its quiesced point"
@@ -1581,9 +1688,9 @@ def quiesce(dsn: str, table: str, have: set[str], tuple_, ctl, finished, writers
     pause.set()
     try:
         deadline = time.monotonic() + timeout_s
-        while paused.value + finished() < writers:
+        while paused.value + finished() < writers or (rpaused is not None and rpaused.value < nreaders):
             if time.monotonic() > deadline or stop.is_set():
-                out["invalid"] = "the writers never all paused"
+                out["invalid"] = "the writers and readers never all paused"
                 return out
             time.sleep(0.01)
         with _connect_as(dsn, "capture", tuple_) as a, _connect_as(dsn, "reference", tuple_) as fresh:

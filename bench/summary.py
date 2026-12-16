@@ -2,13 +2,17 @@
 (the JSON records `writes.run` and `bench.writepath` emit, and the det harness's pairs) and gives
 every row of `tuples.ROWS` that applies to the tuple, per case, its observation, exposure and
 invalid-run reason. A row that applies and has no valid observation is missing, never zero (R28).
-`members` pairs two sides' runs, run i against run i, into `tuples.Member` records for the evidence.
+`members` pairs two sides' runs, run i against run i, into `tuples.Member` records for the evidence,
+refusing a side whose read-back settings don't stand for it (`requires`); `g2_member` reads G2 the
+same way; `neighbour_records` splits `bench.writepath neighbours`' record into one side's records
+per neighbour.
 
 A row's invalid-run reason is `Row.invalid` over a context built here from the record that row
 reads: the observers the row needs that the record's binary lacks (`observers_absent`), the
 record's sampler gaps and invalid samples, its flushes in a no-flush row, incomplete equal work,
 the standby's, WAL's and trace's checks, count statements with 0 passes, the policy list missing
-its target, and the command's own check (`record_invalid`).
+its target, and the command's own check (`record_invalid`). Incomplete equal work invalidates every
+row read from that run, on either side, but the incomplete and backlog rows, whose events it is.
 """
 
 import re
@@ -28,6 +32,7 @@ class Obs(NamedTuple):
     budget: float = 0.0  # a "w0+budget" row's budget, added to W0's side of the pair
     settings: frozenset | None = None  # the settings read back for the index the value came from
     exposure: str = ""
+    smoke: bool = False  # the record came from a smoke run (writepath --smoke)
 
     @property
     def valid(self) -> bool:
@@ -35,8 +40,10 @@ class Obs(NamedTuple):
 
 
 # the observers a row needs on the binary its record came from (I18); W0 sides of the at-merge and
-# outcome rows read W0's flushing statements (R28's baselines), so they need backend_flushes only
+# outcome rows read W0's flushing statements (R28's baselines), so they need backend_flushes only,
+# and W0's side of the publication waits has no merges to read
 _MERGE_ROWS = {"at_merge_p99", "at_merge_max", "outcome_p99", "outcome_max", "widewrite_at_merge_p99"}
+_W0_NEEDS = {"waiting_publication": {"measure_waits", "measure_hold_structure_lock"}}
 NEEDS: dict[str, set[str]] = {
     "count_retries": {"measure_count_passes"},
     "reader_memory_heap": {"measure_heap_scope", "measure_pending_peaks", "measure_single_reference"},
@@ -59,6 +66,8 @@ for _r in tuples.ROWS:
 def needs(row: str, binary: str) -> set[str]:
     if row in _MERGE_ROWS:
         return {"backend_flushes"} if binary in W0_KINDS else {"backend_merges"}
+    if binary in W0_KINDS and row in _W0_NEEDS:
+        return _W0_NEEDS[row]
     return NEEDS.get(row, set())
 
 
@@ -147,14 +156,17 @@ def _cases_of(fn):
 
 def _single(side, binary, case):
     op, analyzer = case.split(":")
-    for rec in side.all(op):
-        for run in rec.get("runs", []):
-            if run.get("analyzer") == analyzer and run.get("op") == op and not run.get("fts"):
-                ctx = _flush_ctx(run.get("flushes_warmup"), run.get("flushes_timed")) | {"record_invalid": run.get("invalid")}
-                if run.get("effective_form_ok") is False:
-                    ctx["record_invalid"] = f"the analyzer's effective form read back as {run.get('effective_form')!r}"
-                return run.get("p50_us"), ctx, {"settings": _settings(run)}
-    return None, {"missing": f"no {op} run for {analyzer}"}, {}
+    runs = [run for rec in side.all(op) for run in rec.get("runs", [])
+            if run.get("analyzer") == analyzer and run.get("op") == op and not run.get("fts")]
+    if len(runs) > 1:  # --runs N: the runs after the first are warm; a pair is one cold run per side (R28)
+        raise ValueError(f"{len(runs)} {op} runs for {analyzer} in one side's run: R28 pairs one cold run per side per call (--runs 1)")
+    if not runs:
+        return None, {"missing": f"no {op} run for {analyzer}"}, {}
+    run = runs[0]
+    ctx = _flush_ctx(run.get("flushes_warmup"), run.get("flushes_timed")) | {"record_invalid": run.get("invalid")}
+    if run.get("effective_form_ok") is False:
+        ctx["record_invalid"] = f"the analyzer's effective form read back as {run.get('effective_form')!r}"
+    return run.get("p50_us"), ctx, {"settings": _settings(run)}
 
 
 def _sparse(field):
@@ -260,7 +272,7 @@ def _cmd_cases(command: str, fn: Callable[[dict, str], object], ctx: Callable[[d
         rec = side.one(command)
         if rec is None:
             return None, {"missing": f"no {command} record"}, {}
-        return fn(rec, case), ctx(rec) if ctx else {}, {"settings": _settings(rec)}
+        return fn(rec, case), ctx(rec) if ctx else {}, {"settings": _settings(rec), "smoke": bool(rec.get("smoke"))}
     return per
 
 
@@ -311,7 +323,8 @@ def _merge_lock(side, binary, case):
     if rec is None or goal is None:
         return None, {"missing": "the merge-lock wait reads the vacuum record and the goal run's at-merge p99"}, {}
     kind = {"vacuum": "vacuum", "cic": "cic", "reindex": "reindex"}[case]
-    return ((rec.get("summary") or {}).get(kind) or {}).get("wait_p99_ms"), {}, {"settings": _settings(rec), "base": goal.get("at_merge_p99_ms")}
+    # the base is the goal run's at-merge p99: that run's validity (incomplete equal work too) is the row's
+    return ((rec.get("summary") or {}).get(kind) or {}).get("wait_p99_ms"), _writes_ctx(goal), {"settings": _settings(rec), "base": goal.get("at_merge_p99_ms")}
 
 
 def _at_merge(stat):
@@ -474,11 +487,14 @@ def _binary(side: Side) -> str:
     return kinds.pop()
 
 
+_G2 = _writes("g2_p99_ms", _plain)  # G2's goal (insert p99), read from the goal run like any writes row
+
+
 def observe(records: list[dict], row: tuples.Row) -> dict[str, Obs]:
-    """`row`'s observation per key (tuples.keys) from one side's run records."""
+    """`row`'s observation per key (tuples.keys) from one side's run records (G2 too)."""
     side = Side(records)
     binary = _binary(side)
-    fn = EXTRACT[row.name]
+    fn = _G2 if row is tuples.G2 else EXTRACT[row.name]
     got = fn(side, binary, row) if getattr(fn, "per_case", False) else fn(side, binary)
     out = {}
     for case, (value, ctx, extra) in got.items():
@@ -491,7 +507,7 @@ def observe(records: list[dict], row: tuples.Row) -> dict[str, Obs]:
         why = row.invalid(ctx)
         if why is None and value is None:
             why = "missing: the observer reported nothing"
-        out[key] = Obs(value, why, extra.get("base"), extra.get("budget", 0.0), extra.get("settings"), row.exposure)
+        out[key] = Obs(value, why, extra.get("base"), extra.get("budget", 0.0), extra.get("settings"), row.exposure, bool(extra.get("smoke")))
     if set(out) != set(tuples.keys(row)):
         raise ValueError(f"{row.name}: observed {sorted(out)}, its keys are {tuples.keys(row)}")
     return out
@@ -534,15 +550,66 @@ def _pair(row: tuples.Row, b: Obs | None, h: Obs) -> tuple:
     return (b.value, h.value)
 
 
+_POLICY_ROWS = {"policy_single_row", "policy_static"}
+
+
+def requires(row: tuples.Row, t: tuples.Tuple, baseline: str, side: str) -> dict[str, str]:
+    """The tuple settings one side's runs of `row` must read back to stand for `t` against
+    `baseline` (N4): the head side `t`'s; the merge-off control `t` with merge off; a W0 side the
+    baseline's reuse and the threshold, W0 having neither switch. The threshold is the row's fixed
+    one where it has one; W0's side of the threshold policy runs at W0's own 4 MB (R27)."""
+    if side == "head":
+        u = t
+    elif baseline == "control":
+        u = tuples.Tuple(t.analyzed, t.reuse, False, t.threshold_mb)
+    else:
+        u = tuples.Tuple(False, baseline == "w0-reuse-on", False, t.threshold_mb)
+    threshold = row.threshold
+    if threshold is None and side == "base" and baseline.startswith("w0") and row.name in _POLICY_ROWS:
+        threshold = tuples.W0_THRESHOLD
+    want = dict(tuples.settings_of(u, threshold=threshold))
+    if side == "base" and baseline.startswith("w0"):
+        del want["pending_analyzed"], want["merge_on_insert"]
+    return want
+
+
+def _check_settings(key: str, row: tuples.Row, t: tuples.Tuple, baseline: str, side: str, i: int, o: Obs, defaults: dict[str, str],
+                    other: Obs | None = None) -> None:
+    """Refuses a valid observation whose read-back settings don't stand for its side (N4). A smoke
+    policy run's threshold follows its list on both sides, so there the two sides' thresholds must
+    only agree."""
+    if not o.valid:
+        return
+    if o.settings is None:
+        raise ValueError(f"{key}: {side} run {i} recorded no settings: nothing shows it ran {baseline if side == 'base' else tuples.name_of(t)}")
+    got = {k: (defaults.get(k, v) if v == "default" else v) for k, v in o.settings}
+    want = requires(row, t, baseline, side)
+    if row.name in _POLICY_ROWS and o.smoke:
+        want.pop("max_mutable_segment_size")
+        if other is not None and other.valid and other.settings is not None:
+            theirs = dict(other.settings).get("max_mutable_segment_size")
+            if got.get("max_mutable_segment_size") != theirs:
+                raise ValueError(f"{key}: smoke policy runs at different thresholds ({got.get('max_mutable_segment_size')} against {theirs}) in pair {i}")
+    bad = {k: (got.get(k), v) for k, v in want.items() if got.get(k) != v}
+    if bad:
+        what = "; ".join(f"{k} read back {g!r}, needs {w!r}" + (" (pass the binary's compiled defaults)" if g == "default" else "") for k, (g, w) in sorted(bad.items()))
+        role = f"W0 baseline {baseline}" if side == "base" and baseline.startswith("w0") else f"{side} of {tuples.name_of(t)}"
+        raise ValueError(f"{key}: {side} run {i} doesn't stand for the {role}: {what}")
+
+
 def members(base_runs: list[list[dict]], head_runs: list[list[dict]], t: tuples.Tuple, *, role: str, baseline: str, digests: tuples.Digests,
-            fsync: bool = False, workload: str = "synthetic", seed: int = 0, rows: list[str] | None = None) -> list[tuples.Member]:
+            fsync: bool = False, workload: str = "synthetic", seed: int = 0, rows: list[str] | None = None,
+            defaults: dict[str, str] | None = None) -> list[tuples.Member]:
     """The Members of pairs of runs, run i of `base_runs` against run i of `head_runs` (each a list
     of one side's records; interleaved head, base, base, head by the gate): every key of every row
     that applies to `t` and compares against `baseline` in `role` ("control": `base_runs` are the
     merge-off control's runs; "self": the head runs alone). A pair with a missing or invalid side
-    is (None, None), so its decision is invalid. Settings are the head records' read-back."""
+    is (None, None), so its decision is invalid. Each side's read-back settings must stand for its
+    side (`requires`; "default" resolved through `defaults`, the head binary's compiled defaults),
+    or the pairing is refused. Settings are the head records' read-back."""
     if baseline != "self" and len(base_runs) != len(head_runs):
         raise ValueError(f"{len(base_runs)} base runs against {len(head_runs)} head runs: a pair is one run per side")
+    defaults = defaults or {}
     out = []
     names = tuples.CONTROL_ROWS if role == "control" else tuples.NEIGHBOUR_ROWS if role == "neighbour" else None
     for row in tuples.ROWS:
@@ -553,6 +620,10 @@ def members(base_runs: list[list[dict]], head_runs: list[list[dict]], t: tuples.
         heads = [observe(r, row) for r in head_runs]
         bases = [observe(r, row) for r in base_runs] if row.baseline != "self" and row.kind != "zero" else [None] * len(heads)
         for key in tuples.keys(row):
+            for i, (b, h) in enumerate(zip(bases, heads, strict=True)):
+                _check_settings(key, row, t, baseline, "head", i, h[key], defaults, b[key] if b else None)
+                if b:
+                    _check_settings(key, row, t, baseline, "base", i, b[key], {}, h[key])
             pairs = tuple(_pair(row, b[key] if b else None, h[key]) for b, h in zip(bases, heads, strict=True))
             settings = {h[key].settings for h in heads if h[key].settings is not None}
             if len(settings) > 1:
@@ -564,14 +635,33 @@ def members(base_runs: list[list[dict]], head_runs: list[list[dict]], t: tuples.
 
 
 def g2_member(head_runs: list[list[dict]], t: tuples.Tuple, *, digests: tuples.Digests, fsync: bool, workload: str = "synthetic",
-              seed: int = 0) -> tuples.Member:
-    """G2's member (insert p99 <= 50 ms, read per fsync setting): each run's p99 against the goal."""
-    obs = [Side(r).one("writes", _plain) for r in head_runs]
-    pairs = tuple((tuples.G2_MS, (o or {}).get("g2_p99_ms")) for o in obs)
-    settings = {_settings(o) for o in obs if o and o.get("settings") is not None}
-    return tuples.Member(digests=tuples.member_digests(digests, "release", "self"), settings=settings.pop() if len(settings) == 1 else frozenset(),
+              seed: int = 0, defaults: dict[str, str] | None = None) -> tuples.Member:
+    """G2's member (insert p99 <= 50 ms, read per fsync setting): each run's p99 against the goal,
+    through G2's invalid-run checks like any row (`observe`): a run with incomplete equal work,
+    sampler gaps or over 10% invalid samples is (None, None), so the decision is invalid."""
+    obs = [observe(r, tuples.G2)["G2"] for r in head_runs]
+    for i, o in enumerate(obs):
+        _check_settings("G2", tuples.G2, t, "self", "head", i, o, defaults or {})
+    pairs = tuple((tuples.G2_MS, o.value) if o.valid else (None, None) for o in obs)
+    settings = {o.settings for o in obs if o.settings is not None}
+    if len(settings) > 1:
+        raise ValueError("G2: the head runs read back different settings")
+    return tuples.Member(digests=tuples.member_digests(digests, "release", "self"), settings=settings.pop() if settings else frozenset(),
                          workload=workload, seed=seed, baseline="self", fsync=fsync, role="candidate", tuple_=t, row="G2", pairs=pairs,
                          decision=tuples.decide(tuples.G2, list(pairs)))
+
+
+def neighbour_records(rec: dict) -> dict[tuple[str, str], list[dict]]:
+    """`bench.writepath neighbours`' record as one side's records per neighbour, keyed by (the
+    neighbour's tuple name, its option): each sub-record a command record `observe` reads, for
+    `members(role="neighbour")` beside the goal run's writes records."""
+    if rec.get("command") != "neighbours":
+        raise ValueError(f"a neighbours record, not {rec.get('command')!r}")
+    out = {}
+    for nb in rec["neighbours"]:
+        out[(nb["neighbour"], nb["options"])] = [{"binary": rec["binary"], "smoke": rec.get("smoke"), **nb[cmd], "command": cmd}
+                                                 for cmd in ("policy", "static", "copy", "vacuum")]
+    return out
 
 
 def det_members(records: list[dict], t: tuples.Tuple, settings: frozenset, *, role: str, baseline: str, digests: tuples.Digests) -> list[tuples.Member]:

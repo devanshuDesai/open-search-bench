@@ -913,7 +913,7 @@ def test_parallel_samples_checked(monkeypatch):
     assert (out["samples"], out["invalid_samples"], out["sample_reasons"]) == (10, 10, {"no Gather or Gather Merge": 10})
     assert any("max_parallel_workers_per_gather" in x for x in sc.sql) and any("bitbm25.max_parallel_workers" in x for x in c.sql)
     s = writes.sample_summary([out, {**out, "samples": 10, "invalid_samples": 0, "sample_reasons": {}}])
-    assert s == {"total": 20, "invalid": 10, "fraction": 0.5, "reasons": {"no Gather or Gather Merge": 10}}
+    assert s == {"total": 20, "invalid": 10, "fraction": 0.5, "reasons": {"no Gather or Gather Merge": 10}, "skipped": 0}
     w0, _, _ = _reader_run(monkeypatch, cls="parallel_top10", iterations=40, plan=gather, binary="w0m")
     assert w0["samples"] == 2  # W0 sets PostgreSQL's parallel costs only (it has no bitbm25 parallel controls)
 
@@ -950,11 +950,11 @@ def test_reference_at_matched_capture():
     shared = list(caps)
     a, fresh = CaptureConn(shared), CaptureConn(shared)
     got = writes.matched_reference(a, fresh, have, "t")
-    assert got["invalid"] is None and got["capture"] == [5, 10, 100] and got["reference"]["complete"]
+    assert got["invalid"] is None and got["capture"] == dict(zip(writes.CAPTURE_FIELDS, (5, 10, 100), strict=True)) and got["reference"]["complete"]
     assert ("SELECT * FROM bitbm25.measure_single_reference(%s::regclass, %s, -1, -1)", ["t_idx", 5]) in fresh.sql
     moved = [(5, 10, 100), (6, 11, 110), (6, 11, 110), (6, 11, 110), (6, 11, 110)]  # autovacuum moved it after the first read
     got = writes.matched_reference(CaptureConn(moved), CaptureConn(moved), have, "t")
-    assert got["invalid"] is None and got["capture"] == [6, 11, 110]
+    assert got["invalid"] is None and got["capture"] == {"generation": 6, "pending_rows": 11, "pending_bytes": 110}
     never = [(k, k, k) for k in range(20)]
     got = writes.matched_reference(CaptureConn(never), CaptureConn(never), have, "t")
     assert got["reference"] is None and got["invalid"] == "the reference's capture never matched in 3 tries"
@@ -1052,3 +1052,142 @@ def test_settings_read_back_optionless():
     assert tuples.settings_of(tuples.Tuple(True, True, False, 4.0)) <= set(explicit.items())
     w0 = dict(writes.settings_read_back(SettingsConn(["max_mutable_segment_size=4194304"], 4 << 20), "t", "w0"))
     assert "pending_analyzed" not in w0 and "optionless" not in w0
+
+
+# ---- fix round 2 ----
+
+
+class SlowConn:
+    """The re-review's stub: the reader's statement takes `ms`, and on a sampler EXPLAIN ANALYZE takes
+    `ms`; counts the reader statements it ran."""
+
+    GATHER: ClassVar[list] = [{"Plan": {"Node Type": "Gather", "Workers Launched": 2, "Plans": []}}]
+
+    def __init__(self, ms):
+        import types
+
+        self.ms, self.statements, self.sql = ms, 0, []
+        self.description = [types.SimpleNamespace(name="x")]
+
+    def execute(self, sql, params=None):
+        import time
+
+        self.sql.append(sql)
+        self.row = (1,)
+        if sql.startswith("EXPLAIN (ANALYZE"):
+            time.sleep(self.ms / 1000)
+            self.row = (self.GATHER,)
+        elif sql.startswith("EXPLAIN"):
+            self.row = (self.GATHER,)
+        elif sql.startswith("SELECT") and "pg_backend_pid" not in sql:
+            time.sleep(self.ms / 1000)
+            self.statements += 1
+        return self
+
+    def fetchone(self):
+        return self.row
+
+    def fetchall(self):
+        return [self.row]
+
+
+def test_samples_off_the_readers_clock(monkeypatch):
+    """N1 (R24): a sample runs on the reader's sampler, a thread with its own connection, so it never
+    takes the reader's time. The re-review's stub moved a parallel top-10 reader's statements by 12%
+    between a sample costing 1x and 4x a statement; now the reader's count doesn't follow the sample's
+    cost. A release reader of a serial class isn't sampled at all."""
+    import threading
+
+    from bench import footprint
+
+    monkeypatch.setattr(footprint, "cpu_ns", lambda pid: 0)
+    monkeypatch.setattr(footprint, "footprint", lambda pid: (1, 2))
+
+    def run(sample_ms, cls="parallel_top10"):
+        stop = threading.Event()
+        threading.Timer(1.0, stop.set).start()
+        sc = SlowConn(sample_ms)
+        out = writes._equal_reader(SlowConn(2.0), 0, "t", {"cls": cls, "qs": ["a"], "have": set(), "warmup": 0, "binary": "w0"}, 0.0, stop, sc)
+        return out, sc
+
+    (one, _), (four, _) = run(2.0), run(8.0)
+    assert one["samples"] > 10 and four["samples"] > 10 and one["samples_skipped"] == four["samples_skipped"] == 0
+    assert abs(len(four["lat"]) / len(one["lat"]) - 1) < 0.05, (len(one["lat"]), len(four["lat"]))
+    serial, sc = run(8.0, "top10")
+    assert serial["samples"] == 0 and sc.sql == [] and not writes.sampled("top10", set()) and writes.sampled("top10", tuples.OBSERVERS["w0m"])
+
+
+def test_readers_hold_at_quiesced_point(monkeypatch):
+    """N5 (R25): at the quiesced point readers hold between statements too, counted as paused, so no
+    statement runs without contention while the writers wait; the hold is off the reader's clock."""
+    import multiprocessing
+    import threading
+    import time
+
+    from bench import footprint
+
+    monkeypatch.setattr(footprint, "cpu_ns", lambda pid: 0)
+    monkeypatch.setattr(footprint, "footprint", lambda pid: (1, 2))
+    pause, resume, paused, stop = threading.Event(), threading.Event(), multiprocessing.Value("i", 0), threading.Event()
+    c, got = SlowConn(1.0), {}
+    work = {"cls": "top10", "qs": ["a"], "have": set(), "warmup": 0, "binary": "w0", "pause": (pause, resume, paused)}
+    th = threading.Thread(target=lambda: got.update(out=writes._equal_reader(c, 0, "t", work, 0.0, stop)))
+    th.start()
+    time.sleep(0.2)
+    pause.set()
+    deadline = time.monotonic() + 2
+    while paused.value < 1 and time.monotonic() < deadline:
+        time.sleep(0.005)
+    reached, at = paused.value == 1, c.statements
+    time.sleep(0.3)
+    during = c.statements - at
+    pause.clear()
+    resume.set()
+    time.sleep(0.2)
+    stop.set()
+    th.join(5)
+    out = got["out"]
+    assert reached and during == 0 and out["paused_s"] >= 0.25 and paused.value == 0
+    assert writes.reader_qps([out], 0.7) == pytest.approx(len(out["lat"]) / (0.7 - out["paused_s"]))
+
+
+class FailingCountConn(CountConn):
+    """A count reader's backend whose every `fail_every`-th statement makes its pass, then fails."""
+
+    def __init__(self, *a, fail_every=10, **k):
+        super().__init__(*a, **k)
+        self.n, self.fail_every = 0, fail_every
+
+    def execute(self, sql, params=None):
+        if self.name == "reader" and sql.startswith("SELECT count(*)"):
+            self.n += 1
+            if self.n > 2 and self.n % self.fail_every == 0:  # after warm-up
+                self.passes += 1
+                raise RuntimeError("read error")
+        return super().execute(sql, params)
+
+
+def test_read_error_drains_its_passes(monkeypatch):
+    """N11 (R24): a failed count statement's passes are drained with it; the next statement's read
+    counts that statement only (no phantom retry)."""
+    import threading
+
+    from bench import footprint
+
+    monkeypatch.setattr(footprint, "cpu_ns", lambda pid: 0)
+    monkeypatch.setattr(footprint, "footprint", lambda pid: (1000, 2000))
+    stop = threading.Event()
+    srv = CountServer(stop, 200)
+    c, sc = FailingCountConn(srv, "reader", None, True), srv.conn("sampler")
+    work = {"cls": "count", "qs": ["alpha"], "have": tuples.OBSERVERS["head-m@T7"], "warmup": 2, "binary": "head-m@T7"}
+    out = writes._equal_reader(c, 0, "t", work, 0.0, stop, sc)
+    assert out["errors"] > 10 and out["retries"] == 0 and out["zero_passes"] == 0
+
+
+def test_no_per_transaction_scratch_peak():
+    """O2: the writers no longer read measure_scratch_peak after each commit (a per-process figure no
+    row reads, autovacuum's merges unseen); disk and concurrent read theirs, with their scope."""
+    c = StubConn()
+    writes.observe_txn(c, tuples.OBSERVERS["w0m"])
+    assert "measure_scratch_peak" not in c.called and "scratch_peak" not in writes.Txn._fields
+    assert "measure_scratch_peak" not in writes.USES
