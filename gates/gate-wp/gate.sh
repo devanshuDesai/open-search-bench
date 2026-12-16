@@ -62,23 +62,27 @@ check() { # side judged|all
   $B/pg_ctl -D $D -m fast -w stop > /dev/null
   return $rc
 }
-with_options() { # the tuple's index options on side $1 (W0 takes only the threshold)
+with_options() { # the tuple's index options on side $1, mapped per side: W0 (base) has neither
+  # switch, so it runs Tuple(off, r, off, t), the threshold only (as writepath.py's neighbours do)
   [ -n "$TUPLE" ] || return 0
   (cd $OSB && $UV -c "
 from bench import tuples, writes
 t = writes.parse_tuple('$TUPLE')
-opts = [f'max_mutable_segment_size = {tuples.threshold_bytes(t)}']
 if '${1%%:*}'.startswith('base'):
-    assert not (t.analyzed or t.merge), 'W0 has neither switch: ' + tuples.name_of(t)
-else:
+    t = tuples.Tuple(False, t.reuse, False, t.threshold_mb)
+opts = [f'max_mutable_segment_size = {tuples.threshold_bytes(t)}']
+if not '${1%%:*}'.startswith('base'):
     opts += [f'pending_analyzed = {str(t.analyzed).lower()}', f'merge_on_insert = {str(t.merge).lower()}']
 print(', ' + ', '.join(opts))")
 }
 build_files() { # side: the build workloads for that side, in $G/build-<side>/ (each self-contained:
-  # create builds the index and drops it; reindex rebuilds the one prepare.sql made)
+  # create builds the index and drops it; reindex rebuilds the one prepare.sql made). The base's
+  # reuse is the tuple's unless BASE_REUSE=on|off names the other W0 baseline (a candidate's build
+  # rows compare against both, R17)
   d=$G/build-${1%%:*}; mkdir -p $d
   o="tokenizer = 'whitespace'$(with_options $1)"
   reuse=$(echo "$TUPLE" | cut -s -d, -f2); [ -n "$reuse" ] || reuse=off
+  case ${1%%:*} in base*) reuse=${BASE_REUSE:-$reuse} ;; esac
   printf '%s\n' "SET bitbm25.enable_pending_reuse = $reuse;" "CREATE INDEX docs_idx ON docs USING bitbm25 (body) WITH ($o);" "DROP INDEX docs_idx;" > $d/create.sql
   printf '%s\n' "SET bitbm25.enable_pending_reuse = $reuse;" "REINDEX INDEX docs_idx;" > $d/reindex.sql
   printf '%s\n' "SET bitbm25.enable_pending_reuse = $reuse;" "SELECT 1;" > $d/open.sql

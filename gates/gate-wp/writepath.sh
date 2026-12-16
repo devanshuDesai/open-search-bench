@@ -6,6 +6,8 @@
 #   <command>  insert update upsert firstuse sparse copy build static policy vacuum widevacuum
 #              waits outcomes neighbours concurrent disk (bench.writepath --help says what each runs)
 #   --smoke    each command's smoke sizes (writepath.params)
+#   R28's pair is one call per side, each on a fresh data directory (cold), in the order head, base,
+#   base, head; insert/update/upsert run once per call (writepath.params; `-- --runs N` overrides)
 set -e
 G=/Volumes/ExternalData/exp/gate-wp OSB=/Volumes/ExternalData/exp/osb-wp
 LOGS=$G/logs
@@ -13,7 +15,7 @@ L=/Volumes/ExternalData/bench.lock
 PORT=29706
 COMMANDS="insert update upsert firstuse sparse copy build static policy vacuum widevacuum waits outcomes neighbours concurrent disk"
 log() { echo "[$(date +%H:%M:%S)] $*"; }
-usage() { sed -n '4,8p' "$0"; exit 2; }
+usage() { sed -n '4,10p' "$0"; exit 2; }
 [ $# -ge 3 ] || usage
 cmd=$1 name=$2 side=$3; shift 3
 case " $COMMANDS " in *" $cmd "*) ;; *) usage ;; esac

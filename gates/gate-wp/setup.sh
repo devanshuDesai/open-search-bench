@@ -10,6 +10,8 @@
 #   install prev           Task 2's pgrx-prev (W0 with injection points on pgrx's 18.7), if missing
 #   data base|head         A10's data directory data-<side> (bench.scale det-setup) on port 29707
 #   data-build base|head   the build rows' data directory data-build-<side> (gate.sh build)
+#   digest base|head|base-m|head-m   the installed package's SHA-256 (I28), also written at install
+#                          to pg-<side>/wp.sha256: the library and the extension's control and SQL files
 # Every subcommand takes --smoke (data-build: 20,000 rows, not 500,000; the others are the same).
 set -e
 export CARGO_HOME=/Volumes/ExternalData/XDG/cargo RUSTUP_HOME=/Volumes/ExternalData/XDG/rustup PGRX_HOME=/Volumes/ExternalData/XDG/pgrx-wp
@@ -22,7 +24,14 @@ PORT=29707 BUILD_PORT=29710
 UV="env UV_CACHE_DIR=/Volumes/ExternalData/XDG/uv-cache uv run --offline python"
 LOCK=/Volumes/ExternalData/exp/bitbm25-wp/.superpowers/sdd/2026-12-14-write-path/build.lock
 log() { echo "[$(date +%H:%M:%S)] $*"; }
-usage() { echo "usage: setup.sh install base|head|base-m|head-m <rev> | install prev | data base|head | data-build base|head  [--smoke]"; exit 2; }
+usage() { echo "usage: setup.sh install base|head|base-m|head-m <rev> | install prev | data base|head | data-build base|head | digest <side>  [--smoke]"; exit 2; }
+digest() { # side: SHA-256 over the installed package's files (name and content), I28's digest
+  P=$G/pg-$1/bin/pg_config
+  [ -x $P ] || { echo "no install at pg-$1" >&2; return 2; }
+  lib=$($P --pkglibdir) ext=$($P --sharedir)/extension
+  ls $lib/pg_bitbm25.* > /dev/null 2>&1 || { echo "pg_bitbm25 isn't installed in pg-$1" >&2; return 2; }
+  { (cd $lib && /usr/bin/shasum -a 256 pg_bitbm25.*); (cd $ext && /usr/bin/shasum -a 256 pg_bitbm25*); } | /usr/bin/shasum -a 256 | cut -d' ' -f1
+}
 SMOKE=
 for a in "$@"; do [ "$a" = --smoke ] && SMOKE=1; done
 set -- $(for a in "$@"; do [ "$a" = --smoke ] || echo "$a"; done)
@@ -63,7 +72,11 @@ case $1 in
     /usr/bin/lockf -k $LOCK sh -c "cd $SRC/pg && CARGO_TARGET_DIR=$G/target-$kind cargo pgrx install --release --features '$FEATURES$extra' --pg-config $G/pg-$side/bin/pg_config > $G/install-$side.log 2>&1"
     git -C $SRC rev-parse HEAD > $G/pg-$side/wp.commit
     echo "$kind" > $G/pg-$side/wp.build
+    digest $side > $G/pg-$side/wp.sha256
+    log "pg-$side: sha256 $(cat $G/pg-$side/wp.sha256)"
     tail -2 $G/install-$side.log ;;
+  digest)
+    case $2 in base|head|base-m|head-m) digest $2 ;; *) usage ;; esac ;;
   data)
     case $2 in base|head) ;; *) usage ;; esac
     side=$2 B=$G/pg-$2/bin D=$G/data-$2
