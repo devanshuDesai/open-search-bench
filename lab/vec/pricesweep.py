@@ -9,15 +9,18 @@ vector index left valid, as in tenantmix.py), inside one transaction that is rol
   served    (id::int8 * 7919) % 1000003 < X, with a B-tree on that expression made in the transaction and the table
             analyzed, so the planner's row estimate comes from statistics. The rows that pass are spread over the
             table, as a tenant's or a category's are.
+  stats     (id::int8 * 7901) % 1000003 < X, no index, but extended statistics on the expression (CREATE STATISTICS,
+            made in the transaction): the planner knows the share, and the other plan is a sequential scan.
   unserved  (id::int8 * 7907) % 1000003 < X, no index: the planner guesses a third of the rows.
 
-For X of 100 (0.01%) to 100,000 (10%), LIMIT 10, each plan is timed: the planner's own (auto), the proven scan
+For X of 100 (0.01%) to 100,000 (10%), LIMIT 10 (or --limit), each plan is timed: the planner's own (auto), the proven scan
 (enable_bitmapscan, enable_seqscan and enable_sort off) and the rest (enable_indexscan off: a bitmap scan and a sort, or a
 sequential scan). Each: one query to warm up, then the median of NQ queries' client time; the Limit's estimated
 total cost from EXPLAIN. Run at random_page_cost 4 and 1.1. The auto plan's distances are checked against the
 other plan's for each query (exact: the same).
 
-    python -I lab/vec/pricesweep.py [--nq 8] [--explain]     (PORT 28900; the pg-fold cluster, started here)
+    python -I lab/vec/pricesweep.py [--nq 8] [--limit 10] [--kinds served,stats,unserved] [--explain]
+                                                         (PORT 28900; the pg-fold cluster, started here)
 
 --explain records the plans and costs only (no timing): enough to compare two libraries' choices."""
 import argparse, json, statistics, subprocess, sys, time
@@ -37,6 +40,8 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--nq", type=int, default=8)
     ap.add_argument("--explain", action="store_true")
+    ap.add_argument("--limit", type=int, default=10)
+    ap.add_argument("--kinds", default="served,unserved")
     a = ap.parse_args()
     tm.pg_ctl("-l", str(tm.DATA / "server.log"), "-w", "start")
     try:
@@ -61,19 +66,21 @@ def run(a, own):
     with psycopg.connect(tm.DSN, autocommit=False) as c:
         qs = [tm.text(r[0]) for r in c.execute(f"SELECT embedding::text FROM {tm.T} WHERE id %% 400 = 9 LIMIT %s", (a.nq + 1,)).fetchall()]
         c.execute(f"CREATE INDEX sweep_h ON {tm.T} (((id::int8 * 7919) % 1000003))")
+        c.execute(f"CREATE STATISTICS sweep_s ON ((id::int8 * 7901) % 1000003) FROM {tm.T}")
         c.execute(f"ANALYZE {tm.T}")
-        print(f"table {tm.T}, index {own} (library {lib}); {a.nq} timed queries a plan; LIMIT 10; "
+        print(f"table {tm.T}, index {own} (library {lib}); {a.nq} timed queries a plan; LIMIT {a.limit}; "
               f"{'plans only' if a.explain else 'timed'}", flush=True)
         for rpc in ("4", "1.1"):
             c.execute(f"SET random_page_cost = {rpc}")
             print(f"\nrandom_page_cost {rpc}")
             print(f"{'filter':9s} {'rows':>7s} {'est':>7s} | {'auto plan':9s} {'ms':>8s} | {'proven cost':>11s} {'ms':>8s} | "
                   f"{'other':6s} {'cost':>9s} {'ms':>8s} | best  differ")
-            for kind_f, mult in (("served", 7919), ("unserved", 7907)):
-                for x in LEVELS if kind_f == "served" else LEVELS[1::2]:
+            kinds = {"served": 7919, "stats": 7901, "unserved": 7907}
+            for kind_f, mult in ((k, kinds[k]) for k in a.kinds.split(",")):
+                for x in LEVELS if kind_f != "unserved" else LEVELS[1::2]:
                     where = f"(id::int8 * {mult}) % 1000003 < {x}"
                     sql1 = (f"SELECT id, embedding <=> %(q)s::halfvec(768) AS d FROM {tm.T} WHERE {where.replace('%', '%%')} "
-                            f"ORDER BY embedding <=> %(q)s::halfvec(768) LIMIT 10")
+                            f"ORDER BY embedding <=> %(q)s::halfvec(768) LIMIT {a.limit}")
                     rows = c.execute(f"SELECT count(*) FROM {tm.T} WHERE {where}").fetchone()[0]
                     est = c.execute(f"EXPLAIN (FORMAT JSON) SELECT 1 FROM {tm.T} WHERE {where}").fetchone()[0]
                     est = json.loads(tm.text(est)) if isinstance(est, (str, bytes)) else est
