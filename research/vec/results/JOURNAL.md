@@ -13134,3 +13134,164 @@ and S2: on a standby every check ended with "cannot assign TransactionIds during
 Commits: pg_proven `78e9f0f` (round 28: preload checks, `cache_dir`, EXPLAIN ANALYZE, round 27's notes, X66 to X68);
 open-search-bench `15591e7` (the round 28 critique), REPORT's rows on running it and on damage, the `cache_dir` note, and
 this entry.
+
+## P140. Task 218: the price of the rows a scan hands out; red team round 29 (2026-12-16)
+
+**The question.** P137 found that a MergeAppend of the proven scans of 16 partitions, under a filter the index does
+not hold (`g = 3`, 1 row in 60) and LIMIT 100, took 8% to 14% longer than a sequential scan, yet was priced 8 times
+lower. Where does the time go?
+
+**Where it goes (`lab/vec/partlimit.py`, pg-fold, Cohere 1M as halfvec(768) in 16 hash partitions of 62,500 rows).**
+- The new EXPLAIN ANALYZE lines (P139) show one search a partition, reading every list (about 976 of 976), exact.
+  Each partition's first row took 8 to 20 ms, so the merge returned its first row after 180 to 250 ms.
+- One partition alone (EXPLAIN ANALYZE, warm): with no filter, LIMIT 10 took 1.4 to 2.4 ms and LIMIT 100 took 5.7 to
+  7.9 ms. Under `g = 3`, LIMIT 2 (about 190 rows handed out) took 4.4 to 7.3 ms, and LIMIT 10 (about 700 rows) took
+  13.5 to 22.7 ms. So the time grows with the rows the scan hands out: about 18 to 30 us a row.
+- `perf` cannot record on this kernel. Sixty stack samples with gdb during the merge at LIMIT 100 put 49 in the
+  proven search (first level, read checks, sorting the candidates, deeper levels) and 9 in heap fetches.
+- The unpartitioned sweep shows the same cost (P137's numbers at LIMIT 10): 45 ms at 10% (100 rows handed out) and
+  73 ms at 1% (1,000 rows), so each of those rows cost about 31 us. At LIMIT 100 (below), the rows past the first
+  1,000 cost 6.3 to 8.7 us each.
+
+**The price.** amcostestimate priced those rows only for their table pages: a page a row at `random_page_cost`.
+- That is close to right for the rows past a search's first 1,000 at `random_page_cost` 4, but not at 1.1. It is
+  far too low for a search's first rows, which make the search refine more candidates.
+- So the merge at LIMIT 100 was priced 27,334 for 255 to 276 ms, and the sequential scans 206,546 (parallel) and
+  213,275 (serial) for 258 to 282 ms.
+- Worse, the sweep at LIMIT 100 found misplans of up to 5 times. The run used `lab/vec/pricesweep.py`, now with
+  `--limit` and a third filter kind, "stats": an expression that Postgres has statistics for (CREATE STATISTICS)
+  and that no index serves, so the other plan is a sequential scan.
+
+| filter, LIMIT, random_page_cost | before (15b217fd): plan, ms | proven forced, ms | other plan, ms |
+|---|---|---|---|
+| stats 0.1%, 100, 1.1 | proven, 756 | 667 | seq, 149 |
+| stats 0.3%, 100, 4 | proven, 253 | 255 | seq, 262 |
+| served 1%, 10, 4 | proven (P137) | 67 to 73 | bitmap, 15 to 17 |
+
+**The change (pg_proven c2; library 014bc9b4, then with round 29 below 1f17e1d5).** In the branch that prices the rows a scan hands out under such a
+filter (not under a join, not a parameterized path), the work of those rows is added to the price, before the
+first row:
+- 6.5 us for each row handed out, plus 0.027 us a dimension for each of the first 1,000 (27 us at 768 dimensions);
+- 0.016 us for each row of the index, for the search of every list;
+- converted at 1.3 us a sequential page, the time of a page read from the OS cache on this machine.
+
+**After (library 014bc9b4; `pricesweep.py --nq 6`, LIMIT 100 and 10, at `random_page_cost` 4 and 1.1).** In every
+row the planner took the faster plan or one within this machine's noise (about 10%). The misplans above:
+
+| filter, LIMIT, random_page_cost | after: plan, ms | proven forced, ms | other plan, ms |
+|---|---|---|---|
+| stats 0.1%, 100, 1.1 | seq, 140 | 635 | seq, 135 |
+| stats 0.3%, 100, 4 | seq, 190 | 249 | seq, 211 |
+| stats 0.3%, 100, 1.1 | seq, 143 | 272 | seq, 148 |
+| served 1%, 10, 4 | bitmap, 14.7 | 66.6 | bitmap, 15.9 |
+| served 1%, 10, 1.1 | bitmap, 16.8 | 72.6 | bitmap, 17.2 |
+
+Where the plan stayed the proven scan, the two plans were within noise: stats 1% to 10% at LIMIT 100 (119.6 to
+133.5 ms against 133.9 to 142.5 ms for the sequential scan at 1%), served 3% and 10%. The filters Postgres cannot
+estimate ("unserved") keep the proven scan: their guessed share (a third) makes few rows to price.
+
+**Partitions (task 218), after.** The merge at LIMIT 100 is priced 184,238 against 206,546 for the parallel
+sequential scan, and still chosen. In 12 timed queries a plan it took 254.6 ms, against 267.2 ms for the parallel
+sequential scan and 281.9 ms for the serial one. At LIMIT 10 the merge (priced 51,014) took 127.2 ms, against 120.9
+and 122.4 ms. In a 90-query run under gdb's sampler (warm), the merge took 248 ms at the median. So the 8% to 14% of
+P137 (8 queries a plan) was mostly noise: the plans are within 5% of each other, and now so are their prices.
+
+**Tests.**
+- X61 checked that LIMIT 100 took the merge. Under the honest price either plan may be chosen there: its own times
+  were 85 to 102 ms for the merge against 79 to 89 ms for the parallel sequential scan. It now checks the share at
+  LIMIT 10, where a whole-LIMIT price would still lose the merge, and logs LIMIT 100's plan and times; both exact.
+- X69 (new) is the first misplan at test size: 200,000 Cohere rows as halfvec(768), a filter with statistics that
+  keeps 0.6%, LIMIT 100, `random_page_cost` 1.1. The planner must not take the proven scan, its plan must be faster
+  than the proven scan forced, and its rows must be exact.
+- On library 014bc9b4: 45 of 46 plan-sensitive tests passed (X13 to X21, X29, X35, X37, X42, X46, X49, X58, X59, X61,
+  H2, Q4). X69 failed on a fault of its own (a `%` in a query with parameters); fixed, it passed on 1f17e1d5: the
+  plan a parallel sequential scan, 55.9 ms, against 134.1 ms for the proven scan forced. On the round 28 library
+  (15b217fd) it fails: the plan is the proven scan, 168.5 ms.
+- X61 on 1f17e1d5: LIMIT 10 the merge, 31.4 ms, against 79.8 ms with index scans off; LIMIT 100 the sequential scan,
+  72.8 ms, against 76.9 ms.
+
+**Limits.** The constants come from one 4-core x86 machine and from Cohere's 768-dimension rows; other dimensions
+were checked only at 32 (X61). The work is priced only where the old price already priced the pages: not under a
+join or for a parameterized path, where the LIMIT does not bound the scan.
+
+**Red team round 29** (`research/vec/critics/12-round29.md`; a read-only sub-agent on pg_proven 78e9f0f) found no
+HIGH item. By the bar agreed for this work, a fresh round that finds no new HIGH objection this machine can test, the
+red-team loop is done. It found three MEDIUM items, all in pg_proven's background workers, and all now fixed:
+- *A1: the preload check ignored SIGTERM.* It kept pgrx's handler, which only sets a flag, and its reads looked only
+  at Postgres's interrupts. `pg_terminate_backend` returned true and the check went on; a fast shutdown waited for its
+  whole startup read. Now SIGTERM is Postgres's `die`, as in the other workers, so the check ends at its next 32 MB.
+  The read ticks also exit when the postmaster has died.
+- *A2: a database's or role's timeouts reached the workers.* `ALTER DATABASE ... SET transaction_timeout` applies to
+  a worker's connection too, and only the REINDEX worker overrode it. A verification longer than the timeout was
+  ended every time, and the fold, rebuild and view workers were exposed too. Now every worker overrides the timeouts,
+  as autovacuum does (`worker_settings`).
+- *A3: the startup read and the check's own fold-forward held a snapshot,* the half of round 28's A1 that was left: on
+  a standby, a recovery conflict. Now the check pops its snapshot for the whole per-index loop, and lets go of the
+  catalog snapshot before any read of a file. The first build of this fix let it go too late: `forward_in_worker`
+  maps a cache it finds, and that map is the first whole read. X70 caught it (`backend_xmin` 758).
+- *LOW items fixed:* a verification is no longer queued while another database verifies (one check a second started
+  meanwhile, A5); the monitoring views are granted to `pg_monitor`.
+- *Documented:* the connection a check holds while it reads (DROP DATABASE fails meanwhile, A4); the sum of the
+  workers' caps, 10 at the defaults against Postgres's default `max_worker_processes` of 8 (A6); pacing in 32 MB
+  steps; and corrections to the module comment, the README and REPORT rows 73, 86 and 110 (B1 to B5).
+
+**The new tests.**
+- *X70* holds a check's startup read (`proven_pause_whole_read`). On 1f17e1d5: `backend_xmin` null,
+  `pg_terminate_backend` ended the check in 0.1 s, a later check was held, and a fast shutdown ended in 0.1 s. On the
+  round 28 library: `backend_xmin` 758, the terminate did not end it in 3 s, and the fast shutdown did not end in 15 s.
+- *X71* sets `transaction_timeout` on the database: 300 ms during a verification at 1 MB a second, 50 ms during a fold
+  worker's fold and a rebuild after the cache was removed. On 1f17e1d5: the `verify:` line came, the fold and the
+  rebuild finished, and the log shows no transaction timeout. On the round 28 library: no `verify:` line, and 12
+  FATALs "terminating connection due to transaction timeout".
+- Related tests on 1f17e1d5 (before the last fix, on bd1cb5cc): X66, X67, X68, V2, S1, S2, X31, A5, W1, W2, Q1, Q1b,
+  Q1f, Q1d, X61, P3, P4, X2 and X65 passed; S2 and X2 again on 1f17e1d5.
+
+**The gate (library 1f17e1d5, pg_proven `965b022`).** The whole once.py on Postgres 18 passed 290 of 290. On Postgres 17, 283 passed, X21 failed, and 2 were skipped: P3
+and P4 as one (they need a 0.2.0 binary built for 17), and X68 (it needs Postgres 18's EXPLAIN hook). `sql/check.sql` stopped at its
+tenant check on both versions. The fuzzer ran 15 minutes on 149 tables: no wrong exact row, and 3 short approximate
+results, all of the known class K1 (a cursor with no LIMIT under `proven.probes`).
+
+Both failures were in the tests' plan checks, not in the rows returned, and both came from the new price:
+- check.sql's `tenant_cond` checks which equalities the index takes as conditions, and it required the index's plan.
+  On 12,000 rows, the post-filter `org = 'org 12' AND id % 2 = 0` (Postgres guesses that `id % 2 = 0` keeps 0.5%)
+  now makes a sequential scan and sort the planner's choice. The function now forces the ordered scan, as
+  `tag_cond` already did.
+- X21 tests the share test under a MergeAppend of eight partitions' scans. On Postgres 17 the planner now takes a
+  Gather Merge over a Parallel Append of the same eight scans, each of which drains its partition. Over 20 queries,
+  the "planted" filter took 46.0 ms a query that way, against 45.7 ms for the forced MergeAppend and 45.4 ms for a
+  sequential scan; the "tenants" filter took 54.3 ms, against 65.3 and 59.6 ms. So that choice is as fast or faster.
+  X21 now turns sorts off, so that it tests the MergeAppend. Postgres 18 took the MergeAppend without that.
+  (Postgres prices the sequential scan here at 3,143, a ninth of the MergeAppend's 28,234, though both take 45 ms:
+  it counts `meta->>'t'` on each row as one operator call.)
+
+Once its tenant check passed, check.sql stopped at two more places:
+- Its `proven.cache_dir` section set the directory with `ALTER SYSTEM` and a reload. Since pg_proven `78e9f0f`
+  (round 28; once.py X67) the directory a server started with holds until it restarts, so that section failed on
+  `78e9f0f` too; round 28's gate did not run check.sql. check.sql, which cannot restart its server, now checks that a reload changes nothing: a build and a fold still write to
+  pg_proven, nothing is made in the new directory, and searches are exact. The rest moved to a new once.py test,
+  X72, which restarts the server: a cache made before is found; a build writes to cache_dir, under one directory
+  for the cluster; a fold moves a cache there and removes the old one; DROP INDEX removes it; a directory that
+  cannot be made sends builds and folds to pg_proven; and a fold's file (a VACUUM's mask) left in cache_dir by an
+  undone fold is not taken after the fold is done again in pg_proven. On a restart that moves the directory, an
+  index whose cache was in the old one has none until the first search's rebuild from the table makes it again.
+  In X72's first version, a fold made before that rebuild wrote no cache file; X72 now waits for the rebuild.
+- Its plan cache check (a prepared statement with `id < $2`, 8,000 rows) required the index's custom plan after 8
+  runs. Now a sequential scan and sort costs less than that plan too, so the plan cache took a generic sequential
+  plan. The check now turns sequential scans off for that step, so that it tests the plan cache's choice between
+  the index's plans, as the steps after it already did.
+
+After these fixes, on the same library: X21 and X72 passed on Postgres 17 and 18, and check.sql ran to its end on
+Postgres 18, with and without the preload library, and on 17 (189 steps each, no query differing). So once.py passes
+291 checks on Postgres 18; on 17, 285 pass and 2 are skipped. The library and SQL files are installed in pg-F,
+pg-fold, pg-sb and pg-T.
+
+**Still open.**
+- Round 26's A2, A6, A7 and A9; round 27's A5 and A6; round 28's leftovers (TRUNCATE-like statements start checks;
+  an invalid database fails a check's connection; a crash restart keeps the `cache_dir` value); round 29's A4 and A6,
+  documented.
+- The fuzzer's approximate classes K1 and K4.
+- Out of reach here: managed Postgres services, more than one real machine, more than 10M rows, Citus.
+
+Commits: pg_proven `965b022` (task 218's price; round 29's A1, A2, A3 and A5 and the grants; once.py X69 to X72;
+check.sql brought up to date); open-search-bench `8cb7cf1` (the round 29 critique; `pricesweep.py`'s "stats" kind),
+REPORT rows 73, 86, 89 and 110, and this entry.
