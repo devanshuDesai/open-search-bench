@@ -13295,3 +13295,209 @@ pg-fold, pg-sb and pg-T.
 Commits: pg_proven `965b022` (task 218's price; round 29's A1, A2, A3 and A5 and the grants; once.py X69 to X72;
 check.sql brought up to date); open-search-bench `8cb7cf1` (the round 29 critique; `pricesweep.py`'s "stats" kind),
 REPORT rows 73, 86, 89 and 110, and this entry.
+
+## P141. Writes through maps and temporary files checked; no checks of invalid databases; red team rounds 30 to 33 (2026-12-17)
+
+**Why.** Round 29 found no HIGH item, which met the bar agreed for this work. The stop hook still lists open
+items, so this round closes those that code on this machine can close, and runs a fresh red team on everything
+changed since round 29's review. Rounds 30, 31 and 32 each found a HIGH item, in this round's own first change and
+then in older code beside the fixes; round 33, on the final code, found none (below).
+
+**Round 27's A5: a write through a map that faults.**
+- pg_proven writes cache files through `mmap`: a build, a fold and a rebuild. It calls `posix_fallocate` first, so
+  that a write cannot fault for want of space. On a copy-on-write file system near full a write can still need new
+  room (on btrfs, after that call succeeded), and a write to the map is refused with SIGBUS. Only read maps were guarded
+  (P96's X22). A SIGBUS on a write killed the backend, and the postmaster ended every session.
+- Now write maps are noted as read maps are (`sigbus::GuardedMut`). A write that faults goes on into a page of the
+  process's memory, which the file never sees, and the map is marked. Each writer asks for the mark before it seals
+  or names the file, and (after round 30, below) after its last read of the map, and discards the file:
+  - a build returns "could not write cache file ...: a write or read through the file's map failed (SIGBUS ...)", so
+    `CREATE INDEX` fails with that ERROR, and an insert's or VACUUM's first segment waits for a later try;
+  - a fold stops at its next 8,192 rows, or at its end;
+  - a rebuild stops at its next chunk of rows and is tried again after 2 s, doubling.
+- Memory: each page that faulted is a page of memory until the writer stops. A build is written by the kernel in
+  one call, so it stops only at its end; until then it can hold up to its segment's size. The README says so.
+- A test fault cuts the file to nothing under its map (`proven.inject_fault = 'cache_map_cut'`), so every write
+  faults. The flag is read on the backend's own thread; the build's threads may not read a setting (the first try
+  raised pgrx's "postgres FFI may not be called from multiple threads").
+- *X73* (new): `CREATE INDEX` and `proven_fold` failed with that ERROR and left no file; the index kept its cache
+  after the failed fold; with the fault in `postgresql.conf` and the cache removed, the rebuild failed and the log
+  said why; every search was exact; no session was lost and the log shows no crash. Without the fault, the rebuild
+  made the cache 4 s later. The round 29 library cannot run X73 (the fault point is new). A real btrfs volume was
+  not tested: `mkfs.btrfs` is not installed here.
+
+**Round 28's notes: checks of invalid databases.**
+- A check of a database that an interrupted `DROP DATABASE` left invalid (`datconnlimit` -2), or of a directory
+  under `base/` with no `pg_database` row, failed its connection with a FATAL at each check.
+  `BGWORKER_BYPASS_ALLOWCONN` passes over neither.
+- Now the launcher connects to no database (the shared catalogs only, as Postgres's logical replication launcher
+  does) and reads `pg_database` before it starts a check. It skips databases that are invalid, that allow no
+  connections, or that have no row.
+- *X74* (new): a database with a proven index marked invalid, then a file added to its directory, and a directory
+  `base/987654` with a relation-like file; each change schedules 6 checks over 30 s. In 35 s the round 29 library
+  logged 12 FATALs ("cannot connect to invalid database", "database 987654 does not exist"); this library logged
+  none, and logged its "not checked" lines for both. A valid database changed at the same time was checked on both.
+- Checks are now ordered by each database's oldest past-due time, not by the first in its list (round 28's notes).
+
+**Not changed, with the reason.**
+- *The fuzzer's K1 and K4* (approximate results shorter than the LIMIT). An ordered index scan cannot return a row
+  nearer than one it already returned: Postgres takes the index's order as the plan's. When a later, wider search
+  finds such a row, it is left out. That loses rows only where the rows that qualify are about as many as the
+  LIMIT, or fewer, under a filter the index does not hold or under `proven.probes`. pgvector documents the same
+  trade (README of 0.8.7, "Iterative Index Scans"): `strict_order` "ensures results are in the exact order by
+  distance", and `relaxed_order` "provides better recall"; its iterative scans also stop at `hnsw.max_scan_tuples`,
+  and with them off an HNSW scan returns at most `hnsw.ef_search` rows (40 by default). The last 15-minute fuzzer
+  run had 3 K1 and 0 K4 in 6,302 approximate comparisons. Exact search, the default, has neither.
+- *Round 27's A6* (the pgvector version check reads `extversion`): the README tells users to run `proven_verify`
+  on each index after upgrading pgvector.
+- *Round 28's A6* (TRUNCATE, `REFRESH MATERIALIZED VIEW` and any `CREATE INDEX` schedule checks): the checks are
+  capped and cost milliseconds once every cache is noted; the README names what schedules them.
+
+**Red team round 30** (`research/vec/critics/13-round30.md`; a read-only sub-agent on everything changed since
+round 29's review: `965b022` and the write-map and launcher changes above) found one HIGH item, in the new
+write-map guard, and three MEDIUM items.
+- *A1 (HIGH, fixed): a fault after the build's one check could put wrong row ids into the index's pages.*
+  - `make_segment` asked once, right after the kernel wrote the segment. It then read the id slots back, wrote
+    the rows' ids over them, made the read checks again and wrote the filter columns. A page that faulted in that
+    window reads back as zeros, so up to 512 rows a page got the first row's id.
+  - The build then wrote the index's pages from the map, and only the cache file's naming refused it, with a
+    WARNING. A grow adopted its segment even when naming failed. A read fault while the bytes went to the pages
+    did the same.
+  - Before the guard, each of those faults restarted the server; with it, the zeros went into WAL-logged pages.
+  - Now each writer asks after its last read of the map: at the end of `make_segment`; in `ambuild` after the
+    pages are written (an ERROR rolls the build back); in a grow before it names the file, and in `adopt` before
+    it moves the metapage, so a faulted grow is not adopted (tested in X73 since round 31's A3).
+  - Test: two fault points, `cache_map_late` (a write fault on the middle row's id slot after the first check) and
+    `cache_map_late_copy` (a read fault while the bytes go to the pages), added to X73 for a build and for the first
+    segment of an index created empty. On the fixed library both builds failed with the SIGBUS ERROR and left no
+    index; neither grow was adopted (`built_rows` 0); every search was exact; without the faults the grow adopted
+    12,000 rows. A local control library without the later asks: `CREATE INDEX` succeeded with only the WARNING,
+    and once the cache was made again from the pages, 1 of 20 exact searches gave other rows than a sequential scan.
+- *A2 (MEDIUM, documented): memory.* Each page that faulted is a page of the backend's memory until the writer
+  stops. A build holds up to its cache file's size. Where the backend cannot get the page
+  (`vm.overcommit_memory = 2` at its limit, `vm.max_map_count`) or the OOM killer takes it, the server restarts,
+  as it did before for every such fault. The README says so.
+- *A3 (MEDIUM, fixed): the launcher's new transaction ran with the server's defaults.* With
+  `default_transaction_isolation = serializable` on a hot standby, each scan of `pg_database` would raise "cannot
+  use serializable mode in a hot standby", and the launcher would restart every 10 s and preload nothing. The
+  launcher now takes the workers' settings (read committed, no timeouts) once it connects.
+- *A4 (MEDIUM, documented, not changed): generic plans.* A prepared statement's generic plan prices a filter's
+  rows from the planner's guess, and with `LIMIT $1` not at all, so it can keep the proven scan where plans for the
+  values take a sequential scan (by the red team's estimate from X69's times, 134 against 56 ms). The fix it
+  proposed, pricing the generic plan as if the filter kept one row, would make that plan a sequential scan, which
+  the plan cache would then use for every value, also where the proven scan is many times faster. So the price is
+  left so, and the README names the limit and `plan_cache_mode = force_custom_plan`.
+- *LOW:* X74's check that a valid database is still checked matched the skip line itself (A5; now it looks for the
+  check's "read and noted" line); a database whose row was not yet committed lost its follow-up checks, and user
+  template databases were still checked (A6; templates are now skipped, and X74 has a template case; a skipped
+  database keeps its check times to come, which run out 30 s after its directory last changed: round 31, A6); a slot freed and claimed
+  again between two loads in the handler could pair one map's start with another's length (A7; the start is read
+  again).
+- *Overclaims (B):* the README's write-map paragraph (discarding, memory, the rebuild's stop, ZFS), the module
+  comment of `sigbus.rs` ("what the writer reads back is what it wrote": the bytes a page held before its fault read
+  back as zeros), "both now take the faster plan" (only with the values in the query; the work per dimension was
+  fitted at 768 only), P140's "the red-team loop is done" (round 30 then found a HIGH item in a change made after
+  it), X74's docstring and the launcher's passage. Each is corrected.
+
+**Red team round 31** (`research/vec/critics/14-round31.md`, on the code after round 30's fixes) found one HIGH item,
+in older code that the guard touched, and no MEDIUM item.
+- *A1 (HIGH, fixed): a write error at writeback raises no signal.* When the kernel cannot write a page back (a full
+  thin pool, a media error), the page is marked clean and, once evicted, reads back as the file's zeros, with no
+  SIGBUS; only a flush reports the error. `make_segment` read the map back, and `ambuild` wrote the index's pages
+  before its first flush, whose error was a WARNING. This was so before the guard too. Now `make_segment` flushes
+  the map and fails on any error before its last check, so nothing it read back reaches the pages. X73 adds a fault
+  point, `cache_flush_eio`, that makes that flush report EIO: `CREATE INDEX` failed with the error and left no index,
+  and a grow under it was not adopted. Round 33's X75 then tested a real device that fails its writes (below).
+- *LOW, fixed:* the launcher ended by `pg_terminate_backend` exited with code 0 and was never started again until a
+  restart; it now exits with code 1, and the postmaster starts it again 10 s later (A2; a cancel still restarted it
+  until round 32's A4). Its lock timeout is now 0,
+  so a lock wait cannot fail its scan and lose its schedule (A2). A skipped database's verification no longer queues
+  itself again every second (A5). X73's grow case now injects its copy fault inside adopt's last check, so that
+  check is tested (A3). X74's template case removes the template's cache first, so a check of it would log: on the
+  round 29 library it then reports the template checked, and 12 FATALs (A4). The rows-refused branch of `ambuild`
+  now asks the spool map after it reads the rows.
+- *LOW, documented:* a database whose row commits more than 30 s after its directory appears waits for the periodic
+  check, up to 5 minutes (A6); X73 does not tell the fold's stop at 8,192 rows from its stop at its end, nor test the
+  rebuild's per-chunk stop, nor a format 4 build (A3).
+- *Overclaims (B):* the README's write-map paragraph (SIGBUS only, the copy tests, the rebuild's stop, the memory
+  figure), the launcher passage ("no timeouts", "wait"), "btrfs, ZFS" in three places, this draft (B4), the X73 and
+  X74 docstrings, and the price paragraph, which now names its other errors: approximate searches priced as exact
+  ones, an undeclared `vector` dimension priced at 768, and the work priced in sequential page reads.
+
+**Red team round 32** (`research/vec/critics/15-round32.md`) found no HIGH item in the new code and no MEDIUM item. It
+found one HIGH item in older code beside round 31's fix.
+- *A1 (HIGH, fixed): the build's spool is read back but never synced.* The build writes its rows' vectors to a
+  temporary file with `write` and reads them back through a map. A write error at writeback raises no signal, and an
+  evicted page then reads back as zeros: the build would take those rows for zero vectors, and commit. (Postgres's
+  own sort spills and B-tree builds, and pgvector's IVFFlat build, share this exposure.) Now, after the spool's last
+  read and before any page of the index is written from it, the build asks for such an error with
+  `sync_file_range(..., SYNC_FILE_RANGE_WAIT_BEFORE)`, which starts no writing, and fails with it. X73 adds
+  `spool_eio`, which stands in for that error: `CREATE INDEX` failed with it and left no index and no file. The weaker
+  second path: run files of unfolded rows, also never synced, were checksummed once and then noted sound for the
+  node's other backends; each backend was made to checksum them whole at every map, which round 33 then reverted
+  (A1, below). The writer's read-back map is guarded.
+- *LOW, fixed:* the launcher's SIGTERM is now Postgres's `die`, so a terminate ends it also in a lock wait, and SIGINT
+  is ignored (A4); X74 opens its log window before the template's cache goes, so that a check of the template after
+  would be seen (A2); X73 checks (d) for leftover files (A3); X74 adds a hot standby whose `postgresql.conf` sets
+  `default_transaction_isolation = serializable` (round 30's A3 had no test). Controls: on the round 29 library X74
+  failed (13 FATALs, the template checked); on the first round 30 library it failed (the template checked, and the
+  standby's launcher started 3 times in 25 s, refused 3 times); on this library it passed.
+- *LOW, documented:* each restart of the launcher starts its schedule anew and does not count checks still running,
+  so for a while more than `proven.max_check_workers` may run; at each shutdown the log says it exited with exit
+  code 1, as Postgres's other workers' do (A4). X73's build copy fault is put on the map just before the copy, and
+  `cache_flush_eio` and `spool_eio` stand in for the system calls' results rather than make them fail (A3).
+- *Overclaims (B):* the README said writers ask "before anything it read goes to the index's pages" (the pages are
+  written first, then rolled back or not adopted), that the ERROR names the SIGBUS (an EIO names the I/O error), and
+  that the price's other errors all lean toward other plans (an undeclared dimension wider than 768, and
+  `seq_page_cost` below 1, lean toward the proven scan); the launcher passage left out what a restart does; and this
+  draft had errors of its own (B5). Each is corrected.
+
+**Red team round 33** (`research/vec/critics/16-round33.md`) found no HIGH item. By the bar agreed for this work, a
+fresh round that finds no new HIGH objection this machine can test, the loop is done again, on this code. It found
+one MEDIUM item, in round 32's run-file change, and LOW items.
+- *A1 (MEDIUM, reverted): run files read whole at every map.* Round 32's fix read each run file whole each time a
+  backend mapped it. A run file holds up to 65,536 rows, not the 64 the code comment and this entry said: tens of MB
+  at 768 dimensions, and up to a GB or more per index at 10M rows, so each new backend's first search under a short
+  `statement_timeout` might never finish. And it bought nothing: the kernel writes a CRC-32C for every row it adds
+  and checks each row it reads from a run file, and a page of zeros fails that check. The skip is back; the writer's
+  read-back map stays guarded.
+- *LOW, fixed:* X74 marks the template database before its index is built, so that a check of it could not start
+  just before the mark (A2); X74 now sends a cancel and a terminate to the launcher (A3: the cancel left it running;
+  the terminate ended it and a new one started); the build reopens the spool's descriptor before it asks it for errors.
+- *A4 (LOW, done): a real device.* `losetup` and `mkfs.ext4` are here, and a loop device whose backing file lies on a
+  full tmpfs fails its writes at writeback. X75 (new) puts `proven.cache_dir` on an ext4 file system (128 MB, no
+  journal) on such a device over a 16 MB tmpfs. The kernel logged 40 I/O errors; `CREATE INDEX` of 40,000 Cohere rows
+  failed with "No space left on device (os error 28)", which the build's flush reported, and left no index; the
+  server did not restart; built again without `cache_dir`, exact. On the round 29 library the same build committed
+  with no error (66 kernel I/O errors; the index left in place).
+- *Overclaims (B):* the run-file comment and "64 rows", the README's "flushes and asks after its last read" (the
+  build flushes after its last write and asks again after its last read), the launcher passage (its FATAL line at a
+  terminate or shutdown; 12 or 13 FATALs; a parenthesis four sentences long, now plain sentences), the price passage
+  (an undeclared dimension narrower than 768 leans toward other plans), and this draft. Each is corrected.
+
+**The gate (library d32ee325, pg_proven `f70251d`).**
+- The whole once.py on Postgres 18 passed 293 of 294. On Postgres 17, 286 passed, 2 failed, and 2 were skipped:
+  P3 and P4 as one (they need a 0.2.0 binary built for 17), and X68 (it needs Postgres 18's EXPLAIN hook).
+- X66 failed on both versions. Its log check looked for the worker's words, "allows no connections: not checked".
+  The launcher now passes over such a database before it starts a worker, and logs "is invalid, a template, allows
+  no connections or has no row in pg_database: not checked". The test now accepts either line. Run again by itself,
+  X66 passed on 18 and on 17: no FATAL for the database, and the skip logged.
+- X37 (c) failed on Postgres 17 only. It times the plan chosen for a rare `@>` filter against the proven scan forced,
+  with a 25% margin: 1.07 ms against 0.58 ms in the gate. Run again three times by itself, it passed each time: 0.67
+  against 0.80 ms, 0.71 against 0.77 ms, 0.66 against 0.71 ms. The plan did not change (a bitmap scan on the GIN
+  index), and no code of the price changed since `965b022`, where X37 passed on 17. This was the machine's noise.
+- `sql/check.sql` ran to its end with no false line on Postgres 18, with and without the preload library, and on
+  Postgres 17. Each ERROR it logged was one the script expects.
+- The fuzzer ran 15 minutes on 131 tables: 12,753 comparisons, 6,915 of them exact, no wrong exact row. It saved 3
+  failures, 5 comparisons, all of the known class K4 (an approximate scan under a LIMIT returns fewer rows than
+  qualify; above).
+
+**Still open.**
+- Round 26's A2, A6, A7 and A9; round 27's A6; round 28's A6; round 29's A4 and A6; round 30's A2 and A4; round
+  31's A3 and A6; round 32's A3 and A4; round 33's smaller notes, documented.
+- The fuzzer's approximate classes K1 and K4 (above).
+- Out of reach here: managed Postgres services, more than one real machine, more than 10M rows, Citus, and a real
+  btrfs volume.
+
+**Commits.** pg_proven `f70251d` (the write-map guard, the flush and spool checks, the launcher's skips and signals,
+X73 to X75); open-search-bench `4159096` (the red team's rounds 30 to 33) and this entry.
