@@ -130,8 +130,9 @@ dropped them: R (buffer growth) 1.3%, K (key building) 1.9%, G (grouping on the 
 ### Follow-up: analyze each row once (piece-wp)
 
 The engine and extension changes are committed on piece-wp, after 5b956a6 (Task 6) and c493073.
-The baseline "fu-base" is c493073 and the final "fu-final" is the follow-up's commit. The
-changes:
+The baseline "fu-base" is c493073. The final "fu-final" was built from a working tree on c493073
+with nine files changed, taken to be the follow-up's commit (2c2c77d); no commit holds the tree
+it was built from, so that can't be checked now. The changes:
 
 1. **Analyze once.** Without `pending_analyzed`, a row whose text length doesn't bound its
    positions used to be analyzed in full to check it, then stored raw and analyzed again by every
@@ -156,10 +157,11 @@ An index with `pending_analyzed = off` can now hold analyzed records, so flush e
 g4 runs (fresh data directories, REPS=5) carry a run-to-run spread. The same build measured
 twice differs by up to 2.6% on the off side and 2.8% on the on side. So each change was judged
 by a direct A/B instead: two builds in one backend_ab run, ports 29710 and 29711, each on its own
-data directory, with g4's own workload files. In such a run the repetitions agree within 0.8%,
-and a control the change can't reach moves 0.3% or less. The first row has no control: standard
-off's INSERT writes a raw record through `raw_entry`, which item 2 pre-sizes, so its -0.17% is
-the change's own effect.
+data directory, with g4's own workload files. In the follow-up's runs the repetitions agreed
+within 0.8% (their logs keep medians only), and a control the change can't reach moved 0.3% or
+less. Fix round 1's logs keep every rep, and there one rep's B/A sat 2.4% above its run's (the
+ratio of the two sides' medians). The first row has no control: standard off's INSERT writes a
+raw record through `raw_entry`, which item 2 pre-sizes, so its -0.17% is the change's own effect.
 
 | change (direct A/B, 2,000 INSERTs) | standard on | ngram on | lindera_ko on | standard off (control in rows 2 and 3) | other |
 |---|---:|---:|---:|---:|---|
@@ -277,4 +279,6 @@ the workspace's ab-logs/, each with a header naming both builds):
 - Records are built in one per-backend buffer, with the section written in place, so no section
   is copied into its record. 2,000 INSERTs, fu-final vs 5794b66: lindera_ja nfkc_reading off
   +0.05% (3 reps), standard off -0.39% then +0.27% (3 and 5 reps), standard on +0.31% then -0.07%
-  (3 and 5 reps). The sign doesn't hold between runs, so none of these is a change.
+  (3 and 5 reps). Standard off and on each changed sign between their two runs, so neither is a
+  change; lindera_ja nfkc_reading off had one run, its three reps within 0.05% of 1.0. One rep's
+  B/A sat 2.4% above its run's (standard on, second run).
