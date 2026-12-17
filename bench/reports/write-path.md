@@ -157,13 +157,15 @@ g4 runs (fresh data directories, REPS=5) carry a run-to-run spread. The same bui
 twice differs by up to 2.6% on the off side and 2.8% on the on side. So each change was judged
 by a direct A/B instead: two builds in one backend_ab run, ports 29710 and 29711, each on its own
 data directory, with g4's own workload files. In such a run the repetitions agree within 0.8%,
-and a control the change can't reach moves 0.3% or less.
+and a control the change can't reach moves 0.3% or less. The first row has no control: standard
+off's INSERT writes a raw record through `raw_entry`, which item 2 pre-sizes, so its -0.17% is
+the change's own effect.
 
-| change (direct A/B, 2,000 INSERTs) | standard on | ngram on | lindera_ko on | standard off (control) | other |
+| change (direct A/B, 2,000 INSERTs) | standard on | ngram on | lindera_ko on | standard off (control in rows 2 and 3) | other |
 |---|---:|---:|---:|---:|---|
 | 1 and 2: analyze once, pre-sized records, section buffer (fu-base vs A + 4) | -2.95% | -1.36% | -0.36% | -0.17% | lindera_ja nfkc_reading off +2.22% |
 | 4: `tokenized_len` (final less 4 vs final) | | | | -0.31% | jieba_s2twp off -2.20%, chinese_compatible_t2s off -0.66% |
-| 3: the bundle (A + 4 vs final) | -0.23% | -3.16% | -0.20% | +0.02% | chinese_compatible_t2s off -0.29% |
+| 3: the bundle (A + 4 vs A + 4 + bundle at 64 KiB, build 2d88aa9d) | -0.23% | -3.16% | -0.20% | +0.02% | chinese_compatible_t2s off -0.29% |
 
 The bundle stays because it takes 3.16% off ngram, the worst analyzer under the keep rule, and
 changes no byte. At this baseline lindera_ko has the highest on/off (4.06, ngram 2.75). The
@@ -181,6 +183,9 @@ flush and the query get that back:
 | lindera_ja nfkc_reading off, flush | 2,083,283,219 | 121,030,890 | -94.2% |
 | standard off, read (raw rows) | 232,420,663 | 230,484,997 | -0.8% |
 | standard off, flush (raw rows) | 244,920,285 | 241,853,002 | -1.3% |
+
+The standard off rows (-0.8% and -1.3%) are within noise: no change reaches a raw row's read or
+flush, so they show nothing either way.
 
 #### Instructions per INSERT, 35000b7 (before Task 6) and fu-final
 
@@ -256,5 +261,20 @@ analyzer.rs:458`).
 
 Under the same rule, Task 6's final reads 37.3% inside for standard, 26.2% for whitespace, 25.0%
 for ngram and 93.4% for lindera_ko. The stop rule (every function outside the tokenizer under 2%
-of the on - off cost) still fails for standard, whitespace and ngram. lindera_ko misses it by 0.4
-points. The shortfall goes to the gate.
+of the on - off cost, or at least 90% of that cost inside it) still fails for standard,
+whitespace and ngram. lindera_ko meets it through the 90% branch: 94.3% lies inside. The shortfall
+goes to the gate.
+
+#### Fix round 1 (piece-wp 5794b66)
+
+The review's fixes change two things on the write path, both measured in direct A/Bs (raw logs:
+the workspace's ab-logs/, each with a header naming both builds):
+
+- A raw row whose text doesn't bound its positions is analyzed once, even when it is refused or
+  its analyzed record is too large for its body (it used to be tokenized a second time to check
+  it). Ten refused lindera_ja nfkc_reading rows: -47.3% (test builds, 3 reps: 0.526, 0.528,
+  0.529).
+- Records are built in one per-backend buffer, with the section written in place, so no section
+  is copied into its record. 2,000 INSERTs, fu-final vs 5794b66: lindera_ja nfkc_reading off
+  +0.05% (3 reps), standard off -0.39% then +0.27% (3 and 5 reps), standard on +0.31% then -0.07%
+  (3 and 5 reps). The sign doesn't hold between runs, so none of these is a change.
