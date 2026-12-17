@@ -110,8 +110,19 @@ for i, d in enumerate(corpus.synthetic($rows, seed=0)):
     echo $rows > $D/build.rows
     log "data-build $side: $rows rows" ;;
   data-g4)
-    P=$G/pg-${G4_PG:-head}
+    P=$G/pg-${G4_PG:-head} L=/Volumes/ExternalData/bench.lock
     [ -x $P/bin/postgres ] || { echo "no install at $P" >&2; exit 2; }
+    # bench.lock (the directory lock gate.sh g4 holds while it uses data-g4-*): never replaced
+    # under a live run
+    until mkdir $L 2>/dev/null; do log "bench.lock held: $(cat $L/owner.txt 2>/dev/null)"; sleep 60; done
+    echo "bitbm25 write-path setup.sh data-g4 (gate-wp, pg-${G4_PG:-head}), pid $$, $(date)" > $L/owner.txt
+    D=
+    # on any exit: the server started (if one runs), then the lock
+    trap '[ -n "$D" ] && [ -f $D/postmaster.pid ] && $P/bin/pg_ctl -D $D -m fast -w stop > /dev/null; /bin/rm -f $L/owner.txt; rmdir $L' EXIT
+    trap 'exit 143' INT TERM
+    for s in off on; do
+      if $P/bin/pg_ctl -D $G/data-g4-$s status > /dev/null 2>&1; then echo "a server runs on $G/data-g4-$s: stop it first" >&2; exit 2; fi
+    done
     for s in off on; do
       port=29710; [ $s = on ] && port=29711
       D=$G/data-g4-$s

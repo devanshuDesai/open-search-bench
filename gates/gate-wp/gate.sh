@@ -45,9 +45,9 @@ waitquiet() {
   while [ -e /Volumes/ExternalData/quiet.lock ]; do sleep 30; done
   while [ $(/bin/df -k / | awk 'NR==2{print $4}') -lt 8388608 ]; do log "waiting: under 8 GB free on /"; sleep 60; done
 }
-lock() {
+lock() { # what: the run, as owner.txt names it
   until mkdir $L 2>/dev/null; do log "bench.lock held: $(cat $L/owner.txt 2>/dev/null)"; sleep 60; done
-  echo "bitbm25 write-path gate $1 (gate-wp, $BASE vs $HEAD), pid $$, $(date)" > $L/owner.txt
+  echo "bitbm25 write-path gate $1, pid $$, $(date)" > $L/owner.txt
   trap '/bin/rm -f $L/owner.txt; rmdir $L' EXIT; trap 'exit 143' INT TERM
 }
 det() { [ -x $H/target/det/measure ] || sh $H/bench/det/build.sh; }
@@ -156,7 +156,7 @@ case $cmd in
     log "check $BASE"; check $BASE judged ;;
   judged)
     set -- $JUDGED; [ -n "$SMOKE" ] && set -- $1
-    lock judged
+    lock "judged (gate-wp, $BASE vs $HEAD)"
     det
     for w in "$@"; do ab $REPS $w $w $BASE $HEAD; done
     for w in "$@"; do ab $REPS plan-$w plan-$w $BASE $HEAD; done ;;
@@ -164,7 +164,7 @@ case $cmd in
     [ -n "$sub" ] || usage
     A=${BASE%%:*}:build-${BASE##*:} B=${HEAD%%:*}:build-${HEAD##*:}
     build_files $A; build_files $B
-    lock "build $sub"
+    lock "build $sub (gate-wp, $BASE vs $HEAD)"
     det
     waitquiet
     for s in $A $B; do # the index reindex rebuilds, made once (single-user, before the postmasters start)
@@ -178,11 +178,20 @@ case $cmd in
     [ -x $P/bin/postgres ] || { echo "no install at $P"; exit 2; }
     for s in off on; do [ -d $G/data-g4-$s ] || { echo "no $G/data-g4-$s: setup.sh data-g4"; exit 2; }; done
     [ -n "$SMOKE" ] && { n=200; [ "$ANALYZERS" = all ] && ANALYZERS=standard,whitespace; }
+    built="pg-${G4_PG:-head} wp.commit $(cat $P/wp.commit 2>/dev/null || echo none), wp.sha256 $(cat $P/wp.sha256 2>/dev/null || echo none)"
+    lock "g4 (gate-wp, pending_analyzed off vs on, $built)"
+    log "g4: $built"
     /bin/rm -rf $D
-    set -- $(g4_files $D $ANALYZERS $n 200)
+    # the generator prints each analyzer once its four files are written; any failure stops it
+    # with a non-zero status, which stops this run (set -e)
+    names=$(g4_files $D $ANALYZERS $n 200)
+    set -- $names
     [ $# -gt 0 ] || { echo "g4: no workload files written"; exit 2; }
+    for a in "$@"; do
+      for f in off off.open on on.open; do [ -s $D/g4_${a}_$f.sql ] || { echo "g4: $D/g4_${a}_$f.sql is missing"; exit 2; }; done
+    done
+    [ "$ANALYZERS" = all ] || [ $# -eq $(echo $ANALYZERS | tr ',' ' ' | wc -w) ] || { echo "g4: $# workloads for --analyzer $ANALYZERS"; exit 2; }
     git -C $OSB rev-parse HEAD > $D/osb.commit
-    lock "g4 ($(cat $P/wp.commit 2>/dev/null))"
     [ -x $H/target/det/measure ] || sh $H/bench/det/build.sh
     for a in "$@"; do
       waitquiet
