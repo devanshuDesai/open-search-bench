@@ -13730,3 +13730,131 @@ What it shows:
 
 **Commits.** pg_proven `8f37395` (rounds 34 to 38 and X76 to X80); open-search-bench `363715e` and `bdac09f` (rounds
 34 and 35), `869986f` (rounds 36 to 38) and this entry.
+
+## P143. MaxSim (multi-vector, as ColBERT scores) in pg_proven, against VectorChord and Qdrant (2026-12-18)
+
+**Why.** The REPORT's objections table said pg_proven had no MaxSim (late interaction) score over several
+query vectors, which ColBERT and ColPali need (round 25, A7). Qdrant and VectorChord have one. Task 231 adds it.
+
+**What pg_proven does now** (library 7e38d750, pg_proven f859e69):
+- `doc <<=>> query` (cosine) and `doc <<->> query` (L2) take a set of vectors on each side (`vector[]` or
+  `halfvec[]`). They give the sum, over the query's vectors, of each one's distance to its nearest member of
+  `doc`. For vectors of unit length, `<<=>>` is the number of query vectors less ColBERT's MaxSim score.
+  `proven_maxsim(doc, query)` gives the score itself. The four operator families of sets take both operators as
+  strategy 3; the 0.2.0 to 0.3.0 update script adds them to indexes made before.
+- The scan runs one ordered scan of the same index for each query vector (a stream) and scores each row it
+  meets from the table, as the operator does (Fagin's threshold algorithm). It hands out a scored row once no
+  row it has not scored can be nearer. With every list searched, the rows come out in the operator's exact
+  order. `proven.probes` makes each stream search that many lists. `proven.maxsim_depth` caps each stream's
+  rows; a scan that runs out of rows met before its LIMIT reads each stream twice as deep, so a capped scan
+  still returns as many rows as the LIMIT asks. At most 1,024 query vectors; an expression index cannot order
+  by a set; the scan needs an MVCC snapshot.
+- `proven.recall` has no effect: an index of sets has no recall table, so the streams search every list. A
+  user must pick `proven.probes`.
+
+**Correctness.** `tests/once.py` X81 passes on Postgres 18.7 and 17.12 with the final library: 240 queries
+(both operators, vector and halfvec, filters, `<<=>> < bound`, rescans in a LATERAL join, rows written by
+this and other transactions) in the sequential scan's order with 0 differences; one query vector gives the
+same order as `<=>`; `proven_maxsim` agrees with a Python computation to 1.3e-15; a depth of 5 still gives 20
+rows in order; errors for 1,025 query vectors and for a wrong dimension; an empty query set gives no rows; a
+SERIALIZABLE scan returns its 20 rows.
+
+**The gate** (library 7e38d750 on Postgres 18.7, dad88ac9 built from the same source on 17.12):
+- once.py, whole, on 18: 296 of 297 passed. W2 failed: its fold-worker part stopped with "No space left on
+  device". The test needs about 4 GB of disk and 3.8 GB was free. On 17 the same W2 failure, and the run was
+  cut at X66 by a restart of the container; by then 275 tests had passed and P3, P4 were skipped (the 0.2.0
+  binary is for 18).
+- With 5.1 GB free (old test trees removed): on 17, W2 and X66 to X81 passed (X68 skipped: its EXPLAIN hook
+  is Postgres 18's). On 18, W2's first rerun ended in a crash restart of the server while the test
+  terminated fold workers at random points; the test does not keep the server log, so the cause is not known.
+  Four more runs with the logs kept passed, and ten more are running (see the next entry). MaxSim code
+  runs in none of W2's steps.
+- check.sql on 18 with and without the preload library, and on 17: no false lines (the five ERROR lines are
+  the script's expected ones).
+- The fuzzer, 15 minutes on 18: only known classes (A2, A4, K1, K4; 43 comparisons), no unexpected errors.
+
+**Data.** Hugging Face is not reachable from this machine, so the corpus is synthetic
+(`lab/vec/maxsim_data.py`, made from GloVe word vectors): 60,000 words projected to 128 dimensions; 400 topics,
+each with a vocabulary of its 300 nearest words; 25,000 documents of 12 to 52 tokens (805,130 token vectors),
+30% of the tokens drawn by Zipf rank from all words (stopwords) and 70% from the document's topic, each token's
+vector moved toward its topic and its document, unit length, stored as `halfvec`. 500 queries of 32 tokens,
+each about one target document. The truth is exact MaxSim over every document, by cosine (`gt`) and by dot
+product (`gt_dot`, VectorChord's `@#`); the two share 99.98% of their top 10. The mean score per token of the
+1st, 10th and 100th document is 0.669, 0.521 and 0.403; the 10th and 11th documents differ by 0.085 on average.
+Results on real ColBERT token vectors may differ.
+
+**Setup.** One 4-core x86 machine, 15 GB RAM. Postgres 18.7 (pg-fold, shared_buffers 4 GB) on loopback.
+pg_proven: `halfvec_set_cosine_ops` `WITH (lists = 3000)`. VectorChord (`vchordrq`, `halfvec_maxsim_ops`,
+`build.internal.lists = [1000]`, 4 build threads; extversion reads 0.0.0). Qdrant 1.20.3: one float16
+multivector with `MAX_SIM`, cosine, HNSW m 16 and ef_construct 100 (its defaults), storage in `/dev/shm`,
+gRPC. `lab/vec/maxsim.py` sends one query at a time with each request built before the clock starts (binary
+`halfvec[]` parameters to Postgres); 100 queries, LIMIT 10; one untimed pass, then the middle of three timed
+passes; then 4 clients, each running the 100 queries.
+
+**Build and size.** Table load 4.3 s (224 MB with TOAST). pg_proven 18.2 s at 3,000 lists (13 MB of pages and
+a 223 MB cache file), 28.9 s at its default 12,577 lists. VectorChord 28.6 s, 305 MB. Qdrant: 15.3 s to upload,
+196.8 s until its index was ready; 312 MB of storage, 543 MB resident.
+
+**Results** (log.tsv `maxsim_run` and `maxsim_clients`, 19:55 to 20:05):
+
+| Engine and setting | Recall@10 | Median ms | p99 ms | q/s, 4 clients |
+|---|---|---|---|---|
+| pg_proven, `proven.probes` 1 | 0.984 | 13.3 | 108 | 218 |
+| pg_proven, probes 2 | 0.996 | 16.5 | 140 | 180 |
+| pg_proven, probes 4 | 1.000 | 20.9 | 231 | 128 |
+| pg_proven, probes 8 | 1.000 | 25.2 | 112 | 119 |
+| pg_proven, every list (exact; 3 queries, EXPLAIN ANALYZE) | 1.000 | 2,025 | | |
+| Qdrant, hnsw_ef 16 | 0.834 | 5.2 | 8.2 | 571 |
+| Qdrant, hnsw_ef 32 | 0.922 | 6.2 | 12.0 | 491 |
+| Qdrant, hnsw_ef 64 | 0.979 | 8.3 | 13.7 | 387 |
+| Qdrant, hnsw_ef 128 | 0.987 | 12.4 | 21.5 | 272 |
+| Qdrant, hnsw_ef 256 | 0.993 | 19.1 | 38.7 | 195 |
+| Qdrant, hnsw_ef 512 | 0.997 | 33.6 | 67.9 | 114 |
+| Qdrant, exact (20 queries) | 1.000 | 296 | 323 | |
+| VectorChord, probes 3, maxsim_refine 20 | 0.680 | 48.0 | 101 | |
+| VectorChord, probes 10, maxsim_refine 50 | 0.762 | 146 | 220 | |
+| VectorChord, probes 20, maxsim_refine 100 | 0.869 | 273 | 404 | |
+| VectorChord, probes 40, maxsim_refine 400 | 0.916 | 616 | 908 | |
+
+- *Recall 0.98:* Qdrant is faster. hnsw_ef 64 gives 0.979 at 8.3 ms and 387 q/s; pg_proven at probes 1 gives
+  0.984 at 13.3 ms and 218 q/s.
+- *Recall 0.99 and above:* pg_proven at probes 2 gives 0.996 at 16.5 ms and 180 q/s. Qdrant gives 0.993 at
+  19.1 ms and 195 q/s (hnsw_ef 256), and 0.997 at 33.6 ms and 114 q/s (hnsw_ef 512).
+- *Recall 1.000:* pg_proven at probes 4 takes 20.9 ms. Qdrant's exact search takes 296 ms.
+- *Against VectorChord,* the other Postgres extension: its best setting gave 0.916 at 616 ms. pg_proven gives
+  0.996 at 16.5 ms. With `maxsim_refine` 0 (its default) VectorChord returned rows in no score order: recall
+  0.000 at probes 10, 20 and 40, 44 to 165 ms. For one query, the ids were 0, 2, 7, 15, 32, 65, 131, 260, 522,
+  1053 with `@#` values -16.2, -7.3, -6.0, -6.9, ... (the true top 10 lie between -20.5 and -16.6).
+  `maxsim_threshold` 100 or 1,000 did not change that.
+- *Tail:* pg_proven's p99 is 108 to 231 ms, Qdrant's 8 to 68 ms. The slow queries need streams that read 600
+  rows or more. A stream's later search prepares four times as many rows, and when its lists hold fewer rows
+  than that it reads four times as many lists and searches again. At probes 2 the slowest query (q49, 187 ms)
+  made 70 searches of 1,352 lists, where the median query made 32 searches of 64 lists. A simulation over exact
+  per-document distances showed that taking the streams in turn reads close to the fewest rows, so the order of
+  the streams is not the cause. Doubling instead of four times made it worse (q29: 601 ms, 23,900 lists; the
+  median did not change) and was not kept. This is open.
+- *Exact search:* with every list, each of the 32 streams reads all 3,000 lists (about 99,000 lists a query),
+  2.0 s a query, against 296 ms for Qdrant's exact scan. Use `proven.probes` for MaxSim.
+
+**What the tuning found** (20 queries each unless stated):
+- *Rows a stream's first search prepares* (`STREAM_ROWS`): from 10 (the default for a scan with no LIMIT), each
+  stream made three searches, about 96 a query. At 128 it made about 32: probes 8 at 12,577 lists went from 60
+  ms to 25 ms. At 3,000 lists and probes 1: 64 rows took as long at the median and 40% longer on average, 32
+  rows 2.7 times as long, 256 rows 1.5 times.
+- *Distance code:* `maxsim::sum` was 15.5% of the time in f64 code the compiler did not vectorize. Eight f64
+  lanes in a fixed order, copied for AVX-512F and AVX2 and chosen at run time after a check that each copy gives
+  the same bits as the plain code on lengths 0 to 160, cut it to 10%. The operator and the scan use the same
+  code, so their values are equal.
+- *Lists:* at the default 12,577 lists, probes 1 and 2 gave 20.2 and 17.4 ms (recall 0.99 and 1.0); at 3,000
+  lists 12.3 and 16.5 ms (0.995 and 0.995); at 1,000 lists 20.6 and 25.9 ms (0.995 and 1.0).
+- *Lookahead* (stream rows between two scorings of a row whose bounds could still rise): 4 took 1.7 times as
+  long; 64 took as long at the median and 50% longer on average. 16 stays.
+- *Profile* (probes 1, 3,000 lists, perf with DWARF stacks): the streams' searches took 61% of the time
+  (scanning lists 50%, of which row checks 7%, bounds 5%, the kept-rows heap 4%, sorting lists 5%, the first
+  level 3%); scoring took 35% (distances 10%, TOAST reads 8%, heap fetches 4%, converting members 4%).
+
+**Not tested.** Real ColBERT or ColPali vectors; Qdrant with a larger HNSW graph or quantization; MaxSim under
+filters against the other engines; more than 25,000 documents; writes during a MaxSim benchmark (X81 tests
+correctness under writes only).
+
+**Commits.** pg_proven `f859e69`; open-search-bench `0e255b0` (the corpus and scripts), `5e719d1` (log rows) and this entry.
