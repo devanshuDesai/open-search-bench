@@ -1,0 +1,168 @@
+"""A stateful stand-in for a bitbm25 server, enough for the per-task release check's cases
+(bench.releasepaths): a pending list in pages, flushes into segments, VACUUM, DELETE, the public
+JSON and pg_relation_size. Not Postgres: it keeps the numbers the cases read consistent."""
+
+import contextlib
+import re
+import types
+
+PAGE = 8000  # usable bytes a pending page holds
+BLOCK = 8192
+
+
+class Sim:
+    def __init__(self, binary="t9", data_dir="/nonexistent", ratio=0.4, capacity=8100):
+        self.binary, self.data_dir, self.ratio, self.capacity = binary, data_dir, ratio, capacity
+        self.threshold, self.blocks, self.free = 64 << 20, 2, 0
+        self.generation, self.segments, self.seg_bytes, self.excluded, self.seg_rows = 0, 0, 0, 0, 0
+        self.pending_rows, self.pending_bytes, self.pending_pages, self.last_fill = 0, 0, 0, PAGE
+        self.flushes, self.deleted, self.claims, self.rows, self.live = 0, 0, 0, set(), set()
+        self.sizes, self.cache_files, self.events = [], 0, []
+        self.reloptions = {}
+        self.tables = {}
+
+    # the pending list and its flush
+    def add_row(self, n: int):
+        rec = n + 30
+        if self.pending_pages == 0 or self.last_fill + rec > PAGE:
+            if self.free:
+                self.free -= 1
+            else:
+                self.blocks += 1
+            self.pending_pages += 1
+            self.last_fill = 0
+        self.last_fill += rec
+        self.pending_rows += 1
+        self.pending_bytes += rec
+
+    def flush(self):
+        if not self.pending_rows:
+            return
+        self.segments += 1
+        self.seg_bytes += int(self.pending_bytes * self.ratio) + 100
+        self.seg_rows += self.pending_rows
+        self.free += self.pending_pages
+        self.blocks += max(1, int(self.pending_bytes * self.ratio) // self.capacity + 1) if self.free < 2000 else 0
+        self.generation += 1
+        self.flushes += 1
+        self.pending_rows = self.pending_bytes = self.pending_pages = 0
+        self.last_fill = PAGE
+        self.cache_files = min(self.segments, 64)
+
+    def insert(self, texts):
+        before = self.flushes
+        for t in texts:
+            self.add_row(len(t))
+            if self.pending_bytes >= self.threshold or self.pending_rows >= 16_384:
+                self.flush()
+        return self.flushes - before
+
+    def info(self):
+        return {"generation": self.generation, "segments": {"count": self.segments, "rows": self.seg_rows, "excluded": self.excluded, "bytes": self.seg_bytes},
+                "pending": {"rows": self.pending_rows, "bytes": self.pending_bytes, "max_mutable_segment_size": self.threshold},
+                "metapage": {"claims": self.claims + (1 if self.pending_pages else 0), "bytes": 100, "capacity": self.capacity},
+                "cache": {"files": self.cache_files, "bytes": self.cache_files * 4096}}
+
+    def vacuum(self):
+        if self.pending_rows:
+            self.flush()
+        if self.deleted:
+            self.excluded += self.deleted
+            self.generation += 1
+            self.deleted = 0
+
+
+class SimConn:
+    def __init__(self, sim: Sim, name: str):
+        self.s, self.name, self.row, self.rowcount = sim, name, (0,), 0
+        self.description = [types.SimpleNamespace(name="x")]
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def close(self):
+        pass
+
+    @contextlib.contextmanager
+    def transaction(self):
+        yield
+
+    def cursor(self):
+        return self
+
+    @contextlib.contextmanager
+    def copy(self, sql):
+        s = self.s
+
+        class Cp:
+            def write_row(self, row):
+                s.rows.add(row[0])
+
+        yield Cp()
+
+    def fetchone(self):
+        return self.row
+
+    def fetchall(self):
+        return getattr(self, "all", [self.row])
+
+    def execute(self, sql, params=None, prepare=None):
+        s = self.s
+        self.row, self.rowcount, self.all = (0,), 0, [(0,)]
+        words = sql.split()
+        s.events.append((self.name, words[0] if words else "", sql[:60]))
+        if sql.startswith("CREATE INDEX"):
+            if " WITH (" in sql:
+                body = sql[sql.index(" WITH (") + 7:-1]
+                s.reloptions = {k.strip(): v.strip().strip("'") for k, _, v in (o.partition("=") for o in re.split(r",\s*", body))}
+                if "max_mutable_segment_size" in s.reloptions:
+                    s.threshold = int(s.reloptions["max_mutable_segment_size"])
+            # an index built over rows: one segment
+            if s.rows:
+                s.segments, s.seg_rows, s.seg_bytes, s.generation = 1, len(s.rows), 10_000, 1
+                s.cache_files = 1
+        elif sql.startswith("DROP TABLE") or sql.startswith("CREATE TABLE"):
+            if sql.startswith("DROP"):
+                t = Sim(s.binary, s.data_dir, s.ratio, s.capacity)
+                s.__dict__.update(t.__dict__)
+                s.events = s.events
+        elif sql.startswith("INSERT INTO") and "unnest" in sql:
+            s.insert(params[1])
+            s.rows.update(params[0])
+            self.rowcount = len(params[0])
+        elif sql.startswith("INSERT INTO"):
+            s.insert([params[1]])
+            self.rowcount = 1
+        elif sql.startswith("ALTER INDEX"):
+            m = re.search(r"max_mutable_segment_size = (\d+)", sql)
+            s.threshold = int(m.group(1))
+        elif sql.startswith("DELETE FROM"):
+            lo, hi = params
+            n = len([i for i in s.rows if lo <= i < hi])
+            s.rows = {i for i in s.rows if not lo <= i < hi}
+            s.deleted += n
+            self.rowcount = n
+        elif sql.startswith("VACUUM") and "ANALYZE" not in sql:
+            s.vacuum()
+        elif "bitbm25.backend_flushes(), pg_relation_size" in sql:
+            self.row = (s.flushes, s.blocks * BLOCK)
+        elif "backend_flushes" in sql:
+            self.row = (s.flushes,)
+        elif "pg_relation_size" in sql:
+            self.row = (s.blocks * BLOCK,)
+        elif "index_info" in sql:
+            self.row = (s.info(),)
+        elif "pg_settings WHERE name LIKE" in sql:
+            self.all = [("bitbm25.enable_pending_reuse", "on")]
+        elif "reloptions" in sql and "pg_class" in sql:
+            self.row = ([f"{k}={v}" for k, v in s.reloptions.items()],)
+        elif "SHOW data_directory" in sql:
+            self.row = (s.data_dir,)
+        elif sql.startswith("SELECT id FROM"):
+            self.all = []
+        elif "pg_backend_pid" in sql:
+            self.row = (abs(hash(self.name)) % 100_000,)
+        return self

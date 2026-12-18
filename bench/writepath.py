@@ -19,7 +19,8 @@ Commands (`params` gives each one's sizes, full and smoke):
 - outcomes: inserter-merge outcomes reached deliberately (m on, needs backend_merges);
 - neighbours: the default's neighbour configurations on the neighbour rows (R17);
 - concurrent: writers' footprints, each and summed;
-- disk: scratch and cache bytes, cancelled merges' leftovers, a pooled backend's mapped storage.
+- disk: scratch and cache bytes, cancelled merges' leftovers, a pooled backend's mapped storage;
+- release_paths: one path of Task 10's per-task release check per call, `--case C` (releasepaths.py).
 
 A run that hits its invalid condition says so in its record ("invalid"); it is never a pass. An
 observation the binary can't make is None, never 0.
@@ -36,10 +37,10 @@ import sys
 import threading
 import time
 
-from . import analyzers, tuples, writepath_rows, writes
+from . import analyzers, releasepaths, tuples, writepath_rows, writes
 
 COMMANDS = ("insert", "update", "upsert", "firstuse", "sparse", "copy", "build", "static", "policy", "vacuum", "widevacuum", "waits",
-            "outcomes", "neighbours", "concurrent", "disk")
+            "outcomes", "neighbours", "concurrent", "disk", "release_paths")
 NO_FLUSH = tuples.NO_FLUSH  # the no-flush isolation's threshold, both sides (R28)
 MIN_THRESHOLD = tuples.MIN_THRESHOLD  # max_mutable_segment_size's minimum
 ROW_TRIGGER = writepath_rows.ROW_TRIGGER
@@ -91,6 +92,7 @@ def parse(argv: list[str]) -> argparse.Namespace:
     ap.add_argument("--analyzer", action="append", default=[], help="only these analyzers (names in analyzers.SHIPPED)")
     ap.add_argument("--fts", action="store_true", help="insert/update/upsert: the FTS reference (tsvector GENERATED column, GIN)")
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--case", help="release_paths' and reader_release's case (Task 10 Step 4; releasepaths.CASES)")
     ap.add_argument("--runs", type=int, help="insert/update/upsert: runs in this call (default 1: one side of one R28 pair, cold)")
     return ap.parse_args(argv)
 
@@ -106,7 +108,7 @@ class Ctx:
         self.binary, self.have = a.binary, tuples.OBSERVERS[a.binary]
         self.tuple_ = writes.parse_tuple(a.tuple) if a.tuple else None
         self.options = a.options
-        self.p = params(a.command, a.smoke)
+        self.p = params(a.command, a.smoke) if a.command != "release_paths" else releasepaths.params(a.case, a.smoke)
         if getattr(a, "runs", None):
             self.p["runs"] = a.runs
         self.settings = None  # the settings read back for the command's index (read_back)
@@ -997,7 +999,7 @@ HANDLERS = {
     "insert": lambda ctx: cmd_single(ctx, "insert"), "update": lambda ctx: cmd_single(ctx, "update"), "upsert": lambda ctx: cmd_single(ctx, "upsert"),
     "firstuse": cmd_firstuse, "sparse": cmd_sparse, "copy": cmd_copy, "build": cmd_build, "static": cmd_static, "policy": cmd_policy,
     "vacuum": cmd_vacuum, "widevacuum": cmd_widevacuum, "waits": cmd_waits, "outcomes": cmd_outcomes, "neighbours": cmd_neighbours,
-    "concurrent": cmd_concurrent, "disk": cmd_disk,
+    "concurrent": cmd_concurrent, "disk": cmd_disk, "release_paths": releasepaths.run_case,
 }
 assert set(HANDLERS) == set(COMMANDS)
 
