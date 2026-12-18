@@ -156,7 +156,7 @@ class SimConn:
             if s.rows:
                 s.segments, s.seg_rows, s.seg_bytes, s.generation = 1, len(s.rows), 10_000, 1
                 s.cache_files = 1
-        elif sql.startswith("DROP TABLE") or sql.startswith("CREATE TABLE"):
+        elif sql.startswith(("DROP TABLE", "CREATE TABLE")):
             if sql.startswith("DROP"):
                 t = Sim(s.binary, s.data_dir, s.ratio, s.capacity, s.merge_at, s.delay)
                 t.lock, t.shared_buffers = s.lock, s.shared_buffers

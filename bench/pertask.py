@@ -173,7 +173,8 @@ def load(directory: str, campaign: str, group: str) -> list[dict]:
     recs = []
     for f in sorted(glob.glob(os.path.join(directory, "writepath-*.json"))):
         try:
-            r = json.load(open(f))
+            with open(f) as fh:
+                r = json.load(fh)
         except (OSError, json.JSONDecodeError):
             continue
         lab = r.get("labels") or {}
@@ -204,9 +205,8 @@ def run_problems(rec: dict, path: Path, dry: bool) -> list[str]:
         out += [f"contract: {x}" for x in releasepaths.check(rec)]
     elif path.command == "reader_release":
         out += [f"contract: {x}" for x in readerpaths.check(rec)]
-    elif path.command == "static":
-        if rec.get("flushes") != 0:
-            out.append(f"static: {rec.get('flushes')} flushes in a no-flush list")
+    elif path.command == "static" and rec.get("flushes") != 0:
+        out.append(f"static: {rec.get('flushes')} flushes in a no-flush list")
     n, need = len(observations(rec, path)), releasepaths.MIN_OBS[path.stat]
     if dry and rec.get("smoke"):
         need = min(need, (rec.get("need") or {}).get(path.split, 5))
@@ -388,7 +388,8 @@ def main(argv: list[str] | None = None) -> int:
     lines = judge(a.dir, a.campaign, paths, a.dry_run, a.head_binary)
     print(table(lines, a.dry_run))
     if a.json:
-        json.dump([dataclasses.asdict(x) for x in lines], open(a.json, "w"), indent=2)
+        with open(a.json, "w") as fh:
+            json.dump([dataclasses.asdict(x) for x in lines], fh, indent=2)
     return exit_code(lines)
 
 

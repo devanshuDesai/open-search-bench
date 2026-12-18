@@ -163,7 +163,7 @@ class Run:
 
     def record(self) -> dict:
         problems = list(self.problems)
-        for split, q in self.splits.items():
+        for split in self.splits:
             need = self.p["need"][split] * (self.p["reps"] if self.name == "insert" else 1)
             if len(self.us[split]) < need:
                 problems.append(f"undersized: {len(self.us[split])} observations in split {split}, {need} needed")
@@ -306,8 +306,8 @@ def _check_cold_race(rec: dict) -> list[str]:
 
 def _check_recycle(rec: dict) -> list[str]:
     bad = [r for r in rec["evidence"]["reps"] if r["segments_after"] != r["segments_before"] or r["growth_after"] >= r["pages"]]
-    return [f"{len(bad)} repetitions: the VACUUM must leave the segments alone and the flush after it grow the file by fewer pages than it claims (it reused recycled "
-            f"pages): first {bad[0]}"] if bad else []
+    why = f"{len(bad)} repetitions: the VACUUM must leave the segments alone and the flush after it grow the file by fewer pages than it claims (it reused recycled pages)"
+    return [f"{why}: first {bad[0]}"] if bad else []
 
 
 def _check_claims(rec: dict) -> list[str]:
@@ -649,7 +649,7 @@ def _cancel_claims(ctx, c, idx: str, feed: Feeder, run: Run, threshold: int, wan
                 break
             base, stop = (cur["claims"] if by_claims else blocks(c, idx)), threading.Event()
 
-            def watch():
+            def watch(base=base, stop=stop):
                 # by_claims (a fragmented index, where a claim reuses free pages and the file doesn't grow): index_info's claim count,
                 # slower and so likelier to miss a short flush
                 while not stop.is_set():
@@ -910,7 +910,7 @@ def case_cold_race(ctx) -> dict:
         start = _cache_files(data)
         barrier, out = threading.Barrier(p["readers"] + 2), {}
 
-        def reader(k):
+        def reader(k, barrier=barrier, out=out):
             with ctx.connect(f"rp-cold-r{k}") as r:
                 barrier.wait()
                 a = time.time()
@@ -919,7 +919,7 @@ def case_cold_race(ctx) -> dict:
                 if "measure_mappings" in ctx.have:  # the measure build's own reading of this session's mappings: unlinked bytes, by identity
                     out[f"m{k}"] = int(writes.mappings(r, ctx.have, t)["unlinked_bytes"])
 
-        def vacuum():
+        def vacuum(barrier=barrier, out=out):
             with ctx.connect("rp-cold-vacuum") as v:
                 barrier.wait()
                 a = time.time()

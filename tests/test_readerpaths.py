@@ -8,9 +8,9 @@ import pytest
 
 sys.path.insert(0, os.path.dirname(__file__))
 
-from pgsim import Sim, SimConn  # noqa: E402
+from pgsim import Sim, SimConn
 
-from bench import readerpaths, releasepaths, summary, tuples, writepath, writes  # noqa: E402
+from bench import readerpaths, releasepaths, summary, tuples, writepath, writes
 
 
 def run_reader(monkeypatch, case, sim=None, binary="t9", tuple_="off,off,off,4"):
@@ -73,8 +73,7 @@ def synthetic(kind="flush", sites=readerpaths.SITES, per_site=120, queries_each=
 
 def check(qs, ws, growth, **kw):
     p = {**P, "need_per_site": 100, "need": {**P["need"], "counted": 400}}
-    args = dict(case="empty", intended="flush", queries=qs, windows=ws, growth_blocks=growth, p=p)
-    args.update(kw)
+    args = {"case": "empty", "intended": "flush", "queries": qs, "windows": ws, "growth_blocks": growth, "p": p, **kw}
     return readerpaths.validate_case(**args)
 
 

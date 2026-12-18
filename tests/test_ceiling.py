@@ -6,8 +6,8 @@ import dataclasses
 import json
 
 import pytest
-
 import test_writepath as tw
+
 from bench import summary, tuples
 
 DIG, K0, ON = tw.DIG, tw.K0, True
@@ -173,7 +173,7 @@ def test_registry_control_rows_observers_and_reader_rows():
 
 
 def test_ceiling_members_come_from_records_with_identities(tmp_path):
-    rid = dict(workload="writes", variant="goal", seed=0, fsync=False, build="r1", repetition=1)
+    rid = {"workload": "writes", "variant": "goal", "seed": 0, "fsync": False, "build": "r1", "repetition": 1}
     recs = [{"command": "writes", "run_id": rid, "merge_counters": {"merges": 380, "refused": 5, "publish_busy": 5}},
             {"command": "writes", "run_id": {**rid, "repetition": 2}, "merge_counters": {"merges": 10, "refused": 0, "publish_busy": 0}, "injected": True}]
     ms = summary.ceiling_members(recs, D, DIG)

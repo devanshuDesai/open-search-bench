@@ -9,9 +9,9 @@ import pytest
 
 sys.path.insert(0, os.path.dirname(__file__))
 
-from pgsim import Sim, SimConn  # noqa: E402
+from pgsim import Sim, SimConn
 
-from bench import releasepaths, writepath, writes  # noqa: E402
+from bench import releasepaths, writepath, writes
 
 
 def run(monkeypatch, case, sim=None, *extra, smoke=True, binary="t9", tuple_="off,off,off,4"):

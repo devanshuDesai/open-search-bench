@@ -3,11 +3,10 @@ per-run statistics, the A/A calibration, the evidence checks, the pair order, mi
 codes. The records are shaped as writepath.sh's `release_paths` and `static` produce them."""
 
 import json
-import os
 
 import pytest
 
-from bench import pertask, releasepaths, tuples
+from bench import pertask, releasepaths
 
 N = 1000
 TUPLE = "off,off,off,4"
@@ -213,7 +212,7 @@ def test_cli_judge_prints_the_ledger_and_returns_the_exit_code(tmp_path, capsys)
     rc = pertask.main(["judge", "--campaign", "c", "--group", "insert", "--dir", str(tmp_path), "--json", str(tmp_path / "ledger.json")])
     out = capsys.readouterr().out
     assert rc == 1 and out.splitlines()[0].split()[:8] == ["path", "statistic", "n", "m", "U", "Lo", "verdict", "cost"]
-    assert "insert/new_page" in out and json.load(open(tmp_path / "ledger.json"))[0]["cost"] == "cost"
+    assert "insert/new_page" in out and json.loads((tmp_path / "ledger.json").read_text())[0]["cost"] == "cost"
     assert pertask.main(["plan", "--group", "insert", "--stage", "aa", "--campaign", "c", "--tuple", TUPLE]) == 0
 
 

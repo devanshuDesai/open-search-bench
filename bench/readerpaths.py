@@ -233,9 +233,8 @@ def validate_case(case: str, intended: str, queries: list[tuple[int, int]], wind
             out.append(f"shared_buffers {shared_buffers}, the pressure case needs 16MB")
         if not io_delta or io_delta[0] <= 0 or io_delta[1] <= 0:
             out.append(f"no buffer pressure: client backends evicted/wrote {io_delta}")
-    if case == "fragmented":
-        if not free_runs or min(free_runs) < p["min_free_runs"]:
-            out.append(f"free_runs {free_runs} (start, end): the fragmentation must keep {p['min_free_runs']} runs through the timed interval")
+    if case == "fragmented" and (not free_runs or min(free_runs) < p["min_free_runs"]):
+        out.append(f"free_runs {free_runs} (start, end): the fragmentation must keep {p['min_free_runs']} runs through the timed interval")
     return out
 
 
