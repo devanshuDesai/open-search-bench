@@ -181,3 +181,12 @@ def test_ceiling_members_come_from_records_with_identities(tmp_path):
     with pytest.raises(ValueError, match="run_id"):
         summary.ceiling_members([{"command": "writes", "merge_counters": {}}], D, DIG)
     assert all(row.kind != "ceiling" for row in tuples.ROWS if summary.members([], [], D, role="candidate", baseline="w0-reuse-off", digests=DIG, rows=[row.name]))
+
+
+def test_storage_row_reads_the_largest_session_and_a_missing_session_is_missing():
+    rec = {"command": "disk", "binary": "w0m", "mapped_sessions": {"writer": [10], "reader": [50], "vacuum": [20]}, "settings": [["max_mutable_segment_size", str(tuples.MIN_THRESHOLD)]]}
+    row = tuples.ROW["mapped_cache_storage"]
+    assert summary.observe([rec], row)["mapped_cache_storage"].value == 50  # the reader's, not the writer's last (10)
+    rec2 = {**rec, "mapped_sessions": {"writer": [10], "reader": [], "vacuum": [20]}}
+    got = summary.observe([rec2], row)["mapped_cache_storage"]
+    assert got.value is None and not got.valid

@@ -996,21 +996,26 @@ def cmd_disk(ctx: Ctx) -> dict:
                 pass
             c.execute("SET statement_timeout = 0")
     left = _leftovers(data)
-    mapped = None
+    mapped, sessions = None, None
     if "measure_mappings" in ctx.have:
-        mapped = []
-        with ctx.connect("pooled") as w, ctx.connect("vacuumer") as v:
+        mapped, sessions = [], {"writer": [], "reader": [], "vacuum": []}
+        with ctx.connect("pooled") as w, ctx.connect("vacuumer") as v, ctx.connect("mapped-reader") as rd:
             for k in range(p["cycles"]):
                 lo = 60_000_000 + k * 100
                 w.execute(f"INSERT INTO {t} (id, body) SELECT g, %s || g FROM generate_series(%s, %s) g", ["cycle " * 200, lo, lo + 99])
                 v.execute(f"VACUUM {t}")
+                rd.execute(writes.TOP10.format(t=t), ["cycle"]).fetchall()  # the reader maps what the VACUUM published
                 mapped.append(writes.mappings(w, ctx.have, t))
+                # the row's statistic is the largest session's sample, unlinked bytes included (C18)
+                for who, conn in (("writer", w), ("reader", rd), ("vacuum", v)):
+                    m = writes.mappings(conn, ctx.have, t)
+                    sessions[who].append(int(m["mapped_bytes"]) + int(m.get("unlinked_bytes") or 0))
     return {"scratch_peak": peak_scratch, "scratch_by": {"vacuums": vacuums, "writers": writers_peak}, "scratch_server_wide": not concurrent,
             "scratch_scope": ("per-process high-water of concurrent inserter merges: not the server's (needs a server-wide meter on head)" if concurrent
                               else "the manual VACUUMs' own high-water, one at a time; autovacuum off for this table"),
             "fs_peak_cache": max((x["cache"] for x in fs), default=None), "fs_peak_scratch": max((x["scratch"] for x in fs), default=None),
             "cache_after_vacuum": cache_after, "orphans": len(left["scratch"]) + len(left["unpublished"]), "orphan_files": left, "cancelled": p["cancelled"],
-            "mappings": mapped, "mapped_after_last_vacuum": mapped[-1] if mapped else None}
+            "mappings": mapped, "mapped_after_last_vacuum": mapped[-1] if mapped else None, "mapped_sessions": sessions}
 
 
 HANDLERS = {

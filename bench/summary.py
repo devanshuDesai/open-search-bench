@@ -416,6 +416,14 @@ def _reader_row(command: str, stat: str):
     return fn
 
 
+def _largest_session(sessions: dict | None):
+    """The mapped-storage row's statistic: the largest sample over the writer, reader and VACUUM sessions (unlinked bytes included), not the
+    writer's last; a record missing a session's samples is missing (C18)."""
+    if not sessions or any(not sessions.get(k) for k in ("writer", "reader", "vacuum")):
+        return None
+    return max(max(v) for v in sessions.values())
+
+
 def _publish_busy(stat: str):
     def get(side, binary):
         rec = side.one("outcomes")
@@ -517,7 +525,7 @@ EXTRACT: dict[str, Callable] = {
     "concurrent_footprint": _cases_of(_concurrent("delta", "summed_delta", budget=True)),
     "widewrite_at_merge_p99": _none("no command runs the wide-schema write run yet (Task 11)"),
     "widewrite_footprint": _none("no command runs the wide-schema write run yet (Task 11)"),
-    "mapped_cache_storage": _cmd("disk", lambda r: (r.get("mapped_after_last_vacuum") or {}).get("mapped_bytes")),
+    "mapped_cache_storage": _cmd("disk", lambda r: _largest_session(r.get("mapped_sessions"))),
     "direct_writers_footprint": _cases_of(_concurrent("delta", "summed_delta", budget=False)),
     "direct_wide_footprint": _none("no command runs the wide-schema write run yet (Task 11)"),
     "direct_peak_size": _writes("peak_size_abs", _plain),
