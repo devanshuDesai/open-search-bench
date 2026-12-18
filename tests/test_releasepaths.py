@@ -170,3 +170,24 @@ def test_claim_contracts_read_abandoned_claims_not_cancellations():
             "pages_range": [1, 8], "flushes": []}
     assert any("abandoned claims before timing" in p for p in releasepaths.check({"case": "fragmented_in_flight", "evidence": frag}))
     assert releasepaths.check({"case": "fragmented_in_flight", "evidence": dict(frag, claims_before=9)}) == []
+
+
+def test_cold_race_removes_the_cache_after_reading_settings_and_needs_the_merge_and_an_overlap(monkeypatch, tmp_path):
+    cache = tmp_path / "bitbm25_cache" / "x"
+    cache.mkdir(parents=True)
+    sim = Sim(data_dir=str(tmp_path), merge_at=2, delay=0.03)
+    seen = []
+    orig = releasepaths._remove_cache
+    monkeypatch.setattr(releasepaths, "_remove_cache", lambda d: (seen.append([e for e in sim.events if e[1] in ("SELECT",) and "index_info" in e[2]]), orig(d))[1])
+    (cache / "f").write_text("x")
+    _, _, rec = run(monkeypatch, "cold_race", sim)
+    e = rec["evidence"]
+    assert rec["invalid"] is None, rec["problems"]
+    assert len(e["reps"]) == 5 and all(r["segments_before"] == 2 and r["segments_after"] == 1 and r["cache_files_at_start"] == 0 for r in e["reps"])
+    assert len(rec["splits"]["query"]) == 40 and all(seen)  # index_info (the settings and state) ran before every removal
+    no_merge = dict(rec, evidence=dict(e, reps=[dict(e["reps"][0], segments_after=2)] + e["reps"][1:]))
+    assert any("2 -> 2" in p for p in releasepaths.check(no_merge))
+    no_race = dict(rec, evidence=dict(e, reps=[dict(r, overlapped=0) for r in e["reps"]]))
+    assert any("overlapping VACUUM" in p for p in releasepaths.check(no_race))
+    warm = dict(rec, evidence=dict(e, reps=[dict(e["reps"][0], cache_files_at_start=3)] + e["reps"][1:]))
+    assert any("cache files left" in p for p in releasepaths.check(warm))

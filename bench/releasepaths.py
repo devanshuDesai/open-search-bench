@@ -48,6 +48,7 @@ NEED: dict[str, dict[str, str]] = {
     "vacuum_merge": {"vacuum": "p50"},
     "vacuum_reclaim": {"vacuum": "p50"},
     "vacuum_recycle": {"vacuum": "p50"},
+    "cold_race": {"query": "p99"},
     "flush_fragmented": {"flush": "p99"},
     "fragmented_in_flight": {"flush": "p99", "query": "p999"},
     "aftermath": {"flush": "p99", "query": "p999", "vacuum": "p50"},
@@ -90,6 +91,11 @@ def params(name: str | None, smoke: bool) -> dict:
                 "cap": 40_000 if smoke else 1_500_000, "pages": (1, 8)}
     if name == "vacuum_merge":
         return {"need": {"vacuum": 20 if smoke else 24}, "segments": 6, "threshold": tuples.MIN_THRESHOLD, "words": 160, "pool": 400}
+    if name == "cold_race":
+        # a rep is one cold start: two segments, no cache file, `readers` new backends and a VACUUM released together; the
+        # p99 is over every reader's first query, so `reps` x `readers` of them
+        return {"need": {"query": 40 if smoke else 1000}, "readers": 8, "reps": 5 if smoke else 125, "threshold": tuples.MIN_THRESHOLD, "words": 160, "pool": 400,
+                "min_raced": 0.9}
     if name == "vacuum_recycle":
         return {"need": {"vacuum": 20 if smoke else 24}, "segments": 6, "threshold": tuples.MIN_THRESHOLD, "words": 160, "pool": 400, "pages": (1, 8)}
     if name in ("vacuum_reclaim", "aftermath", "fragmented_in_flight"):
@@ -240,6 +246,19 @@ def _check_vacuum_merge(rec: dict) -> list[str]:
     return [f"{len(bad)} VACUUMs didn't merge (segments must fall, the generation advance): first {bad[0]}"] if bad else []
 
 
+def _check_cold_race(rec: dict) -> list[str]:
+    reps, out = rec["evidence"]["reps"], []
+    for k, r in enumerate(reps):
+        if r["segments_before"] != 2 or r["segments_after"] != 1:
+            out.append(f"repetition {k}: segments {r['segments_before']} -> {r['segments_after']}, not 2 -> 1 (VACUUM didn't merge the two cold inputs)")
+        if r["cache_files_at_start"] != 0:
+            out.append(f"repetition {k}: {r['cache_files_at_start']} cache files left at the start")
+    raced = sum(1 for r in reps if r["overlapped"] >= 1)
+    if reps and raced < rec["evidence"]["min_raced"] * len(reps):
+        out.append(f"only {raced} of {len(reps)} cold starts had a query overlapping VACUUM's run (a query can finish building the file before VACUUM opens it)")
+    return out[:3]
+
+
 def _check_recycle(rec: dict) -> list[str]:
     bad = [r for r in rec["evidence"]["reps"] if r["segments_after"] != r["segments_before"] or r["growth_after"] >= r["pages"]]
     return [f"{len(bad)} repetitions: the VACUUM must leave the segments alone and the flush after it grow the file by fewer pages than it claims (it reused recycled "
@@ -275,7 +294,7 @@ def _check_fragmented(rec: dict) -> list[str]:
     return out[:3]
 
 
-CHECKS = {"vacuum_recycle": _check_recycle, "flush_concurrent": _check_concurrent, "vacuum_merge": _check_vacuum_merge, "vacuum_reclaim": _check_claims, "aftermath": _check_claims,
+CHECKS = {"cold_race": _check_cold_race, "vacuum_recycle": _check_recycle, "flush_concurrent": _check_concurrent, "vacuum_merge": _check_vacuum_merge, "vacuum_reclaim": _check_claims, "aftermath": _check_claims,
           "fragmented_in_flight": _check_fragmented, "flush_fragmented": _check_fragmented, "insert": _check_insert, "flush_small": _check_flush, "flush_large": _check_flush, "pending_flush_overflow": _check_overflow,
           "vacuum_noop": _check_noop, "bulk_delete_warm": _check_bulk, "bulk_delete_cold": _check_bulk}
 
@@ -668,6 +687,64 @@ def case_vacuum_merge(ctx) -> dict:
         reps.append({"segments_before": before["segments"], "segments_after": after["segments"], "generation_delta": after["generation"] - before["generation"],
                      "pending_rows_after": after["pending_rows"]})
     run.evidence = {"reps": reps}
+    return run.record()
+
+
+@case("cold_race")
+def case_cold_race(ctx) -> dict:
+    """The cold cache race: per repetition a fresh index of exactly two segments (two flushes), its settings and state read
+    first (index_info opens the cache files), then every cache file removed, then `readers` new backends, each running one
+    top-10 query, and one new backend running VACUUM, released together; the VACUUM must merge the two cold inputs
+    (segments 2 -> 1) and a query must overlap its run. The statistic is every reader's first query (the cold one), over
+    independent cold starts. That two backends build the same chain at once is the measure build's to show (its control);
+    this record shows that queries and the VACUUM ran at the same time. Nothing reads index_info between the removal and the
+    race."""
+    import threading
+
+    from . import writepath as wp
+
+    p, run = ctx.p, Run(ctx, "cold_race")
+    docs, t, reps = pool(p["pool"], p["words"], ctx.seed), "rp_cold", []
+    qs, data = wp._queries(p["readers"], ctx.seed), None
+    for rep in range(p["reps"]):
+        c, idx = _setup(ctx, run, t, p["threshold"])
+        with c:
+            data = data or c.execute("SHOW data_directory").fetchone()[0]
+            feed = Feeder(ctx, t, docs)
+            _flush_loop(c, idx, feed, run, 2, p["threshold"], timed=False, cap=100_000)
+            before = snap(c, idx)  # opens the cache files; read before they are removed
+        _remove_cache(data)
+        start = _cache_files(data)
+        barrier, out = threading.Barrier(p["readers"] + 2), {}
+
+        def reader(k):
+            with ctx.connect(f"rp-cold-r{k}") as r:
+                barrier.wait()
+                a = time.time()
+                us = run.timed(r, writes.TOP10.format(t=t), [qs[k]])
+                out[f"r{k}"] = (a, time.time(), us)
+
+        def vacuum():
+            with ctx.connect("rp-cold-vacuum") as v:
+                barrier.wait()
+                a = time.time()
+                us = run.timed(v, f"VACUUM {t}")
+                out["v"] = (a, time.time(), us)
+
+        ths = [threading.Thread(target=reader, args=(k,)) for k in range(p["readers"])] + [threading.Thread(target=vacuum)]
+        for th in ths:
+            th.start()
+        barrier.wait()
+        for th in ths:
+            th.join()
+        with ctx.connect("rp-cold-after") as a:
+            after = snap(a, idx)
+        va, vb, _ = out["v"]
+        overlapped = sum(1 for k in range(p["readers"]) if out[f"r{k}"][0] < vb and out[f"r{k}"][1] > va)
+        run.us["query"] += [out[f"r{k}"][2] for k in range(p["readers"])]
+        reps.append({"segments_before": before["segments"], "segments_after": after["segments"], "cache_files_at_start": start, "overlapped": overlapped,
+                     "vacuum_us": out["v"][2], "first_query_us": [out[f"r{k}"][2] for k in range(p["readers"])]})
+    run.evidence = {"reps": reps, "min_raced": p["min_raced"]}
     return run.record()
 
 

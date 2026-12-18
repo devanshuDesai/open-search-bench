@@ -80,6 +80,7 @@ PATHS: tuple[Path, ...] = (
     _p("fragmented_in_flight", "flush", "p99", "8 abandoned claims before timing, flushes reused free pages; measure twin: free_runs"),
     _p("fragmented_in_flight", "query", "p50", "the same"),
     _p("fragmented_in_flight", "query", "p999", "the same"),
+    _p("cold_race", "query", "p99", "VACUUM merged the two cold segments into one, a query overlapped it; measure twin: two backends built one chain"),
     _p("vacuum_merge", "vacuum", "p50", "segments.count fell, generation advanced"),
     _p("vacuum_recycle", "vacuum", "p50", "segments kept, the flush after it reused pages; measure twin separates recycled from spare"),
     _p("vacuum_reclaim", "vacuum", "p50", "8 abandoned claims before, metapage.claims 0 after"),

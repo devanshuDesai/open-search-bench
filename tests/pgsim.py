@@ -5,6 +5,7 @@ JSON and pg_relation_size. Not Postgres: it keeps the numbers the cases read con
 import contextlib
 import re
 import threading
+import time
 import types
 
 PAGE = 8000  # usable bytes a pending page holds
@@ -12,7 +13,8 @@ BLOCK = 8192
 
 
 class Sim:
-    def __init__(self, binary="t9", data_dir="/nonexistent", ratio=0.4, capacity=8100):
+    def __init__(self, binary="t9", data_dir="/nonexistent", ratio=0.4, capacity=8100, merge_at=4, delay=0.0):
+        self.merge_at, self.delay = merge_at, delay  # delay: seconds a VACUUM or a query takes
         self.binary, self.data_dir, self.ratio, self.capacity = binary, data_dir, ratio, capacity
         self.threshold, self.blocks, self.free, self.retired = 64 << 20, 2, 0, 0
         self.generation, self.segments, self.seg_bytes, self.excluded, self.seg_rows = 0, 0, 0, 0, 0
@@ -74,7 +76,7 @@ class Sim:
     def vacuum(self):
         if self.pending_rows:
             self.flush()
-        if self.segments >= 4 and "max_merged_segment_size" not in self.reloptions:
+        if self.segments >= self.merge_at and "max_merged_segment_size" not in self.reloptions:
             self.free += self.segments * 6
             self.segments, self.generation = 1, self.generation + 2
         self.free += self.retired
@@ -139,7 +141,7 @@ class SimConn:
                 s.cache_files = 1
         elif sql.startswith("DROP TABLE") or sql.startswith("CREATE TABLE"):
             if sql.startswith("DROP"):
-                t = Sim(s.binary, s.data_dir, s.ratio, s.capacity)
+                t = Sim(s.binary, s.data_dir, s.ratio, s.capacity, s.merge_at, s.delay)
                 t.lock = s.lock
                 s.__dict__.update(t.__dict__)
         elif sql.startswith("INSERT INTO") and "unnest" in sql:
@@ -161,6 +163,7 @@ class SimConn:
             s.deleted += n
             self.rowcount = n
         elif sql.startswith("VACUUM") and "ANALYZE" not in sql:
+            time.sleep(s.delay)
             s.vacuum()
         elif "bitbm25.backend_flushes(), pg_relation_size" in sql:
             self.row = (self.flushes, s.blocks * BLOCK)
@@ -177,6 +180,7 @@ class SimConn:
         elif "SHOW data_directory" in sql:
             self.row = (s.data_dir,)
         elif sql.startswith("SELECT id FROM"):
+            time.sleep(s.delay)
             self.all = []
         elif "pg_backend_pid" in sql:
             self.row = (abs(hash(self.name)) % 100_000,)
