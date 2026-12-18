@@ -1,0 +1,218 @@
+"""bench.pertask over synthetic records (Task 10 Step 4; `pertask_decisions`): R28's verdicts on the
+per-run statistics, the A/A calibration, the evidence checks, the pair order, missing paths and exit
+codes. The records are shaped as writepath.sh's `release_paths` and `static` produce them."""
+
+import json
+import os
+
+import pytest
+
+from bench import pertask, releasepaths, tuples
+
+N = 1000
+TUPLE = "off,off,off,4"
+
+
+def insert_rec(tail, new, *, pair, role, set_, started, binary="t9", tuple_=TUPLE, evidence=None, n=N, smoke=False, commit=None):
+    ev = {"statements": 2 * n, "growth_blocks": n, "new_page_growth": n, "other_growth": 0, "segments": 0, "generation_delta": 0, "flushes": 0, "pending_rows": 2 * n,
+          "start": {"segments": 0, "pending_rows": 0, "claims": 0, "generation": 2}}
+    ev.update(evidence or {})
+    return {"command": "release_paths", "case": "insert", "binary": binary, "tuple": tuple_, "smoke": smoke, "started": started, "invalid": None,
+            "splits": {"tail": [tail] * n, "new_page": [new] * n}, "evidence": ev, "need": {"tail": n, "new_page": n},
+            "labels": {"pt": "c", "group": "insert", "set": set_, "pair": str(pair), "role": role}, "commit": commit or ("h" if role == "head" and set_ == "head" else "b")}
+
+
+def write(tmp_path, recs):
+    for i, r in enumerate(recs):
+        (tmp_path / f"writepath-release_paths-{i}.json").write_text(json.dumps(r))
+
+
+def campaign(tmp_path, aa_ratio, head_ratios, *, base=100.0, new_base=500.0, aa_ratios=None):
+    """An A/A set of 5 pairs and HEAD's pairs, each in R28's order; HEAD's values are base x ratio."""
+    recs, t = [], 0.0
+    aa = aa_ratios or [aa_ratio] * 5
+    for k, ratio in enumerate(aa, 1):
+        for role in pertask.roles(k):
+            t += 1
+            recs.append(insert_rec(base * (ratio if role == "head" else 1), new_base * (ratio if role == "head" else 1), pair=k, role=role, set_="aa", started=t))
+    for k, ratio in enumerate(head_ratios, 1):
+        for role in pertask.roles(k):
+            t += 1
+            recs.append(insert_rec(base * (ratio if role == "head" else 1), new_base * (ratio if role == "head" else 1), pair=k, role=role, set_="head", started=t,
+                                   binary="head@T11" if role == "head" else "t9"))
+    write(tmp_path, recs)
+    return recs
+
+
+def run(tmp_path, group="insert"):
+    paths = [p for p in pertask.PATHS if p.group == group]
+    return pertask.judge(str(tmp_path), "c", paths)
+
+
+def line(lines, key, stat):
+    return next(x for x in lines if x.path == key and x.stat == stat)
+
+
+def test_nine_of_ten_pairs_five_percent_slower_is_a_cost(tmp_path):
+    campaign(tmp_path, 1.0, [1.05] * 9 + [1.0])
+    lines = run(tmp_path)
+    for key in ("insert/tail", "insert/new_page"):
+        for stat in ("p50", "p99"):
+            x = line(lines, key, stat)
+            assert (x.n, x.verdict, x.cost) == (10, "fail", "cost") and x.m == pytest.approx(1.05), x
+    assert pertask.exit_code(lines) == 1
+
+
+def test_one_percent_faster_in_every_pair_passes_at_no_cost(tmp_path):
+    campaign(tmp_path, 1.0, [0.99] * 5)
+    lines = run(tmp_path)
+    assert all((x.verdict, x.cost) == ("pass", "no cost") for x in lines), lines
+    assert pertask.exit_code(lines) == 0
+    x = line(lines, "insert/tail", "p50")
+    assert x.n == 5 and x.U == pytest.approx(0.99) and x.Lo == pytest.approx(0.99) and x.noise == pytest.approx(0.0)
+
+
+def test_unresolved_first_stage_asks_for_n2(tmp_path):
+    campaign(tmp_path, 1.0, [1.0, 1.0, 1.0, 1.0, 1.035])  # U = 1.035 > 1 + tau (F: 1.02), the median is 1.0
+    lines = run(tmp_path)
+    assert line(lines, "insert/tail", "p50").verdict == "needs n2" and pertask.exit_code(lines) == 10
+
+
+def test_a_noisy_calibration_makes_every_path_of_the_set_invalid(tmp_path):
+    campaign(tmp_path, 1.0, [0.99] * 5, aa_ratios=[1.00, 1.01, 0.99, 1.02, 1.40])
+    lines = run(tmp_path)
+    assert all(x.verdict == "invalid" and x.cost == "invalid" for x in lines) and all(x.noise == pytest.approx(0.40) for x in lines)
+    assert pertask.exit_code(lines) == 1
+
+
+def test_a_run_without_its_evidence_is_invalid(tmp_path):
+    recs = campaign(tmp_path, 1.0, [0.99] * 5)
+    bad = next(r for r in recs if r["labels"]["set"] == "head" and r["labels"]["pair"] == "3" and r["labels"]["role"] == "head")
+    bad["evidence"]["growth_blocks"] = 0  # a new_page split with no growth
+    bad["evidence"]["new_page_growth"] = 0
+    write(tmp_path, recs)
+    lines = run(tmp_path)
+    x = line(lines, "insert/new_page", "p50")
+    assert x.verdict == "invalid" and "pair 3 head" in x.note and "contract" in x.note
+    assert pertask.exit_code(lines) == 1
+
+
+def test_an_undersized_run_is_invalid_never_a_pass(tmp_path):
+    recs = campaign(tmp_path, 1.0, [0.99] * 5)
+    for r in recs:
+        if r["labels"]["set"] == "head" and r["labels"]["pair"] == "2" and r["labels"]["role"] == "base":
+            r["splits"]["tail"] = r["splits"]["tail"][:999]  # one under p99's 1,000
+            r["need"]["tail"] = 999
+    write(tmp_path, recs)
+    lines = run(tmp_path)
+    assert line(lines, "insert/tail", "p99").verdict == "invalid" and "undersized: 999" in line(lines, "insert/tail", "p99").note
+    assert line(lines, "insert/tail", "p50").verdict == "pass"  # p50 needs 20; the same run serves it
+    assert pertask.exit_code(lines) == 1
+
+
+def test_a_missing_path_is_reported_and_exits_nonzero(tmp_path):
+    campaign(tmp_path, 1.0, [0.99] * 5)
+    lines = pertask.judge(str(tmp_path), "c", [p for p in pertask.PATHS if p.group in ("insert", "flush_small")])
+    miss = [x for x in lines if x.path.startswith("flush_small")]
+    assert miss and all(x.verdict == "missing" and x.cost == "missing" for x in miss)
+    assert pertask.exit_code(lines) == 1
+    assert "missing" in pertask.table(lines)
+
+
+def test_a_pair_order_that_isnt_r28s_is_refused(tmp_path):
+    recs = campaign(tmp_path, 1.0, [0.99] * 5)
+    heads = [r for r in recs if r["labels"]["set"] == "head"]
+    heads[0]["started"], heads[1]["started"] = heads[1]["started"], heads[0]["started"]  # pair 1 ran base, head
+    write(tmp_path, recs)
+    x = line(run(tmp_path), "insert/tail", "p50")
+    assert x.verdict == "refused" and "not R28's" in x.note
+
+
+def test_a_merge_off_path_runs_the_same_tuple_on_both_sides(tmp_path):
+    recs = campaign(tmp_path, 1.0, [0.99] * 5)
+    for r in recs:
+        if r["labels"]["set"] == "head" and r["labels"]["role"] == "head" and r["labels"]["pair"] == "1":
+            r["tuple"] = "on,off,off,4"
+    write(tmp_path, recs)
+    x = line(run(tmp_path), "insert/tail", "p50")
+    assert x.verdict == "invalid" and "tuples differ" in x.note
+
+
+def test_records_of_the_wrong_binary_or_build_are_refused(tmp_path):
+    recs = campaign(tmp_path, 1.0, [0.99] * 5)
+    recs[-1]["binary"] = "head@T7"
+    write(tmp_path, recs)
+    assert "ran on head@T7" in line(run(tmp_path), "insert/tail", "p50").note
+    recs = campaign(tmp_path, 1.0, [0.99] * 5)
+    recs[-2]["commit"] = "other"
+    write(tmp_path, recs)
+    assert "more than one build" in line(run(tmp_path), "insert/tail", "p50").note
+
+
+def test_smoke_records_count_only_in_a_dry_run(tmp_path):
+    recs = campaign(tmp_path, 1.0, [0.99] * 5)
+    for r in recs:
+        r["smoke"] = True
+        r["need"] = {"tail": 30, "new_page": 30}
+    write(tmp_path, recs)
+    assert line(run(tmp_path), "insert/tail", "p50").verdict == "invalid"
+    paths = [p for p in pertask.PATHS if p.group == "insert"]
+    dry = pertask.judge(str(tmp_path), "c", paths, dry=True)
+    assert line(dry, "insert/tail", "p50").verdict == "pass"
+    assert "DRY RUN" in pertask.table(dry, dry=True)
+
+
+def test_plan_runs_in_r28s_order(tmp_path):
+    runs = pertask.plan("insert", "n1", "c", TUPLE)
+    assert [r["args"][-1].split(",role=")[1] for r in runs] == ["head", "base", "base", "head", "head", "base", "base", "head", "head", "base"]
+    assert [r["side"] for r in runs[:4]] == ["head", "t9", "t9", "head"] and all(r["command"] == "release_paths" for r in runs)
+    aa = pertask.plan("insert", "aa", "c", TUPLE)
+    assert {r["side"] for r in aa} == {"t9"} and len(aa) == 10  # the baseline against itself
+    n2 = pertask.plan("insert", "n2", "c", TUPLE)
+    assert len(n2) == 10 and n2[0]["args"][-1].endswith("pair=6,role=base") and "--case" in n2[0]["args"]
+    assert pertask.plan("static", "n1", "c", TUPLE)[0]["command"] == "static" and "--case" not in pertask.plan("static", "n1", "c", TUPLE)[0]["args"]
+    assert pertask.stages_for("insert") == (5, 10)
+
+
+def test_every_release_path_has_a_sample_size_the_fixture_reaches():
+    for p in pertask.PATHS:
+        if p.command != "release_paths":
+            continue
+        assert p.stat in ("p50", "p99", "p999") and p.split in releasepaths.NEED[p.case]
+        q = max((x.stat for x in pertask.PATHS if x.case == p.case and x.split == p.split), key=lambda s: releasepaths.MIN_OBS[s])
+        assert releasepaths.NEED[p.case][p.split] == q, p
+        assert releasepaths.params(p.case, False)["need"][p.split] >= releasepaths.MIN_OBS[q]
+    assert {p.key for p in pertask.PATHS if p.core} >= {"insert/tail", "insert/new_page", "flush_small/flush", "flush_large/flush", "pending_flush_overflow/flush",
+                                                        "bulk_delete_warm/vacuum", "vacuum_noop/vacuum", "static/warm", "static/fresh"}
+
+
+def test_static_reads_its_queries_and_a_flush_invalidates(tmp_path):
+    recs = []
+    t = 0.0
+    for set_, ratios in (("aa", [1.0] * 5), ("head", [0.99] * 5)):
+        for k, ratio in enumerate(ratios, 1):
+            for role in pertask.roles(k):
+                t += 1
+                v = 100.0 * (ratio if role == "head" and set_ == "head" else 1.0)
+                recs.append({"command": "static", "binary": "head@T11" if role == "head" and set_ == "head" else "t9", "tuple": TUPLE, "smoke": False, "started": t,
+                             "invalid": None, "flushes": 0 if not (set_ == "head" and k == 2 and role == "base") else 1, "labels": {"pt": "c", "group": "static", "set": set_,
+                             "pair": str(k), "role": role}, "commit": "h" if role == "head" and set_ == "head" else "b",
+                             **{side: {"p50_us": v, "samples_us": [v] * 1000} for side in ("warm", "fresh")}})
+    write(tmp_path, recs)
+    x = line(run(tmp_path, "static"), "static/warm", "p99")
+    assert x.verdict == "invalid" and "flushes in a no-flush list" in x.note
+    for r in recs:
+        r["flushes"] = 0
+    write(tmp_path, recs)
+    lines = run(tmp_path, "static")
+    assert {(x.path, x.stat) for x in lines} == {("static/warm", "p50"), ("static/warm", "p99"), ("static/fresh", "p50"), ("static/fresh", "p99")}
+    assert all((x.verdict, x.cost) == ("pass", "no cost") for x in lines)
+
+
+def test_cli_judge_prints_the_ledger_and_returns_the_exit_code(tmp_path, capsys):
+    campaign(tmp_path, 1.0, [1.05] * 9 + [1.0])
+    rc = pertask.main(["judge", "--campaign", "c", "--group", "insert", "--dir", str(tmp_path), "--json", str(tmp_path / "ledger.json")])
+    out = capsys.readouterr().out
+    assert rc == 1 and out.splitlines()[0].split()[:8] == ["path", "statistic", "n", "m", "U", "Lo", "verdict", "cost"]
+    assert "insert/new_page" in out and json.load(open(tmp_path / "ledger.json"))[0]["cost"] == "cost"
+    assert pertask.main(["plan", "--group", "insert", "--stage", "aa", "--campaign", "c", "--tuple", TUPLE]) == 0

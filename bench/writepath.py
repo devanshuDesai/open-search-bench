@@ -96,6 +96,8 @@ def parse(argv: list[str]) -> argparse.Namespace:
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--case", help="release_paths' and reader_release's case (Task 10 Step 4; releasepaths.CASES)")
     ap.add_argument("--param", action="append", default=[], metavar="K=JSON", help="release_paths: override a case size (tuning and smoke; the record's params show it)")
+    ap.add_argument("--label", default="", help="k=v,k=v kept in the record (bench.pertask's campaign, set, pair, role)")
+    ap.add_argument("--commit", default="", help="the installed package's commit, kept in the record")
     ap.add_argument("--runs", type=int, help="insert/update/upsert: runs in this call (default 1: one side of one R28 pair, cold)")
     return ap.parse_args(argv)
 
@@ -1016,9 +1018,11 @@ assert set(HANDLERS) == set(COMMANDS)
 def main(argv: list[str] | None = None) -> int:
     a = parse(sys.argv[1:] if argv is None else argv)
     ctx = Ctx(a)
+    started = time.time()
     rec = HANDLERS[a.command](ctx)
+    labels = dict(kv.partition("=")[::2] for kv in a.label.split(",") if kv)
     rec = {"command": a.command, "binary": a.binary, "tuple": a.tuple, "options": a.options, "smoke": a.smoke, "params": ctx.p, "seed": a.seed,
-           "settings": ctx.settings, **rec}
+           "settings": ctx.settings, "labels": labels, "commit": a.commit, "started": started, "ended": time.time(), **rec}
     text = json.dumps(rec, indent=2, default=str)
     with open(a.out, "w") as f:
         f.write(text + "\n")

@@ -63,6 +63,8 @@ args="$cmd --dsn postgresql://localhost:$PORT/postgres --out $OUT.json --binary 
 [ -n "$TUPLE" ] && args="$args --tuple $TUPLE"
 [ -n "$CASE" ] && args="$args --case $CASE"
 [ -n "$SMOKE" ] && args="$args --smoke"
+COMMIT=$(cat $P/wp.commit 2>/dev/null) || true
+[ -n "$COMMIT" ] && args="$args --commit $COMMIT"
 [ -n "${WRITEPATH_DRY:-}" ] && { echo "$P $BINARY $TUPLE $args"; exit 0; }  # the arguments, no server (tests)
 [ -x $P/bin/postgres ] || { echo "no install at $P: setup.sh install $side${BUILD#release}"; exit 2; }
 mkdir -p $LOGS
