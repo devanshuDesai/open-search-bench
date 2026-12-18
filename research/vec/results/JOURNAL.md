@@ -13501,3 +13501,232 @@ one MEDIUM item, in round 32's run-file change, and LOW items.
 
 **Commits.** pg_proven `f70251d` (the write-map guard, the flush and spool checks, the launcher's skips and signals,
 X73 to X75); open-search-bench `4159096` (the red team's rounds 30 to 33) and this entry.
+
+## P142. No index code runs as another role; every name qualified; vquery bounded; red team rounds 34 to 38 (2026-12-18)
+
+**Why.** Managed Postgres services offer an extension only if its code cannot give a role more rights than the
+service gives it. pg_proven is a C index access method that a superuser installs (`superuser = true`,
+`trusted = false`). Task 228 asked whether it could be marked `trusted = true`, and whether it is safe on a
+managed service as it stands. Five red-team rounds answered, each on the code after the last one's fixes. Each
+fix has a test in `tests/once.py` that fails on the library before the fix.
+
+**Red team round 34** (`research/vec/critics/17-round34.md`; a sub-agent that confirmed each HIGH and MEDIUM item
+on a scratch cluster) found seven HIGH items. Two need no `trusted` flag:
+- *T1: index code ran as the querying role.* pg_proven evaluates an index's expressions and predicate in the
+  query's backend in two places: the pass over the table when a node has no cache, and the one-pass drain (an
+  ordered scan under a filter that keeps almost no rows). A table owner's function in a partial index's predicate
+  then ran with the rights of whoever queried the table. Postgres's own REINDEX, ANALYZE and amcheck switch to the
+  owner for this reason (the CVE-2022-1552 fix).
+- *T2: `proven_verify` cast queries to the column's type*, so a domain's CHECK ran as the caller.
+- *T3 to T7* need `trusted = true`, or a schema that untrusted roles can write: unqualified names in the install
+  script (which runs as a superuser), in a view and in the operator classes could be captured by a role's own
+  objects. T6 bound pg_proven's C functions to a role's type, which made the code read a role's integer as a
+  pointer.
+- *T8 (MEDIUM)*: under `trusted = true` the first installer owns the extension and can `DROP EXTENSION ...
+  CASCADE`, which drops every role's proven indexes. *T10 (MEDIUM)*: any role could crash the server with a
+  `vquery` of 3,000,000 nested `AND NOT`s (a stack overflow). *T11 (MEDIUM)*: one table owner could hold the
+  server's one automatic-REINDEX runner.
+- *Control:* on the library before the fixes (d32ee325), X76 failed in each part. The owner's predicate ran 20,000
+  times as the superuser `bench`, and the predicate made the owner a superuser. The deep `vquery` restarted the
+  server.
+
+**Red team round 35** (`research/vec/critics/18-round35.md`) tested round 34's fixes and found ways around them.
+- *U1:* `JSON_VALUE(... RETURNING a_domain)` in a predicate runs the domain's CHECK with no function in the
+  expression tree, so a check that looked only at functions passed it. Trusted code now has only expression nodes
+  pg_proven knows, and a superuser must own each function they call and each type they produce, domains included.
+- *U2:* an operator that a role put in pgvector's schema for a domain key could be chosen by the check functions.
+  They now cast a domain key to the operator class's type, so the operator is found by exact types.
+- *U3:* round 34's first fix ran the owner's code as the owner inside the querying session. The owner's code could
+  then read that session's open cursors and settings. Now another role's query never runs untrusted index code:
+  the drain is not used, and the pass over the table raises an ERROR that says the rebuild worker is making the
+  cache. That worker runs the code as the owner in a session of its own.
+- *U5, U6, U8, U10:* a renamed schema, a dictionary's cast, the REINDEX runner held through its pauses, and
+  `vquery` memory (`'a' || repeat(' OR a', 800)` on 20,000 rows took 485 MB). Each is fixed; see the commit.
+- *N1 (Postgres, not pg_proven):* the planner evaluates an immutable function in an index predicate with constant
+  arguments while it plans, in the querying session, for any index type. We told the user and did not report it
+  upstream.
+- *Control:* X77 failed on the round 34 library and passed on the round 35 library.
+
+**Red team round 36** (`research/vec/critics/19-round36.md`) found no way past the role checks, but several gaps
+beside them.
+- *V2 (not changed):* a role that can rename pg_proven's schema can do so while a PL/pgSQL function of pg_proven's
+  runs, and put its own objects under the old name. PL/pgSQL looks names up as it runs, so a check at the start of
+  a call cannot hold for the whole call. The README now states the trust model: pg_proven trusts superusers, the
+  database owner, and any role that can create objects in, or rename, pg_proven's or pgvector's schema. It protects
+  every other role.
+- *V4, V5, V14:* the check functions cast query arrays of another type with that type owner's cast, `vquery` read a
+  view as its dictionary (a view's functions run as its reader), and `proven_calibrate` read tables with row
+  security. Each is now refused.
+- *V6 to V8:* the sets that `vquery`'s operators make were not counted, a 10 MB query text was split, and names
+  were found by a scan of the list. The sets now count against the budget, a text over 64 KB is refused, and names
+  are found through a hash table.
+- *V10:* a superuser that did `SET ROLE` to the owner ran the owner's index code with no restriction. The owner's
+  code now runs in a security-restricted operation, as Postgres's maintenance runs it, so it cannot change role.
+- *N2 (Postgres, not pg_proven):* while the planner estimates a partial index's selectivity, it calls the
+  predicate's operator functions on the column's statistics, with no constant needed; `EXPLAIN` alone is enough.
+  We told the user and did not report it upstream.
+- *Control:* on the round 35 library X78 failed on each of its four Rust fixes: a query over 392 groups answered
+  with a peak of 935 MB (now an ERROR at 222 MB), a 10 MB query text was split, and the table owner became a
+  superuser through `SET ROLE`.
+- X78 also caught a fault in our V1 fix: `vquery(text, regclass)` failed on a valid table, because the query's
+  result columns had no names.
+
+**Red team round 37** (`research/vec/critics/20-round37.md`; code review only) rated no item HIGH and found no
+privilege escalation. We tested its items, and one of them was an escalation.
+- *W1 (MEDIUM): the `vquery` budget was per scan.* A `==>` scan with no ORDER BY keeps its list of rows until it
+  ends, so a statement of 170 such scans held 170 budgets. Now the rows that every `==>` scan of the session holds
+  count against each new query's budget, through a per-session counter. Sets are counted as they grow, with
+  fallible allocation, so a failed allocation is an ERROR and not an abort of the backend.
+- A first test of W1 showed that Postgres rescans every index scan as the plan starts (`ExecInitIndexScan` and
+  `ExecInitBitmapIndexScan` with no run-time keys). So each branch of a UNION ALL built its list before the first
+  row was fetched, and the bitmap branches got the ERROR too. A scan with no ORDER BY now builds its list at its
+  first fetch. A bitmap scan lets go of its list once the bitmap holds it.
+- *W2 (MEDIUM): `vquery` copied every name and vector at each use.* It now reads only the vectors that the query
+  uses, compares names where they lie in the array, and reads the text's size from its header before it copies
+  the text. On 50,000 names, 100 checks of `'n1 AND n2'` took 1.38 s on the round 36 library and 0.09 s now. A side
+  effect: a zero vector under cosine is refused only if the query uses it.
+- *W3 (rated LOW): the drain checked its role only when the scan began.* A cursor can change hands. On the round 36
+  library (4d2dd947) X79 showed an escalation: a superuser did `SET ROLE` to the owner, opened a cursor, fetched one
+  row, did `RESET ROLE` and fetched the rest. The drain then ran the owner's predicate as the superuser 31,263
+  times, and the predicate made the owner a superuser. The drain now checks the role before each pass.
+- *W4:* the drain did not undo settings that the owner's code changed (the predicate left `search_path` set to the
+  owner's schema). It now restores them after each pass, as `index_build` does. It does not restrict `search_path`
+  as `index_build` does, because the query's own quals run in the same pass and must read names as the executor
+  reads them.
+- *W5:* `proven_calibrate` skipped its type check when its first argument was not a proven index, and cast the
+  queries to text. It now refuses.
+- *X79* (new) checks each item. On the round 37 library (1e5fd01f) it passed: the 170th index scan raised "more
+  rows than work_mem allows ... 16600000 held by other ==> scans and keys of this session", with a peak of 309 MB;
+  in the same session one scan then returned 100,000 rows and 150 scans returned 15,000,000; a bitmap plan of 170
+  branches returned 17,000,000. On the round 36 library it failed on W1 to W4 (W5 is SQL only, so the new SQL fixes
+  it on either library).
+
+**Red team round 38** (`research/vec/critics/21-round38.md`; code review only, against the round 37 library
+1e5fd01f) found no wrong row, no crash in normal use and no privilege escalation. It found two MEDIUM and five LOW
+items, all about memory and the order of work. We confirmed each in the code and fixed each.
+- *MEDIUM 1:* a query of one term (`t1`, `(t1)`, `t1 OR t1`, the commonest kind) copied its rows out of the set it
+  had read, with an allocation that the budget did not count and that aborts the backend if it fails. It now moves
+  them out.
+- *MEDIUM 2 (from before round 34):* the queries of an `==> ANY` key were read with allocations that the budget did
+  not count. Now each key's queries count against the session's budget for as long as the scan keeps them, each
+  query is read in a memory context that is emptied after it, and the lists of an array's elements and of a key's
+  values are made with fallible allocation.
+- *LOW 1:* round 37's lazy list took the node's table pass when the plan started (no cache), so a cursor opened
+  and not fetched from held a pass. It now takes the pass at its first fetch. *LOW 2:* a list made from the table
+  did not count for later `==>` queries; it now does. *LOW 3:* a bitmap scan of every page no longer checked its own
+  rows for damage after round 37; it does again. *LOW 4 (from before round 34):* NULLs in a vquery's names or
+  vectors were dropped, and the name after a NULL was paired with another name's vector; the index and the operator
+  agreed, so no answer was wrong. A NULL is now refused. *LOW 5:* EXPLAIN counted a drain that the role check had
+  refused; it no longer does. Its other notes are in the README.
+- *X80* (new) checks MEDIUM 2, LOW 1 and LOW 4, and that one-term queries give a sequential scan's rows. On the
+  round 38 library (92a6e7b9) it passed. A UNION ALL of 25 bitmap scans of `==> ANY($1)`, with $1 an array of
+  100,000 queries (10 MB), raised "the queries of this ==> key take more memory than work_mem allows (627223
+  entries of 16 bytes, 16150000 held by other ==> scans and keys of this session ...)" after 3.7 s. In the same
+  session a scan of all 100,000 rows then answered. With no cache and the rebuild under way, a cursor declared and
+  not fetched from held no pass: another session's ordered scan answered in 0.02 to 0.03 s with a sequential scan's
+  rows, and the cursor's rows were a sequential scan's too.
+- The backend's peak in that statement was 1,683 MB (1,924 MB before we read each query in its own memory
+  context), against at most 256 MB (16,777,216 entries of 16 bytes) that the budget counts. Most of the rest is Postgres's, before pg_proven runs: the
+  planner copies a large constant array for each scan. `EXPLAIN (MEMORY)` showed 654 MB of planning memory for the
+  25 scans, and `EXPLAIN` alone, which runs no pg_proven scan code, peaked at 2,860 MB. The README says so.
+- A first X80 used plain index scans. It ran to its 120 s timeout with no ERROR (peak 1,209 MB): a plain index
+  scan reads its queries at its first fetch, so each branch ran its 100,000 searches before the next branch read
+  its queries. That is slow, not unbounded, and a statement_timeout ends it. X80 now uses bitmap scans, where every
+  branch reads its queries as the plan starts.
+- X80 does not measure MEDIUM 1's memory; it checks only that the rows are right. We did not run X80 on the round
+  37 library.
+
+**Not changed, with the reason.**
+- *`trusted = true` is not offered.* Postgres makes a trusted extension's first installer its owner, and that role
+  can then drop every role's proven indexes with `DROP EXTENSION ... CASCADE` (T8). pgvector 0.8.7's control file
+  does not set `trusted` either. A managed service's allowlist installs such extensions for its users.
+  The fixes above make it safe to allowlist: no table owner's code runs as another role, and no role's objects
+  capture pg_proven's calls, outside the stated trust model.
+- *V2* (above): closing it would take the PL/pgSQL functions rewritten in C.
+- *N1, N2* (core Postgres): the README tells users not to query tables whose indexes untrusted roles define with a
+  superuser's session.
+- *U7, U9, V9, V13:* a slow or lock-holding index can hold a REINDEX runner, a rebuild worker or both fold workers.
+  No answer is wrong; other indexes wait or fold for themselves. The README says how to find and end such a worker.
+- *V11:* the owner test is exact. A member of the owning role gets no drain, and no pass over the table while no
+  cache exists.
+- *V12:* trusted code includes superuser-installed extensions' SQL functions that look names up in the caller's
+  `search_path`. Core Postgres and pgvector have none that an index can use.
+- The engine's own list for one name in a `==>` scan is not counted against the budget before it is made. It holds
+  at most the index's rows. The sets of `AT LEAST` and a growing set can hold about twice the rows the budget
+  counts while they grow.
+- Postgres's planner memory for a statement with a large constant array (above).
+- No fix costs search speed: they touch the install script, the check functions, `vquery`, and the paths that
+  already read the whole table.
+
+**The gate (library 92a6e7b9).**
+- `tests/once.py` passed 299 of 299 checks on Postgres 18.7. Before the whole suite, the round set and the
+  tests near the changed code (31 checks: P3/P4, Q1c, Q3, Q4, Q6, V6, V8, V9, X15, X16, X19, X42, X49 and X76 to
+  X80) passed on the same library.
+- On Postgres 17.12, 292 passed, 2 were skipped (P3/P4 need the 0.2.0 library, built for 18 only; X68 needs a
+  Postgres 18 hook), and X79 failed. The fault was in the test: X79 (e) looked for the "Proven Table Passes" line
+  in EXPLAIN, and Postgres 17 has no hook to print it. Its other checks held on 17: `search_path` came back
+  unchanged, and role b did not become a superuser. X79 (e) now counts the predicate's calls in the
+  transaction; it passed on 17 and 18 (20,000 calls, `search_path` unchanged).
+- `sql/check.sql` ran to its end on 18 (with and without the preload library) and on 17, with no false line.
+- The fuzzer ran 15 minutes on 115 tables: 11,125 comparisons, 6,393 of them judged by the exact rule. It
+  saved 5 failures: 4 of the known class K4 (an approximate scan under a LIMIT returns fewer rows than qualify),
+  and 1 "wrong rows" case at `proven.recall` 0.9, judged by the exact rule because its plan used only proven
+  bitmap scans. The minimized case failed in each of 6 replays, on this library and on the library before round
+  34 (d32ee325) alike. The rows that differed had NULL embeddings: 310 rows passed the filter, and `LIMIT 300`
+  ended among rows of NULL distance, whose order Postgres does not set. The fuzzer left rows tied with the last
+  one out of its comparison only when the last distance was a number. It now treats a NULL or NaN boundary as a
+  tie too, and the case passes. Its reproducer also lacked the connection for writes made inside an earlier
+  cursor step; that is fixed.
+
+**The managed-service profile.**
+Task 229 asked whether pg_proven works in the setup a managed Postgres service would allow: the library not in
+`shared_preload_libraries`, and the cache on a local disk that a new instance gets empty. `$S/profile229b.sh`
+ran two profiles on pg-fold (Postgres 18.7, Cohere 1M as `halfvec(768)`, library `92a6e7b9`), in turn:
+- P (preload): `shared_preload_libraries = 'vchord,pg_proven'`, `proven.preload = on`, the cache in
+  `$PGDATA/pg_proven`.
+- M (managed): the library loaded at first use, `proven.cache_dir` on a volume of its own (ext4 on a loop
+  device, 1.5 GB).
+
+The first run (`profile229.sh`) used one data directory for both profiles. An M start found the cache in
+`proven.cache_dir` and removed the copy in `$PGDATA/pg_proven`, so each P start after it rebuilt the cache
+while the clock ran. The second run puts the cache where each profile looks before each start. Only the
+second run is reported.
+
+| Step | P (preload) | M (managed) |
+|---|---|---|
+| Cache file gone (a new instance, empty disk): time to the first fast search | 19.9 s | 20.6 s |
+| ... searches slow (over 50 ms) in that time, and the worst | 18 of 38, 1,155 ms | 17 of 37, 1,366 ms |
+| Restart, page cache warm: first search on the first connection (2 runs) | 219, 181 ms | 438, 211 ms |
+| ... first search on connections 2 to 20 (median, 2 runs) | 3.98, 4.07 ms | 4.95, 5.04 ms |
+| Restart, page cache dropped: first search on the first connection (1 run) | 2,061 ms | 793 ms |
+| Steady, recall target 0.95: q/s at 1, 4, 8, 64 clients (mean of 2 runs) | 1,366, 6,570, 6,276, 5,464 | 1,386, 6,900, 6,643, 5,748 |
+| Steady, recall target 0.99 | 907, 4,331, 4,247, 3,830 | 937, 4,595, 4,422, 3,949 |
+| Steady, exact | 43, 193, 189, 197 | 44, 197, 201, 203 |
+| p99 at 64 clients, target 0.95 (2 runs) | 28.4, 25.2 ms | 25.2, 25.8 ms |
+| Recall measured at targets 0.95, 0.99, 1 | 0.9711, 0.9945, 0.9997 | the same |
+| Backend anonymous memory | 6.7 to 7.0 MB | the same |
+| Cache rebuilds during the steady passes | 0 | 0 |
+
+What it shows:
+- Without the preload, a new connection's first search costs about 1 ms more: the backend loads the library
+  and maps the cache. The first connection after a restart paid 30 to 220 ms more (2 runs).
+- The gap after the cache is lost is the same in both profiles, about 20 s at 1M rows. The rebuild from the
+  table sets it, not the preload.
+- Steady searches were not slower without the preload. M was 1% to 6% faster in the means. The first P run
+  was the slowest of the four runs, and in the second pair the difference was -2% to +4%. I do not know the
+  cause, and I do not claim that M is faster.
+- With the page cache dropped, the first search took 2.1 s in P and 0.8 s in M (1 run each). In P,
+  `proven.preload` starts to read the 768 MB cache when the server starts, and the first search may wait on
+  that read; this run does not show the cause.
+- So the two controls a managed service needs (no preload, a separate cache volume) cost about 1 ms on each
+  new connection and nothing in steady state. What still stops a managed service is its own review:
+  pg_proven keeps `trusted = false` (task 228), and the provider must build and ship its C library.
+
+**Still open.**
+- The items above that are not changed, V2, N1 and N2.
+- The earlier open items in P141.
+- Out of reach here: a real managed service's allowlist review, more than one real machine, more than 10M rows,
+  Citus.
+
+**Commits.** pg_proven `8f37395` (rounds 34 to 38 and X76 to X80); open-search-bench `363715e` and `bdac09f` (rounds
+34 and 35), `869986f` (rounds 36 to 38) and this entry.
