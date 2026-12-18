@@ -175,8 +175,8 @@ def test_smoke_args():
     full = {c: writepath.params(c, smoke=False) for c in writepath.COMMANDS}
     smoke = {c: writepath.params(c, smoke=True) for c in writepath.COMMANDS}
     assert set(writepath.COMMANDS) == {"insert", "update", "upsert", "firstuse", "sparse", "copy", "build", "static", "policy", "vacuum",
-                                       "widevacuum", "waits", "outcomes", "neighbours", "concurrent", "disk", "release_paths"}
-    assert smoke["release_paths"] == full["release_paths"] == {}  # its sizes are the case's (releasepaths.params)
+                                       "widevacuum", "waits", "outcomes", "neighbours", "concurrent", "disk", "release_paths", "reader_release", "extending_readers", "cold_race"}
+    assert all(smoke[c] == full[c] == {} for c in ("release_paths", "reader_release", "extending_readers", "cold_race"))  # its sizes are the case's (releasepaths.params)
     for c in ("insert", "update", "upsert"):
         assert smoke[c] == {"runs": 1, "statements": 200, "analyzers": 2, "warmup": 200}
         assert full[c] == {"runs": 1, "statements": 2000, "analyzers": len(analyzers.SHIPPED), "warmup": 200}  # one cold run per call (R28's pair)
@@ -384,7 +384,7 @@ def test_rows_executable():
     names = [r.name for r in tuples.ROWS]
     assert len(names) == len(set(names))
     for r in tuples.ROWS:
-        assert r.cls in ("I", "B", "F", "G", "C") and r.kind in ("limit", "rate", "zero", "cost"), r.name
+        assert r.cls in ("I", "B", "F", "G", "C") and r.kind in ("limit", "rate", "zero", "cost", "ceiling"), r.name
         assert r.exposure and r.statistic and r.baseline, r.name
         assert r.build in ("release", "measure"), r.name
         assert r.applies(K0) in (True, False) and r.invalid({}) is None
@@ -421,12 +421,25 @@ def good_pairs(r, q=1.0):
     return pairs_of([q] * n) if r.lower_is_better else [(1.0, 1.0 / q)] * n
 
 
+def ceiling_runs(ev, t, reps=None, events=0, exposure=100, digests=DIG, role="candidate"):
+    """The publication ceiling's identified runs for repetitions 1..n1 (or `reps`): each (0, 100) unless `events` says otherwise."""
+    r = tuples.ROW["publish_busy_rate"]
+    for rid in tuples.ceiling_runs(t, reps or tuples.stages(r)[0], digests.release):
+        pair = ((0, 0), (events, exposure))
+        ev.add(tuples.Member(digests=tuples.member_digests(digests, r.build, "self"), settings=tuples.settings_of(t, threshold=r.threshold), workload=rid.workload,
+                             seed=rid.seed, baseline="self", fsync=rid.fsync, role=role, tuple_=t, row=r.name, pairs=(pair,), decision=tuples.decide(r, [pair]),
+                             run_id=rid))
+
+
 def judge(ev, t, role="candidate", q=None, digests=DIG, rows=None):
     """Every member `t` needs as `role`: each applicable row's cases, against its baselines, at
     its fsync settings; ratio rows at 1.0 unless `q` names another ratio for a row key."""
     q = q or {}
     for r in tuples.ROWS:
         if not r.applies(t) or (rows is not None and r.name not in rows):
+            continue
+        if r.kind == "ceiling":
+            ceiling_runs(ev, t, digests=digests, role=role)
             continue
         for key in tuples.keys(r):
             for b in tuples.baselines(r, role, t):

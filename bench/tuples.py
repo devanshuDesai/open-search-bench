@@ -110,6 +110,10 @@ def _m_on(t: Tuple) -> bool:
     return t.merge
 
 
+def _m_off(t: Tuple) -> bool:
+    return not t.merge
+
+
 def _m_off_a_on(t: Tuple) -> bool:
     return t.analyzed and not t.merge
 
@@ -170,7 +174,7 @@ class Row:
     name: str
     cls: str  # I, B, F, G, C (R28)
     lower_is_better: bool
-    kind: str  # "limit" | "rate" | "zero" | "cost"
+    kind: str  # "limit" | "rate" | "zero" | "cost" | "ceiling" (events / exposure over identified runs against an absolute limit)
     limit: float | None  # the spec's L; None = n/c (L = 1)
     applies: Callable[[Tuple], bool]
     exposure: str
@@ -194,7 +198,9 @@ OTHER_ANALYZERS = tuple(a.name for a in analyzers.SHIPPED if a.name != "standard
 EVERY_ANALYZER = tuple(a.name for a in analyzers.SHIPPED)
 READER_CLASSES = ("top10", "count", "aggregate", "ordered", "rescoring", "during_inserts")
 READS = ("top10", "count")
-OUTCOMES = ("merges", "no_run", "deferred_planning", "skipped_busy", "output_over_cap", "interrupted")
+OUTCOMES = ("merges", "no_run", "deferred_planning", "skipped_busy", "output_over_cap", "interrupted", "publish_busy")
+RELEASE_OUTCOMES = tuple(o for o in OUTCOMES if o != "publish_busy")  # publish_busy is reached through the measure build's gate: its own rows
+READER_CASES = ("empty", "fragmented", "pressure")
 PATHS = ("10", "100", "500", "1000")
 BOTH = (False, True)
 GOAL = {"fsyncs": BOTH, "samples": (4, 8)}  # a goal-run row: screened and judged at both fsync settings
@@ -229,13 +235,31 @@ ROWS: list[Row] = [
     _r("at_flush_max", "G", True, "limit", None, _always, "transaction", "max", "w0", **GOAL),
     _r("at_merge_p99", "G", True, "limit", None, _m_on, "transaction", "p99", "w0", **GOAL),
     _r("at_merge_max", "G", True, "limit", None, _m_on, "transaction", "max", "w0", **GOAL),
-    _r("outcome_p99", "F", True, "limit", None, _m_on, "statement", "p99", "w0", cases=OUTCOMES, threshold=MIN_THRESHOLD),
-    _r("outcome_max", "F", True, "limit", None, _m_on, "statement", "max", "w0", cases=OUTCOMES, threshold=MIN_THRESHOLD),
+    _r("outcome_p99", "F", True, "limit", None, _m_on, "statement", "p99", "w0", cases=RELEASE_OUTCOMES, threshold=MIN_THRESHOLD),
+    _r("outcome_max", "F", True, "limit", None, _m_on, "statement", "max", "w0", cases=RELEASE_OUTCOMES, threshold=MIN_THRESHOLD),
+    # publish_busy: the statement's completion from the publication gate's release (W0m: from its start), measure builds (R29's schedule)
+    _r("publish_busy_p99", "F", True, "limit", None, _m_on, "statement", "p99", "w0", build="measure", threshold=MIN_THRESHOLD),
+    _r("publish_busy_max", "F", True, "limit", None, _m_on, "statement", "max", "w0", build="measure", threshold=MIN_THRESHOLD),
+    _r("outcomes_deterministic", "C", True, "zero", None, _m_on, "run", "outcomes missed", "w0", build="measure", threshold=MIN_THRESHOLD),
+    # the publication ceiling: publish_busy / (merges + refused + publish_busy) over every run of the tuple that reads backend_merges
+    _r("publish_busy_rate", "C", True, "ceiling", 0.01, _m_on, "publication", "count", "self", samples=(4, 8), classify_cost=False),
     _r("attempts_refused_errored", "C", True, "zero", None, _m_on, "attempt", "count", "w0", threshold=MIN_THRESHOLD),
     # waiting statements, matched contention (R29)
     _r("waiting_threshold", "F", True, "limit", None, _always, "statement", "completion - release", "w0", build="measure", cases=("p50", "p99", "max"), threshold=MIN_THRESHOLD),
     _r("waiting_extend", "F", True, "limit", None, _always, "statement", "completion - release", "w0", build="measure", cases=("p50", "p99", "max"), threshold=MIN_THRESHOLD),
     _r("waiting_publication", "F", True, "limit", None, _m_on, "statement", "completion - release", "w0", build="measure", cases=("p50", "p99", "max"), threshold=MIN_THRESHOLD),
+    # readers beside extending claims (I44, I45): the measure build attributes (queries overlapping an extension window of the intended kind),
+    # the release twin confirms on the shipped binary (every query counts, no window exists); a tuple is eligible only if both pass
+    *[_r(f"{pre}_{stat}_{base}", "G", True, "limit", None, pred, "query", stat, bl, build=build, cases=READER_CASES, threshold=MIN_THRESHOLD)
+      for pre, build in (("extending_reader", "measure"), ("reader_release", "release"))
+      for base, bl, pred in (("w0", "w0", _m_on), ("control", "control", _m_on))
+      for stat in ("p999", "max")],
+    *[_r(f"{pre}_flush_{stat}", "G", True, "limit", None, _m_off, "query", stat, "w0", build=build, cases=READER_CASES, threshold=MIN_THRESHOLD)
+      for pre, build in (("extending_reader", "measure"), ("reader_release", "release")) for stat in ("p999", "max")],
+    # the cold cache race (Task 11's driver): cold queries and a manual VACUUM building one file at once
+    _r("cold_race_p99", "F", True, "limit", None, _always, "query", "p99", "w0", threshold=MIN_THRESHOLD),
+    _r("cold_race_max", "F", True, "limit", None, _always, "query", "max", "w0", threshold=MIN_THRESHOLD),
+    _r("cold_race_unlinked_bytes", "C", True, "zero", None, _always, "session", "bytes", "w0", build="measure", threshold=MIN_THRESHOLD),
     # index WAL per row (R26)
     _r("index_wal_merge_off_on", "B", True, "limit", 1.10, _m_off_a_on, "row", "bytes", "w0", _invalid("wal"), samples=(4, 8)),
     _r("index_wal_merge_off_on_positions", "B", True, "limit", 1.25, _m_off_a_on, "row", "bytes", "w0", _invalid("wal"), samples=(4, 8)),
@@ -291,7 +315,7 @@ ROWS: list[Row] = [
        classify_cost=False),
     _r("widewrite_at_merge_p99", "G", True, "limit", None, _m_on, "transaction", "p99", "w0"),
     _r("widewrite_footprint", "B", True, "limit", None, _m_on, "writer", "peak", "w0+budget", samples=(4, 8), classify_cost=False),
-    _r("mapped_cache_storage", "B", True, "limit", None, _m_on, "backend", "bytes", "w0", build="measure", samples=(4, 8), threshold=MIN_THRESHOLD),
+    _r("mapped_cache_storage", "B", True, "limit", None, _always, "backend", "bytes", "w0", build="measure", samples=(4, 8), threshold=MIN_THRESHOLD),
     # direct W0 costs (R27, I24)
     _r("direct_writers_footprint", "B", True, "cost", None, _always, "writer", "peak", "w0", samples=(4, 8), cases=("each", "summed")),
     _r("direct_wide_footprint", "B", True, "cost", None, _always, "writer", "peak", "w0", samples=(4, 8)),
@@ -312,7 +336,8 @@ G2 = _r("G2", "G", True, "goal", None, _always, "transaction", "insert p99 ms", 
 G2_MS = 50.0
 
 # the rows a merge-on tuple's merge-off control is judged on (R26)
-CONTROL_ROWS = ["index_wal_merge_off_on", "index_wal_merge_off_on_positions", "index_wal_merge_off_off"]
+CONTROL_ROWS = ["index_wal_merge_off_on", "index_wal_merge_off_on_positions", "index_wal_merge_off_off",
+                "extending_reader_flush_p999", "extending_reader_flush_max", "reader_release_flush_p999", "reader_release_flush_max"]
 # the neighbour rows (R17): the goal run at fsync off, single-row statements under the threshold
 # policy, the static list, a top-10 and a count read during inserts, manual VACUUM, COPY
 NEIGHBOUR_ROWS = ["achieved_rows_s", "lateness_p99", "incomplete", "backlog", "at_flush_p99", "at_flush_max", "policy_single_row", "static_p50",
@@ -395,6 +420,13 @@ def decide(row: Row, pairs, calibrated: str = "valid", limit: float | None = Non
     L = limit if limit is not None else (row.limit if row.limit is not None else 1.0)
     tau = TAU.get(row.cls, 0.0)
     bad = Decision(L, tau, len(pairs), None, None, None, "invalid", "invalid")
+    if row.kind == "ceiling":  # one pair, ((0, 0), (events, exposure)): zero exposure is missing, never a pass
+        he, hx = pairs[0][1] if pairs and pairs[0][1] is not None else (None, None)
+        if hx is None or he is None or hx <= 0:
+            return bad
+        rate = he / hx
+        ok = rate <= L + EPS
+        return Decision(L, 0.0, 1, rate, rate, rate, "pass" if ok else "fail", "no cost" if ok else "cost")
     if calibrated != "valid" or not pairs or any(b is None or h is None for b, h in pairs):
         return bad
     if row.kind in ("rate", "zero"):
@@ -441,6 +473,44 @@ class Digests:
 
 
 @dataclass(frozen=True)
+class RunId:
+    """One run of a workload (C23, I17): `variant` names the schedule, since the goal, autovacuum and mixed-reader runs all come from one
+    command (`writes`); `build` is the evidence set's release digest; `repetition` counts from 1."""
+
+    workload: str
+    variant: str
+    seed: int
+    fsync: bool
+    build: str
+    repetition: int
+
+
+@dataclass(frozen=True)
+class RunSpec:
+    workload: str
+    variant: str
+    fsyncs: tuple[bool, ...]
+    seeds: tuple[int, ...] = (0,)
+
+
+# the runs the publication ceiling reads: every non-injected run that reads backend_merges (R28). The waits schedule and the outcome
+# workload are out (their holders are injected); the release readers' runs read backend_merges and are in (finding 13).
+CEILING_RUNS = (
+    RunSpec("writes", "goal", BOTH),
+    RunSpec("writes", "autovacuum", (False,)),
+    RunSpec("writes", "mixed_readers", (False,)),
+    RunSpec("reader_release", "empty", (False,)),
+    RunSpec("reader_release", "pressure", (False,)),
+)
+
+
+def ceiling_runs(t: "Tuple", n: int, build: str) -> list[RunId]:
+    """The identities the ceiling row declares for repetitions 1..n on the release build `build`: each workload and variant at each of its
+    seeds and fsync settings."""
+    return [RunId(s.workload, s.variant, seed, fsync, build, k) for k in range(1, n + 1) for s in CEILING_RUNS for seed in s.seeds for fsync in s.fsyncs]
+
+
+@dataclass(frozen=True)
 class Member:
     digests: Digests
     settings: frozenset
@@ -453,6 +523,7 @@ class Member:
     row: str
     pairs: tuple
     decision: Decision
+    run_id: RunId | None = None  # a ceiling row's member is one run, named; None for every other row
 
 
 def _tup(x):
@@ -469,7 +540,7 @@ def _from_json(line: str) -> Member:
     d = json.loads(line)
     return Member(digests=Digests(**d["digests"]), settings=frozenset(tuple(x) for x in d["settings"]), workload=d["workload"], seed=d["seed"],
                   baseline=d["baseline"], fsync=d["fsync"], role=d["role"], tuple_=Tuple(**d["tuple_"]), row=d["row"], pairs=_tup(d["pairs"]),
-                  decision=Decision(**d["decision"]))
+                  decision=Decision(**d["decision"]), run_id=RunId(**d["run_id"]) if d.get("run_id") else None)
 
 
 def member_digests(d: Digests, build: str, baseline: str) -> Digests:
@@ -547,6 +618,43 @@ class Evidence:
         return None
 
 
+def _runs(self: "Evidence", t: Tuple, key: str, role: str = "candidate", baseline: str = "self") -> dict[RunId, Member]:
+    """The members of a ceiling row by run identity: the ones whose digests and settings match this evidence set's. Two members of one
+    identity with the same counters are one run (a re-append); with different counters, ValueError names the identity."""
+    self._sync()
+    r = row_of(key)
+    want, out = settings_of(t, "", r.threshold), {}
+    for f in r.fsyncs + tuple(x for x in BOTH if x not in r.fsyncs):
+        for m in self._index.get((t, key, role, baseline, f), ()):
+            if m.run_id is None or not self._matches(m, want, r.build, False):
+                continue
+            if m.run_id in out and out[m.run_id].pairs != m.pairs:
+                raise ValueError(f"two records of run {m.run_id} disagree: {out[m.run_id].pairs} and {m.pairs}")
+            out[m.run_id] = m
+    return out
+
+
+Evidence.runs = _runs  # type: ignore[attr-defined]
+
+
+def ceiling_decision(ev: "Evidence", t: Tuple, row: Row, amendments=()) -> Decision | None:
+    """The publication ceiling's decision, or None while it is missing. Which stage is judged is recorded by what the set holds: with any
+    run past the first stage's repetitions the second stage is judged, and then every identity of the second stage must be present (a
+    passing first stage never stands in for a second one that is incomplete); else the first stage's. Each identity is summed once; the
+    amended limit, if any, applies to the sums."""
+    n1, n2 = stages(row)
+    runs = ev.runs(t, row.name)
+    stage = n2 if any(i.repetition > n1 for i in runs) else n1
+    want = ceiling_runs(t, stage, ev.digests.release)
+    if any(i not in runs for i in want):
+        return None
+    events = sum(runs[i].pairs[0][1][0] for i in want)
+    exposure = sum(runs[i].pairs[0][1][1] for i in want)
+    lim = _amended(row, row.name, amendments)
+    d = decide(dataclasses.replace(row, limit=lim) if lim is not None else row, [((0, 0), (events, exposure))])
+    return dataclasses.replace(d, n=stage)
+
+
 @dataclass(frozen=True)
 class Approval:
     tuple_: Tuple
@@ -599,6 +707,15 @@ def _state(ev: Evidence, t: Tuple, role: str, approvals=(), amendments=(), optio
     known, eligible, cost_free, failed = True, True, True, False
     n1_floor = t in (K0, K0R)  # screening never removes K0 or K0r
     for r, key, b, f in _needs(t, role):
+        if r.kind == "ceiling":  # the identified runs' sums, never one member's stored decision
+            d = ceiling_decision(ev, t, r, amendments)
+            if d is None or d.verdict == "invalid":
+                known = cost_free = False
+                eligible = False
+            elif d.verdict in ("fail", "ineligible"):
+                eligible = cost_free = False
+                failed = True
+            continue
         m = ev.get(t, key, role, b, f, options)
         if m is not None and n1_floor and r.kind in ("limit", "cost") and m.decision.n < stages(r)[0]:
             m = None
@@ -826,14 +943,18 @@ def confirmation_set(choice: Choice, ev: Evidence) -> list[Planned]:
 T3 = {"measure_count_passes", "measure_count_corrections", "measure_pending_counters", "measure_heap_scope", "measure_pending_ids",
       "measure_page_accounting", "measure_manifest_state", "measure_waits", "measure_hold_structure_lock", "measure_scratch_peak"}
 T4 = {"measure_pending_peaks", "measure_single_reference"}
+# measure_extension_windows' columns, the same on W0m and head (I15, I44, RC-I20)
+EXTENSION_WINDOW_COLUMNS = ("kind", "site", "blocks", "pages", "start_us", "end_us")
+WINDOWS = {"measure_scratch_server", "measure_extension_windows"}  # both measure binaries have them
+HEAD_ONLY = {"measure_anchor", "measure_publication_gate", "measure_claims"}
 OBSERVERS: dict[str, set[str]] = {
     "w0": {"backend_flushes"},
-    "w0m": {"backend_flushes"} | T3 | T4 | {"measure_mappings"},
+    "w0m": {"backend_flushes"} | T3 | T4 | {"measure_mappings"} | WINDOWS,
     # t9: Task 10's base commit (Task 9 plus its bulk-delete fix), the release baseline of the
     # per-task release check (bench.pertask); a Task 9 binary has backend_flushes and no merge counters
     "t9": {"backend_flushes"},
     "head@T7": {"backend_flushes"},
     "head-m@T7": {"backend_flushes", "trace_swaps"} | T3 | T4,
     "head@T11": {"backend_flushes", "backend_merges", "segment_count"},
-    "head-m@T11": {"backend_flushes", "trace_swaps", "backend_merges", "segment_count", "measure_mappings"} | T3 | T4,
+    "head-m@T11": {"backend_flushes", "trace_swaps", "backend_merges", "segment_count", "measure_mappings"} | T3 | T4 | WINDOWS | HEAD_ONLY,
 }

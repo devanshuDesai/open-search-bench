@@ -20,6 +20,9 @@ Commands (`params` gives each one's sizes, full and smoke):
 - neighbours: the default's neighbour configurations on the neighbour rows (R17);
 - concurrent: writers' footprints, each and summed;
 - disk: scratch and cache bytes, cancelled merges' leftovers, a pooled backend's mapped storage;
+- extending_readers: top-10 readers overlapping extension windows, `--case empty|fragmented|pressure` (measure builds; readerpaths.py);
+- cold_race: Task 11's cold cache race (releasepaths' case, with the measure build's unlinked-bytes reading);
+- reader_release: top-10 readers beside flushing writers on a release build, `--case empty|fragmented|pressure` (readerpaths.py);
 - release_paths: one path of Task 10's per-task release check per call, `--case C` (releasepaths.py).
 
 A run that hits its invalid condition says so in its record ("invalid"); it is never a pass. An
@@ -37,10 +40,10 @@ import sys
 import threading
 import time
 
-from . import analyzers, releasepaths, tuples, writepath_rows, writes
+from . import analyzers, readerpaths, releasepaths, tuples, writepath_rows, writes
 
 COMMANDS = ("insert", "update", "upsert", "firstuse", "sparse", "copy", "build", "static", "policy", "vacuum", "widevacuum", "waits",
-            "outcomes", "neighbours", "concurrent", "disk", "release_paths")
+            "outcomes", "neighbours", "concurrent", "disk", "release_paths", "reader_release", "extending_readers", "cold_race")
 NO_FLUSH = tuples.NO_FLUSH  # the no-flush isolation's threshold, both sides (R28)
 MIN_THRESHOLD = tuples.MIN_THRESHOLD  # max_mutable_segment_size's minimum
 ROW_TRIGGER = writepath_rows.ROW_TRIGGER
@@ -51,8 +54,8 @@ OPS_SMOKE = {"writers": 2, "seconds": 30, "operations": 2}
 
 def params(command: str, smoke: bool) -> dict:
     """The command's sizes: the gate's (full) or the smoke's."""
-    if command == "release_paths":
-        return {}  # the case's sizes: releasepaths.params(case, smoke)
+    if command in ("release_paths", "reader_release", "extending_readers", "cold_race"):
+        return {}  # the case's sizes: releasepaths.params / readerpaths.params (case, smoke)
     if command in ("insert", "update", "upsert"):  # one cold run per call: R28's pair is one call per side, interleaved h, b, b, h
         return {"runs": 1, "statements": 200, "analyzers": 2, "warmup": 200} if smoke else {"runs": 1, "statements": 2000, "analyzers": N_ANALYZERS, "warmup": 200}
     if command == "firstuse":
@@ -113,7 +116,11 @@ class Ctx:
         self.binary, self.have = a.binary, tuples.OBSERVERS[a.binary]
         self.tuple_ = writes.parse_tuple(a.tuple) if a.tuple else None
         self.options = a.options
-        self.p = params(a.command, a.smoke) if a.command != "release_paths" else releasepaths.params(a.case, a.smoke)
+        if a.command == "cold_race":
+            a.case = "cold_race"  # the command runs release_paths' case of that name (plus the measure build's unlinked-bytes reading)
+        self.p = {"release_paths": lambda: releasepaths.params(a.case, a.smoke), "cold_race": lambda: releasepaths.params("cold_race", a.smoke),
+                  "reader_release": lambda: readerpaths.params(a.case, a.smoke), "extending_readers": lambda: readerpaths.extending_params(a.case, a.smoke)}.get(
+            a.command, lambda: params(a.command, a.smoke))()
         for kv in getattr(a, "param", []):
             k, _, v = kv.partition("=")
             self.p[k] = json.loads(v)
@@ -1010,7 +1017,8 @@ HANDLERS = {
     "insert": lambda ctx: cmd_single(ctx, "insert"), "update": lambda ctx: cmd_single(ctx, "update"), "upsert": lambda ctx: cmd_single(ctx, "upsert"),
     "firstuse": cmd_firstuse, "sparse": cmd_sparse, "copy": cmd_copy, "build": cmd_build, "static": cmd_static, "policy": cmd_policy,
     "vacuum": cmd_vacuum, "widevacuum": cmd_widevacuum, "waits": cmd_waits, "outcomes": cmd_outcomes, "neighbours": cmd_neighbours,
-    "concurrent": cmd_concurrent, "disk": cmd_disk, "release_paths": releasepaths.run_case,
+    "concurrent": cmd_concurrent, "disk": cmd_disk, "release_paths": releasepaths.run_case, "reader_release": readerpaths.cmd_reader_release,
+    "extending_readers": readerpaths.cmd_extending_readers, "cold_race": releasepaths.run_case,
 }
 assert set(HANDLERS) == set(COMMANDS)
 

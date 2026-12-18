@@ -42,7 +42,9 @@ class Obs(NamedTuple):
 # the observers a row needs on the binary its record came from (I18); W0 sides of the at-merge and
 # outcome rows read W0's flushing statements (R28's baselines), so they need backend_flushes only,
 # and W0's side of the publication waits has no merges to read
-_MERGE_ROWS = {"at_merge_p99", "at_merge_max", "outcome_p99", "outcome_max", "widewrite_at_merge_p99"}
+_MERGE_ROWS = {"at_merge_p99", "at_merge_max", "outcome_p99", "outcome_max", "widewrite_at_merge_p99", "extending_reader_p999_w0", "extending_reader_max_w0",
+               "extending_reader_p999_control", "extending_reader_max_control", "reader_release_p999_w0", "reader_release_max_w0", "reader_release_p999_control",
+               "reader_release_max_control", "publish_busy_p99", "publish_busy_max"}
 _W0_NEEDS = {"waiting_publication": {"measure_waits", "measure_hold_structure_lock"}}
 NEEDS: dict[str, set[str]] = {
     "count_retries": {"measure_count_passes"},
@@ -57,17 +59,26 @@ NEEDS: dict[str, set[str]] = {
     "at_flush_p99": {"backend_flushes"},
     "at_flush_max": {"backend_flushes"},
     "flush_merge_share_p99": {"backend_flushes"},
+    "publish_busy_p99": {"measure_publication_gate", "measure_hold_structure_lock", "measure_waits"},
+    "publish_busy_max": {"measure_publication_gate", "measure_hold_structure_lock", "measure_waits"},
+    "outcomes_deterministic": {"backend_merges", "measure_publication_gate"},
+    "cold_race_unlinked_bytes": {"measure_mappings"},
 }
+for _n in ("extending_reader_p999_w0", "extending_reader_max_w0", "extending_reader_p999_control", "extending_reader_max_control", "extending_reader_flush_p999",
+           "extending_reader_flush_max"):
+    NEEDS[_n] = {"measure_extension_windows", "backend_flushes"}
+for _n in ("reader_release_flush_p999", "reader_release_flush_max"):
+    NEEDS[_n] = {"backend_flushes"}
 for _r in tuples.ROWS:
     if _r.name.startswith(("single_row_", "sparse_", "static_")):
         NEEDS[_r.name] = {"backend_flushes"}
 
 
 def needs(row: str, binary: str) -> set[str]:
-    if row in _MERGE_ROWS:
-        return {"backend_flushes"} if binary in W0_KINDS else {"backend_merges"}
     if binary in W0_KINDS and row in _W0_NEEDS:
         return _W0_NEEDS[row]
+    if row in _MERGE_ROWS:
+        return ({"backend_flushes"} if binary in W0_KINDS else {"backend_merges"}) | (NEEDS.get(row, set()) if row.startswith(("extending", "publish")) else set())
     return NEEDS.get(row, set())
 
 
@@ -390,6 +401,45 @@ def _none(why: str):
     return get
 
 
+def _reader_row(command: str, stat: str):
+    """A reader driver's records, one per case: the statistic over the queries the row reads (`reader_release`: every query, no window exists on a
+    release build; `extending_readers`: those overlapping a window of the intended kind), invalid as the record says."""
+    def fn(side, binary, case):
+        recs = side.all(command, lambda r: (r.get("evidence") or {}).get("case") == case)
+        if len(recs) != 1:
+            return None, {"missing": f"{len(recs)} {command} records for the {case} case"}, {}
+        rec = recs[0]
+        xs = (rec.get("splits") or {}).get("query") if command == "reader_release" else rec.get("overlapped_us")
+        if not xs:
+            return None, {"missing": f"the {case} case counted no query"}, {}
+        return (_pct(xs, 99.9) if stat == "p999" else max(xs)), {"record_invalid": rec.get("invalid")}, {"settings": _settings(rec), "smoke": bool(rec.get("smoke"))}
+    return fn
+
+
+def _publish_busy(stat: str):
+    def get(side, binary):
+        rec = side.one("outcomes")
+        xs = ((rec or {}).get("statements") or {}).get("publish_busy") or []
+        if rec is None or not xs:
+            return {"": (None, {"missing": "no publish_busy statement in the outcome workload"}, {})}
+        want = "statement_start" if binary in W0_KINDS else "gate_release"  # head's from the gate's release, W0m's from the statement's start (C18)
+        wrong = [x for x in xs if x.get("timed_from") != want]
+        ctx = {"record_invalid": f"publish_busy statements timed from {wrong[0].get('timed_from')!r}, not {want!r}"} if wrong else {}
+        ms = [x["ms"] for x in xs]
+        return {"": ((_pct(ms, 99) if stat == "p99" else max(ms)), ctx, {"settings": _settings(rec)})}
+    return get
+
+
+def _cold(stat):
+    def get(side, binary):
+        rec = side.one("cold_race")
+        if rec is None:
+            return {"": (None, {"missing": "no cold_race record"}, {})}
+        xs = (rec.get("splits") or {}).get("query") or []
+        return {"": ((_pct(xs, 99) if stat == "p99" else max(xs, default=None)), {"record_invalid": rec.get("invalid")}, {"settings": _settings(rec)})}
+    return get
+
+
 _OPS = lambda r, op: next((x for x in (r.get("single_row") or []) if x.get("op") == op), {})
 
 EXTRACT: dict[str, Callable] = {
@@ -478,6 +528,17 @@ EXTRACT: dict[str, Callable] = {
     "policy_single_row": _cases_of(_cmd_cases("policy", lambda r, c: _OPS(r, c.split(":")[0]).get(f"{c.split(':')[1]}_us"), _policy_ctx)),
     "policy_static": _cases_of(_cmd_cases("policy", lambda r, c: ((r.get("static") or {}).get(c) or {}).get("p50_us"), _policy_ctx)),
     "reader_cpu": _cases_of(_cpu),
+    **{f"extending_reader_{x}": _cases_of(_reader_row("extending_readers", st)) for x, st in (("p999_w0", "p999"), ("max_w0", "max"), ("p999_control", "p999"),
+                                                                                              ("max_control", "max"), ("flush_p999", "p999"), ("flush_max", "max"))},
+    **{f"reader_release_{x}": _cases_of(_reader_row("reader_release", st)) for x, st in (("p999_w0", "p999"), ("max_w0", "max"), ("p999_control", "p999"),
+                                                                                         ("max_control", "max"), ("flush_p999", "p999"), ("flush_max", "max"))},
+    "publish_busy_p99": _publish_busy("p99"),
+    "publish_busy_max": _publish_busy("max"),
+    "outcomes_deterministic": _cmd("outcomes", _rate(lambda r: len(r.get("missing") or []) if r.get("missing") is not None else None, lambda r: 1)),
+    "publish_busy_rate": _none("the publication ceiling is judged from run identities (ceiling_members), never one record"),
+    "cold_race_p99": _cold("p99"),
+    "cold_race_max": _cold("max"),
+    "cold_race_unlinked_bytes": _cmd("cold_race", _rate(lambda r: sum(x.get("unlinked_bytes") or 0 for x in (r.get("evidence") or {}).get("reps", [])), lambda r: 1)),
 }
 assert set(EXTRACT) == set(tuples.ROW), set(EXTRACT) ^ set(tuples.ROW)
 
@@ -617,6 +678,8 @@ def members(base_runs: list[list[dict]], head_runs: list[list[dict]], t: tuples.
     for row in tuples.ROWS:
         if not row.applies(t) or (rows is not None and row.name not in rows) or (names is not None and row.name not in names):
             continue
+        if row.kind == "ceiling":  # judged from run identities: ceiling_members
+            continue
         if row.cls == "I" or baseline not in tuples.baselines(row, role, t):  # instruction rows: det_members
             continue
         heads = [observe(r, row) for r in head_runs]
@@ -675,4 +738,34 @@ def det_members(records: list[dict], t: tuples.Tuple, settings: frozenset, *, ro
         pairs = tuple(rec["pairs"]) if rec.get("invalid") is None else ((None, None),)
         out.append(tuples.Member(digests=tuples.member_digests(digests, row.build, baseline), settings=settings, workload=rec.get("workload", ""), seed=0,
                                  baseline=baseline, fsync=False, role=role, tuple_=t, row=key, pairs=pairs, decision=tuples.decide(row, list(pairs))))
+    return out
+
+
+# ---- the publication ceiling's run identities (C10, C23) ----
+
+
+def merge_counters(rec: dict) -> tuple[int, int]:
+    """(publish_busy, merges + refused + publish_busy) from a run's raw counter deltas (`merge_counters`: the attempts that reached publication)."""
+    c = rec.get("merge_counters")
+    if c is None:
+        raise ValueError("a ceiling run exports its raw counter deltas as merge_counters")
+    return (c["publish_busy"], c["merges"] + c["refused"] + c["publish_busy"])
+
+
+def ceiling_members(records: list[dict], t: tuples.Tuple, digests: tuples.Digests, *, role: str = "candidate") -> list[tuples.Member]:
+    """One Member per run of the publication ceiling, with its `run_id` and the pair ((0, 0), (publish_busy, merges + refused + publish_busy)):
+    a record without `run_id` is refused (the identity is the point), an injected record (a holder released on purpose, R29's schedule and the
+    outcome workload) is skipped, and a record on another build than `digests.release` carries that build in its identity, so it never counts."""
+    row = tuples.ROW["publish_busy_rate"]
+    out = []
+    for rec in records:
+        if rec.get("injected"):
+            continue
+        if not rec.get("run_id"):
+            raise ValueError(f"a ceiling run's record names its run_id (workload, variant, seed, fsync, build, repetition): {rec.get('command')!r} has none")
+        rid = tuples.RunId(**rec["run_id"])
+        pair = ((0, 0), merge_counters(rec))
+        out.append(tuples.Member(digests=tuples.member_digests(digests, row.build, "self"), settings=tuples.settings_of(t, threshold=row.threshold), workload=rid.workload,
+                                 seed=rid.seed, baseline="self", fsync=rid.fsync, role=role, tuple_=t, row=row.name, pairs=(pair,),
+                                 decision=tuples.decide(row, [pair]), run_id=rid))
     return out

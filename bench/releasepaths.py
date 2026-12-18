@@ -178,6 +178,8 @@ class Run:
 
 def check(rec: dict) -> list[str]:
     """The case's path-validity contract over its record: what each statement's evidence must show."""
+    if rec.get("case") == "reader_release":  # readerpaths' own (it adds the case to the problems itself)
+        return []
     fn = CHECKS.get(rec.get("case"))
     return fn(rec) if fn else [f"no contract for case {rec.get('case')!r}"]
 

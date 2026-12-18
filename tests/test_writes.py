@@ -754,9 +754,13 @@ def test_observer_matrix():
     t3 = {"measure_count_passes", "measure_count_corrections", "measure_pending_counters", "measure_heap_scope", "measure_pending_ids",
           "measure_page_accounting", "measure_manifest_state", "measure_waits", "measure_hold_structure_lock", "measure_scratch_peak"}
     t4 = {"measure_pending_peaks", "measure_single_reference"}
-    assert tuples.OBSERVERS["w0m"] == {"backend_flushes"} | t3 | t4 | {"measure_mappings"}
+    windows = {"measure_scratch_server", "measure_extension_windows"}  # both measure binaries (I8, I44)
+    head_only = {"measure_anchor", "measure_publication_gate", "measure_claims"}
+    assert tuples.OBSERVERS["w0m"] == {"backend_flushes"} | t3 | t4 | {"measure_mappings"} | windows
     assert tuples.OBSERVERS["head-m@T7"] == {"backend_flushes", "trace_swaps"} | t3 | t4
-    assert tuples.OBSERVERS["head-m@T11"] == tuples.OBSERVERS["head-m@T7"] | {"backend_merges", "segment_count", "measure_mappings"}
+    assert tuples.OBSERVERS["head-m@T11"] == tuples.OBSERVERS["head-m@T7"] | {"backend_merges", "segment_count", "measure_mappings"} | windows | head_only
+    assert tuples.OBSERVERS["t9"] == {"backend_flushes"}
+    assert tuples.EXTENSION_WINDOW_COLUMNS == ("kind", "site", "blocks", "pages", "start_us", "end_us")  # six, on both binaries (finding 13)
     for kind, have in tuples.OBSERVERS.items():
         c = StubConn()
         writes.observe_txn(c, have)
