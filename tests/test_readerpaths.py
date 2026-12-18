@@ -157,3 +157,12 @@ def test_reader_rows_summarize_from_their_records():
     assert summary.observe([x], tuples.ROW["extending_reader_max_w0"])["extending_reader_max_w0:empty"].value == 9.0
     assert summary.needs("extending_reader_p999_w0", "head-m@T11") == {"backend_merges", "measure_extension_windows", "backend_flushes"}
     assert summary.needs("reader_release_p999_w0", "w0") == {"backend_flushes"} and on.merge
+
+
+def test_a_merge_off_case_needs_no_extend_overlap_a_merge_case_needs_all_four():
+    """Finding 12: a flush claim of at most 64 pages extends inside its hold on W0m and head, so no `extend` window outside a hold exists."""
+    qs, ws, growth = synthetic(sites=("hold", "swap", "publish"), per_site=140)
+    assert readerpaths.required_sites("flush") == ("hold", "swap", "publish") and readerpaths.required_sites("merge") == readerpaths.SITES
+    assert check(qs, ws, growth) == []  # merge off: valid with no extend overlap at all
+    qs, ws, growth = synthetic(kind="merge", sites=("hold", "swap", "publish"), per_site=140)
+    assert any("extend" in p and "under 100" in p for p in check(qs, ws, growth, intended="merge"))

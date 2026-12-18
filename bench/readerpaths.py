@@ -198,6 +198,13 @@ def overlapping(queries: list[tuple[int, int]], windows: list[dict], kind: str) 
     return out
 
 
+def required_sites(intended: str) -> tuple[str, ...]:
+    """The sites a case must reach. A merge's claim over 64 pages extends outside any metapage hold, so all four exist; a flush claim of at most
+    64 pages extends inside its hold on both W0m and head (alloc.rs), so no `extend` window outside a hold exists to overlap: requiring it would
+    make every merge-off case invalid however many holds, swaps and publications the readers overlap (finding 12)."""
+    return SITES if intended == "merge" else ("hold", "swap", "publish")
+
+
 def validate_case(case: str, intended: str, queries: list[tuple[int, int]], windows: list[dict], growth_blocks: int, p: dict, *, merge_extended: int | None = None,
                   io_delta: tuple[int, int] | None = None, shared_buffers: str | None = None, free_runs: tuple[int, int] | None = None) -> list[str]:
     """Why a case's record can't be read (R28's missing): the four sites each below `need_per_site` queries of the intended kind, windows
@@ -208,7 +215,8 @@ def validate_case(case: str, intended: str, queries: list[tuple[int, int]], wind
     if any(not all(c in w for c in WINDOW_COLUMNS) for w in windows):
         return [f"windows without the {len(WINDOW_COLUMNS)} columns {WINDOW_COLUMNS} (a four-column record has no site)"]
     got = overlapping(queries, windows, intended)
-    low = {s: got[s] for s in SITES if got[s] < p["need_per_site"]}
+    sites = required_sites(intended)
+    low = {s: got[s] for s in sites if got[s] < p["need_per_site"]}
     if low:
         out.append(f"queries overlapping `{intended}` windows by site {got}: under {p['need_per_site']} at {sorted(low)} (growth of other kinds never makes a case valid)")
     total = sum(w["blocks"] for w in windows)
@@ -314,7 +322,7 @@ def cmd_extending_readers(ctx) -> dict:
             time.sleep(0.5)
             with lock:
                 done = overlapping(list(queries), list(windows), intended)
-            if all(done[s] >= p["need_per_site"] for s in SITES) and done["any"] >= p["need"]["counted"]:
+            if all(done[s] >= p["need_per_site"] for s in required_sites(intended)) and done["any"] >= p["need"]["counted"]:
                 break
         stop.set()
         for th in ths:

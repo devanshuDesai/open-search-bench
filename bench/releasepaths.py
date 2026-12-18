@@ -912,6 +912,8 @@ def case_cold_race(ctx) -> dict:
                 a = time.time()
                 us = run.timed(r, writes.TOP10.format(t=t), [qs[k]])
                 out[f"r{k}"] = (a, time.time(), us)
+                if "measure_mappings" in ctx.have:  # the measure build's own reading of this session's mappings: unlinked bytes, by identity
+                    out[f"m{k}"] = int(writes.mappings(r, ctx.have, t)["unlinked_bytes"])
 
         def vacuum():
             with ctx.connect("rp-cold-vacuum") as v:
@@ -919,6 +921,8 @@ def case_cold_race(ctx) -> dict:
                 a = time.time()
                 us = run.timed(v, f"VACUUM {t}")
                 out["v"] = (a, time.time(), us)
+                if "measure_mappings" in ctx.have:
+                    out["mv"] = int(writes.mappings(v, ctx.have, t)["unlinked_bytes"])
 
         ths = [threading.Thread(target=reader, args=(k,)) for k in range(p["readers"])] + [threading.Thread(target=vacuum)]
         for th in ths:
@@ -932,7 +936,8 @@ def case_cold_race(ctx) -> dict:
         overlapped = sum(1 for k in range(p["readers"]) if out[f"r{k}"][0] < vb and out[f"r{k}"][1] > va)
         run.us["query"] += [out[f"r{k}"][2] for k in range(p["readers"])]
         reps.append({"segments_before": before["segments"], "segments_after": after["segments"], "cache_files_at_start": start, "overlapped": overlapped,
-                     "vacuum_us": out["v"][2], "first_query_us": [out[f"r{k}"][2] for k in range(p["readers"])]})
+                     "vacuum_us": out["v"][2], "first_query_us": [out[f"r{k}"][2] for k in range(p["readers"])],
+                     "unlinked_bytes": sum(v for k, v in out.items() if k.startswith("m")) if "measure_mappings" in ctx.have else None})
     run.evidence = {"reps": reps, "min_raced": p["min_raced"]}
     return run.record()
 
