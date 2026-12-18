@@ -51,6 +51,8 @@ OPS_SMOKE = {"writers": 2, "seconds": 30, "operations": 2}
 
 def params(command: str, smoke: bool) -> dict:
     """The command's sizes: the gate's (full) or the smoke's."""
+    if command == "release_paths":
+        return {}  # the case's sizes: releasepaths.params(case, smoke)
     if command in ("insert", "update", "upsert"):  # one cold run per call: R28's pair is one call per side, interleaved h, b, b, h
         return {"runs": 1, "statements": 200, "analyzers": 2, "warmup": 200} if smoke else {"runs": 1, "statements": 2000, "analyzers": N_ANALYZERS, "warmup": 200}
     if command == "firstuse":

@@ -175,7 +175,8 @@ def test_smoke_args():
     full = {c: writepath.params(c, smoke=False) for c in writepath.COMMANDS}
     smoke = {c: writepath.params(c, smoke=True) for c in writepath.COMMANDS}
     assert set(writepath.COMMANDS) == {"insert", "update", "upsert", "firstuse", "sparse", "copy", "build", "static", "policy", "vacuum",
-                                       "widevacuum", "waits", "outcomes", "neighbours", "concurrent", "disk"}
+                                       "widevacuum", "waits", "outcomes", "neighbours", "concurrent", "disk", "release_paths"}
+    assert smoke["release_paths"] == full["release_paths"] == {}  # its sizes are the case's (releasepaths.params)
     for c in ("insert", "update", "upsert"):
         assert smoke[c] == {"runs": 1, "statements": 200, "analyzers": 2, "warmup": 200}
         assert full[c] == {"runs": 1, "statements": 2000, "analyzers": len(analyzers.SHIPPED), "warmup": 200}  # one cold run per call (R28's pair)
