@@ -43,6 +43,7 @@ class Path:
     judged_as: str  # "n/c" (L = 1, so L' = 1 + tau) or the tuples.ROWS row a merge-on path is judged as
     evidence: str  # what the plan's table says shows the path ran
     core: bool = False  # a decision that must run during Task 10 (merge off, the paths most users hit)
+    matched: bool = False  # HEAD's class is judged against the baseline's statements at the same ordinals (merge on: finding 18)
 
     @property
     def group(self) -> str:
@@ -53,10 +54,10 @@ class Path:
         return {"p50": "F", "p99": "G", "p999": "G"}[self.stat]
 
 
-def _p(case, split, stat, evidence, side="t9", judged="n/c", core=False, command=None):
+def _p(case, split, stat, evidence, side="t9", judged="n/c", core=False, command=None, matched=False):
     cmd = command or "release_paths"
     key = f"{case}/{split}" if cmd == "release_paths" else f"{cmd}/{split}"
-    return Path(key, cmd, case if cmd == "release_paths" else None, split, stat, side, judged, evidence, core)
+    return Path(key, cmd, case if cmd == "release_paths" else None, split, stat, side, judged, evidence, core, matched)
 
 
 PATHS: tuple[Path, ...] = (
@@ -80,6 +81,10 @@ PATHS: tuple[Path, ...] = (
     _p("fragmented_in_flight", "flush", "p99", "8 abandoned claims before timing, flushes reused free pages; measure twin: free_runs"),
     _p("fragmented_in_flight", "query", "p50", "the same"),
     _p("fragmented_in_flight", "query", "p999", "the same"),
+    _p("merge_on", "merged", "p50", "per statement: one merge, generation +2, the segment count not up", side="base", matched=True),
+    _p("merge_on", "merged", "p99", "per statement: one merge, generation +2, the segment count not up", side="base", judged="outcome_p99", matched=True),
+    _p("merge_on", "not_merged", "p50", "per statement: one no_run, generation +1, segments +1", side="base", matched=True),
+    _p("merge_on", "not_merged", "p99", "per statement: one no_run, generation +1, segments +1", side="base", judged="outcome_p99", matched=True),
     _p("recovered_repair", "first_insert", "p50", "file shorter than before the truncation when the server returned, back to it after; the INSERT flushed once"),
     _p("recovered_repair", "first_query", "p50", "the cold start of a new backend after the repair (apart from the repair)"),
     _p("cold_race", "query", "p99", "VACUUM merged the two cold segments into one, a query overlapped it; measure twin: two backends built one chain"),
@@ -160,6 +165,8 @@ def load(directory: str, campaign: str, group: str) -> list[dict]:
 
 
 def observations(rec: dict, path: Path) -> list[float]:
+    if path.matched and path.split not in rec["splits"]:  # the baseline's (or an A/A run's) flushing statements, every one
+        return list(rec["splits"]["flush"])
     if path.command == "static":
         side = rec.get(path.split)
         return list((side or {}).get("samples_us") or [])
@@ -249,6 +256,16 @@ def _pairs(recs: list[dict], path: Path, dry: bool, head_binary: str):
                 return None, f"pair {k} {role}: {bad[0]}"
         if path.side == "t9" and b["tuple"] != h["tuple"]:
             return None, f"pair {k}: tuples differ ({b['tuple']} vs {h['tuple']}): a merge-off path runs the same tuple on both sides"
+        if path.side == "base" and recs[0]["labels"]["set"] != "aa":
+            a_, r_, _, t_ = h["tuple"].split(",")
+            if b["tuple"] != f"off,{r_},off,{t_}":
+                return None, f"pair {k}: W0 ran {b['tuple']}, not off,{r_},off,{t_} (HEAD's tuple without its switches)"
+        if path.matched and recs[0]["labels"]["set"] != "aa":  # HEAD's class against the baseline's statements at its ordinals
+            at = h["evidence"]["positions"][path.split]
+            if not at or max(at) > len(b["splits"]["flush"]):
+                return None, f"pair {k}: the baseline has {len(b['splits']['flush'])} flushing statements, HEAD's class reaches ordinal {max(at or [0])}"
+            out.append((statistic([b["splits"]["flush"][i - 1] for i in at], path.stat), statistic(observations(h, path), path.stat)))
+            continue
         out.append((statistic(observations(b, path), path.stat), statistic(observations(h, path), path.stat)))
     return out, None
 

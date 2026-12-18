@@ -58,14 +58,23 @@ class Sim:
         self.cache_files = min(self.segments, 64)
 
     def insert(self, texts):
-        n = 0
+        """The outcomes of the flushes the rows caused: "no_run" or "merges" (merge_on_insert: every second flush merges two segments)."""
+        out = []
         with self.lock:
             for t in texts:
                 self.add_row(len(t))
                 if self.pending_bytes >= self.threshold or self.pending_rows >= 16_384:
                     self.flush()
-                    n += 1
-        return n
+                    if self.reloptions.get("merge_on_insert") == "true":
+                        if self.flushes % 2 == 0:
+                            self.segments -= 1
+                            self.generation += 1
+                            out.append("merges")
+                        else:
+                            out.append("no_run")
+                    else:
+                        out.append("")
+        return out
 
     def info(self):
         return {"generation": self.generation, "segments": {"count": self.segments, "rows": self.seg_rows, "excluded": self.excluded, "bytes": self.seg_bytes},
@@ -90,6 +99,7 @@ class Sim:
 class SimConn:
     def __init__(self, sim: Sim, name: str):
         self.s, self.name, self.row, self.rowcount, self.flushes = sim, name, (0,), 0, 0  # backend_flushes is per backend
+        self.merges = {}
         self.description = [types.SimpleNamespace(name="x")]
 
     def __enter__(self):
@@ -118,6 +128,12 @@ class SimConn:
 
         yield Cp()
 
+    def _count(self, outcomes):
+        self.flushes += len(outcomes)
+        for o in outcomes:
+            if o:
+                self.merges[o] = self.merges.get(o, 0) + 1
+
     def fetchone(self):
         return self.row
 
@@ -145,11 +161,11 @@ class SimConn:
                 t.lock = s.lock
                 s.__dict__.update(t.__dict__)
         elif sql.startswith("INSERT INTO") and "unnest" in sql:
-            self.flushes += s.insert(params[1])
+            self._count(s.insert(params[1]))
             s.rows.update(params[0])
             self.rowcount = len(params[0])
         elif sql.startswith("INSERT INTO"):
-            self.flushes += s.insert([params[1]])
+            self._count(s.insert([params[1]]))
             self.rowcount = 1
         elif sql.startswith("ALTER INDEX"):
             m = re.search(r"max_mutable_segment_size = (\d+)", sql)
@@ -169,6 +185,13 @@ class SimConn:
             self.row = (self.flushes, s.blocks * BLOCK)
         elif "backend_flushes" in sql:
             self.row = (self.flushes,)
+        elif "backend_merges" in sql:
+            from bench import writes
+
+            vals = {c: self.merges.get(c, 0) for c in writes.MERGE_COLUMNS}
+            vals["attempts"] = sum(self.merges.values())
+            self.description = [types.SimpleNamespace(name=c) for c in vals]
+            self.row = tuple(vals.values())
         elif "pg_relation_size" in sql:
             self.row = (s.blocks * BLOCK,)
         elif "index_info" in sql:

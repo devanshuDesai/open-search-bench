@@ -14,10 +14,10 @@ from pgsim import Sim, SimConn  # noqa: E402
 from bench import releasepaths, writepath, writes  # noqa: E402
 
 
-def run(monkeypatch, case, sim=None, *extra, smoke=True):
+def run(monkeypatch, case, sim=None, *extra, smoke=True, binary="t9", tuple_="off,off,off,4"):
     sim = sim or Sim()
     monkeypatch.setattr(writes, "_connect_as", lambda dsn, name, tuple_: SimConn(sim, name))
-    a = writepath.parse(["release_paths", "--dsn", "fake", "--out", "/dev/null", *(["--smoke"] if smoke else []), "--binary", "t9", "--tuple", "off,off,off,4",
+    a = writepath.parse(["release_paths", "--dsn", "fake", "--out", "/dev/null", *(["--smoke"] if smoke else []), "--binary", binary, "--tuple", tuple_,
                          "--case", case, *extra])
     ctx = writepath.Ctx(a)
     return ctx, sim, writepath.HANDLERS["release_paths"](ctx)
@@ -208,3 +208,31 @@ def test_recovered_repair_needs_the_server_it_restarts(monkeypatch):
     monkeypatch.delenv("PG_BIN", raising=False)
     with pytest.raises(SystemExit, match="restarts the server"):
         releasepaths._pg_ctl("stop", "-m", "fast")
+
+
+def test_merge_on_classifies_each_flushing_statement_from_its_own_counters(monkeypatch):
+    ctx, sim, rec = run(monkeypatch, "merge_on", binary="head@T11", tuple_="off,off,on,4")
+    e = rec["evidence"]
+    assert rec["invalid"] is None, rec["problems"]
+    assert e["flushes"] == 120 and e["classes"] == {"merged": 60, "not_merged": 60} and e["merged_publications"] == 60 and not e["others"]
+    assert e["positions"]["merged"] == list(range(2, 121, 2)) and e["positions"]["not_merged"] == list(range(1, 120, 2))
+    assert len(rec["splits"]["merged"]) == 60 and len(rec["splits"]["not_merged"]) == 60
+    # W0 runs the same schedule: every flushing statement, matched by ordinal
+    _, _, w0 = run(monkeypatch, "merge_on", binary="w0", tuple_="off,off,off,4")
+    assert w0["invalid"] is None and w0["evidence"]["side"] == "w0" and len(w0["splits"]["flush"]) == 120
+    bad = dict(rec, evidence=dict(e, unattributed=2, unattributed_first="a merge with generation +1"))
+    assert any("fit no class" in p for p in releasepaths.check(bad))
+    bad = dict(rec, evidence=dict(e, merged_publications=3))
+    assert any("merges counted" in p for p in releasepaths.check(bad))
+
+
+def test_classify_flush_separates_the_outcomes_and_allows_a_flat_count():
+    c = releasepaths.classify_flush
+    assert c({"merges": 1, "attempts": 1}, 2, 0) == ("merged", None)  # flush +1, a two-input merge -1: flat is the valid result
+    assert c({"merges": 1}, 2, -2)[0] == "merged"  # a four-input merge
+    assert c({"no_run": 1}, 1, 1) == ("not_merged", None)
+    assert c({"deferred_planning": 1}, 1, 1) == ("other:deferred_planning", None)
+    assert c({"skipped_busy": 1}, 1, 1)[0] == "other:skipped_busy" and c({"publish_busy": 1}, 1, 1)[0] == "other:publish_busy"
+    assert c({"merges": 1}, 1, 1)[0] == "unattributed"  # a merge counted but the generation says no swap
+    assert c({"no_run": 1}, 2, 0)[0] == "unattributed"
+    assert c({"merges": 2}, 3, -1)[0] == "unattributed" and c({}, 1, 1)[0] == "unattributed"

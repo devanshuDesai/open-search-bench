@@ -215,3 +215,46 @@ def test_cli_judge_prints_the_ledger_and_returns_the_exit_code(tmp_path, capsys)
     assert rc == 1 and out.splitlines()[0].split()[:8] == ["path", "statistic", "n", "m", "U", "Lo", "verdict", "cost"]
     assert "insert/new_page" in out and json.load(open(tmp_path / "ledger.json"))[0]["cost"] == "cost"
     assert pertask.main(["plan", "--group", "insert", "--stage", "aa", "--campaign", "c", "--tuple", TUPLE]) == 0
+
+
+def merge_on_rec(binary, role, pair, set_, started, us, tuple_, positions=None, n=4000):
+    ev = {"side": "head" if binary.startswith("head") else "w0", "flushes": n, "expected_flushes": n, "positions": positions or {}, "classes": {}, "others": {}, "unattributed": 0,
+          "unattributed_first": None, "merged_publications": len((positions or {}).get("merged", []))}
+    splits = {"flush": [us] * n} if ev["side"] == "w0" else {k: [us] * len(v) for k, v in (positions or {}).items()}
+    if ev["side"] != "w0":
+        ev["classes"] = {k: len(v) for k, v in (positions or {}).items()}
+    return {"command": "release_paths", "case": "merge_on", "binary": binary, "tuple": tuple_, "smoke": False, "started": started, "invalid": None, "splits": splits,
+            "evidence": ev, "need": {}, "labels": {"pt": "c", "group": "merge_on", "set": set_, "pair": str(pair), "role": role},
+            "commit": "h" if binary.startswith("head") and set_ == "head" else "b"}
+
+
+def test_merge_on_judges_heads_class_against_w0_at_the_same_ordinals(tmp_path):
+    pos = {"merged": list(range(2, 4001, 2)), "not_merged": list(range(1, 4000, 2))}
+    recs, t = [], 0.0
+    for set_, ratio in (("aa", 1.0), ("head", 0.99)):
+        for k in range(1, 6):
+            for role in pertask.roles(k):
+                t += 1
+                head = role == "head" and set_ == "head"
+                recs.append(merge_on_rec("head@T11" if head else "w0", role, k, set_, t, 100.0 * (ratio if head else 1.0), "off,on,on,4" if head else "off,on,off,4",
+                                         pos if head else None))
+    write(tmp_path, recs)
+    lines = run(tmp_path, "merge_on")
+    assert {(x.path, x.stat) for x in lines} == {(f"merge_on/{s}", st) for s in ("merged", "not_merged") for st in ("p50", "p99")}
+    assert all((x.verdict, x.cost) == ("pass", "no cost") for x in lines), lines
+    assert line(lines, "merge_on/merged", "p99").judged_as == "outcome_p99" and line(lines, "merge_on/merged", "p50").judged_as == "n/c"
+    # W0 with fewer flushing statements than HEAD's ordinals reach is refused
+    for r in recs:
+        if r["labels"]["set"] == "head" and r["binary"] == "w0" and r["labels"]["pair"] == "2":
+            r["splits"]["flush"] = r["splits"]["flush"][:3000]
+            r["evidence"]["flushes"] = 3000
+    write(tmp_path, recs)
+    assert line(run(tmp_path, "merge_on"), "merge_on/merged", "p99").verdict == "invalid"
+    # W0 must run HEAD's tuple without its switches
+    for r in recs:
+        if r["binary"] == "w0" and r["labels"]["set"] == "head":
+            r["tuple"] = "off,off,off,4"
+            r["splits"]["flush"] = [100.0] * 4000
+            r["evidence"]["flushes"] = 4000
+    write(tmp_path, recs)
+    assert "not off,on,off,4" in line(run(tmp_path, "merge_on"), "merge_on/merged", "p50").note

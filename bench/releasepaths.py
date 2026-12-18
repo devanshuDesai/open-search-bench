@@ -50,6 +50,7 @@ NEED: dict[str, dict[str, str]] = {
     "vacuum_recycle": {"vacuum": "p50"},
     "cold_race": {"query": "p99"},
     "recovered_repair": {"first_insert": "p50", "first_query": "p50"},
+    "merge_on": {"merged": "p99", "not_merged": "p99"},
     "flush_fragmented": {"flush": "p99"},
     "fragmented_in_flight": {"flush": "p99", "query": "p999"},
     "aftermath": {"flush": "p99", "query": "p999", "vacuum": "p50"},
@@ -92,6 +93,11 @@ def params(name: str | None, smoke: bool) -> dict:
                 "cap": 40_000 if smoke else 1_500_000, "pages": (1, 8)}
     if name == "vacuum_merge":
         return {"need": {"vacuum": 20 if smoke else 24}, "segments": 6, "threshold": tuples.MIN_THRESHOLD, "words": 160, "pool": 400}
+    if name == "merge_on":
+        # a fixed number of flushing statements, so W0's run (the same schedule) covers every ordinal HEAD's classes use; each class needs
+        # `need` of them (p99), so `flushes` is several times that
+        return {"need": {"merged": 20 if smoke else 1000, "not_merged": 20 if smoke else 1000}, "flushes": 120 if smoke else 4000, "threshold": tuples.MIN_THRESHOLD,
+                "words": 160, "pool": 400 if smoke else 2000}
     if name == "recovered_repair":
         return {"need": {"first_insert": 20 if smoke else 24, "first_query": 20 if smoke else 24}, "threshold": 1_048_576, "words": 160, "pool": 400, "rows": 2000,
                 "min_gap": 8, "tries": 6}
@@ -143,7 +149,8 @@ class Run:
 
     def __init__(self, ctx, name: str):
         self.ctx, self.name, self.p = ctx, name, ctx.p
-        self.us: dict[str, list[float]] = {s: [] for s in NEED[name]}
+        self.splits = dict(NEED[name])  # the splits the run must fill, with the quantile each supports
+        self.us: dict[str, list[float]] = {s: [] for s in self.splits}
         self.evidence: dict = {}
         self.problems: list[str] = []
 
@@ -155,11 +162,11 @@ class Run:
 
     def record(self) -> dict:
         problems = list(self.problems)
-        for split, q in NEED[self.name].items():
+        for split, q in self.splits.items():
             need = self.p["need"][split] * (self.p["reps"] if self.name == "insert" else 1)
             if len(self.us[split]) < need:
                 problems.append(f"undersized: {len(self.us[split])} observations in split {split}, {need} needed")
-        rec = {"case": self.name, "splits": self.us, "evidence": self.evidence, "need": self.p["need"], "min_obs": {s: MIN_OBS[q] for s, q in NEED[self.name].items()}}
+        rec = {"case": self.name, "splits": self.us, "evidence": self.evidence, "need": self.p["need"], "min_obs": {s: MIN_OBS[q] for s, q in self.splits.items()}}
         problems += check(rec)
         rec["problems"] = problems
         rec["invalid"] = "; ".join(dict.fromkeys(problems)) or None
@@ -250,6 +257,23 @@ def _check_vacuum_merge(rec: dict) -> list[str]:
     return [f"{len(bad)} VACUUMs didn't merge (segments must fall, the generation advance): first {bad[0]}"] if bad else []
 
 
+def _check_merge_on(rec: dict) -> list[str]:
+    e, out = rec["evidence"], []
+    if e["side"] == "w0":
+        if e["flushes"] != len(rec["splits"]["flush"]) or e["flushes"] < e["expected_flushes"]:
+            out.append(f"W0's run has {e['flushes']} flushing statements, {e['expected_flushes']} expected (HEAD's ordinals must all exist)")
+        return out
+    if len(e["positions"]["merged"]) != len(rec["splits"]["merged"]) or len(e["positions"]["not_merged"]) != len(rec["splits"]["not_merged"]):
+        out.append("a class's observations and its ordinals disagree")
+    if e["flushes"] < e["expected_flushes"]:
+        out.append(f"{e['flushes']} flushing statements, {e['expected_flushes']} expected")
+    if e["classes"]["merged"] and e["merged_publications"] != e["classes"]["merged"]:
+        out.append(f"{e['classes']['merged']} merged statements but {e['merged_publications']} merges counted")
+    if e.get("unattributed"):
+        out.append(f"{e['unattributed']} flushing statements whose counters fit no class and no named outcome: {e['unattributed_first']}")
+    return out
+
+
 def _check_repair(rec: dict) -> list[str]:
     out = []
     for k, r in enumerate(rec["evidence"]["reps"]):
@@ -312,7 +336,7 @@ def _check_fragmented(rec: dict) -> list[str]:
     return out[:3]
 
 
-CHECKS = {"recovered_repair": _check_repair, "cold_race": _check_cold_race, "vacuum_recycle": _check_recycle, "flush_concurrent": _check_concurrent, "vacuum_merge": _check_vacuum_merge, "vacuum_reclaim": _check_claims, "aftermath": _check_claims,
+CHECKS = {"merge_on": _check_merge_on, "recovered_repair": _check_repair, "cold_race": _check_cold_race, "vacuum_recycle": _check_recycle, "flush_concurrent": _check_concurrent, "vacuum_merge": _check_vacuum_merge, "vacuum_reclaim": _check_claims, "aftermath": _check_claims,
           "fragmented_in_flight": _check_fragmented, "flush_fragmented": _check_fragmented, "insert": _check_insert, "flush_small": _check_flush, "flush_large": _check_flush, "pending_flush_overflow": _check_overflow,
           "vacuum_noop": _check_noop, "bulk_delete_warm": _check_bulk, "bulk_delete_cold": _check_bulk}
 
@@ -770,6 +794,86 @@ def case_recovered_repair(ctx) -> dict:
         reps.append({"gap_pages": gap, "min_gap": p["min_gap"], "size_before_truncate": size, "blocks_before": before, "blocks_after": after, "flushes": (f1 or 0) - (f0 or 0),
                      "attempts": attempt + 1})
     run.evidence = {"reps": reps}
+    return run.record()
+
+
+MERGE_OUTCOMES = ("merges", "no_run", "deferred_planning", "skipped_busy", "output_over_cap", "interrupted", "publish_busy", "refused", "errored")
+
+
+def classify_flush(d: dict, gen: int, segs: int) -> tuple[str, str | None]:
+    """A flushing statement's class from its own session's counter deltas `d` (`backend_merges`), the generation's advance and the
+    segment count's change: `merged` (one merge, generation +2, the count not up: a flush adds one segment and a two-input merge
+    takes one away), `not_merged` (one no_run, generation +1, the count up by one), `other:<outcome>` (a named outcome: a
+    deferral, a busy structure, an interruption, ... counted, never timed in either class), or `unattributed`."""
+    hot = {k: v for k, v in d.items() if k in MERGE_OUTCOMES and v}
+    if hot == {"merges": 1}:
+        return ("merged", None) if gen == 2 and segs <= 0 else ("unattributed", f"a merge with generation +{gen}, segments {segs:+d}")
+    if hot == {"no_run": 1}:
+        return ("not_merged", None) if gen == 1 and segs == 1 else ("unattributed", f"no_run with generation +{gen}, segments {segs:+d}")
+    if len(hot) == 1 and sum(hot.values()) == 1:
+        return f"other:{next(iter(hot))}", None
+    return ("unattributed", f"outcome deltas {hot} with generation +{gen}, segments {segs:+d}")
+
+
+@case("merge_on")
+def case_merge_on(ctx) -> dict:
+    """Flushing INSERTs with merge on (HEAD; W0 runs the same schedule as `off,r,off,t`): a fixed `flushes` of them at the minimum
+    threshold, each classified from its own session's public counters (`classify_flush`), so a statement whose merge ran isn't timed
+    with one whose didn't (finding 18). HEAD's record keeps each class's latencies with their ordinals (the k-th flushing
+    statement); W0's keeps every flushing statement's latency, and bench.pertask judges HEAD's class against W0's statements at the
+    same ordinals. A flat segment count is the valid result of a two-input merge, not a failure."""
+    from . import writepath as wp
+
+    p, run = ctx.p, Run(ctx, "merge_on")
+    head = "backend_merges" in ctx.have
+    if not head:
+        run.splits, run.us = {"flush": "p99"}, {"flush": []}
+        run.p = {**p, "need": {"flush": p["flushes"]}}
+    docs, t = pool(p["pool"], p["words"], ctx.seed), "rp_merge_on"
+    c, idx = _setup(ctx, run, t, p["threshold"])
+    feed = Feeder(ctx, t, docs)
+    pos = {"merged": [], "not_merged": []}
+    classes, others, unattributed, first_bad = {"merged": 0, "not_merged": 0}, {}, 0, None
+    merged_pubs = 0
+    with c:
+        prev = snap(c, idx)
+        f_prev = wp.flushes(c, ctx.have)
+        m_prev = writes.observe_txn(c, ctx.have).get("merges") if head else None
+        k = 0
+        while k < p["flushes"]:
+            cur = feed.fill(c, idx, p["threshold"])
+            if cur["segments"] != prev["segments"] or cur["generation"] != prev["generation"]:
+                run.problems.append("an untimed fill batch flushed")
+                prev, f_prev = cur, wp.flushes(c, ctx.have)
+                m_prev = writes.observe_txn(c, ctx.have).get("merges") if head else None
+            us = feed.one(c, run)
+            f = wp.flushes(c, ctx.have)
+            if f == f_prev:
+                continue
+            k += 1
+            s = snap(c, idx)
+            if not head:
+                run.us["flush"].append(us)
+            else:
+                m = writes.observe_txn(c, ctx.have)["merges"]
+                d = {x: m[x] - m_prev.get(x, 0) for x in m}
+                cls, why = classify_flush(d, s["generation"] - prev["generation"], s["segments"] - prev["segments"])
+                if cls in classes:
+                    classes[cls] += 1
+                    run.us[cls].append(us)
+                    pos[cls].append(k)
+                    merged_pubs += d["merges"] if cls == "merged" else 0
+                elif cls.startswith("other:"):
+                    others[cls] = others.get(cls, 0) + 1
+                else:
+                    unattributed += 1
+                    first_bad = first_bad or why
+                m_prev = m
+            f_prev, prev = f, s
+    if feed.fill_flushes:
+        run.problems.append(f"{feed.fill_flushes} untimed fill batches flushed")
+    run.evidence = {"side": "head" if head else "w0", "flushes": k, "expected_flushes": p["flushes"], "positions": pos, "classes": classes, "others": others,
+                    "unattributed": unattributed, "unattributed_first": first_bad, "merged_publications": merged_pubs}
     return run.record()
 
 

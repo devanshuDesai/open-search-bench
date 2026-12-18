@@ -495,7 +495,7 @@ from . import tuples
 
 MERGE_COLUMNS = ("attempts", "merges", "no_run", "deferred_planning", "skipped_busy", "output_over_cap", "interrupted", "refused", "errored",
                  "left_over_cap", "left_excluded", "left_barrier", "left_under_target", "left_singleton", "left_not_cached", "left_damaged",
-                 "left_over_budget", "release_deferred", "probes", "maps", "prepares", "examined_bytes", "scratch_peak_bytes", "publish_wait_ms",
+                 "left_over_budget", "release_deferred", "probes", "maps", "prepares", "examined_bytes", "extended_blocks", "publish_busy", "publish_wait_ms",
                  "plan_ms", "merge_lock_wait_ms", "flushed_segments", "flushed_bytes", "structure_waits", "structure_wait_ms")
 OUTCOMES = ("merges", "no_run", "deferred_planning", "skipped_busy", "output_over_cap", "interrupted")
 WAIT_PATHS = ("threshold", "extend", "publication")
