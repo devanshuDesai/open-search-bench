@@ -114,3 +114,59 @@ def test_min_obs_are_the_quantiles_minimum():
     for case, splits in releasepaths.NEED.items():
         for split, q in splits.items():
             assert releasepaths.params(case, False)["need"][split] >= releasepaths.MIN_OBS[q], (case, split)
+
+
+def test_vacuum_merge_must_lower_the_segment_count(monkeypatch):
+    _, _, rec = run(monkeypatch, "vacuum_merge")
+    assert rec["invalid"] is None and len(rec["splits"]["vacuum"]) == 20
+    assert all(r["segments_before"] == 6 and r["segments_after"] == 1 and r["generation_delta"] == 2 for r in rec["evidence"]["reps"])
+    bad = dict(rec, evidence={"reps": [dict(rec["evidence"]["reps"][0], segments_after=6)]})
+    assert any("didn't merge" in p for p in releasepaths.check(bad))
+
+
+def test_flush_concurrent_counts_each_sessions_own_flushes(monkeypatch):
+    _, _, rec = run(monkeypatch, "flush_concurrent")
+    e = rec["evidence"]
+    assert rec["invalid"] is None, rec["problems"]
+    assert len(e["sessions"]) == 4 and all(s["flushes"] == len(s["us"]) >= 30 for s in e["sessions"])
+    assert sum(s["flushes"] for s in e["sessions"]) == e["segments_delta"]
+    assert len(rec["splits"]["flush"]) == sum(len(s["us"]) for s in e["sessions"])
+    bad = dict(rec, evidence=dict(e, segments_delta=e["segments_delta"] + 1))
+    assert any("sum to" in p for p in releasepaths.check(bad))
+    short = dict(e, sessions=[dict(e["sessions"][0], us=e["sessions"][0]["us"][:5])] + e["sessions"][1:])
+    assert any("fell short" in p for p in releasepaths.check(dict(rec, evidence=short)))
+
+
+def test_flush_fragmented_keeps_the_live_segments_apart_and_reuses_free_runs(monkeypatch):
+    _, _, rec = run(monkeypatch, "flush_fragmented")
+    e = rec["evidence"]
+    assert rec["invalid"] is None, rec["problems"]
+    assert e["merged_away"] == 0 and e["segments_after_vacuum"] >= e["min_segments"] and e["free_runs"] is None  # a release build can't read them: the twin's
+    assert e["twin"].startswith("measure_manifest_state")
+    assert all(f["growth_blocks"] < f["pages"] for f in e["flushes"])
+    bad = dict(rec, evidence=dict(e, merged_away=3))
+    assert any("stay apart" in p for p in releasepaths.check(bad))
+    bad = dict(rec, evidence=dict(e, flushes=[dict(e["flushes"][0], growth_blocks=7)] + e["flushes"][1:]))
+    assert any("reused" in p for p in releasepaths.check(bad))
+    bad = dict(rec, evidence=dict(e, free_runs=3))  # a measure twin's reading
+    assert any("free_runs 3" in p for p in releasepaths.check(bad))
+
+
+def test_vacuum_recycle_needs_the_flush_after_it_to_reuse_pages(monkeypatch):
+    _, _, rec = run(monkeypatch, "vacuum_recycle")
+    assert rec["invalid"] is None, rec["problems"]
+    bad = dict(rec, evidence={"reps": [dict(rec["evidence"]["reps"][0], growth_after=9)]})
+    assert any("reused recycled" in p for p in releasepaths.check(bad))
+
+
+def test_claim_contracts_read_abandoned_claims_not_cancellations():
+    ok = {"abandoned_before": 9, "want": 8, "cancelled": 100, "want_cancelled": 100, "attempts": 300, "claims_after": 0}
+    rec = {"case": "vacuum_reclaim", "evidence": {"reps": [ok]}}
+    assert releasepaths.check(rec) == []
+    assert any("abandoned claims" in p for p in releasepaths.check({"case": "aftermath", "evidence": {"reps": [dict(ok, abandoned_before=2, want=8)]}}))
+    assert any("not 0" in p for p in releasepaths.check({"case": "aftermath", "evidence": {"reps": [dict(ok, claims_after=2)]}}))
+    assert any("cancelled flushes" in p for p in releasepaths.check({"case": "aftermath", "evidence": {"reps": [dict(ok, cancelled=40)]}}))
+    frag = {"merged_away": 0, "segments_after_vacuum": 2800, "min_segments": 2800, "free_runs": None, "min_free_runs": 1400, "claims_before": 3, "want_claims": 8,
+            "pages_range": [1, 8], "flushes": []}
+    assert any("abandoned claims before timing" in p for p in releasepaths.check({"case": "fragmented_in_flight", "evidence": frag}))
+    assert releasepaths.check({"case": "fragmented_in_flight", "evidence": dict(frag, claims_before=9)}) == []

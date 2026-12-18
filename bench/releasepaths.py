@@ -44,6 +44,13 @@ NEED: dict[str, dict[str, str]] = {
     "vacuum_noop": {"vacuum": "p50"},
     "bulk_delete_warm": {"vacuum": "p50"},
     "bulk_delete_cold": {"vacuum": "p50"},
+    "flush_concurrent": {"flush": "p99"},
+    "vacuum_merge": {"vacuum": "p50"},
+    "vacuum_reclaim": {"vacuum": "p50"},
+    "vacuum_recycle": {"vacuum": "p50"},
+    "flush_fragmented": {"flush": "p99"},
+    "fragmented_in_flight": {"flush": "p99", "query": "p999"},
+    "aftermath": {"flush": "p99", "query": "p999", "vacuum": "p50"},
 }
 CASES: dict = {}
 BLOCK = 8192
@@ -78,6 +85,21 @@ def params(name: str | None, smoke: bool) -> dict:
         return {"need": {"vacuum": 20 if smoke else 24}, "rows": 2_000 if smoke else 20_000, "warmup": 2}
     if name in ("bulk_delete_warm", "bulk_delete_cold"):
         return {"need": {"vacuum": 20 if smoke else 24}, "rows": 2_000 if smoke else 10_000, "deleted": 10, "pending": 1000}
+    if name == "flush_concurrent":
+        return {"need": {"flush": 30 if smoke else 1000}, "sessions": 4, "threshold": tuples.MIN_THRESHOLD, "words": 160, "pool": 400 if smoke else 2000,
+                "cap": 40_000 if smoke else 1_500_000, "pages": (1, 8)}
+    if name == "vacuum_merge":
+        return {"need": {"vacuum": 20 if smoke else 24}, "segments": 6, "threshold": tuples.MIN_THRESHOLD, "words": 160, "pool": 400}
+    if name == "vacuum_recycle":
+        return {"need": {"vacuum": 20 if smoke else 24}, "segments": 6, "threshold": tuples.MIN_THRESHOLD, "words": 160, "pool": 400, "pages": (1, 8)}
+    if name in ("vacuum_reclaim", "aftermath", "fragmented_in_flight"):
+        return {"need": {"vacuum": 20 if smoke else 24, "flush": 40 if smoke else 1000, "query": 400 if smoke else 10_000}, "threshold": 1_048_576 if smoke else 2_621_440,
+                "words": 160, "pool": 400 if smoke else 4000, "cancel": 100 if name == "aftermath" else 8, "want_claims": 1 if name == "aftermath" else 8, "cancel_cap": 200, "rows": 2000 if smoke else 20_000,
+                "segments": 400 if smoke else 2800, "min_segments": 400 if smoke else 2800, "min_free_runs": 150 if smoke else 1400, "frag_threshold": tuples.MIN_THRESHOLD, "pages": (1, 8)}
+    if name == "flush_fragmented":
+        # each flush leaves one run of pending pages (a run serves one or two flushes), so 2,400 leave runs enough for 1,000 timed flushes and the fragmentation lasts the interval
+        return {"need": {"flush": 30 if smoke else 1000}, "segments": 400 if smoke else 2400, "min_segments": 400 if smoke else 2400, "min_free_runs": 150 if smoke else 1100, "threshold": tuples.MIN_THRESHOLD,
+                "words": 160, "pool": 400 if smoke else 2000, "cap": 60_000 if smoke else 600_000, "pages": (1, 8)}
     raise KeyError(name)
 
 
@@ -115,7 +137,8 @@ class Run:
         self.evidence: dict = {}
         self.problems: list[str] = []
 
-    def timed(self, c, sql: str, args=None) -> float:
+    @staticmethod
+    def timed(c, sql: str, args=None) -> float:
         s = time.perf_counter_ns()
         c.execute(sql, args, prepare=True) if args is not None else c.execute(sql)
         return (time.perf_counter_ns() - s) / 1000
@@ -123,7 +146,7 @@ class Run:
     def record(self) -> dict:
         problems = list(self.problems)
         for split, q in NEED[self.name].items():
-            need = self.p["need"][split] * self.p.get("reps", 1)
+            need = self.p["need"][split] * (self.p["reps"] if self.name == "insert" else 1)
             if len(self.us[split]) < need:
                 problems.append(f"undersized: {len(self.us[split])} observations in split {split}, {need} needed")
         rec = {"case": self.name, "splits": self.us, "evidence": self.evidence, "need": self.p["need"], "min_obs": {s: MIN_OBS[q] for s, q in NEED[self.name].items()}}
@@ -200,21 +223,74 @@ def _check_bulk(rec: dict) -> list[str]:
     return out[:3]
 
 
-CHECKS = {"insert": _check_insert, "flush_small": _check_flush, "flush_large": _check_flush, "pending_flush_overflow": _check_overflow,
+def _check_concurrent(rec: dict) -> list[str]:
+    e, out = rec["evidence"], []
+    each = e["sessions"]
+    if any(x["flushes"] != len(x["us"]) or len(x["us"]) < e["need"] for x in each):
+        out.append(f"a session's own flushes weren't counted or fell short of {e['need']}: {[(x['flushes'], len(x['us'])) for x in each]}")
+    if sum(x["flushes"] for x in each) != e["segments_delta"]:
+        out.append(f"the sessions' own flushes sum to {sum(x['flushes'] for x in each)}, the index gained {e['segments_delta']} segments")
+    if e.get("multi_flush"):
+        out.append(f"{e['multi_flush']} statements flushed more than once")
+    return out
+
+
+def _check_vacuum_merge(rec: dict) -> list[str]:
+    bad = [r for r in rec["evidence"]["reps"] if not (r["segments_after"] < r["segments_before"] and r["generation_delta"] > 0 and r["pending_rows_after"] == 0)]
+    return [f"{len(bad)} VACUUMs didn't merge (segments must fall, the generation advance): first {bad[0]}"] if bad else []
+
+
+def _check_recycle(rec: dict) -> list[str]:
+    bad = [r for r in rec["evidence"]["reps"] if r["segments_after"] != r["segments_before"] or r["growth_after"] >= r["pages"]]
+    return [f"{len(bad)} repetitions: the VACUUM must leave the segments alone and the flush after it grow the file by fewer pages than it claims (it reused recycled "
+            f"pages): first {bad[0]}"] if bad else []
+
+
+def _check_claims(rec: dict) -> list[str]:
+    out = []
+    for k, r in enumerate(rec["evidence"]["reps"]):
+        if r["abandoned_before"] < r["want"] or r["cancelled"] < r["want_cancelled"]:
+            out.append(f"repetition {k}: {r['abandoned_before']} abandoned claims after {r['cancelled']} cancelled flushes ({r['attempts']} attempts), wanted {r['want']} / {r['want_cancelled']}")
+        if "claims_after" in r and r["claims_after"] != 0:
+            out.append(f"repetition {k}: claims {r['claims_after']} after the VACUUM, not 0")
+    return out[:3]
+
+
+def _check_fragmented(rec: dict) -> list[str]:
+    e, out = rec["evidence"], []
+    if e["merged_away"] != 0 or e["segments_after_vacuum"] < e["min_segments"]:
+        out.append(f"the live segments must stay apart: {e['merged_away']} merged away, {e['segments_after_vacuum']} left of {e['min_segments']} needed")
+    if e.get("free_runs") is not None and e["free_runs"] < e["min_free_runs"]:
+        out.append(f"free_runs {e['free_runs']} under {e['min_free_runs']}")
+    if e.get("claims_before") is not None and e["claims_before"] < e["want_claims"]:
+        out.append(f"{e['claims_before']} abandoned claims before timing, {e['want_claims']} wanted")
+    lo, hi = e["pages_range"]
+    flushes = e.get("flushes", [])
+    bad = [f for f in flushes if f["segments_delta"] != 1 or f["pages"] < lo or (hi is not None and f["pages"] > hi)]
+    if bad:
+        out.append(f"{len(bad)} flushes outside the contract: first {bad[0]}")
+    reused = [f for f in flushes if f["growth_blocks"] >= f["pages"]]
+    if reused:
+        out.append(f"{len(reused)} of {len(flushes)} flushes grew the file by their own pages or more (no free run was reused): first {reused[0]}")
+    return out[:3]
+
+
+CHECKS = {"vacuum_recycle": _check_recycle, "flush_concurrent": _check_concurrent, "vacuum_merge": _check_vacuum_merge, "vacuum_reclaim": _check_claims, "aftermath": _check_claims,
+          "fragmented_in_flight": _check_fragmented, "flush_fragmented": _check_fragmented, "insert": _check_insert, "flush_small": _check_flush, "flush_large": _check_flush, "pending_flush_overflow": _check_overflow,
           "vacuum_noop": _check_noop, "bulk_delete_warm": _check_bulk, "bulk_delete_cold": _check_bulk}
 
 
 # ---- the cases ----
 
 
-def _setup(ctx, run: Run, t: str, threshold: int, rows: int = 0):
+def _setup(ctx, run: Run, t: str, threshold: int, rows: int = 0, extra: list[str] | None = None):
     from . import writepath as wp
 
     c = ctx.connect(f"rp-{run.name}")
     wp.table(c, t)
     if rows:
         wp._fill(c, t, rows, ctx.seed)
-    wp.create_index(c, t, ctx.index_options([], threshold))
+    wp.create_index(c, t, ctx.index_options(extra or [], threshold))
     ctx.read_back(c, t)  # before any cache file is removed or any timed statement (finding 19)
     return c, f"{t}_idx"
 
@@ -261,53 +337,85 @@ def case_insert(ctx) -> dict:
 ROW_TRIGGER = writepath_rows.ROW_TRIGGER
 
 
-def _flush_case(ctx, name: str) -> dict:
-    """Single-row INSERTs, each timed, the flushing ones kept. To reach the next flush without a
-    million statements, the pending list is filled untimed in batches that stop well short of the
-    threshold (a batch that flushed anyway is a problem, never a timed observation) and the
-    statements at the threshold are single-row, each followed by its flush check."""
+class Feeder:
+    """Rows into one table: untimed batches that stop three rows short of the threshold, and single-row
+    statements, timed. A batch that flushed anyway is counted (`fill_flushes`: the run's problem, never
+    a timed observation) and the per-row bound raised."""
+
+    def __init__(self, ctx, t: str, docs: list[str]):
+        self.ctx, self.t, self.docs, self.next_id, self.rows, self.fill_flushes = ctx, t, docs, 1, 0, 0
+        self.per_row = max(len(d) for d in docs) * 1.3 + 64  # an upper bound of a record's bytes, raised by what batches show
+
+    def fill(self, c, idx: str, threshold: int) -> dict:
+        """Batches until fewer than a few rows remain below `threshold`; the index's state after."""
+        while True:
+            cur = snap(c, idx)
+            k = min(int((threshold - cur["pending_bytes"]) / self.per_row) - 3, ROW_TRIGGER - 3 - cur["pending_rows"], 400)
+            if k < 2:
+                return cur
+            c.execute(f"INSERT INTO {self.t} (id, body) SELECT * FROM unnest(%s::bigint[], %s::text[])",
+                      [list(range(self.next_id, self.next_id + k)), [self.docs[(self.next_id + j) % len(self.docs)] for j in range(k)]])
+            self.next_id, self.rows = self.next_id + k, self.rows + k
+            after = snap(c, idx)
+            if after["segments"] != cur["segments"]:
+                self.fill_flushes += 1
+                self.per_row *= 2
+            else:
+                self.per_row = max(self.per_row, 1.25 * (after["pending_bytes"] - cur["pending_bytes"]) / k)
+
+    def one(self, c, run: "Run") -> float:
+        us = run.timed(c, INSERT.format(t=self.t), [self.next_id, self.docs[self.next_id % len(self.docs)]])
+        self.next_id, self.rows = self.next_id + 1, self.rows + 1
+        return us
+
+
+def _flush_loop(c, idx: str, feed: Feeder, run: Run, count: int, threshold: int, *, timed: bool = True, bounds: list | None = None, cap: int | None = None) -> dict:
+    """`count` flushing statements: the Feeder fills to the threshold, a single-row statement flushes. Each
+    flush's evidence (pages from the byte delta over the page capacity, segments added, growth) is
+    returned; `bounds` collects the id each flush ended at. Not timed when `timed` is False (a fixture)."""
     from . import writepath as wp
 
+    flushes, multi, start_rows, took = [], 0, feed.rows, []
+    prev, f_prev, b_prev = snap(c, idx), wp.flushes(c, run.ctx.have), blocks(c, idx)
+    while len(flushes) < count and feed.rows - start_rows < (cap or run.p.get("cap", 5_000_000)):
+        cur = feed.fill(c, idx, threshold)
+        if cur["segments"] != prev["segments"]:  # a batch flushed: not an observation
+            prev, f_prev, b_prev = cur, wp.flushes(c, run.ctx.have), blocks(c, idx)
+        us = feed.one(c, run)
+        f, size = c.execute(SIZE_FLUSHES, [idx], prepare=True).fetchone()
+        f, b = int(f), int(size) // BLOCK
+        if f > f_prev:
+            if f - f_prev > 1:
+                multi += 1
+            s = snap(c, idx)
+            pages = math.ceil((s["seg_bytes"] - prev["seg_bytes"]) / s["capacity"])
+            if timed:
+                run.us["flush"].append(us)
+            took.append(us)
+            flushes.append({"pages": pages, "segments_delta": s["segments"] - prev["segments"], "generation_delta": s["generation"] - prev["generation"],
+                            "growth_blocks": b - b_prev, "pending_rows_after": s["pending_rows"]})
+            if bounds is not None:
+                bounds.append(feed.next_id)
+            prev = s
+        f_prev, b_prev = f, b
+    return {"flushes": flushes, "multi_flush": multi, "took_us": took}
+
+
+def _flush_case(ctx, name: str) -> dict:
+    """Single-row INSERTs, each timed, the flushing ones kept (a statement whose `backend_flushes`
+    delta is 1). To reach the next flush without a million statements, the list is filled by the
+    Feeder's untimed batches, and the statements at the threshold are single-row, each followed by its
+    flush check, outside the timing."""
     p, run = ctx.p, Run(ctx, name)
     docs, t = pool(p["pool"], p["words"], ctx.seed), f"rp_{name}"
     c, idx = _setup(ctx, run, t, p["threshold"])
-    flushes, multi, fill_flushes = [], 0, 0
-    per_row = max(len(d) for d in docs) * 1.3 + 64  # an upper bound of a record's bytes, raised by what batches show
+    feed = Feeder(ctx, t, docs)
     with c:
-        prev, f_prev = snap(c, idx), wp.flushes(c, ctx.have)
-        b_prev, n, next_id = blocks(c, idx), 0, 1
-        while n < p["cap"] and len(run.us["flush"]) < p["need"]["flush"]:
-            cur = snap(c, idx)
-            k = min(int((p["threshold"] - cur["pending_bytes"]) / per_row) - 3, ROW_TRIGGER - 3 - cur["pending_rows"], 400)
-            if k >= 2:
-                c.execute(f"INSERT INTO {t} (id, body) SELECT * FROM unnest(%s::bigint[], %s::text[])",
-                          [list(range(next_id, next_id + k)), [docs[(next_id + j) % len(docs)] for j in range(k)]])
-                next_id, n = next_id + k, n + k
-                after = snap(c, idx)
-                if after["segments"] != cur["segments"]:
-                    fill_flushes += 1
-                    prev, f_prev, b_prev = after, wp.flushes(c, ctx.have), blocks(c, idx)
-                    per_row *= 2
-                else:
-                    per_row = max(per_row, 1.25 * (after["pending_bytes"] - cur["pending_bytes"]) / k)
-                continue
-            us = run.timed(c, INSERT.format(t=t), [next_id, docs[next_id % len(docs)]])
-            next_id, n = next_id + 1, n + 1
-            f, size = c.execute(SIZE_FLUSHES, [idx], prepare=True).fetchone()
-            f, b = int(f), int(size) // BLOCK
-            if f > f_prev:
-                if f - f_prev > 1:
-                    multi += 1
-                s = snap(c, idx)
-                pages = math.ceil((s["seg_bytes"] - prev["seg_bytes"]) / s["capacity"])
-                run.us["flush"].append(us)
-                flushes.append({"pages": pages, "segments_delta": s["segments"] - prev["segments"], "generation_delta": s["generation"] - prev["generation"],
-                                "growth_blocks": b - b_prev, "pending_rows_after": s["pending_rows"]})
-                prev = s
-            f_prev, b_prev = f, b
-    if fill_flushes:
-        run.problems.append(f"{fill_flushes} untimed fill batches flushed")
-    run.evidence = {"flushes": flushes, "multi_flush": multi, "rows": n, "threshold": p["threshold"], "pages_range": list(p["pages"]), "fill_flushes": fill_flushes}
+        got = _flush_loop(c, idx, feed, run, p["need"]["flush"], p["threshold"])
+    if feed.fill_flushes:
+        run.problems.append(f"{feed.fill_flushes} untimed fill batches flushed")
+    got.pop("took_us")
+    run.evidence = {**got, "rows": feed.rows, "threshold": p["threshold"], "pages_range": list(p["pages"]), "fill_flushes": feed.fill_flushes}
     return run.record()
 
 
@@ -446,6 +554,259 @@ def case_bulk_cold(ctx) -> dict:
     """Bulk delete cold with pending work: 1,000 pending rows, the settings read, the cache files
     removed, and the timed VACUUM in a new backend."""
     return _bulk_delete(ctx, True)
+
+
+EXTENDED = 4  # blocks: the pending append takes at most one; a flush's claim takes tens
+CLAIMS = "SELECT (bitbm25.index_info(%s::regclass)->'metapage'->>'claims')::int"
+
+
+def _cancel_claims(ctx, c, idx: str, feed: Feeder, run: Run, threshold: int, want_claims: int, want_cancelled: int, cap: int, by_claims: bool = False) -> dict:
+    """Flushes cancelled after they claimed pages, so each leaves its transaction's claim in the metapage (the writers
+    that died: VACUUM frees them). A statement timeout lands wherever it lands, mostly before the claim; so a second
+    session polls the file's size (index_info would queue behind the flush's holds) while the flushing INSERT runs and
+    cancels it (pg_cancel_backend) as soon as the file has grown by more than the pending append's page: a fresh index has
+    no free page, so the flush's claim extends the file. On a fresh index with no completed flush no free page exists, so the pending list holds no claim of its own
+    and `claims` is the abandoned writers' alone; a flush that completes anyway (the monitor missed it, or free pages exist
+    by then) can leave the pending list one claim record of its own, so the abandoned count the contract reads is `claims`
+    less one. Runs until `want_cancelled` flushes were cancelled and `want_claims` claims stand, or
+    `cap` cancellations (the plan's 200; more is invalid)."""
+    import threading
+
+    pid = int(c.execute("SELECT pg_backend_pid()").fetchone()[0])
+    cancelled = completed = attempts = 0
+    with ctx.connect("rp-claim-monitor") as m:
+        while cancelled < cap and attempts < 3 * cap:
+            cur = feed.fill(c, idx, threshold)
+            if cancelled >= want_cancelled and cur["claims"] - 1 >= want_claims:
+                break
+            base, stop = (cur["claims"] if by_claims else blocks(c, idx)), threading.Event()
+
+            def watch():
+                # by_claims (a fragmented index, where a claim reuses free pages and the file doesn't grow): index_info's claim count,
+                # slower and so likelier to miss a short flush
+                while not stop.is_set():
+                    if (int(m.execute(CLAIMS, [idx]).fetchone()[0]) > base) if by_claims else (blocks(m, idx) > base + EXTENDED):
+                        m.execute("SELECT pg_cancel_backend(%s)", [pid])
+                        return
+                    time.sleep(0.0005)
+
+            th = threading.Thread(target=watch)
+            th.start()
+            try:
+                c.execute(INSERT.format(t=feed.t), [feed.next_id, feed.docs[feed.next_id % len(feed.docs)]])
+                completed += 1
+            except Exception:  # noqa: BLE001 - the cancellation is the point
+                cancelled += 1
+            finally:
+                stop.set()
+                th.join()
+            feed.next_id, feed.rows, attempts = feed.next_id + 1, feed.rows + 1, attempts + 1
+    cur = snap(c, idx)
+    return {"cancelled": cancelled, "completed": completed, "attempts": attempts, "abandoned_before": max(cur["claims"] - 1, 0), "claims_before": cur["claims"],
+            "want": want_claims, "want_cancelled": want_cancelled, "pending_rows": cur["pending_rows"], "segments": cur["segments"]}
+
+
+def _queries(ctx, c, t: str, n: int, run: Run) -> None:
+    from . import writepath as wp
+
+    for q in wp._queries(n, ctx.seed):
+        run.us["query"].append(run.timed(c, writes.TOP10.format(t=t), [q]))
+
+
+def _claims_case(ctx, name: str) -> dict:
+    """The VACUUM after cancelled flushes (`vacuum_reclaim`: 8 abandoned claims; `aftermath`: 100 cancelled flushes, then
+    the flushing INSERTs and top-10 queries that follow): per repetition a fresh table of `rows` rows and an index at a
+    threshold whose flush takes long enough to cancel; the claims before the VACUUM must be abandoned ones, and 0 after."""
+    p, run = ctx.p, Run(ctx, name)
+    docs, t, reps = pool(p["pool"], p["words"], ctx.seed), f"rp_{name}", []
+    reps_n = p["need"]["vacuum"]  # one VACUUM a repetition
+    flush_per, query_per = math.ceil(p["need"].get("flush", 0) / reps_n), math.ceil(p["need"].get("query", 0) / reps_n)
+    for rep in range(reps_n):
+        c, idx = _setup(ctx, run, t, p["threshold"], rows=p["rows"])
+        feed = Feeder(ctx, t, docs)
+        feed.next_id = 10_000_000
+        with c:
+            seed = _cancel_claims(ctx, c, idx, feed, run, p["threshold"], p["want_claims"], p["cancel"], p["cancel_cap"])
+            run.us["vacuum"].append(run.timed(c, f"VACUUM {t}"))
+            after = snap(c, idx)
+            seed["claims_after"] = after["claims"]
+            if name == "aftermath":
+                got = _flush_loop(c, idx, feed, run, flush_per, p["threshold"])
+                seed["flushes"], seed["multi_flush"] = len(got["flushes"]), got["multi_flush"]
+                _queries(ctx, c, t, query_per, run)
+        if feed.fill_flushes:
+            run.problems.append(f"repetition {rep}: {feed.fill_flushes} untimed fill batches flushed")
+        reps.append(seed)
+    run.evidence = {"reps": reps}
+    return run.record()
+
+
+@case("vacuum_reclaim")
+def case_vacuum_reclaim(ctx) -> dict:
+    return _claims_case(ctx, "vacuum_reclaim")
+
+
+@case("aftermath")
+def case_aftermath(ctx) -> dict:
+    return _claims_case(ctx, "aftermath")
+
+
+@case("vacuum_merge")
+def case_vacuum_merge(ctx) -> dict:
+    """VACUUM that merges: per repetition a fresh index with `segments` small segments (flushes), then the timed VACUUM,
+    which must lower the segment count and advance the generation."""
+    p, run = ctx.p, Run(ctx, "vacuum_merge")
+    docs, t, reps = pool(p["pool"], p["words"], ctx.seed), "rp_vmerge", []
+    for _ in range(p["need"]["vacuum"]):
+        c, idx = _setup(ctx, run, t, p["threshold"])
+        feed = Feeder(ctx, t, docs)
+        with c:
+            _flush_loop(c, idx, feed, run, p["segments"], p["threshold"], timed=False)
+            before = snap(c, idx)
+            run.us["vacuum"].append(run.timed(c, f"VACUUM {t}"))
+            after = snap(c, idx)
+        reps.append({"segments_before": before["segments"], "segments_after": after["segments"], "generation_delta": after["generation"] - before["generation"],
+                     "pending_rows_after": after["pending_rows"]})
+    run.evidence = {"reps": reps}
+    return run.record()
+
+
+@case("vacuum_recycle")
+def case_vacuum_recycle(ctx) -> dict:
+    """VACUUM recycling: per repetition a fresh index with `segments` flushes (each retires a pending list's pages, which
+    only a VACUUM past the horizon moves to the free list) and no merge possible, the timed VACUUM, then one flush, which
+    must reuse recycled pages (the file grows by fewer pages than the flush claims). Whether those pages were recycled or
+    spare is the measure twin's to separate (`free_runs` before and after); the release run shows the reuse."""
+    p, run = ctx.p, Run(ctx, "vacuum_recycle")
+    docs, t, reps = pool(p["pool"], p["words"], ctx.seed), "rp_recycle", []
+    for _ in range(p["need"]["vacuum"]):
+        c, idx = _setup(ctx, run, t, p["threshold"], extra=NO_MERGE)
+        feed = Feeder(ctx, t, docs)
+        with c:
+            _flush_loop(c, idx, feed, run, p["segments"], p["threshold"], timed=False, cap=p["segments"] * 1000)
+            before = snap(c, idx)
+            run.us["vacuum"].append(run.timed(c, f"VACUUM {t}"))
+            after = snap(c, idx)
+            got = _flush_loop(c, idx, feed, run, 1, p["threshold"], timed=False, cap=1000)["flushes"][0]
+        reps.append({"segments_before": before["segments"], "segments_after": after["segments"], "pages": got["pages"], "growth_after": got["growth_blocks"]})
+    run.evidence = {"reps": reps}
+    return run.record()
+
+
+@case("flush_concurrent")
+def case_flush_concurrent(ctx) -> dict:
+    """Four sessions flushing into one index at the minimum threshold, each statement timed, each session's own
+    `backend_flushes` delta saying which of its statements flushed; the sessions' flushes must add up to the segments
+    the index gained. Every session runs until all have `need` flushes."""
+    import threading
+
+    from . import writepath as wp
+
+    p, run = ctx.p, Run(ctx, "flush_concurrent")
+    docs, t = pool(p["pool"], p["words"], ctx.seed), "rp_conc"
+    c0, idx = _setup(ctx, run, t, p["threshold"])
+    done, stop, errors = [0] * p["sessions"], threading.Event(), []
+    sess = [{"us": [], "flushes": 0, "multi": 0} for _ in range(p["sessions"])]
+
+    def worker(w: int):
+        try:
+            with ctx.connect(f"rp-conc{w}") as c:
+                f_prev, k = wp.flushes(c, ctx.have), 0
+                while not stop.is_set() and k < p["cap"] // p["sessions"]:
+                    k += 1
+                    i = 1_000_000 * (w + 1) + k
+                    us = run.timed(c, INSERT.format(t=t), [i, docs[(i + w) % len(docs)]])
+                    f = wp.flushes(c, ctx.have)
+                    if f > f_prev:
+                        sess[w]["us"].append(us)
+                        sess[w]["flushes"] += f - f_prev
+                        sess[w]["multi"] += 1 if f - f_prev > 1 else 0
+                        done[w] = len(sess[w]["us"])
+                        if all(d >= p["need"]["flush"] for d in done):
+                            stop.set()
+                    f_prev = f
+        except Exception as e:  # noqa: BLE001 - raised below
+            errors.append(f"session {w}: {e!r}")
+            stop.set()
+
+    with c0:
+        before = snap(c0, idx)
+        ths = [threading.Thread(target=worker, args=(w,)) for w in range(p["sessions"])]
+        for th in ths:
+            th.start()
+        for th in ths:
+            th.join()
+        after = snap(c0, idx)
+    if errors:
+        raise RuntimeError("; ".join(errors))
+    run.us["flush"] = [x for s in sess for x in s["us"]]
+    run.evidence = {"sessions": [{"us": s["us"], "flushes": s["flushes"]} for s in sess], "multi_flush": sum(s["multi"] for s in sess), "need": p["need"]["flush"],
+                    "segments_delta": after["segments"] - before["segments"]}
+    return run.record()
+
+
+# two of the fixture's segments never fit one merge, so VACUUM leaves the live segments apart
+NO_MERGE = ["max_merged_segment_size = 64"]
+
+
+def _fragment(ctx, c, idx: str, t: str, feed: Feeder, run: Run, p: dict) -> dict:
+    """The fragmented index: `segments` small flushes, each leaving behind a pending list's pages between the live segments,
+    and one VACUUM, which recycles those pages to the free list while (NO_MERGE) it leaves every segment in place: the free
+    space is one run per flush with a live segment between each, not one contiguous stretch. Release builds can't read the free
+    list: no segment merged away and the file's size are the public evidence, and the measure twin's `free_runs` (read here
+    where the binary has it) the independent check."""
+    _flush_loop(c, idx, feed, run, p["segments"], p.get("frag_threshold", p["threshold"]), timed=False, cap=p["segments"] * 1000)
+    before = snap(c, idx)
+    blocks_before = blocks(c, idx)
+    c.execute(f"VACUUM {t}")
+    after = snap(c, idx)
+    runs = None
+    if "measure_manifest_state" in ctx.have:
+        runs = c.execute("SELECT free_runs FROM bitbm25.measure_manifest_state(%s::regclass)", [idx]).fetchone()[0]
+    return {"segments_before_vacuum": before["segments"], "segments_after_vacuum": after["segments"], "merged_away": before["segments"] - after["segments"],
+            "min_segments": p["min_segments"], "free_runs": None if runs is None else int(runs), "blocks_before_vacuum": blocks_before, "blocks_after_vacuum": blocks(c, idx),
+            "twin": "measure_manifest_state free_runs >= min_free_runs at the start and the end of the timed flushes, the same schedule on a measure build",
+            "min_free_runs": p["min_free_runs"]}
+
+
+@case("flush_fragmented")
+def case_flush_fragmented(ctx) -> dict:
+    """Flushing INSERTs into a fragmented index (alternate segments removed by VACUUM): each flush must add one segment of
+    1-8 pages and grow the file by fewer pages than it claims (it reused free pages)."""
+    p, run = ctx.p, Run(ctx, "flush_fragmented")
+    docs, t = pool(p["pool"], p["words"], ctx.seed), "rp_frag"
+    c, idx = _setup(ctx, run, t, p["threshold"], extra=NO_MERGE)
+    feed = Feeder(ctx, t, docs)
+    with c:
+        frag = _fragment(ctx, c, idx, t, feed, run, p)
+        got = _flush_loop(c, idx, feed, run, p["need"]["flush"], p["threshold"])
+    got.pop("took_us")
+    run.evidence = {**frag, **got, "pages_range": list(p["pages"]), "threshold": p["threshold"]}
+    return run.record()
+
+
+@case("fragmented_in_flight")
+def case_fragmented_in_flight(ctx) -> dict:
+    """The fragmented index plus abandoned claims left by cancelled flushes (`metapage.claims` of 8 or more beyond the pending
+    list's, seeded with at most 200 cancellations), then flushing INSERTs and top-10 queries timed."""
+    p, run = ctx.p, Run(ctx, "fragmented_in_flight")
+    docs, t = pool(p["pool"], p["words"], ctx.seed), "rp_inflight"
+    c, idx = _setup(ctx, run, t, p["frag_threshold"], rows=p["rows"], extra=NO_MERGE)
+    feed = Feeder(ctx, t, docs)
+    feed.next_id = 10_000_000
+    with c:
+        frag = _fragment(ctx, c, idx, t, feed, run, p)
+        c.execute(f"ALTER INDEX {idx} SET (max_mutable_segment_size = {p['threshold']})")  # a flush long enough to cancel
+        seed = _cancel_claims(ctx, c, idx, feed, run, p["threshold"], p["want_claims"], p["cancel"], p["cancel_cap"], by_claims=True)
+        c.execute(f"ALTER INDEX {idx} SET (max_mutable_segment_size = {p['frag_threshold']})")
+        feed.one(c, run)  # the big pending list flushes: not an observation
+        run.us["flush"].clear()
+        got = _flush_loop(c, idx, feed, run, p["need"]["flush"], p["frag_threshold"])
+        _queries(ctx, c, t, p["need"]["query"], run)
+    got.pop("took_us")
+    run.evidence = {**frag, **got, "claims_before": seed["abandoned_before"], "want_claims": p["want_claims"], "cancelled": seed["cancelled"], "attempts": seed["attempts"],
+                    "pages_range": list(p["pages"]), "threshold": p["frag_threshold"]}
+    return run.record()
 
 
 def run_case(ctx) -> dict:

@@ -4,6 +4,7 @@ JSON and pg_relation_size. Not Postgres: it keeps the numbers the cases read con
 
 import contextlib
 import re
+import threading
 import types
 
 PAGE = 8000  # usable bytes a pending page holds
@@ -13,13 +14,14 @@ BLOCK = 8192
 class Sim:
     def __init__(self, binary="t9", data_dir="/nonexistent", ratio=0.4, capacity=8100):
         self.binary, self.data_dir, self.ratio, self.capacity = binary, data_dir, ratio, capacity
-        self.threshold, self.blocks, self.free = 64 << 20, 2, 0
+        self.threshold, self.blocks, self.free, self.retired = 64 << 20, 2, 0, 0
         self.generation, self.segments, self.seg_bytes, self.excluded, self.seg_rows = 0, 0, 0, 0, 0
         self.pending_rows, self.pending_bytes, self.pending_pages, self.last_fill = 0, 0, 0, PAGE
         self.flushes, self.deleted, self.claims, self.rows, self.live = 0, 0, 0, set(), set()
         self.sizes, self.cache_files, self.events = [], 0, []
         self.reloptions = {}
         self.tables = {}
+        self.lock = threading.RLock()
 
     # the pending list and its flush
     def add_row(self, n: int):
@@ -39,10 +41,14 @@ class Sim:
         if not self.pending_rows:
             return
         self.segments += 1
-        self.seg_bytes += int(self.pending_bytes * self.ratio) + 100
+        nbytes = int(self.pending_bytes * self.ratio) + 100
+        pages = nbytes // self.capacity + 1
+        self.seg_bytes += nbytes
         self.seg_rows += self.pending_rows
-        self.free += self.pending_pages
-        self.blocks += max(1, int(self.pending_bytes * self.ratio) // self.capacity + 1) if self.free < 2000 else 0
+        took = min(self.free, pages)
+        self.free -= took
+        self.blocks += pages - took  # the claim extends the file for what no free page covers
+        self.retired += self.pending_pages  # a VACUUM past the horizon makes them free
         self.generation += 1
         self.flushes += 1
         self.pending_rows = self.pending_bytes = self.pending_pages = 0
@@ -50,12 +56,14 @@ class Sim:
         self.cache_files = min(self.segments, 64)
 
     def insert(self, texts):
-        before = self.flushes
-        for t in texts:
-            self.add_row(len(t))
-            if self.pending_bytes >= self.threshold or self.pending_rows >= 16_384:
-                self.flush()
-        return self.flushes - before
+        n = 0
+        with self.lock:
+            for t in texts:
+                self.add_row(len(t))
+                if self.pending_bytes >= self.threshold or self.pending_rows >= 16_384:
+                    self.flush()
+                    n += 1
+        return n
 
     def info(self):
         return {"generation": self.generation, "segments": {"count": self.segments, "rows": self.seg_rows, "excluded": self.excluded, "bytes": self.seg_bytes},
@@ -66,6 +74,11 @@ class Sim:
     def vacuum(self):
         if self.pending_rows:
             self.flush()
+        if self.segments >= 4 and "max_merged_segment_size" not in self.reloptions:
+            self.free += self.segments * 6
+            self.segments, self.generation = 1, self.generation + 2
+        self.free += self.retired
+        self.retired = 0
         if self.deleted:
             self.excluded += self.deleted
             self.generation += 1
@@ -74,7 +87,7 @@ class Sim:
 
 class SimConn:
     def __init__(self, sim: Sim, name: str):
-        self.s, self.name, self.row, self.rowcount = sim, name, (0,), 0
+        self.s, self.name, self.row, self.rowcount, self.flushes = sim, name, (0,), 0, 0  # backend_flushes is per backend
         self.description = [types.SimpleNamespace(name="x")]
 
     def __enter__(self):
@@ -127,18 +140,20 @@ class SimConn:
         elif sql.startswith("DROP TABLE") or sql.startswith("CREATE TABLE"):
             if sql.startswith("DROP"):
                 t = Sim(s.binary, s.data_dir, s.ratio, s.capacity)
+                t.lock = s.lock
                 s.__dict__.update(t.__dict__)
-                s.events = s.events
         elif sql.startswith("INSERT INTO") and "unnest" in sql:
-            s.insert(params[1])
+            self.flushes += s.insert(params[1])
             s.rows.update(params[0])
             self.rowcount = len(params[0])
         elif sql.startswith("INSERT INTO"):
-            s.insert([params[1]])
+            self.flushes += s.insert([params[1]])
             self.rowcount = 1
         elif sql.startswith("ALTER INDEX"):
             m = re.search(r"max_mutable_segment_size = (\d+)", sql)
             s.threshold = int(m.group(1))
+        elif sql.startswith("SET statement_timeout") or "pg_cancel_backend" in sql:
+            pass
         elif sql.startswith("DELETE FROM"):
             lo, hi = params
             n = len([i for i in s.rows if lo <= i < hi])
@@ -148,9 +163,9 @@ class SimConn:
         elif sql.startswith("VACUUM") and "ANALYZE" not in sql:
             s.vacuum()
         elif "bitbm25.backend_flushes(), pg_relation_size" in sql:
-            self.row = (s.flushes, s.blocks * BLOCK)
+            self.row = (self.flushes, s.blocks * BLOCK)
         elif "backend_flushes" in sql:
-            self.row = (s.flushes,)
+            self.row = (self.flushes,)
         elif "pg_relation_size" in sql:
             self.row = (s.blocks * BLOCK,)
         elif "index_info" in sql:
