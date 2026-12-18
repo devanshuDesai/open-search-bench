@@ -3,3 +3,9 @@
 The live copies run from `exp/gate-wp/` on the external drive. The write-path plan names a top-level `gate-wp` folder, but the teardown guard refuses new top-level gate folders, so they live under `exp/`.
 
 This folder is a tracked copy so the work survives a lost machine. The write-path controller refreshes it whenever the live scripts change.
+
+## The per-task release check (write-path Task 10, Step 4)
+
+`pertask.sh <campaign> <group>` times one group of paths on release builds, HEAD against the baseline side (`t9`, Task 10's base commit installed by `setup.sh install t9 92be82e`, for merge-off paths; `base`, W0, for merge-on ones), each pair one `writepath.sh` call per side on a fresh data directory in R28's order, an A/A set first, and judges the records with `python -m bench.pertask judge`. `bench/pertask.py`'s `PATHS` is the list of what Step 4 covers; `--core` judges the seven merge-off paths that must run during Task 10. Exit 0 pass, 1 any fail, cost, invalid, refused or missing path, 10 needs n2.
+
+`WRITEPATH_DRY=1 sh writepath.sh ...` prints the arguments and the install it would use, without starting anything.

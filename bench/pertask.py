@@ -294,8 +294,8 @@ def _pairs(recs: list[dict], path: Path, dry: bool, head_binary: str):
 def judge_path(path: Path, aa: list[dict], head: list[dict], dry: bool = False, head_binary: str = HEAD_BINARY) -> Line:
     row = row_for(path)
     line = Line(path.key, path.stat, judged_as=path.judged_as)
-    if not aa or not head:
-        line.note = "no A/A records" if not aa else "no HEAD records"
+    if not aa:
+        line.note = "no A/A records"
         return line
     n1, _ = tuples.stages(row)
     apairs, problem = _pairs(aa, path, dry, head_binary)
@@ -309,6 +309,9 @@ def judge_path(path: Path, aa: list[dict], head: list[dict], dry: bool = False, 
     qs = [tuples.q(b, h, True) for b, h in apairs]  # every A/A pair run for the group, so the set's noise is the set's for every line
     line.noise = max(abs(x - 1) for x in qs)
     calibrated = tuples.calibrate(row.cls, qs)
+    if not head:
+        line.note = "no HEAD records" + (f"; A/A noise {line.noise:.3f} is over tau {tuples.TAU[row.cls]}" if calibrated != "valid" else "")
+        return line
     pairs, problem = _pairs(head, path, dry, head_binary)
     if problem:
         line.verdict = line.cost = "refused" if problem.startswith("refused") else "invalid"
