@@ -27,24 +27,25 @@ def test_insert_splits_by_growth_and_is_valid(monkeypatch):
     ctx, sim, rec = run(monkeypatch, "insert")
     assert rec["invalid"] is None, rec["problems"]
     n = {s: len(v) for s, v in rec["splits"].items()}
-    assert n["tail"] >= 30 and n["new_page"] >= 30
-    e = rec["evidence"]
-    assert e["flushes"] == 0 and e["segments"] == 0 and e["growth_blocks"] == e["new_page_growth"] == n["new_page"] and e["pending_rows"] == e["statements"]
-    assert dict(rec["settings"] if "settings" in rec else ctx.settings)["max_mutable_segment_size"] == str(writepath.NO_FLUSH)
+    reps = rec["evidence"]["reps"]
+    assert len(reps) == 2 and n["tail"] >= 60 and n["new_page"] >= 60  # two fresh fixtures of at least 30 of each
+    assert all(e["flushes"] == 0 and e["segments"] == 0 and e["growth_blocks"] == e["new_page_growth"] and e["pending_rows"] == e["statements"] for e in reps)
+    assert sum(e["new_page"] for e in reps) == n["new_page"]
+    assert dict(ctx.settings)["max_mutable_segment_size"] == str(writepath.NO_FLUSH)
 
 
 def test_insert_with_a_flush_or_a_stale_index_is_invalid(monkeypatch):
-    sim = Sim()
-    sim.threshold = 1  # not what the case sets: the CREATE INDEX option overrides it, so flush directly
     ctx, sim, rec = run(monkeypatch, "insert")
-    bad = dict(rec, evidence=dict(rec["evidence"], flushes=1))
-    assert any("pending list alone" in p for p in releasepaths.check(bad))
-    bad = dict(rec, evidence=dict(rec["evidence"], growth_blocks=rec["evidence"]["growth_blocks"] + 3))
-    assert any("file grew" in p for p in releasepaths.check(bad))
-    bad = dict(rec, evidence=dict(rec["evidence"], start={"segments": 2, "pending_rows": 0}))
-    assert any("fresh index" in p for p in releasepaths.check(bad))
-    bad = dict(rec, evidence=dict(rec["evidence"], other_growth=2))
-    assert any("other than 0 or 1" in p for p in releasepaths.check(bad))
+
+    def bad(**kw):
+        reps = [dict(rec["evidence"]["reps"][0], **kw)] + rec["evidence"]["reps"][1:]
+        return releasepaths.check(dict(rec, evidence={"reps": reps}))
+
+    assert any("pending list alone" in p for p in bad(flushes=1))
+    assert any("file grew" in p for p in bad(growth_blocks=rec["evidence"]["reps"][0]["growth_blocks"] + 3))
+    assert any("fresh index" in p for p in bad(start={"segments": 2, "pending_rows": 0}))
+    assert any("other than 0 or 1" in p for p in bad(other_growth=2))
+    assert any("pending.rows" in p for p in bad(pending_rows=1))
 
 
 def test_insert_undersized_is_invalid_never_a_pass(monkeypatch):

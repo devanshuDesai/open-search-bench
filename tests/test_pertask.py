@@ -15,8 +15,8 @@ TUPLE = "off,off,off,4"
 
 def insert_rec(tail, new, *, pair, role, set_, started, binary="t9", tuple_=TUPLE, evidence=None, n=N, smoke=False, commit=None):
     ev = {"statements": 2 * n, "growth_blocks": n, "new_page_growth": n, "other_growth": 0, "segments": 0, "generation_delta": 0, "flushes": 0, "pending_rows": 2 * n,
-          "start": {"segments": 0, "pending_rows": 0, "claims": 0, "generation": 2}}
-    ev.update(evidence or {})
+          "start": {"segments": 0, "pending_rows": 0, "claims": 0, "generation": 2}, **(evidence or {})}
+    ev = {"reps": [ev]}
     return {"command": "release_paths", "case": "insert", "binary": binary, "tuple": tuple_, "smoke": smoke, "started": started, "invalid": None,
             "splits": {"tail": [tail] * n, "new_page": [new] * n}, "evidence": ev, "need": {"tail": n, "new_page": n},
             "labels": {"pt": "c", "group": "insert", "set": set_, "pair": str(pair), "role": role}, "commit": commit or ("h" if role == "head" and set_ == "head" else "b")}
@@ -88,8 +88,7 @@ def test_a_noisy_calibration_makes_every_path_of_the_set_invalid(tmp_path):
 def test_a_run_without_its_evidence_is_invalid(tmp_path):
     recs = campaign(tmp_path, 1.0, [0.99] * 5)
     bad = next(r for r in recs if r["labels"]["set"] == "head" and r["labels"]["pair"] == "3" and r["labels"]["role"] == "head")
-    bad["evidence"]["growth_blocks"] = 0  # a new_page split with no growth
-    bad["evidence"]["new_page_growth"] = 0
+    bad["evidence"]["reps"][0]["growth_blocks"] = 0  # a new_page split with no growth
     write(tmp_path, recs)
     lines = run(tmp_path)
     x = line(lines, "insert/new_page", "p50")

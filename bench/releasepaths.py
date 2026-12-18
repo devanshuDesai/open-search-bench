@@ -63,8 +63,10 @@ def params(name: str | None, smoke: bool) -> dict:
     if name is None:
         return {}
     if name == "insert":
-        return {"need": {"tail": 30, "new_page": 30} if smoke else {"tail": 1000, "new_page": 1000}, "cap": 1_500 if smoke else 15_000,
-                "words": 440, "pool": 400 if smoke else 2000, "warmup": 20 if smoke else 200}
+        # the fixture repeats `reps` times in the run (a fresh index each): each repetition reaches `need` of both outcomes, so the run
+        # has reps x need of each, and its p99 is over 10,000 statements, not the 1,000 minimum
+        return {"need": {"tail": 30, "new_page": 30} if smoke else {"tail": 1000, "new_page": 1000}, "reps": 2 if smoke else 10,
+                "cap": 1_500 if smoke else 15_000, "words": 440, "pool": 400 if smoke else 2000, "warmup": 20 if smoke else 200}
     if name in ("flush_small", "flush_large"):
         small = name == "flush_small"
         return {"need": {"flush": (20 if small else 3) if smoke else 1000}, "cap": (40_000 if smoke else 400_000) if small else (30_000 if smoke else 5_000_000),
@@ -121,7 +123,7 @@ class Run:
     def record(self) -> dict:
         problems = list(self.problems)
         for split, q in NEED[self.name].items():
-            need = self.p["need"][split]
+            need = self.p["need"][split] * self.p.get("reps", 1)
             if len(self.us[split]) < need:
                 problems.append(f"undersized: {len(self.us[split])} observations in split {split}, {need} needed")
         rec = {"case": self.name, "splits": self.us, "evidence": self.evidence, "need": self.p["need"], "min_obs": {s: MIN_OBS[q] for s, q in NEED[self.name].items()}}
@@ -141,20 +143,21 @@ def check(rec: dict) -> list[str]:
 
 
 def _check_insert(rec: dict) -> list[str]:
-    e, out = rec["evidence"], []
-    if e.get("other_growth"):
-        out.append(f"{e['other_growth']} statements grew the file by other than 0 or 1 page")
-    if len(rec["splits"]["new_page"]) != e.get("new_page_growth"):
+    reps, out = rec["evidence"]["reps"], []
+    if sum(r["new_page_growth"] for r in reps) != len(rec["splits"]["new_page"]):
         out.append("new_page statements and the file's growth disagree")
-    if e.get("flushes") != 0 or e.get("segments") != 0 or e.get("generation_delta") != 0:
-        out.append(f"the pending list alone must be exercised: {e.get('flushes')} flushes, {e.get('segments')} segments, generation +{e.get('generation_delta')}")
-    if not e.get("other_growth") and e.get("growth_blocks") != e.get("new_page_growth"):
-        out.append(f"the file grew {e.get('growth_blocks')} pages over {e.get('new_page_growth')} new_page statements")
-    if e.get("start", {}).get("segments") != 0 or e.get("start", {}).get("pending_rows") != 0:
-        out.append(f"not a fresh index: {e.get('start')}")
-    if e.get("pending_rows") != e.get("statements"):
-        out.append(f"pending.rows {e.get('pending_rows')} != {e.get('statements')} statements")
-    return out
+    for k, e in enumerate(reps):
+        if e["other_growth"]:
+            out.append(f"repetition {k}: {e['other_growth']} statements grew the file by other than 0 or 1 page")
+        elif e["growth_blocks"] != e["new_page_growth"]:
+            out.append(f"repetition {k}: the file grew {e['growth_blocks']} pages over {e['new_page_growth']} new_page statements")
+        if e["flushes"] != 0 or e["segments"] != 0 or e["generation_delta"] != 0:
+            out.append(f"repetition {k}: the pending list alone must be exercised: {e['flushes']} flushes, {e['segments']} segments, generation +{e['generation_delta']}")
+        if e["start"]["segments"] != 0 or e["start"]["pending_rows"] != 0:
+            out.append(f"repetition {k}: not a fresh index: {e['start']}")
+        if e["pending_rows"] != e["statements"]:
+            out.append(f"repetition {k}: pending.rows {e['pending_rows']} != {e['statements']} statements")
+    return out[:3]
 
 
 def _check_flush(rec: dict) -> list[str]:
@@ -218,37 +221,40 @@ def _setup(ctx, run: Run, t: str, threshold: int, rows: int = 0):
 
 @case("insert")
 def case_insert(ctx) -> dict:
-    """Single-row INSERTs into a fresh index at the no-flush threshold, until `need` statements
-    have each of the two outcomes. A statement is `new_page` when the file grew by one page (the
-    pending list took a new page: a fresh index has no free page to take), `tail` when it did not;
-    the size is read after each statement, outside its timing."""
+    """Single-row INSERTs into a fresh index at the no-flush threshold, `reps` times (a fresh table and
+    index each), each until `need` statements have each of the two outcomes. A statement is `new_page`
+    when the file grew by one page (the pending list took a new page: a fresh index has no free page to
+    take), `tail` when it did not; the size is read after each statement, outside its timing."""
     from . import writepath as wp
 
     p, run = ctx.p, Run(ctx, "insert")
-    docs, t = pool(p["pool"], p["words"], ctx.seed), "rp_insert"
-    c, idx = _setup(ctx, run, t, wp.NO_FLUSH)
-    with c:
-        s0, f0 = snap(c, idx), wp.flushes(c, ctx.have)
-        n = 0
-        for k in range(p["warmup"]):
-            c.execute(INSERT.format(t=t), [10_000_001 + k, docs[k % len(docs)]], prepare=True)
-        b = b_start = blocks(c, idx)
-        grew, other = 0, 0
-        while n < p["cap"] and any(len(run.us[s]) < p["need"][s] for s in run.us):
-            us = run.timed(c, INSERT.format(t=t), [20_000_001 + n, docs[(p["warmup"] + n) % len(docs)]])
-            b2, n = blocks(c, idx), n + 1
-            d = b2 - b
-            b = b2
-            if d == 0:
-                run.us["tail"].append(us)
-            elif d == 1:
-                run.us["new_page"].append(us)
-                grew += 1
-            else:
-                other += 1
-        s1, f1 = snap(c, idx), wp.flushes(c, ctx.have)
-    run.evidence = {"statements": n + p["warmup"], "growth_blocks": b - b_start, "new_page_growth": grew, "other_growth": other, "segments": s1["segments"], "generation_delta": s1["generation"] - s0["generation"],
-                    "flushes": None if f1 is None else f1 - f0, "pending_rows": s1["pending_rows"], "start": {k: s0[k] for k in ("segments", "pending_rows", "claims", "generation")}}
+    docs, t, reps = pool(p["pool"], p["words"], ctx.seed), "rp_insert", []
+    for rep in range(p["reps"]):
+        c, idx = _setup(ctx, run, t, wp.NO_FLUSH)
+        with c:
+            s0, f0 = snap(c, idx), wp.flushes(c, ctx.have)
+            for k in range(p["warmup"]):
+                c.execute(INSERT.format(t=t), [10_000_001 + k, docs[k % len(docs)]], prepare=True)
+            b = b_start = blocks(c, idx)
+            n, grew, other, tail, new = 0, 0, 0, 0, 0
+            while n < p["cap"] and (tail < p["need"]["tail"] or new < p["need"]["new_page"]):
+                us = run.timed(c, INSERT.format(t=t), [20_000_001 + n, docs[(p["warmup"] + n) % len(docs)]])
+                b2, n = blocks(c, idx), n + 1
+                d, b = b2 - b, b2
+                if d == 0:
+                    run.us["tail"].append(us)
+                    tail += 1
+                elif d == 1:
+                    run.us["new_page"].append(us)
+                    new += 1
+                    grew += 1
+                else:
+                    other += 1
+            s1, f1 = snap(c, idx), wp.flushes(c, ctx.have)
+        reps.append({"statements": n + p["warmup"], "growth_blocks": b - b_start, "new_page_growth": grew, "other_growth": other, "segments": s1["segments"],
+                     "generation_delta": s1["generation"] - s0["generation"], "flushes": None if f1 is None else f1 - f0, "pending_rows": s1["pending_rows"],
+                     "start": {k: s0[k] for k in ("segments", "pending_rows", "claims", "generation")}, "tail": tail, "new_page": new})
+    run.evidence = {"reps": reps}
     return run.record()
 
 
