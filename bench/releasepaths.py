@@ -83,16 +83,17 @@ def params(name: str | None, smoke: bool) -> dict:
                 "threshold": tuples.MIN_THRESHOLD if small else 2_621_440, "words": 160, "pool": 400 if smoke else (2000 if small else 20_000),
                 "pages": (1, 8) if small else (65, None)}
     if name == "pending_flush_overflow":
-        return {"need": {"flush": 20 if smoke else 24}, "batch": 50, "pool": 400 if smoke else 2000, "words": 440, "min_pages": 1000, "margin": 1.1}
+        return {"need": {"flush": 20 if smoke else 40}, "batch": 50, "pool": 400 if smoke else 2000, "words": 440, "min_pages": 1000, "margin": 1.1}
     if name == "vacuum_noop":
-        return {"need": {"vacuum": 20 if smoke else 24}, "rows": 2_000 if smoke else 20_000, "warmup": 2}
+        # a no-op VACUUM takes about 100 us: a run of 24 is under a millisecond, all inside one burst of the machine's noise; 1,000 span seconds
+        return {"need": {"vacuum": 20 if smoke else 1000}, "rows": 2_000 if smoke else 20_000, "warmup": 2, "check_every": 5 if smoke else 100}
     if name in ("bulk_delete_warm", "bulk_delete_cold"):
-        return {"need": {"vacuum": 20 if smoke else 24}, "rows": 2_000 if smoke else 10_000, "deleted": 10, "pending": 1000}
+        return {"need": {"vacuum": 20 if smoke else 60}, "rows": 2_000 if smoke else 10_000, "deleted": 10, "pending": 1000}
     if name == "flush_concurrent":
         return {"need": {"flush": 30 if smoke else 1000}, "sessions": 4, "threshold": tuples.MIN_THRESHOLD, "words": 160, "pool": 400 if smoke else 2000,
                 "cap": 40_000 if smoke else 1_500_000, "pages": (1, 8)}
     if name == "vacuum_merge":
-        return {"need": {"vacuum": 20 if smoke else 24}, "segments": 6, "threshold": tuples.MIN_THRESHOLD, "words": 160, "pool": 400}
+        return {"need": {"vacuum": 20 if smoke else 40}, "segments": 6, "threshold": tuples.MIN_THRESHOLD, "words": 160, "pool": 400}
     if name == "merge_on":
         # a fixed number of flushing statements, so W0's run (the same schedule) covers every ordinal HEAD's classes use; each class needs
         # `need` of them (p99), so `flushes` is several times that
@@ -107,7 +108,7 @@ def params(name: str | None, smoke: bool) -> dict:
         return {"need": {"query": 40 if smoke else 1000}, "readers": 8, "reps": 5 if smoke else 125, "threshold": tuples.MIN_THRESHOLD, "words": 160, "pool": 400,
                 "min_raced": 0.9}
     if name == "vacuum_recycle":
-        return {"need": {"vacuum": 20 if smoke else 24}, "segments": 6, "threshold": tuples.MIN_THRESHOLD, "words": 160, "pool": 400, "pages": (1, 8)}
+        return {"need": {"vacuum": 20 if smoke else 40}, "segments": 6, "threshold": tuples.MIN_THRESHOLD, "words": 160, "pool": 400, "pages": (1, 8)}
     if name in ("vacuum_reclaim", "aftermath", "fragmented_in_flight"):
         return {"need": {"vacuum": 20 if smoke else 24, "flush": 40 if smoke else 1000, "query": 400 if smoke else 10_000}, "threshold": 1_048_576 if smoke else 2_621_440,
                 "words": 160, "pool": 400 if smoke else 4000, "cancel": 100 if name == "aftermath" else 8, "want_claims": 1 if name == "aftermath" else 8, "cancel_cap": 200, "rows": 2000 if smoke else 20_000,
@@ -542,13 +543,16 @@ def case_vacuum_noop(ctx) -> dict:
     with c:
         for _ in range(p["warmup"]):
             c.execute(f"VACUUM {t}")
-        for _ in range(p["need"]["vacuum"]):
-            before = snap(c, idx)
-            run.us["vacuum"].append(run.timed(c, f"VACUUM {t}"))
-            after = snap(c, idx)
-            reps.append({"generation_delta": after["generation"] - before["generation"], "segments_delta": after["segments"] - before["segments"],
-                         "bytes_delta": after["seg_bytes"] - before["seg_bytes"], "excluded_delta": after["excluded"] - before["excluded"],
-                         "claims_delta": after["claims"] - before["claims"], "pending_rows": after["pending_rows"]})
+        before, n = snap(c, idx), 0
+        while n < p["need"]["vacuum"]:
+            for _ in range(min(p["check_every"], p["need"]["vacuum"] - n)):
+                run.us["vacuum"].append(run.timed(c, f"VACUUM {t}"))
+                n += 1
+            after = snap(c, idx)  # a state read between stretches of VACUUMs: counters only ever grow, so a flat stretch was flat throughout
+            reps.append({"vacuums": len(run.us["vacuum"]) - sum(r["vacuums"] for r in reps), "generation_delta": after["generation"] - before["generation"],
+                         "segments_delta": after["segments"] - before["segments"], "bytes_delta": after["seg_bytes"] - before["seg_bytes"],
+                         "excluded_delta": after["excluded"] - before["excluded"], "claims_delta": after["claims"] - before["claims"], "pending_rows": after["pending_rows"]})
+            before = after
     run.evidence = {"reps": reps}
     return run.record()
 
