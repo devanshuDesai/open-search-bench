@@ -1,0 +1,159 @@
+"""bench.readerpaths: reader_release against a stateful stand-in server and extending_readers' validity rules over synthetic windows
+(`extending_readers_overlap`, `reader_release_rows`; Codex findings 12 and 18)."""
+
+import os
+import sys
+
+import pytest
+
+sys.path.insert(0, os.path.dirname(__file__))
+
+from pgsim import Sim, SimConn  # noqa: E402
+
+from bench import readerpaths, releasepaths, summary, tuples, writepath, writes  # noqa: E402
+
+
+def run_reader(monkeypatch, case, sim=None, binary="t9", tuple_="off,off,off,4"):
+    sim = sim or Sim()
+    monkeypatch.setattr(writes, "_connect_as", lambda dsn, name, tuple_: SimConn(sim, name))
+    a = writepath.parse(["reader_release", "--dsn", "fake", "--out", "/dev/null", "--smoke", "--binary", binary, "--tuple", tuple_, "--case", case])
+    ctx = writepath.Ctx(a)
+    ctx.p.update(need={"query": 60, "writer_flush": 5}, seconds=20)
+    return writepath.HANDLERS["reader_release"](ctx)
+
+
+def test_reader_release_empty_counts_every_query_and_each_writers_flushes(monkeypatch):
+    rec = run_reader(monkeypatch, "empty")
+    e = rec["evidence"]
+    assert rec["invalid"] is None, rec["problems"]
+    assert len(rec["splits"]["query"]) >= 60 and "writer_flush" not in rec["splits"]  # merge off: no contention path
+    assert len(e["writers"]) == 4 and all(w["flushes"] >= 1 for w in e["writers"]) and e["growth_blocks"] > 0
+    assert e["shared_buffers"] == "1GB"
+
+
+def test_reader_release_contract_negatives():
+    base = {"case": "empty", "merge_on": False, "shared_buffers": "1GB", "expected_shared_buffers": "1GB", "growth_blocks": 50, "generation_delta": 10, "segments_delta": 10,
+            "io_delta": None, "writers": [{"w": i, "flushes": 3, "pressure": False, "merges": None, "publish_wait_ms": None, "structure_waits": None} for i in range(4)]}
+    rec = lambda **kw: {"evidence": {**base, **kw}}
+    assert readerpaths.check(rec()) == []
+    assert any("a writer flushed nothing" in p for p in readerpaths.check(rec(writers=[dict(base["writers"][0], flushes=0)] + base["writers"][1:])))
+    assert any("never extended" in p for p in readerpaths.check(rec(growth_blocks=0)))
+    assert any("16MB" in p for p in readerpaths.check(rec(case="pressure", shared_buffers="1GB", expected_shared_buffers="16MB", io_delta=(5, 5))))  # the gate's 1GB
+    assert readerpaths.check(rec(case="pressure", shared_buffers="16MB", expected_shared_buffers="16MB", io_delta=(5, 5))) == []
+    assert any("no buffer pressure" in p for p in readerpaths.check(rec(case="pressure", shared_buffers="16MB", expected_shared_buffers="16MB", io_delta=(0, 9))))
+    assert any("no free run was used" in p for p in readerpaths.check(rec(case="fragmented", growth_blocks=500)))
+    on = {"merge_on": True, "writers": [dict(w, merges=4, publish_wait_ms=1.5, structure_waits=2) for w in base["writers"]], "generation_delta": 30, "segments_delta": 8}
+    assert readerpaths.check(rec(**on)) == []
+    assert any("merged nothing" in p for p in readerpaths.check(rec(**{**on, "writers": [dict(on["writers"][0], merges=0)] + on["writers"][1:]})))
+    assert any("no merge swap beyond" in p for p in readerpaths.check(rec(**{**on, "generation_delta": 12})))  # a run with no merge can't pass (I16)
+    assert any("never fell short" in p for p in readerpaths.check(rec(**{**on, "segments_delta": 12})))
+    assert any("no publication wait" in p for p in readerpaths.check(rec(**{**on, "writers": [dict(w, publish_wait_ms=0, structure_waits=0) for w in on["writers"]]})))
+
+
+# ---- extending_readers' windows ----
+
+P = readerpaths.extending_params("empty", False)
+
+
+def win(kind, site, start, end, blocks=1, pages=0):
+    return {"kind": kind, "site": site, "blocks": blocks, "pages": pages, "start_us": start, "end_us": end}
+
+
+def synthetic(kind="flush", sites=readerpaths.SITES, per_site=120, queries_each=1):
+    """Windows of `kind` at `sites`, each with `per_site` queries inside it, plus an append window of 5 blocks."""
+    ws, qs, t = [], [], 0
+    for s in sites:
+        for _ in range(per_site):
+            ws.append(win(kind, s, t, t + 10))
+            qs += [(t + 1, t + 9)] * queries_each
+            t += 20
+    ws.append(win("append", "extend", t, t + 5, blocks=5))
+    return qs, ws, len(ws) - 1 + 5  # growth: one block per window plus the append's five
+
+
+def check(qs, ws, growth, **kw):
+    p = {**P, "need_per_site": 100, "need": {**P["need"], "counted": 400}}
+    args = dict(case="empty", intended="flush", queries=qs, windows=ws, growth_blocks=growth, p=p)
+    args.update(kw)
+    return readerpaths.validate_case(**args)
+
+
+def test_valid_case_has_the_four_sites_each_counted_and_the_growth_attributed():
+    qs, ws, growth = synthetic(queries_each=1)
+    assert check(qs, ws, growth) == []
+    got = readerpaths.overlapping(qs, ws, "flush")
+    assert got["extend"] == got["hold"] == got["swap"] == got["publish"] == 120 and got["any"] == 480
+
+
+def test_extension_overlaps_without_a_publish_or_swap_overlap_are_invalid():
+    qs, ws, growth = synthetic(sites=("extend", "hold"), per_site=300)
+    why = check(qs, ws, growth)
+    assert any("swap" in p and "publish" in p for p in why)  # hundreds of extension overlaps, none at the other sites (I15)
+
+
+def test_overlap_of_another_kind_never_counts():
+    qs, ws, growth = synthetic(kind="append")  # a head merge-on case whose readers overlap only append windows
+    why = check(qs, ws, growth, intended="merge")
+    assert any("under 100" in p for p in why)
+    qs, ws, growth = synthetic(kind="flush")  # a flush beside a merge: the merge side needs `merge` windows
+    assert any("under 100" in p for p in check(qs, ws, growth, intended="merge"))
+
+
+def test_windows_must_sum_to_the_files_growth_and_merge_blocks_to_extended_blocks():
+    qs, ws, growth = synthetic()
+    assert any("went unattributed" in p for p in check(qs, ws, growth + 3))
+    qs, ws, growth = synthetic(kind="merge")
+    assert check(qs, ws, growth, intended="merge", merge_extended=sum(w["blocks"] for w in ws if w["kind"] == "merge")) == []
+    assert any("extended_blocks" in p for p in check(qs, ws, growth, intended="merge", merge_extended=7))
+
+
+def test_a_p999_needs_10_000_counted_queries():
+    qs, ws, growth = synthetic()
+    full = {**P, "need_per_site": 100}
+    assert full["need"]["counted"] == 10_000 == releasepaths.MIN_OBS["p999"]
+    why = readerpaths.validate_case("empty", "flush", qs, ws, growth, full)
+    assert any("a p999 needs 10000" in p for p in why)
+
+
+def test_pressure_and_fragmented_cases_carry_their_own_evidence():
+    qs, ws, growth = synthetic()
+    assert any("shared_buffers" in p for p in check(qs, ws, growth, case="pressure", shared_buffers="1GB", io_delta=(3, 3)))
+    assert any("no buffer pressure" in p for p in check(qs, ws, growth, case="pressure", shared_buffers="16MB", io_delta=(0, 3)))
+    assert check(qs, ws, growth, case="pressure", shared_buffers="16MB", io_delta=(3, 3)) == []
+    assert any("free_runs" in p for p in check(qs, ws, growth, case="fragmented", free_runs=(600, 100)))  # the fragmentation lasts the interval
+    assert check(qs, ws, growth, case="fragmented", free_runs=(600, 520)) == []
+
+
+def test_a_four_column_window_record_is_invalid():
+    qs, ws, growth = synthetic()
+    old = [{k: w[k] for k in ("kind", "blocks", "start_us", "end_us")} for w in ws]
+    assert "columns" in check(qs, old, growth)[0]
+    assert tuples.EXTENSION_WINDOW_COLUMNS == readerpaths.WINDOW_COLUMNS
+
+
+def test_hold_pages_distribution_records_the_merge_off_claims():
+    ws = [win("flush", "hold", 0, 1, pages=n) for n in (3, 5, 8, 64)] + [win("flush", "extend", 0, 1, pages=0)]
+    d = readerpaths.hold_pages(ws)
+    assert d["n"] == 4 and d["max"] == 64 and d["p50"] == pytest.approx(6.5)
+
+
+def test_extending_readers_needs_a_measure_build(monkeypatch):
+    sim = Sim("head@T11")
+    monkeypatch.setattr(writes, "_connect_as", lambda dsn, name, tuple_: SimConn(sim, name))
+    ctx = writepath.Ctx(writepath.parse(["extending_readers", "--dsn", "fake", "--out", "/dev/null", "--smoke", "--binary", "head@T11", "--tuple", "off,off,on,4", "--case", "empty"]))
+    with pytest.raises(SystemExit, match="measure_extension_windows"):
+        writepath.HANDLERS["extending_readers"](ctx)
+
+
+def test_reader_rows_summarize_from_their_records():
+    on = tuples.Tuple(True, True, True, 4.0)
+    rec = {"command": "reader_release", "binary": "head@T11", "evidence": {"case": "empty"}, "splits": {"query": [float(i) for i in range(1, 10_001)]}, "invalid": None,
+           "settings": [["max_mutable_segment_size", str(tuples.MIN_THRESHOLD)]]}
+    obs = summary.observe([rec], tuples.ROW["reader_release_p999_w0"])
+    assert obs["reader_release_p999_w0:empty"].value == pytest.approx(9990.0, rel=1e-3) and obs["reader_release_p999_w0:empty"].valid
+    assert not obs["reader_release_p999_w0:fragmented"].valid and "0 reader_release records" in obs["reader_release_p999_w0:fragmented"].invalid
+    assert summary.observe([dict(rec, invalid="a writer flushed nothing")], tuples.ROW["reader_release_p999_w0"])["reader_release_p999_w0:empty"].invalid == "a writer flushed nothing"
+    x = {"command": "extending_readers", "binary": "head-m@T11", "evidence": {"case": "empty"}, "overlapped_us": [1.0, 2.0, 9.0], "invalid": None, "settings": rec["settings"]}
+    assert summary.observe([x], tuples.ROW["extending_reader_max_w0"])["extending_reader_max_w0:empty"].value == 9.0
+    assert summary.needs("extending_reader_p999_w0", "head-m@T11") == {"backend_merges", "measure_extension_windows", "backend_flushes"}
+    assert summary.needs("reader_release_p999_w0", "w0") == {"backend_flushes"} and on.merge

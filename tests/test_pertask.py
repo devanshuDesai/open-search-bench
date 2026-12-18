@@ -258,3 +258,30 @@ def test_merge_on_judges_heads_class_against_w0_at_the_same_ordinals(tmp_path):
             r["evidence"]["flushes"] = 4000
     write(tmp_path, recs)
     assert "not off,on,off,4" in line(run(tmp_path, "merge_on"), "merge_on/merged", "p50").note
+
+
+def test_reader_paths_judge_every_query_and_check_their_contract(tmp_path):
+    base = {"case": "empty", "merge_on": False, "shared_buffers": "1GB", "expected_shared_buffers": "1GB", "growth_blocks": 50, "generation_delta": 10, "segments_delta": 10,
+            "io_delta": None, "writers": [{"w": i, "flushes": 3, "pressure": False, "merges": None, "publish_wait_ms": None, "structure_waits": None} for i in range(4)]}
+    recs, t = [], 0.0
+    for set_, ratio in (("aa", 1.0), ("head", 0.99)):
+        for k in range(1, 6):
+            for role in pertask.roles(k):
+                t += 1
+                head = role == "head" and set_ == "head"
+                v = 100.0 * (ratio if head else 1.0)
+                recs.append({"command": "reader_release", "case": "reader_release", "binary": "head@T11" if head else "t9", "tuple": TUPLE, "smoke": False, "started": t,
+                             "invalid": None, "splits": {"query": [v] * 10_000}, "evidence": dict(base), "need": {"query": 10_000},
+                             "labels": {"pt": "c", "group": "rr_empty", "set": set_, "pair": str(k), "role": role}, "commit": "h" if head else "b"})
+    write(tmp_path, recs)
+    lines = run(tmp_path, "rr_empty")
+    assert {(x.path, x.stat) for x in lines} == {("rr_empty/query", "p50"), ("rr_empty/query", "p999")}
+    assert all((x.verdict, x.cost) == ("pass", "no cost") for x in lines), lines
+    recs[-1]["evidence"]["growth_blocks"] = 0  # the empty case's flushes never extended the file
+    write(tmp_path, recs)
+    x = line(run(tmp_path, "rr_empty"), "rr_empty/query", "p50")
+    assert x.verdict == "invalid" and "never extended" in x.note
+    recs[-1]["evidence"]["growth_blocks"] = 50
+    recs[-1]["splits"]["query"] = [100.0] * 9_999  # one under the p999's 10,000
+    write(tmp_path, recs)
+    assert "undersized: 9999" in line(run(tmp_path, "rr_empty"), "rr_empty/query", "p999").note

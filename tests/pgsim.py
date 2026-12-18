@@ -23,6 +23,7 @@ class Sim:
         self.sizes, self.cache_files, self.events = [], 0, []
         self.reloptions = {}
         self.tables = {}
+        self.shared_buffers = "1GB"
         self.lock = threading.RLock()
 
     # the pending list and its flush
@@ -158,7 +159,7 @@ class SimConn:
         elif sql.startswith("DROP TABLE") or sql.startswith("CREATE TABLE"):
             if sql.startswith("DROP"):
                 t = Sim(s.binary, s.data_dir, s.ratio, s.capacity, s.merge_at, s.delay)
-                t.lock = s.lock
+                t.lock, t.shared_buffers = s.lock, s.shared_buffers
                 s.__dict__.update(t.__dict__)
         elif sql.startswith("INSERT INTO") and "unnest" in sql:
             self._count(s.insert(params[1]))
@@ -200,6 +201,8 @@ class SimConn:
             self.all = [("bitbm25.enable_pending_reuse", "on")]
         elif "reloptions" in sql and "pg_class" in sql:
             self.row = ([f"{k}={v}" for k, v in s.reloptions.items()],)
+        elif "SHOW shared_buffers" in sql:
+            self.row = (s.shared_buffers,)
         elif "SHOW data_directory" in sql:
             self.row = (s.data_dir,)
         elif sql.startswith("SELECT id FROM"):

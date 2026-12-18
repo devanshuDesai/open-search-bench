@@ -24,7 +24,7 @@ import os
 import sys
 from dataclasses import dataclass
 
-from . import releasepaths, tuples
+from . import readerpaths, releasepaths, tuples
 
 LOGS = "/Volumes/ExternalData/exp/gate-wp/logs"
 HEAD_BINARY = "head@T11"
@@ -43,21 +43,39 @@ class Path:
     judged_as: str  # "n/c" (L = 1, so L' = 1 + tau) or the tuples.ROWS row a merge-on path is judged as
     evidence: str  # what the plan's table says shows the path ran
     core: bool = False  # a decision that must run during Task 10 (merge off, the paths most users hit)
+    gname: str = ""  # the run group where the case alone doesn't name it (the reader cases run merge off against t9 and merge on against W0)
     matched: bool = False  # HEAD's class is judged against the baseline's statements at the same ordinals (merge on: finding 18)
 
     @property
     def group(self) -> str:
-        return self.case or self.command
+        return self.gname or self.case or self.command
 
     @property
     def cls(self) -> str:
         return {"p50": "F", "p99": "G", "p999": "G"}[self.stat]
 
 
-def _p(case, split, stat, evidence, side="t9", judged="n/c", core=False, command=None, matched=False):
+def _p(case, split, stat, evidence, side="t9", judged="n/c", core=False, command=None, matched=False, gname=""):
     cmd = command or "release_paths"
-    key = f"{case}/{split}" if cmd == "release_paths" else f"{cmd}/{split}"
-    return Path(key, cmd, case if cmd == "release_paths" else None, split, stat, side, judged, evidence, core, matched)
+    key = f"{gname}/{split}" if gname else f"{case}/{split}" if cmd == "release_paths" else f"{cmd}/{split}"
+    return Path(key, cmd, case if cmd in ("release_paths", "reader_release") else None, split, stat, side, judged, evidence, core, gname, matched)
+
+
+def _readers() -> tuple[Path, ...]:
+    """The reader paths: merge off against t9 (flushes claim), merge on against W0 (merges claim and publish; the writers' flushing statements
+    under ordinary contention are the empty case's `writer_flush` p99)."""
+    out = []
+    for case in readerpaths.CASES:
+        shown = {"empty": "each writer's flushes counted, the file grew", "fragmented": "each writer's flushes counted, free runs used (the file stayed flat)",
+                 "pressure": "client backends evicted and wrote buffers (pg_stat_io), shared_buffers 16MB"}[case]
+        for stat in ("p50", "p999"):
+            out.append(_p(case, "query", stat, shown, command="reader_release", gname=f"rr_{case}"))
+    for case in ("empty", "pressure"):
+        shown = "each writer merged (merges delta > 0), generation advanced past the flushes, the segment count rose by less than them"
+        out.append(_p(case, "query", "p50", shown, side="base", command="reader_release", gname=f"rr_on_{case}"))
+        out.append(_p(case, "query", "p999", shown, side="base", command="reader_release", gname=f"rr_on_{case}", judged="reader_release_p999_w0"))
+    out.append(_p("empty", "writer_flush", "p99", shown + "; publication waits observed", side="base", command="reader_release", gname="rr_on_empty"))
+    return tuple(out)
 
 
 PATHS: tuple[Path, ...] = (
@@ -100,6 +118,7 @@ PATHS: tuple[Path, ...] = (
     _p("static", "fresh", "p50", "none needed", command="static", core=True),
     _p("static", "fresh", "p99", "none needed", command="static", core=True),
 )
+PATHS = PATHS + _readers()
 BY_KEY = {(p.key, p.stat): p for p in PATHS}
 assert len(BY_KEY) == len(PATHS)
 GROUPS = sorted({p.group for p in PATHS})
@@ -183,6 +202,8 @@ def run_problems(rec: dict, path: Path, dry: bool) -> list[str]:
         out.append(f"run invalid: {rec['invalid']}")
     if path.command == "release_paths":
         out += [f"contract: {x}" for x in releasepaths.check(rec)]
+    elif path.command == "reader_release":
+        out += [f"contract: {x}" for x in readerpaths.check(rec)]
     elif path.command == "static":
         if rec.get("flushes") != 0:
             out.append(f"static: {rec.get('flushes')} flushes in a no-flush list")

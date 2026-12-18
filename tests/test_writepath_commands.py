@@ -296,3 +296,19 @@ def test_static_keeps_every_query_for_its_p99(monkeypatch):
         assert len(rec[side]["samples_us"]) == ctx.p["readers"] * ctx.p["queries"] and all(x >= 0 for x in rec[side]["samples_us"])
     full = writepath.params("static", False)
     assert full["readers"] * full["queries"] >= 1000  # R28's p99 minimum, 10 / (1 - 0.99)
+
+
+def test_commands_registered_in_python_and_the_script():
+    """I36, I43, I16: the four commands are in writepath.py's COMMANDS and HANDLERS and in writepath.sh's COMMANDS and usage lines."""
+    new = {"extending_readers", "reader_release", "cold_race", "release_paths"}
+    assert new <= set(writepath.COMMANDS) and new <= set(writepath.HANDLERS)
+    text = open(SCRIPT).read()
+    commands = next(line for line in text.splitlines() if line.startswith("COMMANDS=")).split('"')[1].split()
+    assert set(commands) == set(writepath.COMMANDS)
+    usage = " ".join(line for line in text.splitlines() if line.startswith("#")).split()
+    assert all(c in usage for c in new)
+    for c in new:
+        _sh(c, "n", "t9", "--tuple", "off,off,off,4")  # accepted by the script, release build, side t9
+        assert f" {c} --dsn" in _sh(c, "n", "t9", "--tuple", "off,off,off,4")
+    for c in sorted(new):
+        _sh(c, "n", "t9", "--build", "measure", expect=2)  # side t9 is a release build only
