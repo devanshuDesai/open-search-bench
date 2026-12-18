@@ -49,6 +49,7 @@ NEED: dict[str, dict[str, str]] = {
     "vacuum_reclaim": {"vacuum": "p50"},
     "vacuum_recycle": {"vacuum": "p50"},
     "cold_race": {"query": "p99"},
+    "recovered_repair": {"first_insert": "p50", "first_query": "p50"},
     "flush_fragmented": {"flush": "p99"},
     "fragmented_in_flight": {"flush": "p99", "query": "p999"},
     "aftermath": {"flush": "p99", "query": "p999", "vacuum": "p50"},
@@ -91,6 +92,9 @@ def params(name: str | None, smoke: bool) -> dict:
                 "cap": 40_000 if smoke else 1_500_000, "pages": (1, 8)}
     if name == "vacuum_merge":
         return {"need": {"vacuum": 20 if smoke else 24}, "segments": 6, "threshold": tuples.MIN_THRESHOLD, "words": 160, "pool": 400}
+    if name == "recovered_repair":
+        return {"need": {"first_insert": 20 if smoke else 24, "first_query": 20 if smoke else 24}, "threshold": 1_048_576, "words": 160, "pool": 400, "rows": 2000,
+                "min_gap": 8, "tries": 6}
     if name == "cold_race":
         # a rep is one cold start: two segments, no cache file, `readers` new backends and a VACUUM released together; the
         # p99 is over every reader's first query, so `reps` x `readers` of them
@@ -246,6 +250,20 @@ def _check_vacuum_merge(rec: dict) -> list[str]:
     return [f"{len(bad)} VACUUMs didn't merge (segments must fall, the generation advance): first {bad[0]}"] if bad else []
 
 
+def _check_repair(rec: dict) -> list[str]:
+    out = []
+    for k, r in enumerate(rec["evidence"]["reps"]):
+        if r["gap_pages"] < r["min_gap"]:
+            out.append(f"repetition {k}: a gap of {r['gap_pages']} pages before timing, {r['min_gap']} needed")
+        if r["blocks_before"] * BLOCK > r["size_before_truncate"] - r["gap_pages"] * BLOCK:
+            out.append(f"repetition {k}: the file wasn't short when the server came back")
+        if r["blocks_after"] * BLOCK < r["size_before_truncate"]:
+            out.append(f"repetition {k}: the file is {r['blocks_after']} pages after the first allocation, not back to {r['size_before_truncate'] // BLOCK}: the gap wasn't closed")
+        if r["flushes"] != 1:
+            out.append(f"repetition {k}: the first INSERT flushed {r['flushes']} times, not once (it must make the first allocation)")
+    return out[:3]
+
+
 def _check_cold_race(rec: dict) -> list[str]:
     reps, out = rec["evidence"]["reps"], []
     for k, r in enumerate(reps):
@@ -294,7 +312,7 @@ def _check_fragmented(rec: dict) -> list[str]:
     return out[:3]
 
 
-CHECKS = {"cold_race": _check_cold_race, "vacuum_recycle": _check_recycle, "flush_concurrent": _check_concurrent, "vacuum_merge": _check_vacuum_merge, "vacuum_reclaim": _check_claims, "aftermath": _check_claims,
+CHECKS = {"recovered_repair": _check_repair, "cold_race": _check_cold_race, "vacuum_recycle": _check_recycle, "flush_concurrent": _check_concurrent, "vacuum_merge": _check_vacuum_merge, "vacuum_reclaim": _check_claims, "aftermath": _check_claims,
           "fragmented_in_flight": _check_fragmented, "flush_fragmented": _check_fragmented, "insert": _check_insert, "flush_small": _check_flush, "flush_large": _check_flush, "pending_flush_overflow": _check_overflow,
           "vacuum_noop": _check_noop, "bulk_delete_warm": _check_bulk, "bulk_delete_cold": _check_bulk}
 
@@ -593,6 +611,7 @@ def _cancel_claims(ctx, c, idx: str, feed: Feeder, run: Run, threshold: int, wan
 
     pid = int(c.execute("SELECT pg_backend_pid()").fetchone()[0])
     cancelled = completed = attempts = 0
+    cancel_base = None
     with ctx.connect("rp-claim-monitor") as m:
         while cancelled < cap and attempts < 3 * cap:
             cur = feed.fill(c, idx, threshold)
@@ -616,13 +635,15 @@ def _cancel_claims(ctx, c, idx: str, feed: Feeder, run: Run, threshold: int, wan
                 completed += 1
             except Exception:  # noqa: BLE001 - the cancellation is the point
                 cancelled += 1
+                cancel_base = base
             finally:
                 stop.set()
                 th.join()
             feed.next_id, feed.rows, attempts = feed.next_id + 1, feed.rows + 1, attempts + 1
     cur = snap(c, idx)
     return {"cancelled": cancelled, "completed": completed, "attempts": attempts, "abandoned_before": max(cur["claims"] - 1, 0), "claims_before": cur["claims"],
-            "want": want_claims, "want_cancelled": want_cancelled, "pending_rows": cur["pending_rows"], "segments": cur["segments"]}
+            "want": want_claims, "want_cancelled": want_cancelled, "pending_rows": cur["pending_rows"], "segments": cur["segments"],
+            "cancel_base_blocks": cancel_base}
 
 
 def _queries(ctx, c, t: str, n: int, run: Run) -> None:
@@ -686,6 +707,68 @@ def case_vacuum_merge(ctx) -> dict:
             after = snap(c, idx)
         reps.append({"segments_before": before["segments"], "segments_after": after["segments"], "generation_delta": after["generation"] - before["generation"],
                      "pending_rows_after": after["pending_rows"]})
+    run.evidence = {"reps": reps}
+    return run.record()
+
+
+def _pg_ctl(*args: str) -> None:
+    import subprocess
+
+    try:
+        bindir, log = os.environ["PG_BIN"], os.environ["PG_LOG"]
+    except KeyError as e:
+        raise SystemExit(f"recovered_repair restarts the server: {e.args[0]} names its bin directory and log (writepath.sh sets them)") from e
+    extra = ["-l", log] if args[0] == "start" else []
+    subprocess.run([os.path.join(bindir, "pg_ctl"), "-D", os.environ["PGDATA_DIR"], *extra, "-w", *args[1:], args[0]], check=True, capture_output=True)
+
+
+@case("recovered_repair")
+def case_recovered_repair(ctx) -> dict:
+    """The first allocation after a short recovered file. Extending a file isn't WAL-logged, so after a crash, on a standby or in a
+    restored backup the file can be shorter than the metapage's `blocks`; the next allocation repairs it. Release builds have no
+    test claim, so the gap is made here: per repetition a flush is cancelled once its claim extended the file (a claim no
+    transaction will use: its writer is gone), the server is stopped cleanly (the disk is then current), the file is truncated
+    to two pages past its length before that statement (the pending append's page stays; everything the claim extended goes,
+    and `meta.blocks` is at least the file's length before the truncation), and the server restarts. The timed statement is the first INSERT after the restart: the pending list is still
+    over its threshold, so it flushes, and its claim repairs the gap. The gap is verified before timing (the file's length against
+    its length before the truncation, which `meta.blocks` is never below) and its closure after, on either binary; the first
+    query of a new backend afterwards is timed apart (`first_query`: the cold start, not the repair)."""
+    from . import writepath as wp
+
+    p, run = ctx.p, Run(ctx, "recovered_repair")
+    docs, t, reps = pool(p["pool"], p["words"], ctx.seed), "rp_repair", []
+    qs = wp._queries(1, ctx.seed)
+    for rep in range(p["need"]["first_insert"]):
+        for attempt in range(p["tries"]):
+            c, idx = _setup(ctx, run, t, p["threshold"], rows=p["rows"])
+            feed = Feeder(ctx, t, docs)
+            feed.next_id = 10_000_000
+            with c:
+                data = c.execute("SHOW data_directory").fetchone()[0]
+                path = os.path.join(data, c.execute("SELECT pg_relation_filepath(%s::regclass)", [idx]).fetchone()[0])
+                c.execute(f"VACUUM {t}")
+                seed = _cancel_claims(ctx, c, idx, feed, run, p["threshold"], 0, 1, 20)
+            os.environ["PGDATA_DIR"] = data
+            _pg_ctl("stop", "-m", "fast")
+            size = os.path.getsize(path)
+            keep = (seed["cancel_base_blocks"] + 2) * BLOCK if seed["cancel_base_blocks"] is not None else size
+            gap = (size - keep) // BLOCK
+            if gap >= p["min_gap"]:
+                os.truncate(path, keep)
+            _pg_ctl("start")
+            if gap >= p["min_gap"]:
+                break
+        c = ctx.connect("rp-repair-insert")
+        with c:
+            before = blocks(c, idx)
+            f0 = wp.flushes(c, ctx.have)
+            us = feed.one(c, run)
+            run.us["first_insert"].append(us)
+            f1, after = wp.flushes(c, ctx.have), blocks(c, idx)
+        with ctx.connect("rp-repair-query") as q:
+            run.us["first_query"].append(run.timed(q, writes.TOP10.format(t=t), [qs[0]]))
+        reps.append({"gap_pages": gap, "min_gap": p["min_gap"], "size_before_truncate": size, "blocks_before": before, "blocks_after": after, "flushes": (f1 or 0) - (f0 or 0),
+                     "attempts": attempt + 1})
     run.evidence = {"reps": reps}
     return run.record()
 

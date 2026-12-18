@@ -191,3 +191,20 @@ def test_cold_race_removes_the_cache_after_reading_settings_and_needs_the_merge_
     assert any("overlapping VACUUM" in p for p in releasepaths.check(no_race))
     warm = dict(rec, evidence=dict(e, reps=[dict(e["reps"][0], cache_files_at_start=3)] + e["reps"][1:]))
     assert any("cache files left" in p for p in releasepaths.check(warm))
+
+
+def test_recovered_repair_contract_wants_a_verified_gap_and_its_closure():
+    ok = {"gap_pages": 45, "min_gap": 8, "size_before_truncate": 3_563_520, "blocks_before": 389, "blocks_after": 483, "flushes": 1}
+    rec = {"case": "recovered_repair", "evidence": {"reps": [ok]}}
+    assert releasepaths.check(rec) == []
+    bad = lambda **kw: releasepaths.check({"case": "recovered_repair", "evidence": {"reps": [dict(ok, **kw)]}})
+    assert any("gap of 3 pages" in p for p in bad(gap_pages=3))
+    assert any("wasn't short" in p for p in bad(blocks_before=435))  # the file came back at its old length: no gap
+    assert any("wasn't closed" in p for p in bad(blocks_after=400))
+    assert any("not once" in p for p in bad(flushes=0))  # the first INSERT didn't allocate: a restart after flushes proves nothing (finding 16)
+
+
+def test_recovered_repair_needs_the_server_it_restarts(monkeypatch):
+    monkeypatch.delenv("PG_BIN", raising=False)
+    with pytest.raises(SystemExit, match="restarts the server"):
+        releasepaths._pg_ctl("stop", "-m", "fast")

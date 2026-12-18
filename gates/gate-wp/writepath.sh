@@ -99,5 +99,5 @@ CONF
 $B/pg_ctl -D $D -l $OUT.server.log -w start > /dev/null
 $B/psql -X -q -h localhost -p $PORT -d postgres -c "CREATE EXTENSION pg_bitbm25"
 log "bench.writepath $cmd $name: $BINARY ($(cat $P/wp.commit 2>/dev/null)) fsync=$FSYNC $args $*"
-(cd $OSB && UV_CACHE_DIR=/Volumes/ExternalData/XDG/uv-cache uv run --offline python -m bench.writepath $args "$@") > $OUT.log 2>&1
+(cd $OSB && PG_BIN=$B PG_LOG=$OUT.server.log UV_CACHE_DIR=/Volumes/ExternalData/XDG/uv-cache uv run --offline python -m bench.writepath $args "$@") > $OUT.log 2>&1
 log "done: $OUT.json"
