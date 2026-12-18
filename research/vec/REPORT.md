@@ -3074,11 +3074,14 @@ neither gave a wrong exact answer:
 - A release, users in production, and review by anyone outside this project. pg_proven's history
   starts on 2026-12-02; the build measured here (0.3.0) is on draft branches and not released.
   Every review so far, security included, was by our own agents, and each round of them found a
-  wrong answer or a privilege fault (JOURNAL P70 to P72).
+  wrong answer or a privilege fault (JOURNAL P70 to P72). Of the five privilege rounds in JOURNAL
+  P142, rounds 34 to 37 each found a way for a table owner's code to run as another role (round
+  37's only when we tested it); round 38 found none, only memory limits.
 - Managed Postgres services (Amazon RDS and Aurora, Cloud SQL, AlloyDB, Azure, Supabase, Neon)
   do not offer pg_proven. Its control file says `superuser = true` and `trusted = false`, and it
   needs background workers and files under the data directory (and `shared_preload_libraries`
-  for `proven.preload`).
+  for `proven.preload`). JOURNAL P142 fixed the privilege faults that a service's review of an
+  extension looks for; whether a service ships it is the service's choice.
 - A run of more than four hours (JOURNAL P111 ran four, with a standby), or of any length at 10M; backups with tools other than
   `pg_basebackup` and `pg_combinebackup` (pgBackRest, Barman); Postgres 16 and older; hybrid
   search with BM25, and sparse vectors of more than 16,000 dimensions; and a benchmark against
