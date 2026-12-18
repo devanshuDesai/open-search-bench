@@ -15,7 +15,9 @@ The contracts, one per case:
   page's capacity) are 1-8 or over 64;
 - `pending_flush_overflow`: the pending list holds over 1,000 pages of bytes before the flushing
   statement and no rows after, and one segment was added;
-- `vacuum_noop`: the index's generation and segment count don't change over the timed VACUUM;
+- `vacuum_noop`: segments (count, bytes, rows' exclusions), claims and the pending list don't change over the timed VACUUM. The
+  plan's "generation unchanged" is wrong for t9: every cleanup runs two swaps (vacuum.rs:128-140 at 92be82e), one of which advances
+  the generation, so the generation delta is recorded (pertask ledgers it beside the baseline's) and not required to be 0;
 - `bulk_delete_warm`, `bulk_delete_cold`: on a fresh fixture each repetition, `segments.excluded`
   rises by exactly the deleted rows with the segment count unchanged (no rewrite took the
   exclusions); cold also has its cache files removed after the settings were read, and 1,000 pending
@@ -65,8 +67,8 @@ def params(name: str | None, smoke: bool) -> dict:
                 "words": 440, "pool": 400 if smoke else 2000, "warmup": 20 if smoke else 200}
     if name in ("flush_small", "flush_large"):
         small = name == "flush_small"
-        return {"need": {"flush": (20 if small else 3) if smoke else 1000}, "cap": (40_000 if smoke else 400_000) if small else (30_000 if smoke else 3_000_000),
-                "threshold": tuples.MIN_THRESHOLD if small else 4 << 20, "words": 160 if small else 160, "pool": 400 if smoke else 2000,
+        return {"need": {"flush": (20 if small else 3) if smoke else 1000}, "cap": (40_000 if smoke else 400_000) if small else (30_000 if smoke else 5_000_000),
+                "threshold": tuples.MIN_THRESHOLD if small else 2_621_440, "words": 160, "pool": 400 if smoke else (2000 if small else 20_000),
                 "pages": (1, 8) if small else (65, None)}
     if name == "pending_flush_overflow":
         return {"need": {"flush": 20 if smoke else 24}, "batch": 50, "pool": 400 if smoke else 2000, "words": 440, "min_pages": 1000, "margin": 1.1}
@@ -179,8 +181,8 @@ def _check_overflow(rec: dict) -> list[str]:
 
 
 def _check_noop(rec: dict) -> list[str]:
-    bad = [r for r in rec["evidence"]["reps"] if r["generation_delta"] != 0 or r["segments_delta"] != 0 or r["pending_rows"] != 0]
-    return [f"{len(bad)} VACUUMs changed the index (a no-op cleanup leaves generation, segments and pending list alone): first {bad[0]}"] if bad else []
+    bad = [r for r in rec["evidence"]["reps"] if r["segments_delta"] or r["bytes_delta"] or r["excluded_delta"] or r["pending_rows"] or r["claims_delta"]]
+    return [f"{len(bad)} VACUUMs changed the index (a no-op cleanup leaves segments, exclusions, claims and the pending list alone): first {bad[0]}"] if bad else []
 
 
 def _check_bulk(rec: dict) -> list[str]:
@@ -250,19 +252,41 @@ def case_insert(ctx) -> dict:
     return run.record()
 
 
+ROW_TRIGGER = writepath_rows.ROW_TRIGGER
+
+
 def _flush_case(ctx, name: str) -> dict:
+    """Single-row INSERTs, each timed, the flushing ones kept. To reach the next flush without a
+    million statements, the pending list is filled untimed in batches that stop well short of the
+    threshold (a batch that flushed anyway is a problem, never a timed observation) and the
+    statements at the threshold are single-row, each followed by its flush check."""
     from . import writepath as wp
 
     p, run = ctx.p, Run(ctx, name)
     docs, t = pool(p["pool"], p["words"], ctx.seed), f"rp_{name}"
     c, idx = _setup(ctx, run, t, p["threshold"])
-    flushes, multi = [], 0
+    flushes, multi, fill_flushes = [], 0, 0
+    per_row = max(len(d) for d in docs) * 1.3 + 64  # an upper bound of a record's bytes, raised by what batches show
     with c:
         prev, f_prev = snap(c, idx), wp.flushes(c, ctx.have)
-        b_prev, n = blocks(c, idx), 0
+        b_prev, n, next_id = blocks(c, idx), 0, 1
         while n < p["cap"] and len(run.us["flush"]) < p["need"]["flush"]:
-            us = run.timed(c, INSERT.format(t=t), [1 + n, docs[n % len(docs)]])
-            n += 1
+            cur = snap(c, idx)
+            k = min(int((p["threshold"] - cur["pending_bytes"]) / per_row) - 3, ROW_TRIGGER - 3 - cur["pending_rows"], 400)
+            if k >= 2:
+                c.execute(f"INSERT INTO {t} (id, body) SELECT * FROM unnest(%s::bigint[], %s::text[])",
+                          [list(range(next_id, next_id + k)), [docs[(next_id + j) % len(docs)] for j in range(k)]])
+                next_id, n = next_id + k, n + k
+                after = snap(c, idx)
+                if after["segments"] != cur["segments"]:
+                    fill_flushes += 1
+                    prev, f_prev, b_prev = after, wp.flushes(c, ctx.have), blocks(c, idx)
+                    per_row *= 2
+                else:
+                    per_row = max(per_row, 1.25 * (after["pending_bytes"] - cur["pending_bytes"]) / k)
+                continue
+            us = run.timed(c, INSERT.format(t=t), [next_id, docs[next_id % len(docs)]])
+            next_id, n = next_id + 1, n + 1
             f, size = c.execute(SIZE_FLUSHES, [idx], prepare=True).fetchone()
             f, b = int(f), int(size) // BLOCK
             if f > f_prev:
@@ -275,7 +299,9 @@ def _flush_case(ctx, name: str) -> dict:
                                 "growth_blocks": b - b_prev, "pending_rows_after": s["pending_rows"]})
                 prev = s
             f_prev, b_prev = f, b
-    run.evidence = {"flushes": flushes, "multi_flush": multi, "statements": n, "threshold": p["threshold"], "pages_range": list(p["pages"])}
+    if fill_flushes:
+        run.problems.append(f"{fill_flushes} untimed fill batches flushed")
+    run.evidence = {"flushes": flushes, "multi_flush": multi, "rows": n, "threshold": p["threshold"], "pages_range": list(p["pages"]), "fill_flushes": fill_flushes}
     return run.record()
 
 
@@ -344,7 +370,8 @@ def case_vacuum_noop(ctx) -> dict:
             run.us["vacuum"].append(run.timed(c, f"VACUUM {t}"))
             after = snap(c, idx)
             reps.append({"generation_delta": after["generation"] - before["generation"], "segments_delta": after["segments"] - before["segments"],
-                         "pending_rows": after["pending_rows"]})
+                         "bytes_delta": after["seg_bytes"] - before["seg_bytes"], "excluded_delta": after["excluded"] - before["excluded"],
+                         "claims_delta": after["claims"] - before["claims"], "pending_rows": after["pending_rows"]})
     run.evidence = {"reps": reps}
     return run.record()
 
@@ -377,7 +404,7 @@ def _bulk_delete(ctx, cold: bool) -> dict:
         try:
             if not cold:
                 c.execute(writes.TOP10.format(t=t), ["search OR index"]).fetchall()  # maps the inputs in the VACUUMing backend
-            run.us["vacuum"].append(run.timed(c, f"VACUUM {t}"))
+            run.us["vacuum"].append(run.timed(c, f"VACUUM (INDEX_CLEANUP ON) {t}"))  # a few dead rows would let VACUUM skip the index
             after = snap(c, idx)
         finally:
             c.close()

@@ -85,8 +85,8 @@ def test_pending_flush_overflow_needs_a_list_over_1000_pages(monkeypatch):
 def test_vacuum_noop_generation_unchanged(monkeypatch):
     _, _, rec = run(monkeypatch, "vacuum_noop")
     assert rec["invalid"] is None and len(rec["splits"]["vacuum"]) == 20
-    assert all(r["generation_delta"] == 0 for r in rec["evidence"]["reps"])
-    bad = dict(rec, evidence={"reps": [dict(rec["evidence"]["reps"][0], generation_delta=1)]})
+    assert all(r["segments_delta"] == 0 and r["claims_delta"] == 0 for r in rec["evidence"]["reps"])
+    bad = dict(rec, evidence={"reps": [dict(rec["evidence"]["reps"][0], segments_delta=1)]})
     assert any("changed the index" in p for p in releasepaths.check(bad))
 
 

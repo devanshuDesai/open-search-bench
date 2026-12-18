@@ -95,6 +95,7 @@ def parse(argv: list[str]) -> argparse.Namespace:
     ap.add_argument("--fts", action="store_true", help="insert/update/upsert: the FTS reference (tsvector GENERATED column, GIN)")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--case", help="release_paths' and reader_release's case (Task 10 Step 4; releasepaths.CASES)")
+    ap.add_argument("--param", action="append", default=[], metavar="K=JSON", help="release_paths: override a case size (tuning and smoke; the record's params show it)")
     ap.add_argument("--runs", type=int, help="insert/update/upsert: runs in this call (default 1: one side of one R28 pair, cold)")
     return ap.parse_args(argv)
 
@@ -111,6 +112,9 @@ class Ctx:
         self.tuple_ = writes.parse_tuple(a.tuple) if a.tuple else None
         self.options = a.options
         self.p = params(a.command, a.smoke) if a.command != "release_paths" else releasepaths.params(a.case, a.smoke)
+        for kv in getattr(a, "param", []):
+            k, _, v = kv.partition("=")
+            self.p[k] = json.loads(v)
         if getattr(a, "runs", None):
             self.p["runs"] = a.runs
         self.settings = None  # the settings read back for the command's index (read_back)
@@ -434,7 +438,7 @@ def _read_many(ctx: Ctx, t: str, qs: list[str], k: int, out: list, errors: list,
                 s = time.perf_counter_ns()
                 c.execute(sql, [q]).fetchall()
                 lat.append((time.perf_counter_ns() - s) / 1000)
-            out.append({"k": k, "first_us": lat[0], "p50_us": pct(lat, 50), "qps": len(qs) / (time.perf_counter() - s0)})
+            out.append({"k": k, "first_us": lat[0], "p50_us": pct(lat, 50), "qps": len(qs) / (time.perf_counter() - s0), "lat_us": lat})
         finally:
             if warm_conn is None:
                 c.close()
@@ -502,7 +506,10 @@ def static_list(ctx: Ctx, rows: list[str], threshold: int, allow_flush: bool, re
     def agg(xs):
         if xs is None:
             return None
-        return {"p50_us": pct([x["p50_us"] for x in xs], 50), "qps": sum(x["qps"] for x in xs), "first_us": pct([x["first_us"] for x in xs], 50)}
+        # the readers' own p50s' median (R28's static row), and every query's latency, kept: the per-task release check's p50 and p99 are
+        # over these (a p99 over the readers' p50s would be no p99; finding 15)
+        return {"p50_us": pct([x["p50_us"] for x in xs], 50), "qps": sum(x["qps"] for x in xs), "first_us": pct([x["first_us"] for x in xs], 50),
+                "samples_us": [v for x in xs for v in x["lat_us"]]}
 
     return {"rows": len(rows), "raw_bytes": sum(len(r.encode()) for r in rows), "pending_rows": pend["rows"], "pending_bytes": pend["bytes"],
             "flushes": d, "pending_ids_digest": ids, "warm": agg(warm_out), "fresh": agg(fresh_out), "invalid": invalid, "list_invalid": list_invalid,

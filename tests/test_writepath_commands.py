@@ -128,7 +128,7 @@ def test_policy_checks_the_list_before_reading(monkeypatch):
     srv = Server()
     ctx = ctx_for(monkeypatch, srv, "policy")
     reads = []
-    monkeypatch.setattr(writepath, "_readers", lambda *a, **k: reads.append(a) or [{"k": 0, "first_us": 1.0, "p50_us": 1.0, "qps": 10.0}])
+    monkeypatch.setattr(writepath, "_readers", lambda *a, **k: reads.append(a) or [{"k": 0, "first_us": 1.0, "p50_us": 1.0, "qps": 10.0, "lat_us": [1.0]}])
     monkeypatch.setattr(writepath.writepath_rows, "policy_rows", lambda threshold, seed: ["x" * 10] * 20)  # 200 bytes: far under 0.9 T
     rec = writepath.cmd_policy(ctx)
     assert rec["list_invalid"].startswith("the list reached") and rec["invalid"] == rec["list_invalid"]
@@ -284,3 +284,15 @@ def test_script_refuses_t9_measure_and_unknown_sides():
 def test_script_pressure_case_has_its_own_buffers():
     text = open(SCRIPT).read()
     assert '[ "$CASE" = pressure ] && SB=16MB' in text and "shared_buffers = $SB" in text
+
+
+def test_static_keeps_every_query_for_its_p99(monkeypatch):
+    """Finding 15: `static` exported p50, QPS and the first query only; the per-task release check's
+    p99 needs the queries themselves (8 readers x 1,000 at the gate's sizes)."""
+    srv = Server("t9")
+    ctx = ctx_for(monkeypatch, srv, "static", "--tuple", "off,off,off,4")
+    rec = writepath.cmd_static(ctx)
+    for side in ("warm", "fresh"):
+        assert len(rec[side]["samples_us"]) == ctx.p["readers"] * ctx.p["queries"] and all(x >= 0 for x in rec[side]["samples_us"])
+    full = writepath.params("static", False)
+    assert full["readers"] * full["queries"] >= 1000  # R28's p99 minimum, 10 / (1 - 0.99)
