@@ -245,3 +245,42 @@ def test_neighbour_records_summarize(monkeypatch):
             assert all(o.valid for o in got.values()), (name, options, row, got)
     with pytest.raises(ValueError, match="a neighbours record"):
         summary.neighbour_records({"command": "static"})
+
+
+# ---- writepath.sh's sides and arguments (WRITEPATH_DRY prints them without a server) ----
+
+import os
+import subprocess
+
+SCRIPT = os.path.join(os.path.dirname(__file__), "..", "gates", "gate-wp", "writepath.sh")
+
+
+def _sh(*argv, expect=0):
+    r = subprocess.run(["sh", SCRIPT, *argv], capture_output=True, text=True, env={**os.environ, "WRITEPATH_DRY": "1"})
+    assert r.returncode == expect, (argv, r.stdout, r.stderr)
+    return r.stdout.strip()
+
+
+def test_script_argument_construction_for_every_side():
+    """Finding 14: the full argument construction for t9, W0 (side base) and head. t9 runs as binary
+    t9 with the tuple as given; base runs it as off,r,off,t; head names its gate and build."""
+    t9 = _sh("insert", "n", "t9", "--tuple", "on,on,off,4", "--case", "tail", "--smoke")
+    assert " t9 " in t9 and "--binary t9 --tuple on,on,off,4 --case tail --smoke" in t9 and t9.startswith("/Volumes/ExternalData/exp/gate-wp/pg-t9 ")
+    base = _sh("insert", "n", "base", "--tuple", "on,on,off,4")
+    assert "--binary w0 --tuple off,on,off,4" in base and base.startswith("/Volumes/ExternalData/exp/gate-wp/pg-base ")
+    head = _sh("insert", "n", "head", "--gate", "T11", "--tuple", "on,on,off,4")
+    assert "--binary head@T11 --tuple on,on,off,4" in head and "/pg-head " in head
+    measure = _sh("insert", "n", "head", "--gate", "T11", "--build", "measure")
+    assert "--binary head-m@T11" in measure and "/pg-head-m " in measure
+    assert "--binary t9" in _sh("release_paths", "n", "t9", "--gate", "T11", "--tuple", "off,off,off,4")  # --gate is ignored on t9
+
+
+def test_script_refuses_t9_measure_and_unknown_sides():
+    _sh("insert", "n", "t9", "--build", "measure", expect=2)
+    _sh("insert", "n", "t8", expect=2)
+    _sh("nonsense", "n", "t9", expect=2)
+
+
+def test_script_pressure_case_has_its_own_buffers():
+    text = open(SCRIPT).read()
+    assert '[ "$CASE" = pressure ] && SB=16MB' in text and "shared_buffers = $SB" in text

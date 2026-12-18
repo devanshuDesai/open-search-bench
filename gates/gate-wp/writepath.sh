@@ -1,10 +1,15 @@
 #!/bin/sh
 # bitbm25 write-path plan, Task 5: one side of a writepath.py pair (open-search-bench
 # `bench.writepath`) on a fresh data directory, port 29706, under bench.lock.
-# Usage: writepath.sh <command> <name> base|head [--build release|measure] [--gate T7|T11]
-#                     [--fsync off|on] [--tuple a,r,m,t] [--smoke] [-- bench.writepath args]
+# Usage: writepath.sh <command> <name> base|head|t9 [--build release|measure] [--gate T7|T11]
+#                     [--fsync off|on] [--tuple a,r,m,t] [--case C] [--smoke] [-- bench.writepath args]
 #   <command>  insert update upsert firstuse sparse copy build static policy vacuum widevacuum
-#              waits outcomes neighbours concurrent disk (bench.writepath --help says what each runs)
+#              waits outcomes neighbours concurrent disk extending_readers reader_release cold_race
+#              release_paths (bench.writepath --help says what each runs)
+#   t9         Task 10's base commit (setup.sh install t9 <rev>): release builds only, the binary t9
+#              (pending_analyzed, no merge_on_insert: a tuple with merge on is refused), --gate ignored
+#   --case C   release_paths' and reader_release's case (bench.writepath --help lists them); the
+#              pressure case's server gets shared_buffers = 16MB (RC-I21), every other 1GB
 #   --smoke    each command's smoke sizes (writepath.params)
 #   R28's pair is one call per side, each on a fresh data directory (cold), in the order head, base,
 #   base, head; insert/update/upsert run once per call (writepath.params; `-- --runs N` overrides)
@@ -17,20 +22,21 @@ G=/Volumes/ExternalData/exp/gate-wp OSB=/Volumes/ExternalData/exp/osb-wp
 LOGS=$G/logs
 L=/Volumes/ExternalData/bench.lock
 PORT=29706
-COMMANDS="insert update upsert firstuse sparse copy build static policy vacuum widevacuum waits outcomes neighbours concurrent disk"
+COMMANDS="insert update upsert firstuse sparse copy build static policy vacuum widevacuum waits outcomes neighbours concurrent disk extending_readers reader_release cold_race release_paths"
 log() { echo "[$(date +%H:%M:%S)] $*"; }
-usage() { sed -n '4,14p' "$0"; exit 2; }
+usage() { sed -n '4,19p' "$0"; exit 2; }
 [ $# -ge 3 ] || usage
 cmd=$1 name=$2 side=$3; shift 3
 case " $COMMANDS " in *" $cmd "*) ;; *) usage ;; esac
-case $side in base|head) ;; *) usage ;; esac
-BUILD=release GATE=T7 FSYNC=off TUPLE= SMOKE=
+case $side in base|head|t9) ;; *) usage ;; esac
+BUILD=release GATE=T7 FSYNC=off TUPLE= SMOKE= CASE=
 while [ $# -gt 0 ]; do
   case $1 in
     --build) BUILD=$2; shift ;;
     --gate) GATE=$2; shift ;;
     --fsync) FSYNC=$2; shift ;;
     --tuple) TUPLE=$2; shift ;;
+    --case) CASE=$2; shift ;;
     --smoke) SMOKE=1 ;;
     --) shift; break ;;
     *) usage ;;
@@ -41,6 +47,8 @@ case $BUILD in release) P=$G/pg-$side ;; measure) P=$G/pg-$side-m ;; *) usage ;;
 case $GATE in T7|T11) ;; *) usage ;; esac
 case $FSYNC in on|off) ;; *) usage ;; esac
 case $side:$BUILD in
+  t9:measure) echo "side t9 is a release build only (setup.sh install t9)"; usage ;;
+  t9:release) BINARY=t9 ;;
   base:release) BINARY=w0 ;;
   base:measure) BINARY=w0m ;;
   head:release) BINARY=head@$GATE ;;
@@ -50,13 +58,20 @@ case ${BASE_REUSE:-} in ''|on|off) ;; *) usage ;; esac
 if [ $side = base ] && [ -n "$TUPLE" ] && [ $cmd != neighbours ]; then
   TUPLE=$(echo "$TUPLE" | awk -F, -v r="${BASE_REUSE:-}" '{ print "off," (r != "" ? r : $2) ",off," $4 }')
 fi
-[ -x $P/bin/postgres ] || { echo "no install at $P: setup.sh install $side${BUILD#release}"; exit 2; }
 B=$P/bin D=$G/data-writepath-$name OUT=$LOGS/writepath-$cmd-$name
+args="$cmd --dsn postgresql://localhost:$PORT/postgres --out $OUT.json --binary $BINARY"
+[ -n "$TUPLE" ] && args="$args --tuple $TUPLE"
+[ -n "$CASE" ] && args="$args --case $CASE"
+[ -n "$SMOKE" ] && args="$args --smoke"
+[ -n "${WRITEPATH_DRY:-}" ] && { echo "$P $BINARY $TUPLE $args"; exit 0; }  # the arguments, no server (tests)
+[ -x $P/bin/postgres ] || { echo "no install at $P: setup.sh install $side${BUILD#release}"; exit 2; }
 mkdir -p $LOGS
 while [ -e /Volumes/ExternalData/quiet.lock ]; do log "waiting: quiet.lock"; sleep 30; done
 while [ $(/bin/df -k / | awk 'NR==2{print $4}') -lt 8388608 ]; do log "waiting: under 8 GB free on /"; sleep 60; done
 until mkdir $L 2>/dev/null; do log "bench.lock held: $(cat $L/owner.txt 2>/dev/null)"; sleep 60; done
 echo "bitbm25 write-path writepath $cmd $name ($BINARY, gate-wp writepath.sh, port $PORT), pid $$, $(date)" > $L/owner.txt
+SB=1GB
+[ "$CASE" = pressure ] && SB=16MB
 cleanup() {
   $B/pg_ctl -D $D -m fast -w stop > /dev/null 2>&1 || true
   /bin/rm -rf $D
@@ -70,7 +85,7 @@ $B/initdb -D $D -A trust -U "$(whoami)" -E UTF8 --locale=C > /dev/null
 cat >> $D/postgresql.conf <<CONF
 listen_addresses = 'localhost'
 port = $PORT
-shared_buffers = 1GB
+shared_buffers = $SB
 fsync = $FSYNC
 work_mem = 64MB
 maintenance_work_mem = 1GB
@@ -81,9 +96,6 @@ log_autovacuum_min_duration = 0
 CONF
 $B/pg_ctl -D $D -l $OUT.server.log -w start > /dev/null
 $B/psql -X -q -h localhost -p $PORT -d postgres -c "CREATE EXTENSION pg_bitbm25"
-args="$cmd --dsn postgresql://localhost:$PORT/postgres --out $OUT.json --binary $BINARY"
-[ -n "$TUPLE" ] && args="$args --tuple $TUPLE"
-[ -n "$SMOKE" ] && args="$args --smoke"
 log "bench.writepath $cmd $name: $BINARY ($(cat $P/wp.commit 2>/dev/null)) fsync=$FSYNC $args $*"
 (cd $OSB && UV_CACHE_DIR=/Volumes/ExternalData/XDG/uv-cache uv run --offline python -m bench.writepath $args "$@") > $OUT.log 2>&1
 log "done: $OUT.json"

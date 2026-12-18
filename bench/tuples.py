@@ -829,6 +829,9 @@ T4 = {"measure_pending_peaks", "measure_single_reference"}
 OBSERVERS: dict[str, set[str]] = {
     "w0": {"backend_flushes"},
     "w0m": {"backend_flushes"} | T3 | T4 | {"measure_mappings"},
+    # t9: Task 10's base commit (Task 9 plus its bulk-delete fix), the release baseline of the
+    # per-task release check (bench.pertask); a Task 9 binary has backend_flushes and no merge counters
+    "t9": {"backend_flushes"},
     "head@T7": {"backend_flushes"},
     "head-m@T7": {"backend_flushes", "trace_swaps"} | T3 | T4,
     "head@T11": {"backend_flushes", "backend_merges", "segment_count"},

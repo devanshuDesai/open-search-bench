@@ -13,7 +13,7 @@
 #   data-g4                G4's pair (gate.sh g4) from pg-$G4_PG (default head): data-g4-off (port
 #                          29710) and data-g4-on (29711), each a database gate with pg_bitbm25 and
 #                          wp.analyzed set to its side (ALTER DATABASE)
-#   digest base|head|base-m|head-m   the installed package's SHA-256 (I28), also written at install
+#   digest base|head|t9|base-m|head-m   the installed package's SHA-256 (I28), also written at install
 #                          to pg-<side>/wp.sha256: the library and the extension's control and SQL files
 # Every subcommand takes --smoke (data-build: 20,000 rows, not 500,000; the others are the same).
 set -e
@@ -27,7 +27,7 @@ PORT=29707 BUILD_PORT=29710
 UV="env UV_CACHE_DIR=/Volumes/ExternalData/XDG/uv-cache uv run --offline python"
 LOCK=/Volumes/ExternalData/exp/bitbm25-wp/.superpowers/sdd/2026-12-14-write-path/build.lock
 log() { echo "[$(date +%H:%M:%S)] $*"; }
-usage() { echo "usage: setup.sh install base|head|base-m|head-m <rev> | install prev | data base|head | data-build base|head | data-g4 | digest <side>  [--smoke]"; exit 2; }
+usage() { echo "usage: setup.sh install base|head|t9|base-m|head-m <rev> | install prev | data base|head | data-build base|head | data-g4 | digest <side>  [--smoke]"; exit 2; }
 digest() { # side: SHA-256 over the installed package's files (name and content), I28's digest
   P=$G/pg-$1/bin/pg_config
   [ -x $P ] || { echo "no install at pg-$1" >&2; return 2; }
@@ -59,7 +59,7 @@ case $1 in
   install)
     side=$2 rev=$3
     case $side in
-      base|head) kind=release extra= ;;
+      base|head|t9) kind=release extra= ;;
       base-m|head-m) kind=measure extra=" measure" ;;
       prev) [ -d $G/pgrx-prev ] && { log "pgrx-prev is there: $(ls $G/pgrx-prev/lib/postgresql/pg_bitbm25* 2>/dev/null | head -1)"; exit 0; }
             /bin/cp -cR $PGRX_HOME/18.7/pgrx-install $G/pgrx-prev
@@ -70,16 +70,16 @@ case $1 in
     esac
     [ -n "$rev" ] || usage
     [ -d $G/pg-$side ] || /bin/cp -R $PG $G/pg-$side
-    git -C $SRC checkout -q --detach $rev
-    log "install $side ($kind) at $(git -C $SRC rev-parse --short HEAD) ($(rustc -V))"
-    /usr/bin/lockf -k $LOCK sh -c "cd $SRC/pg && CARGO_TARGET_DIR=$G/target-$kind cargo pgrx install --release --features '$FEATURES$extra' --pg-config $G/pg-$side/bin/pg_config > $G/install-$side.log 2>&1"
-    git -C $SRC rev-parse HEAD > $G/pg-$side/wp.commit
+    # the checkout, the build and the commit file are one step under the lock: another agent's
+    # build of gate-wp-src can't move the revision between them
+    log "install $side ($kind) at $rev ($(rustc -V))"
+    /usr/bin/lockf -k $LOCK sh -c "git -C $SRC checkout -q --detach $rev && cd $SRC/pg && CARGO_TARGET_DIR=$G/target-$kind cargo pgrx install --release --features '$FEATURES$extra' --pg-config $G/pg-$side/bin/pg_config > $G/install-$side.log 2>&1 && git -C $SRC rev-parse HEAD > $G/pg-$side/wp.commit"
     echo "$kind" > $G/pg-$side/wp.build
     digest $side > $G/pg-$side/wp.sha256
-    log "pg-$side: sha256 $(cat $G/pg-$side/wp.sha256)"
+    log "pg-$side: $(cat $G/pg-$side/wp.commit), sha256 $(cat $G/pg-$side/wp.sha256)"
     tail -2 $G/install-$side.log ;;
   digest)
-    case $2 in base|head|base-m|head-m) digest $2 ;; *) usage ;; esac ;;
+    case $2 in base|head|t9|base-m|head-m) digest $2 ;; *) usage ;; esac ;;
   data)
     case $2 in base|head) ;; *) usage ;; esac
     side=$2 B=$G/pg-$2/bin D=$G/data-$2

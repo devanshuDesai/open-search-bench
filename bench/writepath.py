@@ -120,10 +120,10 @@ class Ctx:
         opts = list(extra)
         t = self.tuple_
         if t is not None:
-            if self.binary in writes.W0_KINDS and (t.analyzed or t.merge):
-                raise SystemExit(f"{self.binary} has no pending_analyzed or merge_on_insert: tuple {tuples.name_of(t)} can't run on it")
-            if self.binary not in writes.W0_KINDS:
-                opts += [f"pending_analyzed = {str(t.analyzed).lower()}", f"merge_on_insert = {str(t.merge).lower()}"]
+            try:
+                opts += writes.switch_options(self.binary, t)
+            except ValueError as e:
+                raise SystemExit(str(e)) from e
         if threshold is not None:
             opts.append(f"max_mutable_segment_size = {threshold}")
         elif t is not None:

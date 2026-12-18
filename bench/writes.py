@@ -1129,6 +1129,23 @@ def mappings(conn, have: set[str], table: str) -> dict | None:
 # ---- the run ----
 
 W0_KINDS = ("w0", "w0m")
+T9_KINDS = ("t9",)  # Task 9's binary (the per-task release check's baseline): pending_analyzed, no merge_on_insert
+
+
+def switch_options(binary: str, tuple_: tuples.Tuple) -> list[str]:
+    """The tuple's switches as the binary's index options: none on W0 (which has neither switch and
+    refuses a tuple with one on), `pending_analyzed` alone on a Task 9 binary (it lacks the
+    `merge_on_insert` reloption, so a tuple with merge on is refused and merge off is the absence),
+    both on head."""
+    if binary in W0_KINDS:
+        if tuple_.analyzed or tuple_.merge:
+            raise ValueError(f"{binary} has no pending_analyzed or merge_on_insert: tuple {tuples.name_of(tuple_)} can't run on it")
+        return []
+    if binary in T9_KINDS:
+        if tuple_.merge:
+            raise ValueError(f"{binary} has no merge_on_insert: tuple {tuples.name_of(tuple_)} can't run on it")
+        return [f"pending_analyzed = {str(tuple_.analyzed).lower()}"]
+    return [f"pending_analyzed = {str(tuple_.analyzed).lower()}", f"merge_on_insert = {str(tuple_.merge).lower()}"]
 
 
 def index_ddl(table: str, index_options: str | None, tuple_: tuples.Tuple | None, binary: str, partition_by: str | None = None) -> str:
@@ -1139,11 +1156,9 @@ def index_ddl(table: str, index_options: str | None, tuple_: tuples.Tuple | None
     if index_options is not None:
         opts += [x.strip() for x in index_options.split(",") if x.strip()]
     if tuple_ is not None:
-        if binary in W0_KINDS and (tuple_.analyzed or tuple_.merge):
-            raise ValueError(f"{binary} has no pending_analyzed or merge_on_insert: tuple {tuples.name_of(tuple_)} can't run on it")
+        switches = switch_options(binary, tuple_)
         opts.append(f"max_mutable_segment_size = {tuples.threshold_bytes(tuple_)}")
-        if binary not in W0_KINDS:
-            opts += [f"pending_analyzed = {str(tuple_.analyzed).lower()}", f"merge_on_insert = {str(tuple_.merge).lower()}"]
+        opts += switches
     if partition_by:
         opts.append(f"partition_by = '{partition_by}'")
     with_ = f" WITH ({', '.join(opts)})" if opts else ""
@@ -1200,7 +1215,7 @@ def settings_read_back(conn, table: str, binary: str = "head@T7", index: str | N
     explicit = dict(o.partition("=")[::2] for o in rel)
     out |= explicit
     if binary not in W0_KINDS:
-        for k in ("pending_analyzed", "merge_on_insert"):
+        for k in ("pending_analyzed",) if binary in T9_KINDS else ("pending_analyzed", "merge_on_insert"):
             out.setdefault(k, "default")
     out["max_mutable_segment_size"] = str(conn.execute(INFO, [idx]).fetchone()[0]["pending"]["max_mutable_segment_size"])
     if not any(k in explicit for k in TUPLE_OPTIONS):

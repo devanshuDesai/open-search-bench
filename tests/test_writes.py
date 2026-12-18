@@ -1381,3 +1381,34 @@ def test_capture_needs_the_capture_columns():
         fetchone=lambda: (5, 4), description=[types.SimpleNamespace(name=n) for n in ("generation", "segments")])
     with pytest.raises(RuntimeError, match="incarnation, head, tail"):
         writes.capture(c, "t")
+
+
+# ---- side t9 (Task 10's per-task release check; finding 14) ----
+
+
+def test_t9_binary_option_construction():
+    """A Task 9 binary has pending_analyzed and not merge_on_insert: both DDL paths give it the
+    first alone, refuse a tuple with merge on, and the settings read-back expects no merge_on_insert."""
+    from bench import writepath
+
+    assert "t9" in tuples.OBSERVERS and tuples.OBSERVERS["t9"] == {"backend_flushes"}
+    off = tuples.Tuple(True, True, False, 4.0)
+    on = tuples.Tuple(True, True, True, 4.0)
+    ddl = writes.index_ddl("t", None, off, "t9")
+    assert "pending_analyzed = true" in ddl and "merge_on_insert" not in ddl and f"max_mutable_segment_size = {4 << 20}" in ddl
+    with pytest.raises(ValueError, match="no merge_on_insert"):
+        writes.index_ddl("t", None, on, "t9")
+    head = writes.index_ddl("t", None, off, "head@T11")
+    assert "pending_analyzed = true" in head and "merge_on_insert = false" in head  # explicit on head, merge off included
+    assert writes.switch_options("w0", tuples.K0) == [] and writes.index_ddl("t", None, None, "t9") == "CREATE INDEX t_idx ON t USING bitbm25 (body)"
+    ctx = writepath.Ctx(writepath.parse(["insert", "--dsn", "x", "--out", "/dev/null", "--binary", "t9", "--tuple", "on,on,off,4"]))
+    opts = ctx.index_options([], writepath.NO_FLUSH)
+    assert opts == ["pending_analyzed = true", f"max_mutable_segment_size = {writepath.NO_FLUSH}"]
+    with pytest.raises(SystemExit, match="no merge_on_insert"):
+        writepath.Ctx(writepath.parse(["insert", "--dsn", "x", "--out", "/dev/null", "--binary", "t9", "--tuple", "on,on,on,4"])).index_options([])
+    with pytest.raises(SystemExit, match="no pending_analyzed"):
+        writepath.Ctx(writepath.parse(["insert", "--dsn", "x", "--out", "/dev/null", "--binary", "w0", "--tuple", "on,on,off,4"])).index_options([])
+    got = dict(writes.settings_read_back(SettingsConn([], 4 << 20), "t", "t9"))
+    assert got["pending_analyzed"] == "default" and "merge_on_insert" not in got
+    got = dict(writes.settings_read_back(SettingsConn(["pending_analyzed=false", "max_mutable_segment_size=4194304"], 4 << 20), "t", "t9"))
+    assert got["pending_analyzed"] == "false" and "merge_on_insert" not in got and "optionless" not in got
