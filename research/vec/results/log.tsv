@@ -15687,3 +15687,151 @@ levels=128,128,256,256	clip=4	k=10	probe=316/316	recall=1.0000	identical=20/20	m
 2026-12-19T03:52:23	pg_clients	cohere-1m	engine=proven	setting=probes=8192	keep_one_in=1000	k=10	clients=8	qps=6630	cli_cpu_ms=0.109	busy_cores=4.01	srv_cpu_ms=0.410	build=approx232-9e0845da
 2026-12-19T03:52:25	pg_clients	cohere-1m	engine=proven	setting=recall=0.99	keep_one_in=1000	k=10	clients=8	qps=6289	cli_cpu_ms=0.122	busy_cores=4.03	srv_cpu_ms=0.448	build=approx232-9e0845da
 2026-12-19T03:52:26	pg_clients	cohere-1m	engine=proven	setting=recall=0.999	keep_one_in=1000	k=10	clients=8	qps=6176	cli_cpu_ms=0.125	busy_cores=4.01	srv_cpu_ms=0.455	build=approx232-9e0845da
+2026-12-19T12:31:36	int16_block	cohere-1m	cell=1/10000 exact	block=0	int16=on	cpu_us=217.2	wall_us=301.0	first_ms=281.5	anon_kB=11916	buf=66.5	lists=15627	n=3000	build=00e79a5e
+2026-12-19T12:31:36	int16_block	cohere-1m	cell=1/10000 exact	block=1	int16=off	cpu_us=263.8	wall_us=358.0	first_ms=6.8	anon_kB=7040	buf=66.2	lists=15627	n=3000	build=00e79a5e
+2026-12-19T12:31:36	int16_block	cohere-1m	cell=1/10000 exact	block=2	int16=off	cpu_us=243.8	wall_us=323.8	first_ms=6.3	anon_kB=7040	buf=66.2	lists=15627	n=3000	build=00e79a5e
+2026-12-19T12:31:36	int16_block	cohere-1m	cell=1/10000 exact	block=3	int16=on	cpu_us=236.4	wall_us=318.9	first_ms=28.5	anon_kB=11912	buf=66.5	lists=15627	n=3000	build=00e79a5e
+2026-12-19T12:31:36	int16_check	cohere-1m	cell=1/10000 exact	check=exact: same ids on and off in 100/100 queries	build=00e79a5e
+2026-12-19T12:31:36	int16_block	cohere-1m	cell=1/1000 exact	block=0	int16=on	cpu_us=534.6	wall_us=671.8	first_ms=35.8	anon_kB=11912	buf=75.5	lists=15627	n=3000	build=00e79a5e
+2026-12-19T12:31:36	int16_block	cohere-1m	cell=1/1000 exact	block=1	int16=off	cpu_us=425.2	wall_us=534.6	first_ms=10.1	anon_kB=7056	buf=74.8	lists=15627	n=3000	build=00e79a5e
+2026-12-19T12:31:36	int16_block	cohere-1m	cell=1/1000 exact	block=2	int16=off	cpu_us=463.8	wall_us=586.4	first_ms=9.2	anon_kB=7056	buf=74.8	lists=15627	n=3000	build=00e79a5e
+2026-12-19T12:31:36	int16_block	cohere-1m	cell=1/1000 exact	block=3	int16=on	cpu_us=394.6	wall_us=492.0	first_ms=44.8	anon_kB=11912	buf=75.5	lists=15627	n=3000	build=00e79a5e
+2026-12-19T12:31:36	int16_check	cohere-1m	cell=1/1000 exact	check=exact: same ids on and off in 100/100 queries	build=00e79a5e
+2026-12-19T12:31:36	int16_block	cohere-1m	cell=1/1000 exact nc	block=0	int16=on	cpu_us=450.1	wall_us=584.9	first_ms=28.3	anon_kB=11912	buf=75.5	lists=15627	n=3000	build=00e79a5e
+2026-12-19T12:31:36	int16_block	cohere-1m	cell=1/1000 exact nc	block=1	int16=off	cpu_us=429.6	wall_us=536.1	first_ms=6.2	anon_kB=7060	buf=74.8	lists=15627	n=3000	build=00e79a5e
+2026-12-19T12:31:36	int16_block	cohere-1m	cell=1/1000 exact nc	block=2	int16=off	cpu_us=442.2	wall_us=574.6	first_ms=5.0	anon_kB=7060	buf=74.8	lists=15627	n=3000	build=00e79a5e
+2026-12-19T12:31:36	int16_block	cohere-1m	cell=1/1000 exact nc	block=3	int16=on	cpu_us=438.8	wall_us=564.4	first_ms=33.7	anon_kB=11912	buf=75.5	lists=15627	n=3000	build=00e79a5e
+2026-12-19T12:31:36	int16_check	cohere-1m	cell=1/1000 exact nc	check=exact: same ids on and off in 100/100 queries	build=00e79a5e
+2026-12-19T12:31:36	int16_block	cohere-1m	cell=1/100 p3072	block=0	int16=on	cpu_us=945.8	wall_us=1111.4	first_ms=39.3	anon_kB=11912	buf=81.2	lists=3072	n=2000	build=00e79a5e
+2026-12-19T12:31:36	int16_block	cohere-1m	cell=1/100 p3072	block=1	int16=off	cpu_us=887.0	wall_us=990.9	first_ms=9.9	anon_kB=7552	buf=81.2	lists=3072	n=2000	build=00e79a5e
+2026-12-19T12:31:36	int16_block	cohere-1m	cell=1/100 p3072	block=2	int16=off	cpu_us=1026.4	wall_us=1198.8	first_ms=10.2	anon_kB=7552	buf=81.2	lists=3072	n=2000	build=00e79a5e
+2026-12-19T12:31:36	int16_block	cohere-1m	cell=1/100 p3072	block=3	int16=on	cpu_us=1174.6	wall_us=1382.1	first_ms=41.1	anon_kB=11912	buf=81.2	lists=3072	n=2000	build=00e79a5e
+2026-12-19T12:31:36	int16_check	cohere-1m	cell=1/100 p3072	check=recall on 0.0090 off 0.0090; same ids 100/100	build=00e79a5e
+2026-12-19T12:31:36	int16_block	cohere-1m	cell=1/100 exact	block=0	int16=on	cpu_us=956.5	wall_us=1086.3	first_ms=41.6	anon_kB=11912	buf=83.8	lists=15627	n=1000	build=00e79a5e
+2026-12-19T12:31:36	int16_block	cohere-1m	cell=1/100 exact	block=1	int16=off	cpu_us=943.7	wall_us=1043.5	first_ms=13.2	anon_kB=7620	buf=83.8	lists=15627	n=1000	build=00e79a5e
+2026-12-19T12:31:36	int16_block	cohere-1m	cell=1/100 exact	block=2	int16=off	cpu_us=1766.3	wall_us=1990.5	first_ms=15.5	anon_kB=7620	buf=83.8	lists=15627	n=1000	build=00e79a5e
+2026-12-19T12:31:36	int16_block	cohere-1m	cell=1/100 exact	block=3	int16=on	cpu_us=1393.2	wall_us=1607.7	first_ms=34.9	anon_kB=11912	buf=83.8	lists=15627	n=1000	build=00e79a5e
+2026-12-19T12:31:36	int16_check	cohere-1m	cell=1/100 exact	check=exact: same ids on and off in 100/100 queries	build=00e79a5e
+2026-12-19T12:31:36	int16_block	cohere-1m	cell=all exact	block=0	int16=on	cpu_us=29936.7	wall_us=30689.9	first_ms=48.8	anon_kB=11696	buf=84.0	lists=15627	n=200	build=00e79a5e
+2026-12-19T12:31:36	int16_block	cohere-1m	cell=all exact	block=1	int16=off	cpu_us=27064.2	wall_us=27836.9	first_ms=30.1	anon_kB=7256	buf=83.8	lists=15627	n=200	build=00e79a5e
+2026-12-19T12:31:36	int16_block	cohere-1m	cell=all exact	block=2	int16=off	cpu_us=23956.0	wall_us=24433.1	first_ms=36.3	anon_kB=7256	buf=83.8	lists=15627	n=200	build=00e79a5e
+2026-12-19T12:31:36	int16_block	cohere-1m	cell=all exact	block=3	int16=on	cpu_us=20729.8	wall_us=21207.6	first_ms=60.2	anon_kB=11696	buf=84.0	lists=15627	n=200	build=00e79a5e
+2026-12-19T12:31:36	int16_check	cohere-1m	cell=all exact	check=exact: same ids on and off in 100/100 queries	build=00e79a5e
+2026-12-19T12:31:36	int16_block	cohere-1m	cell=all r0.95	block=0	int16=on	cpu_us=685.0	wall_us=812.7	first_ms=27.1	anon_kB=11696	buf=77.8	lists=256	n=1000	build=00e79a5e
+2026-12-19T12:31:36	int16_block	cohere-1m	cell=all r0.95	block=1	int16=off	cpu_us=741.9	wall_us=849.5	first_ms=6.6	anon_kB=7012	buf=77.5	lists=256	n=1000	build=00e79a5e
+2026-12-19T12:31:36	int16_block	cohere-1m	cell=all r0.95	block=2	int16=off	cpu_us=687.5	wall_us=792.2	first_ms=4.8	anon_kB=7012	buf=77.5	lists=256	n=1000	build=00e79a5e
+2026-12-19T12:31:36	int16_block	cohere-1m	cell=all r0.95	block=3	int16=on	cpu_us=702.8	wall_us=811.3	first_ms=29.3	anon_kB=11696	buf=77.8	lists=256	n=1000	build=00e79a5e
+2026-12-19T12:31:36	int16_check	cohere-1m	cell=all r0.95	check=recall on 0.9680 off 0.9680; same ids 100/100	build=00e79a5e
+2026-12-19T12:31:36	int16_block	cohere-1m	cell=all r0.99	block=0	int16=on	cpu_us=1085.9	wall_us=1221.3	first_ms=38.2	anon_kB=11696	buf=78.8	lists=1024	n=1000	build=00e79a5e
+2026-12-19T12:31:36	int16_block	cohere-1m	cell=all r0.99	block=1	int16=off	cpu_us=1291.5	wall_us=1392.2	first_ms=7.5	anon_kB=7052	buf=78.5	lists=1024	n=1000	build=00e79a5e
+2026-12-19T12:31:36	int16_block	cohere-1m	cell=all r0.99	block=2	int16=off	cpu_us=1414.8	wall_us=1601.4	first_ms=6.6	anon_kB=7052	buf=78.5	lists=1024	n=1000	build=00e79a5e
+2026-12-19T12:31:36	int16_block	cohere-1m	cell=all r0.99	block=3	int16=on	cpu_us=1409.3	wall_us=1548.9	first_ms=39.3	anon_kB=11696	buf=78.8	lists=1024	n=1000	build=00e79a5e
+2026-12-19T12:31:36	int16_check	cohere-1m	cell=all r0.99	check=recall on 0.9980 off 0.9980; same ids 100/100	build=00e79a5e
+2026-12-19T12:31:36	int16_block	cohere-1m	cell=all p64	block=0	int16=on	cpu_us=772.6	wall_us=920.4	first_ms=30.5	anon_kB=11696	buf=74.5	lists=64	n=1000	build=00e79a5e
+2026-12-19T12:31:36	int16_block	cohere-1m	cell=all p64	block=1	int16=off	cpu_us=728.6	wall_us=877.8	first_ms=6.7	anon_kB=6992	buf=74.2	lists=64	n=1000	build=00e79a5e
+2026-12-19T12:31:36	int16_block	cohere-1m	cell=all p64	block=2	int16=off	cpu_us=699.6	wall_us=825.0	first_ms=6.0	anon_kB=6992	buf=74.2	lists=64	n=1000	build=00e79a5e
+2026-12-19T12:31:36	int16_block	cohere-1m	cell=all p64	block=3	int16=on	cpu_us=742.2	wall_us=884.4	first_ms=34.2	anon_kB=11696	buf=74.5	lists=64	n=1000	build=00e79a5e
+2026-12-19T12:31:36	int16_check	cohere-1m	cell=all p64	check=recall on 0.8850 off 0.8850; same ids 100/100	build=00e79a5e
+2026-12-19T12:31:36	int16_block	cohere-1m	cell=half all exact	block=0	int16=on	cpu_us=19005.5	wall_us=19333.9	first_ms=213.6	anon_kB=11664	buf=17.6	lists=15626	n=100	build=00e79a5e
+2026-12-19T12:31:36	int16_block	cohere-1m	cell=half all exact	block=1	int16=off	cpu_us=19807.1	wall_us=20236.9	first_ms=21.9	anon_kB=7232	buf=17.6	lists=15626	n=100	build=00e79a5e
+2026-12-19T12:31:36	int16_block	cohere-1m	cell=half all exact	block=2	int16=off	cpu_us=19713.4	wall_us=20129.3	first_ms=22.8	anon_kB=7232	buf=17.6	lists=15626	n=100	build=00e79a5e
+2026-12-19T12:31:36	int16_block	cohere-1m	cell=half all exact	block=3	int16=on	cpu_us=23972.3	wall_us=24508.6	first_ms=56.9	anon_kB=11664	buf=17.6	lists=15626	n=100	build=00e79a5e
+2026-12-19T12:31:36	int16_check	cohere-1m	cell=half all exact	check=exact: same ids on and off in 100/100 queries	build=00e79a5e
+2026-12-19T12:31:36	int16_block	cohere-1m	cell=half all r0.99	block=0	int16=on	cpu_us=1309.2	wall_us=1769.2	first_ms=28.2	anon_kB=11664	buf=25.6	lists=1024	n=1000	build=00e79a5e
+2026-12-19T12:31:36	int16_block	cohere-1m	cell=half all r0.99	block=1	int16=off	cpu_us=1161.2	wall_us=1302.6	first_ms=3.3	anon_kB=7020	buf=25.6	lists=1024	n=1000	build=00e79a5e
+2026-12-19T12:31:36	int16_block	cohere-1m	cell=half all r0.99	block=2	int16=off	cpu_us=1132.5	wall_us=1303.6	first_ms=4.0	anon_kB=7020	buf=25.6	lists=1024	n=1000	build=00e79a5e
+2026-12-19T12:31:36	int16_block	cohere-1m	cell=half all r0.99	block=3	int16=on	cpu_us=1076.8	wall_us=1249.7	first_ms=26.9	anon_kB=11664	buf=25.6	lists=1024	n=1000	build=00e79a5e
+2026-12-19T12:31:36	int16_check	cohere-1m	cell=half all r0.99	check=recall on 0.9940 off 0.9940; same ids 100/100	build=00e79a5e
+2026-12-19T12:31:36	int16_block	glove-1m	cell=glove exact	block=0	int16=on	cpu_us=82134.1	wall_us=82719.0	first_ms=190.0	anon_kB=7804	buf=19.3	lists=15624	n=100	build=00e79a5e
+2026-12-19T12:31:36	int16_block	glove-1m	cell=glove exact	block=1	int16=off	cpu_us=78338.4	wall_us=78908.4	first_ms=112.3	anon_kB=7260	buf=19.1	lists=15624	n=100	build=00e79a5e
+2026-12-19T12:31:36	int16_block	glove-1m	cell=glove exact	block=2	int16=off	cpu_us=81518.3	wall_us=82265.1	first_ms=122.0	anon_kB=7260	buf=19.1	lists=15624	n=100	build=00e79a5e
+2026-12-19T12:31:36	int16_block	glove-1m	cell=glove exact	block=3	int16=on	cpu_us=83802.1	wall_us=84634.1	first_ms=112.2	anon_kB=7804	buf=19.3	lists=15624	n=100	build=00e79a5e
+2026-12-19T12:31:36	int16_check	glove-1m	cell=glove exact	check=exact: same ids on and off in 100/100 queries	build=00e79a5e
+2026-12-19T12:31:36	int16_block	glove-1m	cell=glove r0.99	block=0	int16=on	cpu_us=5790.8	wall_us=6123.8	first_ms=19.9	anon_kB=7852	buf=32.1	lists=8192	n=1000	build=00e79a5e
+2026-12-19T12:31:36	int16_block	glove-1m	cell=glove r0.99	block=1	int16=off	cpu_us=5142.7	wall_us=5314.6	first_ms=16.6	anon_kB=7320	buf=32.0	lists=8192	n=1000	build=00e79a5e
+2026-12-19T12:31:36	int16_block	glove-1m	cell=glove r0.99	block=2	int16=off	cpu_us=5512.8	wall_us=5767.7	first_ms=18.5	anon_kB=7320	buf=32.0	lists=8192	n=1000	build=00e79a5e
+2026-12-19T12:31:36	int16_block	glove-1m	cell=glove r0.99	block=3	int16=on	cpu_us=5645.7	wall_us=5877.0	first_ms=21.7	anon_kB=7852	buf=32.1	lists=8192	n=1000	build=00e79a5e
+2026-12-19T12:31:36	int16_check	glove-1m	cell=glove r0.99	check=recall on 0.9890 off 0.9890; same ids 100/100	build=00e79a5e
+2026-12-19T18:38:34	int16_paired	cohere-1m	cell=1/10000	on_us=222.1	off_us=270.2	ratio_med=0.8108	ratio_q1=0.7551	ratio_q3=0.8771	rounds=40	R=200	build=00e79a5e
+2026-12-19T18:38:34	int16_paired	cohere-1m	cell=1/1000	on_us=313.1	off_us=357.9	ratio_med=0.8863	ratio_q1=0.8600	ratio_q3=0.9234	rounds=40	R=200	build=00e79a5e
+2026-12-19T18:38:34	int16_paired	cohere-1m	cell=1/1000nc	on_us=283.2	off_us=332.7	ratio_med=0.8861	ratio_q1=0.8649	ratio_q3=0.9366	rounds=40	R=200	build=00e79a5e
+2026-12-19T18:38:34	int16_paired	cohere-1m	cell=1/100p3072	on_us=785.0	off_us=738.5	ratio_med=0.9785	ratio_q1=0.9639	ratio_q3=1.0584	rounds=40	R=200	build=00e79a5e
+2026-12-19T18:38:34	int16_paired	cohere-1m	cell=1/100	on_us=1178.0	off_us=1138.0	ratio_med=1.0470	ratio_q1=0.9662	ratio_q3=1.2276	rounds=40	R=200	build=00e79a5e
+2026-12-19T18:38:34	int16_paired	cohere-1m	cell=r0.95	on_us=751.3	off_us=778.6	ratio_med=0.9610	ratio_q1=0.8996	ratio_q3=1.0446	rounds=40	R=200	build=00e79a5e
+2026-12-19T18:38:34	int16_paired	cohere-1m	cell=r0.99	on_us=1179.2	off_us=1105.4	ratio_med=1.0132	ratio_q1=0.9678	ratio_q3=1.1351	rounds=40	R=200	build=00e79a5e
+2026-12-19T18:38:34	int16_paired	cohere-1m	cell=p64	on_us=579.5	off_us=622.1	ratio_med=0.9508	ratio_q1=0.7836	ratio_q3=0.9917	rounds=40	R=200	build=00e79a5e
+2026-12-19T18:38:34	int16_paired	cohere-1m	cell=half-r0.99	on_us=886.9	off_us=916.7	ratio_med=0.9723	ratio_q1=0.9451	ratio_q3=0.9999	rounds=40	R=200	build=00e79a5e
+2026-12-19T18:38:34	int16_paired	glove-1m	cell=glove-r0.99	on_us=5269.5	off_us=5097.3	ratio_med=1.0060	ratio_q1=0.9462	ratio_q3=1.0912	rounds=30	R=50	build=00e79a5e
+2026-12-19T18:38:34	int16_paired	cohere-1m	cell=all	on_us=23263.9	off_us=22728.9	ratio_med=1.0175	ratio_q1=0.9408	ratio_q3=1.0997	rounds=30	R=20	build=00e79a5e
+2026-12-19T18:38:34	int16_paired	cohere-1m	cell=half-all	on_us=20838.8	off_us=22123.6	ratio_med=0.9796	ratio_q1=0.9224	ratio_q3=1.0326	rounds=30	R=20	build=00e79a5e
+2026-12-19T18:38:34	int16_paired	glove-1m	cell=glove-all	on_us=79999.4	off_us=79759.5	ratio_med=1.0128	ratio_q1=0.9872	ratio_q3=1.0593	rounds=20	R=8	build=00e79a5e
+2026-12-19T18:44:44	int16_clients	cohere-1m	engine=proven	setting=probes=0	keep_one_in=1000	k=10	clients=8	int16=on	rep=0	qps=5573	lat_ms=1.435	build=00e79a5e
+2026-12-19T18:44:44	int16_clients	cohere-1m	engine=proven	setting=probes=0	keep_one_in=1000	k=10	clients=8	int16=off	rep=0	qps=6127	lat_ms=1.306	build=00e79a5e
+2026-12-19T18:44:44	int16_clients	cohere-1m	engine=proven	setting=probes=0	keep_one_in=1000	k=10	clients=8	int16=off	rep=0	qps=5378	lat_ms=1.488	build=00e79a5e
+2026-12-19T18:44:44	int16_clients	cohere-1m	engine=proven	setting=probes=0	keep_one_in=1000	k=10	clients=8	int16=on	rep=0	qps=5658	lat_ms=1.414	build=00e79a5e
+2026-12-19T18:44:44	int16_clients	cohere-1m	engine=proven	setting=probes=0	keep_one_in=1000	k=10	clients=64	int16=on	rep=0	qps=4290	lat_ms=14.917	build=00e79a5e
+2026-12-19T18:44:44	int16_clients	cohere-1m	engine=proven	setting=probes=0	keep_one_in=1000	k=10	clients=64	int16=off	rep=0	qps=5004	lat_ms=12.790	build=00e79a5e
+2026-12-19T18:44:44	int16_clients	cohere-1m	engine=proven	setting=probes=0	keep_one_in=1000	k=10	clients=64	int16=off	rep=0	qps=4739	lat_ms=13.506	build=00e79a5e
+2026-12-19T18:44:44	int16_clients	cohere-1m	engine=proven	setting=probes=0	keep_one_in=1000	k=10	clients=64	int16=on	rep=0	qps=3985	lat_ms=16.059	build=00e79a5e
+2026-12-19T18:44:44	int16_clients	cohere-1m	engine=proven	setting=probes=0	keep_one_in=1000	k=10	clients=8	int16=on	rep=1	qps=5956	lat_ms=1.343	build=00e79a5e
+2026-12-19T18:44:44	int16_clients	cohere-1m	engine=proven	setting=probes=0	keep_one_in=1000	k=10	clients=8	int16=off	rep=1	qps=5388	lat_ms=1.485	build=00e79a5e
+2026-12-19T18:44:44	int16_clients	cohere-1m	engine=proven	setting=probes=0	keep_one_in=1000	k=10	clients=8	int16=off	rep=1	qps=5548	lat_ms=1.442	build=00e79a5e
+2026-12-19T18:44:44	int16_clients	cohere-1m	engine=proven	setting=probes=0	keep_one_in=1000	k=10	clients=8	int16=on	rep=1	qps=5595	lat_ms=1.430	build=00e79a5e
+2026-12-19T18:44:44	int16_clients	cohere-1m	engine=proven	setting=probes=0	keep_one_in=1000	k=10	clients=64	int16=on	rep=1	qps=4366	lat_ms=14.657	build=00e79a5e
+2026-12-19T18:44:44	int16_clients	cohere-1m	engine=proven	setting=probes=0	keep_one_in=1000	k=10	clients=64	int16=off	rep=1	qps=4726	lat_ms=13.543	build=00e79a5e
+2026-12-19T18:44:44	int16_clients	cohere-1m	engine=proven	setting=probes=0	keep_one_in=1000	k=10	clients=64	int16=off	rep=1	qps=4531	lat_ms=14.124	build=00e79a5e
+2026-12-19T18:44:44	int16_clients	cohere-1m	engine=proven	setting=probes=0	keep_one_in=1000	k=10	clients=64	int16=on	rep=1	qps=4014	lat_ms=15.946	build=00e79a5e
+2026-12-19T18:48:00	int16_clients	cohere-1m	engine=proven	setting=probes=0	keep_one_in=1000	k=10	clients=16	int16=on	rep=0	qps=5253	lat_ms=3.046	build=00e79a5e
+2026-12-19T18:48:00	int16_clients	cohere-1m	engine=proven	setting=probes=0	keep_one_in=1000	k=10	clients=16	int16=off	rep=0	qps=4964	lat_ms=3.223	build=00e79a5e
+2026-12-19T18:48:00	int16_clients	cohere-1m	engine=proven	setting=probes=0	keep_one_in=1000	k=10	clients=16	int16=off	rep=0	qps=5152	lat_ms=3.106	build=00e79a5e
+2026-12-19T18:48:00	int16_clients	cohere-1m	engine=proven	setting=probes=0	keep_one_in=1000	k=10	clients=16	int16=on	rep=0	qps=5134	lat_ms=3.116	build=00e79a5e
+2026-12-19T18:48:00	int16_clients	cohere-1m	engine=proven	setting=probes=0	keep_one_in=1000	k=10	clients=32	int16=on	rep=0	qps=5035	lat_ms=6.355	build=00e79a5e
+2026-12-19T18:48:00	int16_clients	cohere-1m	engine=proven	setting=probes=0	keep_one_in=1000	k=10	clients=32	int16=off	rep=0	qps=5430	lat_ms=5.893	build=00e79a5e
+2026-12-19T18:48:00	int16_clients	cohere-1m	engine=proven	setting=probes=0	keep_one_in=1000	k=10	clients=32	int16=off	rep=0	qps=5566	lat_ms=5.749	build=00e79a5e
+2026-12-19T18:48:00	int16_clients	cohere-1m	engine=proven	setting=probes=0	keep_one_in=1000	k=10	clients=32	int16=on	rep=0	qps=5312	lat_ms=6.024	build=00e79a5e
+2026-12-19T19:20:36	int16_clients3	cohere-1m	engine=proven	setting=probes=0	keep_one_in=1000	k=10	clients=64	int16=off	rep=0	qps=3183	lat_ms=20.109	build=e99db835
+2026-12-19T19:20:36	int16_clients3	cohere-1m	engine=proven	setting=probes=0	keep_one_in=1000	k=10	clients=64	int16=private	rep=0	qps=3593	lat_ms=17.811	build=e99db835
+2026-12-19T19:20:36	int16_clients3	cohere-1m	engine=proven	setting=probes=0	keep_one_in=1000	k=10	clients=64	int16=shared	rep=0	qps=4360	lat_ms=14.681	build=e99db835
+2026-12-19T19:20:36	int16_clients3	cohere-1m	engine=proven	setting=probes=0	keep_one_in=1000	k=10	clients=64	int16=shared	rep=0	qps=4033	lat_ms=15.871	build=e99db835
+2026-12-19T19:20:36	int16_clients3	cohere-1m	engine=proven	setting=probes=0	keep_one_in=1000	k=10	clients=64	int16=private	rep=0	qps=3502	lat_ms=18.274	build=e99db835
+2026-12-19T19:20:36	int16_clients3	cohere-1m	engine=proven	setting=probes=0	keep_one_in=1000	k=10	clients=64	int16=off	rep=0	qps=4003	lat_ms=15.987	build=e99db835
+2026-12-19T19:20:36	int16_clients3	cohere-1m	engine=proven	setting=probes=0	keep_one_in=1000	k=10	clients=8	int16=off	rep=0	qps=4948	lat_ms=1.617	build=e99db835
+2026-12-19T19:20:36	int16_clients3	cohere-1m	engine=proven	setting=probes=0	keep_one_in=1000	k=10	clients=8	int16=private	rep=0	qps=5603	lat_ms=1.428	build=e99db835
+2026-12-19T19:20:36	int16_clients3	cohere-1m	engine=proven	setting=probes=0	keep_one_in=1000	k=10	clients=8	int16=shared	rep=0	qps=5429	lat_ms=1.474	build=e99db835
+2026-12-19T19:20:36	int16_clients3	cohere-1m	engine=proven	setting=probes=0	keep_one_in=1000	k=10	clients=8	int16=shared	rep=0	qps=5385	lat_ms=1.486	build=e99db835
+2026-12-19T19:20:36	int16_clients3	cohere-1m	engine=proven	setting=probes=0	keep_one_in=1000	k=10	clients=8	int16=private	rep=0	qps=5248	lat_ms=1.524	build=e99db835
+2026-12-19T19:20:36	int16_clients3	cohere-1m	engine=proven	setting=probes=0	keep_one_in=1000	k=10	clients=8	int16=off	rep=0	qps=5047	lat_ms=1.585	build=e99db835
+2026-12-19T19:20:36	int16_clients3	cohere-1m	engine=proven	setting=probes=0	keep_one_in=1000	k=10	clients=32	int16=off	rep=0	qps=4777	lat_ms=6.699	build=e99db835
+2026-12-19T19:20:36	int16_clients3	cohere-1m	engine=proven	setting=probes=0	keep_one_in=1000	k=10	clients=32	int16=private	rep=0	qps=4131	lat_ms=7.746	build=e99db835
+2026-12-19T19:20:36	int16_clients3	cohere-1m	engine=proven	setting=probes=0	keep_one_in=1000	k=10	clients=32	int16=shared	rep=0	qps=4316	lat_ms=7.414	build=e99db835
+2026-12-19T19:20:36	int16_clients3	cohere-1m	engine=proven	setting=probes=0	keep_one_in=1000	k=10	clients=32	int16=shared	rep=0	qps=4224	lat_ms=7.575	build=e99db835
+2026-12-19T19:20:36	int16_clients3	cohere-1m	engine=proven	setting=probes=0	keep_one_in=1000	k=10	clients=32	int16=private	rep=0	qps=3799	lat_ms=8.423	build=e99db835
+2026-12-19T19:20:36	int16_clients3	cohere-1m	engine=proven	setting=probes=0	keep_one_in=1000	k=10	clients=32	int16=off	rep=0	qps=4240	lat_ms=7.548	build=e99db835
+2026-12-19T19:20:36	int16_clients3	cohere-1m	engine=proven	setting=probes=0	keep_one_in=1000	k=10	clients=64	int16=off	rep=1	qps=3816	lat_ms=16.772	build=e99db835
+2026-12-19T19:20:36	int16_clients3	cohere-1m	engine=proven	setting=probes=0	keep_one_in=1000	k=10	clients=64	int16=private	rep=1	qps=3484	lat_ms=18.372	build=e99db835
+2026-12-19T19:20:36	int16_clients3	cohere-1m	engine=proven	setting=probes=0	keep_one_in=1000	k=10	clients=64	int16=shared	rep=1	qps=3732	lat_ms=17.148	build=e99db835
+2026-12-19T19:20:36	int16_clients3	cohere-1m	engine=proven	setting=probes=0	keep_one_in=1000	k=10	clients=64	int16=shared	rep=1	qps=4196	lat_ms=15.252	build=e99db835
+2026-12-19T19:20:36	int16_clients3	cohere-1m	engine=proven	setting=probes=0	keep_one_in=1000	k=10	clients=64	int16=private	rep=1	qps=3273	lat_ms=19.554	build=e99db835
+2026-12-19T19:20:36	int16_clients3	cohere-1m	engine=proven	setting=probes=0	keep_one_in=1000	k=10	clients=64	int16=off	rep=1	qps=3584	lat_ms=17.856	build=e99db835
+2026-12-19T19:20:36	int16_clients3	cohere-1m	engine=proven	setting=probes=0	keep_one_in=1000	k=10	clients=8	int16=off	rep=1	qps=4876	lat_ms=1.641	build=e99db835
+2026-12-19T19:20:36	int16_clients3	cohere-1m	engine=proven	setting=probes=0	keep_one_in=1000	k=10	clients=8	int16=private	rep=1	qps=4350	lat_ms=1.839	build=e99db835
+2026-12-19T19:20:36	int16_clients3	cohere-1m	engine=proven	setting=probes=0	keep_one_in=1000	k=10	clients=8	int16=shared	rep=1	qps=4800	lat_ms=1.667	build=e99db835
+2026-12-19T19:20:36	int16_clients3	cohere-1m	engine=proven	setting=probes=0	keep_one_in=1000	k=10	clients=8	int16=shared	rep=1	qps=4230	lat_ms=1.891	build=e99db835
+2026-12-19T19:20:36	int16_clients3	cohere-1m	engine=proven	setting=probes=0	keep_one_in=1000	k=10	clients=8	int16=private	rep=1	qps=4381	lat_ms=1.826	build=e99db835
+2026-12-19T19:20:36	int16_clients3	cohere-1m	engine=proven	setting=probes=0	keep_one_in=1000	k=10	clients=8	int16=off	rep=1	qps=4818	lat_ms=1.660	build=e99db835
+2026-12-19T19:20:36	int16_clients3	cohere-1m	engine=proven	setting=probes=0	keep_one_in=1000	k=10	clients=32	int16=off	rep=1	qps=4381	lat_ms=7.304	build=e99db835
+2026-12-19T19:20:36	int16_clients3	cohere-1m	engine=proven	setting=probes=0	keep_one_in=1000	k=10	clients=32	int16=private	rep=1	qps=3658	lat_ms=8.749	build=e99db835
+2026-12-19T19:20:36	int16_clients3	cohere-1m	engine=proven	setting=probes=0	keep_one_in=1000	k=10	clients=32	int16=shared	rep=1	qps=4588	lat_ms=6.975	build=e99db835
+2026-12-19T19:20:36	int16_clients3	cohere-1m	engine=proven	setting=probes=0	keep_one_in=1000	k=10	clients=32	int16=shared	rep=1	qps=4609	lat_ms=6.943	build=e99db835
+2026-12-19T19:20:36	int16_clients3	cohere-1m	engine=proven	setting=probes=0	keep_one_in=1000	k=10	clients=32	int16=private	rep=1	qps=3666	lat_ms=8.729	build=e99db835
+2026-12-19T19:20:36	int16_clients3	cohere-1m	engine=proven	setting=probes=0	keep_one_in=1000	k=10	clients=32	int16=off	rep=1	qps=4618	lat_ms=6.929	build=e99db835
+2026-12-19T19:24:27	int16_paired	cohere-1m	cell=1/10000	on_us=318.9	off_us=384.4	ratio_med=0.8234	ratio_q1=0.7732	ratio_q3=0.8834	rounds=40	R=200	build=e99db835-shared
+2026-12-19T19:24:27	int16_paired	cohere-1m	cell=1/1000	on_us=406.9	off_us=438.6	ratio_med=0.9098	ratio_q1=0.8760	ratio_q3=1.0046	rounds=40	R=200	build=e99db835-shared
+2026-12-19T19:24:27	int16_paired	cohere-1m	cell=1/1000nc	on_us=441.2	off_us=479.1	ratio_med=0.9766	ratio_q1=0.8691	ratio_q3=1.0933	rounds=40	R=200	build=e99db835-shared
+2026-12-19T19:24:27	int16_paired	cohere-1m	cell=1/100p3072	on_us=882.0	off_us=794.6	ratio_med=0.9886	ratio_q1=0.9535	ratio_q3=1.1142	rounds=40	R=200	build=e99db835-shared
+2026-12-19T19:24:27	int16_paired	cohere-1m	cell=1/100	on_us=1302.1	off_us=1404.6	ratio_med=0.9642	ratio_q1=0.8877	ratio_q3=1.0230	rounds=40	R=200	build=e99db835-shared
+2026-12-19T19:24:27	int16_paired	cohere-1m	cell=r0.95	on_us=831.1	off_us=853.7	ratio_med=0.9777	ratio_q1=0.9397	ratio_q3=1.0546	rounds=40	R=200	build=e99db835-shared
+2026-12-19T19:24:27	int16_paired	cohere-1m	cell=r0.99	on_us=1308.4	off_us=1361.2	ratio_med=0.9883	ratio_q1=0.9273	ratio_q3=1.0690	rounds=40	R=200	build=e99db835-shared
+2026-12-19T19:24:27	int16_paired	cohere-1m	cell=p64	on_us=722.4	off_us=679.5	ratio_med=1.0060	ratio_q1=0.9589	ratio_q3=1.0962	rounds=40	R=200	build=e99db835-shared
+2026-12-19T19:24:27	int16_paired	cohere-1m	cell=half-r0.99	on_us=1103.8	off_us=1125.8	ratio_med=0.9977	ratio_q1=0.9587	ratio_q3=1.0808	rounds=40	R=200	build=e99db835-shared
+2026-12-19T19:24:27	int16_paired	glove-1m	cell=glove-r0.99	on_us=7407.4	off_us=7333.2	ratio_med=1.0292	ratio_q1=0.9470	ratio_q3=1.1656	rounds=30	R=50	build=e99db835-shared

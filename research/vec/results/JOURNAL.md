@@ -13993,3 +13993,157 @@ this host. Compiled clients (P118) on this host.
 
 **Commits.** proven `54c43ec`; pg_proven `c2bc9ce`; open-search-bench `78a4771` (pgbench.py's `proven_nc`
 engine), and this entry with the log rows.
+
+## P145. Experiment: rotate the query with an int16 copy of the basis, its error proved (2026-12-19)
+
+**Why.** After P144, rotating the query with the basis is still part of each search's fixed cost: 512 x 768
+floats (1.5 MB) read once a search, for every exact search and every approximate search at 1,024 dimensions
+or fewer. A copy in 16-bit integers is half the bytes. The user asked for it as an experiment on separate
+branches, and to watch for regressions in other metrics. Branches: `claude/int16-basis-experiment` in
+devanshuDesai/proven (from `54c43ec`) and in devanshuDesai/pg_proven (from `c2bc9ce`). Nothing of it is in the
+session branches.
+
+**The copy and its proof.** Each row of the basis gets one f32 scale, s = next_up(max |B_i| / 32767), and
+codes m = round(B / s) in -32767..=32767. The copy's error E = B - s m is exact in f64. The kernel proves an
+upper bound on |E| (the spectral norm): it forms the Gram matrix of E (the smaller side), estimates its
+largest eigenvalue by 120 steps of power iteration, and then proves t >= |E|^2 by a Cholesky factor of
+tI - G (t starts at 1.03 times the estimate and grows by 3% until the factor exists, at most 40 tries). The
+bound adds the rounding of every step (Higham, Theorem 10.3, for the factor; the Gram sums' own error). On
+Cohere's basis the bound is 6.63e-5 |a|, against 9.13e-5 |a| that each search already charges for f32
+rounding in the rotation; so the copy adds about 73% to the rotation's part of every row's bound. On random
+bases the bound is within 1.5% of the true norm (from an SVD, in the tests). Each search adds |E| |a| to
+what the rotation may have moved, and |E| sqrt(1 + kappa) |a| bmax to each row's guard, so a search of every
+list still proves its answer. The kernels load 16 codes, widen them to f32 (exact), multiply-add in f32 as
+the f32 rotation does, then multiply by the row's scale in f64 (exact). x86 with AVX2 only; elsewhere the
+f32 basis is used. pg_proven makes the copy at 1,024 dimensions or fewer (`proven.int16_basis`, on by
+default on the branch). Where `proven.half_basis` applies (approximate searches of halfvec indexes above
+1,024 dimensions), its f16 copy is used instead.
+
+**First test: each backend makes its own copy** (library 00e79a5e; Cohere 1M in TOAST, cohere_1m_proven,
+15,627 lists; GloVe 1M halfvec; pg-fold, prewarmed).
+- Answers: exact searches gave the same ids with the copy and without in 100 of 100 queries in every exact
+  cell (1 in 10,000, 1 in 1,000, the same on the index without read checks, 1 in 100, all rows). Searches at
+  `proven.recall` 0.95 and 0.99 and at 3,072 lists under 1 in 100 also chose the same rows (100/100), so
+  recall did not move (0.9680 and 0.9980 at 0.95 and 0.99 on Cohere, 0.9890 at 0.99 on GloVe).
+- Rows rechecked from the table: up by 0.2 to 0.7 buffers a query (66.2 to 66.5 under 1 in 10,000, 74.8 to
+  75.5 under 1 in 1,000), from the wider bounds.
+- Memory: each backend's private memory grew by about 4.8 MB (RssAnon 7,040 to 11,912 kB). The copy is 0.8
+  MB of it; the rest is memory the allocator keeps after the bound's Gram matrix and factor.
+- First search in a backend: 27 to 60 ms with the copy, 5 to 36 ms without (making the copy and its bound,
+  about 25 ms at 768 dimensions). The first build made it in 6.6 s: `f64::mul_add` became a software call in
+  the baseline x86-64 build; a dot product with an AVX2 and FMA path chosen at run time fixed it.
+- One backend, paired (two connections, one with the copy and one without, 40 rounds of 200 queries in
+  turn; server CPU a query from schedstat; median of the per-round ratios with quartiles):
+
+| cell | with copy | without | ratio (q1 to q3) |
+|---|---|---|---|
+| 1 in 10,000, exact | 222 µs | 270 | 0.81 (0.76 to 0.88) |
+| 1 in 1,000, exact | 313 | 358 | 0.89 (0.86 to 0.92) |
+| 1 in 1,000, exact, no read checks | 283 | 333 | 0.89 (0.87 to 0.94) |
+| 1 in 100, 3,072 lists | 785 | 739 | 0.98 (0.96 to 1.06) |
+| 1 in 100, exact | 1,178 | 1,138 | 1.05 (0.97 to 1.23) |
+| all rows, recall 0.95 | 751 | 779 | 0.96 (0.90 to 1.05) |
+| all rows, recall 0.99 | 1,179 | 1,105 | 1.01 (0.97 to 1.14) |
+| all rows, 64 lists | 580 | 622 | 0.95 (0.78 to 0.99) |
+| halfvec, recall 0.99 | 887 | 917 | 0.97 (0.95 to 1.00) |
+| GloVe, recall 0.99 | 5,270 | 5,097 | 1.01 (0.95 to 1.09) |
+| all rows, exact | 23,264 | 22,729 | 1.02 (0.94 to 1.10) |
+| halfvec, all rows, exact | 20,839 | 22,124 | 0.98 (0.92 to 1.03) |
+| GloVe, all rows, exact | 79,999 | 79,760 | 1.01 (0.99 to 1.06) |
+
+  So the copy cuts 11% to 19% of a backend's CPU under the tenant filters, where the rotation is a large
+  share of the work, and changes nothing measurable elsewhere.
+- Many clients (pgbench, prepared, 20 s a run, a random tenant of 1,000 a query; runs in turn): 8 clients
+  +1.5%, 16 clients +2.7%, 32 clients -5.9%, 64 clients -12% in queries a second. That is a regression.
+
+**Why many clients lost.** This host has 4 cores and 2 MiB of L2 a core. All backends map the stored basis
+from one file, so backends that take turns on a core read the same physical pages, and those pages can stay
+in L2 across the switches. Each backend's private copy (0.8 MB) is different memory, so with many backends a
+core it misses L2 after each switch. The host's hardware counters are not available in this VM, so this is
+from the design of the next test, not from counters.
+
+**Second test: one copy for all backends** (library e99db835). The kernel takes a host hook
+(`share_short_codes`): given the codes it made, the host returns the same codes in memory that does not
+change while the process lives, and the kernel uses them only if they are equal to its own, so the proof
+holds whatever the host returns. pg_proven writes the codes once to a file under the data directory, named
+by a hash of the codes, by a rename (never changed after), and each backend maps it read-only
+(`proven.int16_shared`, on by default on the branch). Each backend still makes the codes and the bound once
+(the first-search cost stays). One backend's private memory: 12,040 kB without the copy, 15,748 kB with its
+own copy, 14,976 kB with the shared one.
+
+Queries a second, the three settings in turn (off, own, shared, shared, own, off; 30 s a run; 2 repeats; the
+same tenant query as above; mean of 4 runs):
+
+| clients | no copy | own copy | shared copy |
+|---|---|---|---|
+| 8 | 4,923 | 4,896 (-0.5%) | 4,961 (+0.8%) |
+| 32 | 4,504 | 3,813 (-15%) | 4,435 (-1.5%) |
+| 64 | 3,646 | 3,463 (-5%) | 4,080 (+12%) |
+
+Runs of the same setting moved by up to 15% on this host (the first 64-client run, 3,183 without the copy,
+was the first after the prewarm). The shared copy beat the private one in every pair at 32 and 64 clients.
+Against no copy it is within the noise at 8 and 32 clients and ahead at 64.
+
+One backend, paired, with the shared copy (as above; this host was 30% to 40% slower in this hour than in
+the first test, for both settings):
+
+| cell | with copy | without | ratio (q1 to q3) |
+|---|---|---|---|
+| 1 in 10,000, exact | 319 µs | 384 | 0.82 (0.77 to 0.88) |
+| 1 in 1,000, exact | 407 | 439 | 0.91 (0.88 to 1.00) |
+| 1 in 1,000, exact, no read checks | 441 | 479 | 0.98 (0.87 to 1.09) |
+| 1 in 100, 3,072 lists | 882 | 795 | 0.99 (0.95 to 1.11) |
+| 1 in 100, exact | 1,302 | 1,405 | 0.96 (0.89 to 1.02) |
+| all rows, recall 0.95 | 831 | 854 | 0.98 (0.94 to 1.05) |
+| all rows, recall 0.99 | 1,308 | 1,361 | 0.99 (0.93 to 1.07) |
+| all rows, 64 lists | 722 | 680 | 1.01 (0.96 to 1.10) |
+| halfvec, recall 0.99 | 1,104 | 1,126 | 1.00 (0.96 to 1.08) |
+| GloVe, recall 0.99 | 7,407 | 7,333 | 1.03 (0.95 to 1.17) |
+
+**Tests.**
+- Kernel (`a33dc3a`): `cargo test --release`, all pass. New tests: the kernels against a plain rotation, bit for
+  bit, with every entry within half its row's scale and the bound above the SVD norm and within 5% of it; the
+  bound on matrices of known norm; the host's copy used only where it is equal (a copy with one code off by one
+  is refused); and in tests/exact.rs, a search of every list with the copy on gives the true 10 at three shapes,
+  with bounds that hold and are wider than without.
+- pg_proven (library e85fb93b, Postgres 18.7): whole once.py, 300 of 301 passed. check.sql gave the same result
+  as the last release gate (it stops at the same expected error; 0 false lines). The kept server logs hold the
+  same 3 injected PANICs and 1 test kill as before. The fuzzer, 15 minutes: only the known classes K4 (5
+  comparisons) and K1 (1), approximate searches that return fewer rows than qualify; no exact search failed.
+- The failure, V12: a backend that cannot lock the basis (RLIMIT_MEMLOCK 0) checks the basis at each search, so
+  damage to it under the map is found. With the copy on, the backend reads the copy, made from the basis when
+  it was checked, and not the stored basis; its answers stayed right (0 of 10 differ) and no warning came. That
+  is by design, as with the f16 copy (P144). But the test showed a real gap in the shared file: no read check
+  covers its pages, and the kernel compares them with its own codes only once. A page dropped and read again
+  from a damaged block would change the codes after that. So pg_proven now locks the file's pages in memory
+  (mlock, as P144 locks the basis) before the comparison, and where the lock fails, the backend keeps its own
+  codes. V12 on the branch runs its old checks with `proven.int16_basis = off` and checks the int16 path too: a
+  backend that can lock maps and locks the shared codes (2,289,664 bytes locked: the basis and the codes); one
+  that cannot lock keeps its own codes, and its 10 searches after the basis is damaged match a sequential scan.
+  With that change (library ff7e5422) V1 to V12, the read-check tests, all pass. The whole suite was not run
+  again, and Postgres 17 was not run. The throughput runs above used the file before it was locked; a lock
+  keeps pages in memory and changes no read of them.
+
+**What it costs, in short.**
+- Every row's bound is a little wider: 0.2 to 0.7 more rows rechecked from the table a query on Cohere.
+- 20 to 40 ms more for a backend's first search of an index at 768 dimensions; more at higher dimensions
+  (it grows with n^2 k; past 2e9 multiply-adds the kernel makes no copy).
+- About 3 to 5 MB more private memory a backend, most of it kept by the allocator after the bound.
+- With the shared copy: one file of 0.8 MB a basis under the data directory, never removed on the branch, and
+  its pages locked in each backend that maps it (counted against RLIMIT_MEMLOCK, not against pg_proven's own
+  32 MB budget).
+  A production version would put the codes and the proved bound in the cache file at build time, checked
+  as the basis is, so that backends neither make nor prove them; that removes the first-search cost and the
+  memory too.
+
+**Verdict.** With one shared copy, the int16 basis cuts 9% to 18% of a backend's CPU under the 1 in 1,000 and
+1 in 10,000 tenant filters, changes nothing measurable elsewhere, gives the same exact answers, and costs no
+throughput at 8 to 64 clients on this host. With private copies it loses 5% to 15% at 32 and 64 clients. The
+next step, if wanted, is the cache-file version above; until then the experiment stays off the session
+branches.
+
+**Commits.** proven `7c424ab` and `a33dc3a` on `claude/int16-basis-experiment` (draft PR devanshuDesai/proven#3);
+pg_proven `7ad3cbb` on `claude/int16-basis-experiment` (draft PR devanshuDesai/pg_proven#3). The session branches
+are unchanged, and the session library (9e0845da) is installed again. Scripts in the session's scratch space:
+abi16.py (blocks), abi16p.py (paired), abi16t.py and abi16s.py (pgbench); their rows are in log.tsv
+(`int16_*`).
