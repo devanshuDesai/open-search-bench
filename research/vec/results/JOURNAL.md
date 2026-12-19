@@ -13858,3 +13858,138 @@ filters against the other engines; more than 25,000 documents; writes during a M
 correctness under writes only).
 
 **Commits.** pg_proven `f859e69`; open-search-bench `0e255b0` (the corpus and scripts), `5e719d1` (log rows) and this entry.
+
+## P144. Server CPU under filters: the basis checked once while locked in memory; Qdrant's tenant mode rerun on this host (2026-12-19)
+
+**Why.** The REPORT said that Qdrant, set up for multitenancy (P99), costs less server CPU than proven under
+1 in 1,000 (about 30% less) and under 1 in 100 up to about 0.99. The user asked to close that gap (task 232).
+P99 ran on the old host; this host had not run Qdrant's tenant mode.
+
+**Where the CPU goes.** One backend searched in a loop under `perf` (997 Hz, DWARF stacks; library 7e38d750,
+cohere_1m_proven, 15,627 lists, the vectors in TOAST):
+- Under 1 in 1,000 (exact): the CRC-32C of the basis (`check::folded`) was 12.35% of the backend's samples.
+  The basis is 512 x 768 floats (1.5 MB). Every exact search, and every approximate search at 1,024 dimensions
+  or fewer, rotates the query with it and checked all of it at each search. On an index built WITH
+  (read_checks = false), that time moved into `rotate_avx512` (3.4% to 11.9%): about half of the check's time
+  was the first read of the basis from memory, which the rotation then paid for.
+- The table: 61 buffer hits a query (the heap and TOAST for the executor's recheck), about 16% of samples
+  (`hash_search_with_hash_value`, `_bt_compare`, `PinBuffer`, heap). Qdrant has no such step.
+- The kernel's loopback send that wakes the client: 10% to 12%.
+- Under 1 in 100 at 3,072 lists: ranking the 15,627 centres (`rank_vnni`), 10% to 12%.
+
+**Checks against no checks, 8 clients** (cpu232a; medians of 4 runs of 500 queries; the same recall for both):
+
+| filter, setting | read checks | none |
+|---|---|---|
+| 1 in 10,000, exact | 0.31 ms | 0.27 |
+| 1 in 1,000, exact | 0.50 | 0.38 |
+| 1 in 100, 2,048 lists (0.9748) | 0.76 | 0.74 |
+| 1 in 100, 3,072 lists (0.9888) | 0.83 | 0.78 |
+| 1 in 100, 4,096 lists (0.9946) | 0.85 | 0.87 |
+
+So the checks cost about 0.04 to 0.12 ms a query under the tenant filters, and little under 1 in 100. Runs of
+500 queries from 8 clients moved by up to 0.1 ms from one run to the next, so the single-backend A/B below is
+the better measure.
+
+**The change** (proven `54c43ec`, pg_proven `c2bc9ce`). The read checks guard against bytes that change under a map
+after a check: a page the system dropped and read again from a damaged block. A page locked in memory
+(`mlock`) is never dropped. So when a backend maps a cache with read checks, pg_proven locks the basis's pages
+and the kernel checks the basis once (`Segment::trust_basis`); that backend's searches then rotate without the
+check. The trust is tied to the process id. A backend locks at most 32 MB of bases, and `RLIMIT_MEMLOCK` (8 MB
+a process by default on Linux) usually stops it first; where the lock fails, searches check the basis at each
+search, as before. An insert into a format 4 index still checks the whole model it copies (`check_model`,
+once a backend). Cost: in a backend that locked it, the read checks no longer cover the basis against bytes
+changed in memory (a stray write to the file, or a memory fault); a backend that maps the file later checks it
+again, and `proven_verify` checks it with the rest of the file. The half-precision copy of the basis that a
+backend keeps above 1,024 dimensions already had that exposure.
+
+**Single backend, old library against new, in turn** (ab232: one backend, 4,000 queries a cell, three blocks
+of each library alternated; server CPU a query from `/proc` schedstat; medians, with the three blocks):
+
+| filter | checks, old (7e38d750) | checks, new (2e130afb, see below) | none, in the old blocks | none, in the new blocks |
+|---|---|---|---|---|
+| 1 in 10,000, exact | 251 µs (242, 251, 330) | 199 (199, 199, 203) | 243 | 203 |
+| 1 in 1,000, exact | 454 (397, 454, 544) | 439 (342, 439, 444) | 376 | 347 |
+| 1 in 100, 3,072 lists | 808 (802, 808, 851) | 791 (692, 791, 832) | 748 | 673 |
+
+Under 1 in 10,000, the checked index now costs what the unchecked one does (199 against 203 µs), about 50 µs
+(20%) less than before. Under 1 in 1,000 and 1 in 100 the host's noise (the unchecked control moved 30 to 75
+µs between blocks) hides most of the change. A profile of the new library under 1 in 1,000 has no
+`check::folded` in its top 30 symbols. What checks remain there: the rows read one at a time past the second
+level (`check::unit::go`, 4.7%) and the sums that the scan kernels add as they load (`next_level_vnni` 4.2%
+against 2.2% unchecked, `first_rows_vnni` 3.4% against 2.6%). Together about 8% of samples, near the 90 µs
+gap that remains between the checked and unchecked index under 1 in 1,000. Library 2e130afb was the
+first build of the change. The final library (9e0845da) differs from it in three places, none on a search's
+path: `check_model` checks the basis again (2e130afb skipped it once trusted, which would have hidden damage
+from V5's insert into a format 4 index), the 32 MB bound, and the lock taken last before the map is kept, so
+that no early return leaves a lock counted.
+
+**Tests.** The kernel's suite: lib 48 passed, exact 24 (1 ignored), four 7, lists_used 1, model 6, review 8,
+review_four 22. The new test `a_trusted_basis_is_checked_once` (3,000 rows, 96 dimensions, 30 lists) checks: the
+same answers trusted and not (exact, filtered, some lists); the bytes checked fall by the basis's length;
+damage after the trust is not seen by searches but is seen by `check_model`; another process's trust makes
+searches report the damage; a damaged basis is not trusted; a segment without read checks counts as
+trusted. `tests/once.py` V12 (new): a checked index's backend locks at least the basis's bytes (1,527,808
+locked, basis 1,523,712); an index without read checks locks nothing; a backend at `RLIMIT_MEMLOCK` 0
+(set with `prlimit` as the backend's owner) locks nothing, and after 4,096 bytes of the basis are damaged its
+10 exact searches still match, warn "read damaged bytes" and remove the cache. The gate (library 9e0845da on
+18.7, d238d0a1 on 17.12): once.py 301 of 301 on 18 and 295 passed, 2 skipped on 17 (P3 and P4 need an 0.2.0
+binary for 18; X68 is 18 only), with every node's log kept: the PANICs in them are all injected faults
+(`fold_before_flush`, `append_crash_before_metapage` twice), and one SIGKILL is the test's own. check.sql on
+18 (preloaded and not) and 17: no false lines. The fuzzer, 15 minutes on 18: only the known classes K1 (2),
+K4 (2), A2 (6) and A4 (31). W2 passed on both versions (task 233, the crash restart seen once in W2, is still
+open).
+
+**Against Qdrant's tenant mode on this host**, run in turn with a new scratch script `qrunK.sh` (it reuses P106's script name; its proven rows carry
+`build=qrunK-9e0845da`, and Qdrant's rows are those of 2026-12-19T03:33 to 03:47 in log.tsv). Qdrant 1.20.3 set
+up as in P99 (a keyword tenant index with `is_tenant`, a graph per tenant with `payload_m` 16 and `m` 0, int8 in
+2 segments, loaded with `--bulk`), one collection a filter; proven on the same table, vectors in TOAST,
+library 9e0845da, both `cohere_1m_proven` (read checks) and `cohere_1m_proven_nc` (none); 500 queries, 8
+clients. Each filter: load, then Qdrant, proven, proven, Qdrant. Qdrant used no CPU while idle during the
+proven blocks. Server CPU a query (8 clients), the one-client median and queries a second (8 clients), as
+ranges over the blocks. For Qdrant at recall 1.0, the range is over its 4 settings that reach it (`hnsw_ef` 64
+to 512 with `oversampling` 2.0) in both blocks; without oversampling 2.0 it gives 0.9262 under 1 in 1,000 and
+0.9586 under 1 in 10,000 at every `hnsw_ef`, as in P99.
+
+| filter | Qdrant (tenant setup) | proven (read checks) | proven, no read checks |
+|---|---|---|---|
+| 1 in 10,000 | 1.0: CPU 0.22 to 0.32 ms (median 0.274), 0.39 to 0.78 ms, 4,620 to 6,402 q/s | 1.0: CPU 0.27 to 0.28, 0.28 to 0.30 ms, 8,194 to 8,595 q/s | 1.0: 0.27 to 0.31, 0.33 to 0.36 ms, 7,695 to 8,284 q/s |
+| 1 in 1,000 | 1.0: CPU 0.26 to 0.38 ms (median 0.305), 0.48 to 0.84 ms, 4,164 to 6,547 q/s | 1.0: CPU 0.39 to 0.45 (median 0.420), 0.37 to 0.58 ms, 6,363 to 6,964 q/s | 1.0: 0.36 to 0.39, 0.49 to 0.50 ms, 6,691 to 7,577 q/s |
+| 1 in 100, ~0.975 | 0.9790: CPU 0.50 to 0.58 ms, 0.99 to 1.11 ms, 3,240 to 4,059 q/s | 0.9748: CPU 0.57 to 0.68, 0.60 to 0.61 ms, 4,587 to 5,443 q/s | 0.9748: 0.63 to 0.70 |
+| 1 in 100, ~0.989 | 0.9894: CPU 0.58 to 0.75 ms, 0.91 to 1.33 ms, 2,865 to 3,819 q/s | 0.9888: CPU 0.69 to 0.73, 0.67 to 0.74 ms, 4,531 to 4,640 q/s | 0.9888: 0.66 to 0.69 |
+| 1 in 100, ~0.993 and up | 0.9932: CPU 0.81 to 0.92 ms, 1.14 to 1.38 ms, 2,607 to 2,884 q/s | 0.9946: CPU 0.74 to 0.78, 0.73 to 0.82 ms, 4,013 to 4,129 q/s | 0.9946: 0.68 to 0.80 |
+
+The proven row under 1 in 1,000 includes a third run (`build=approx232-9e0845da`, 03:50), which also tried
+approximate settings there: `proven.probes` 2,048 to 8,192 and `proven.recall` 0.99 and 0.999 all gave 1.0 at
+0.41 to 0.46 ms, as much as the exact search (0.39 ms in that run). Under a filter this sparse the kernel
+reads every list that holds a kept row, so an approximate setting saves nothing.
+
+So, on this host, with the vectors in TOAST:
+- Under 1 in 10,000 the two now cost the same server CPU (proven 0.27 to 0.28 ms, Qdrant's median 0.274).
+  In P99, on the old host, Qdrant cost about 8% less there.
+- Under 1 in 1,000 Qdrant still costs less: 27% less in the medians (0.305 against 0.420 ms). Without read
+  checks proven costs 0.36 to 0.39 ms, so the checks left (the rows', about 0.05 ms) are not the whole gap.
+- Under 1 in 100: near 0.98 Qdrant costs less (13% at the midpoints) and finds more (0.9790 at 0.50 to
+  0.58 ms against 0.9748 at 0.57 to 0.68); near 0.989 the ranges overlap; above 0.993 proven costs less
+  (13% at the midpoints) and finds more (0.9946 at 0.74 to 0.78 against 0.9932 at 0.81 to 0.92).
+- One client waits less with proven under every filter, and 8 clients get more queries a second (under 1 in
+  1,000, 6,363 to 6,964 against 4,164 to 6,547), as before: Qdrant's Python client used 0.23 to 0.41 ms of
+  CPU a query on the same 4 cores, psycopg 0.07 to 0.13.
+
+**Where proven's CPU goes now under 1 in 1,000** (`perf`, one backend, library 9e0845da, 0.467 ms a query in
+the loop): the kernel's search 49% (the query's rotation by the basis 13.7%, the scan of the kept rows 30%
+with the row checks' 4%), the executor's exact distances from TOAST 19.7% (nearly all of it the TOAST fetch:
+61 buffer hits a query), and the loopback send 8.5%. The rotation reads the 1.5 MB basis once a query and
+runs at about 23 GB/s. A 16-bit copy of the basis would halve the bytes, but an exact search would then
+need a bound on the copy's error that holds for every query. The simple bounds (from norms of the error
+matrix) are several times the error seen in practice and would loosen every bound the search uses. Not
+tried. The TOAST fetch is the cost that P90's in-row storage removes; this host
+has no room for a second 1M table in the row (5.5 GB free), so P90's in-row comparison was not run again.
+
+**Not done.** The checks on rows read one at a time (`check::unit::go`, 4% of samples) could be done in
+batches, at the cost of checking a row after the search reads it rather than before (about 3%; not done).
+Qdrant with vectors in the row, or proven with `halfvec` (in the row at 768 dimensions), against each other on
+this host. Compiled clients (P118) on this host.
+
+**Commits.** proven `54c43ec`; pg_proven `c2bc9ce`; open-search-bench `78a4771` (pgbench.py's `proven_nc`
+engine), and this entry with the log rows.
