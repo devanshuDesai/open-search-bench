@@ -53,6 +53,8 @@ def col(keep):
 ENGINES = {
     # The proven index carries two filter columns; the others have no way to.
     "proven": ("proven (embedding vector_cosine_ops, {cols})", [(f"probes={p}", [f"SET proven.probes = {p}"]) for p in (0, 32, 64, 128, 256, 512, 1024)] + [(f"recall={r}", ["SET proven.probes = 0", f"SET proven.recall = {r}"]) for r in (0.9, 0.95, 0.99)]),
+    # The same index with no read checks (WITH (read_checks = false)): a search checks no cache unit it reads.
+    "proven_nc": ("proven (embedding vector_cosine_ops, {cols}) WITH (read_checks = false)", [(f"probes={p}", [f"SET proven.probes = {p}"]) for p in (0, 32, 64, 128, 256, 512, 1024)] + [(f"recall={r}", ["SET proven.probes = 0", f"SET proven.recall = {r}"]) for r in (0.9, 0.95, 0.99)]),
     "hnsw": ("hnsw (embedding vector_cosine_ops) WITH (m = 16, ef_construction = 200)", [(f"ef_search={e}", [f"SET hnsw.ef_search = {e}"]) for e in (10, 20, 40, 80, 160, 320, 640, 1000)]),
     # a stronger graph (the red team's objection that m 16 under-builds HNSW): twice the links, twice the build effort
     "hnsw32": ("hnsw (embedding vector_cosine_ops) WITH (m = 32, ef_construction = 400)", [(f"ef_search={e}", [f"SET hnsw.ef_search = {e}"]) for e in (10, 20, 40, 80, 160, 320, 640, 1000)]),
@@ -96,6 +98,7 @@ def residue(keep):
 # With a WHERE clause: what each engine offers for it.
 FILTERED = {
     "proven": [(f"probes={p}", [f"SET proven.probes = {p}"]) for p in (0, 256, 512, 1024, 2048, 4096)],
+    "proven_nc": [(f"probes={p}", [f"SET proven.probes = {p}"]) for p in (0, 256, 512, 1024, 2048, 4096)],
     "hnsw": [(f"ef_search={e},iterative,max_scan={m}", [f"SET hnsw.ef_search = {e}", "SET hnsw.iterative_scan = relaxed_order", f"SET hnsw.max_scan_tuples = {m}"]) for e in (40, 200) for m in (20000, 1000000)],
     "vchordrq": [(f"probes={p},prefilter", [f"SET vchordrq.probes = '{p}'", "SET vchordrq.epsilon = 1.9", "SET vchordrq.prefilter = on"]) for p in (20, 80, 320)],
     "pinecone": [("default", [])] + [(f"scan_fraction={f}", [f"SET pinecone.scan_fraction = {f}"]) for f in (0.75, 1.0)],
@@ -356,7 +359,7 @@ def run(ds, engines, nq, keep=0, k=10, clients=1):
                         c.execute(f"DROP INDEX {other}")
                 if ENGINES[e][0] and (keep or e != "btree"):  # every engine starts with its index in memory
                     c.execute("CREATE EXTENSION IF NOT EXISTS pg_prewarm")
-                    c.execute(f"SELECT {'proven_prewarm' if e == 'proven' else 'pg_prewarm'}('{index_name(ds, e, keep)}'::regclass)")
+                    c.execute(f"SELECT {'proven_prewarm' if e.startswith('proven') else 'pg_prewarm'}('{index_name(ds, e, keep)}'::regclass)")
                 indexed = bool(ENGINES[e][0]) and (keep or e not in ("btree", "hnsw_partial"))
                 if indexed:
                     c.execute("SET LOCAL enable_seqscan = off")
