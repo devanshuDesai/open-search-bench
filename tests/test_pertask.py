@@ -133,7 +133,12 @@ def test_a_merge_off_path_runs_the_same_tuple_on_both_sides(tmp_path):
             r["tuple"] = "on,off,off,4"
     write(tmp_path, recs)
     x = line(run(tmp_path), "insert/tail", "p50")
-    assert x.verdict == "invalid" and "tuples differ" in x.note
+    assert x.verdict == "refused" and "pair 1 head ran on,off,off,4" in x.note
+    for r in recs:
+        if r["labels"]["set"] == "head" and r["labels"]["role"] == "base" and r["labels"]["pair"] == "1":
+            r["tuple"] = "on,off,off,4"  # both sides agree on a tuple that isn't the path's
+    write(tmp_path, recs)
+    assert line(run(tmp_path), "insert/tail", "p50").verdict in ("invalid", "refused")
 
 
 def test_records_of_the_wrong_binary_or_build_are_refused(tmp_path):
@@ -161,14 +166,14 @@ def test_smoke_records_count_only_in_a_dry_run(tmp_path):
 
 
 def test_plan_runs_in_r28s_order(tmp_path):
-    runs = pertask.plan("insert", "n1", "c", TUPLE)
+    runs = pertask.plan("insert", "n1", "c")
     assert [r["args"][-1].split(",role=")[1] for r in runs] == ["head", "base", "base", "head", "head", "base", "base", "head", "head", "base"]
     assert [r["side"] for r in runs[:4]] == ["head", "t9", "t9", "head"] and all(r["command"] == "release_paths" for r in runs)
-    aa = pertask.plan("insert", "aa", "c", TUPLE)
+    aa = pertask.plan("insert", "aa", "c")
     assert {r["side"] for r in aa} == {"t9"} and len(aa) == 10  # the baseline against itself
-    n2 = pertask.plan("insert", "n2", "c", TUPLE)
+    n2 = pertask.plan("insert", "n2", "c")
     assert len(n2) == 10 and n2[0]["args"][-1].endswith("pair=6,role=base") and "--case" in n2[0]["args"]
-    assert pertask.plan("static", "n1", "c", TUPLE)[0]["command"] == "static" and "--case" not in pertask.plan("static", "n1", "c", TUPLE)[0]["args"]
+    assert pertask.plan("static", "n1", "c")[0]["command"] == "static" and "--case" not in pertask.plan("static", "n1", "c")[0]["args"]
     assert pertask.stages_for("insert") == (5, 10)
 
 
@@ -213,7 +218,7 @@ def test_cli_judge_prints_the_ledger_and_returns_the_exit_code(tmp_path, capsys)
     out = capsys.readouterr().out
     assert rc == 1 and out.splitlines()[0].split()[:8] == ["path", "statistic", "n", "m", "U", "Lo", "verdict", "cost"]
     assert "insert/new_page" in out and json.loads((tmp_path / "ledger.json").read_text())[0]["cost"] == "cost"
-    assert pertask.main(["plan", "--group", "insert", "--stage", "aa", "--campaign", "c", "--tuple", TUPLE]) == 0
+    assert pertask.main(["plan", "--group", "insert", "--stage", "aa", "--campaign", "c"]) == 0
 
 
 def merge_on_rec(binary, role, pair, set_, started, us, tuple_, positions=None, n=4000):
@@ -284,3 +289,65 @@ def test_reader_paths_judge_every_query_and_check_their_contract(tmp_path):
     recs[-1]["splits"]["query"] = [100.0] * 9_999  # one under the p999's 10,000
     write(tmp_path, recs)
     assert "undersized: 9999" in line(run(tmp_path, "rr_empty"), "rr_empty/query", "p999").note
+
+
+def reader_recs(group, head_tuple, evidence, base_tuple="off,on,off,4", base_binary="w0"):
+    """An A/A set and HEAD's pairs of a reader group, every query 100 us (HEAD's 99 us): only the records' tuples and evidence differ."""
+    recs, t = [], 0.0
+    for set_, ratio in (("aa", 1.0), ("head", 0.99)):
+        for k in range(1, 6):
+            for role in pertask.roles(k):
+                t += 1
+                head = role == "head" and set_ == "head"
+                recs.append({"command": "reader_release", "case": "reader_release", "binary": "head@T11" if head else base_binary, "tuple": head_tuple if head else base_tuple,
+                             "smoke": False, "started": t, "invalid": None, "splits": {"query": [100.0 * (ratio if head else 1.0)] * 10_000, "writer_flush": [50.0] * 1000},
+                             "evidence": json.loads(json.dumps(evidence)), "need": {"query": 10_000},
+                             "labels": {"pt": "c", "group": group, "set": set_, "pair": str(k), "role": role}, "commit": "h" if head else "b"})
+    return recs
+
+
+MERGED = {"case": "empty", "merge_on": True, "shared_buffers": "1GB", "expected_shared_buffers": "1GB", "growth_blocks": 50, "generation_delta": 30, "segments_delta": 2,
+          "io_delta": None, "writers": [{"w": i, "flushes": 3, "pressure": False, "merges": 2, "publish_wait_ms": 1.5, "structure_waits": 1} for i in range(4)]}
+
+
+def test_a_merge_on_path_refuses_a_head_record_that_ran_merge_off(tmp_path):
+    """I2 (finding 14): a merge-on path's HEAD record that ran with merge_on_insert off is refused, whatever its own contract says (a merge-off
+    reader run has no merge evidence to check, so its contract passes): HEAD ran HEAD's tuple without the switch, W0 the baseline's."""
+    off = dict(MERGED, merge_on=False, generation_delta=12, segments_delta=12, writers=[dict(w, merges=None, publish_wait_ms=None, structure_waits=None) for w in MERGED["writers"]])
+    write(tmp_path, reader_recs("rr_on_empty", "off,on,off,4", off))
+    for key, stat in (("rr_on_empty/query", "p50"), ("rr_on_empty/query", "p999"), ("rr_on_empty/writer_flush", "p99")):
+        x = line(run(tmp_path, "rr_on_empty"), key, stat)
+        assert x.verdict == "refused" and "merge on" in x.note, x
+    # the positive control: the same records with HEAD's merge on (and its merges shown) pass
+    write(tmp_path, reader_recs("rr_on_empty", "off,on,on,4", MERGED))
+    lines = run(tmp_path, "rr_on_empty")
+    assert all((x.verdict, x.cost) == ("pass", "no cost") for x in lines), lines
+
+
+def test_each_path_runs_its_own_tuple():
+    """I2: the tuple is the path's, never one default for every group: a merge-off group plans K0 on both sides, a merge-on group HEAD's
+    merge-on tuple (writepath.sh runs W0 as off,r,off,t)."""
+    assert {p.tuple_ for p in pertask.PATHS if p.side == "t9"} == {"off,off,off,4"}
+    assert {p.tuple_ for p in pertask.PATHS if p.side == "base"} == {"off,on,on,4"}
+    for group, want in (("insert", "off,off,off,4"), ("rr_empty", "off,off,off,4"), ("rr_on_empty", "off,on,on,4"), ("merge_on", "off,on,on,4")):
+        for stage in ("aa", "n1", "n2"):
+            for r in pertask.plan(group, stage, "c"):
+                assert r["args"][r["args"].index("--tuple") + 1] == want, (group, stage, r)
+
+
+def test_a_record_of_another_tuple_is_refused(tmp_path):
+    """I2: a merge-off path's records ran K0 on both sides; a pair whose tuples agree on another tuple is refused all the same (the path's
+    tuple, not the pair's agreement, is the check), and so is an A/A run of another tuple."""
+    recs = campaign(tmp_path, 1.0, [0.99] * 5)
+    for r in recs:
+        if r["labels"]["set"] == "head":
+            r["tuple"] = "off,on,off,4"
+    write(tmp_path, recs)
+    x = line(run(tmp_path), "insert/tail", "p50")
+    assert x.verdict == "refused" and "off,off,off,4" in x.note, x
+    recs = campaign(tmp_path, 1.0, [0.99] * 5)
+    recs[0]["tuple"] = "off,on,off,4"  # an A/A run
+    write(tmp_path, recs)
+    x = line(run(tmp_path), "insert/tail", "p50")
+    assert x.verdict == "invalid" and "A/A" in x.note and "off,off,off,4" in x.note, x
+

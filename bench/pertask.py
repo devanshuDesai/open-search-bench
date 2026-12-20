@@ -1,12 +1,15 @@
 """The per-task release check's verdicts (bitbm25 write-path plan, Task 10 Step 4): HEAD against a
 baseline on release builds, path by path, judged by R28's procedure.
 
-    uv run python -m bench.pertask plan  --group insert --stage aa|n1|n2 --campaign C --tuple T [--smoke]
+    uv run python -m bench.pertask plan  --group insert --stage aa|n1|n2 --campaign C [--smoke]
     uv run python -m bench.pertask judge --campaign C [--group G | --core | --all] [--dir DIR] [--dry-run]
 
 `PATHS` is the only list of what Step 4 covers: one row per ledger line (case, split, statistic,
 baseline side `t9` or `base`, the row it is judged as). A path with no records is missing, never
-skipped. `plan` prints the writepath.sh calls of one stage in R28's order (head, base, base, head,
+skipped. Each path runs its own tuple (`TUPLE`, by its baseline side: a merge-off path K0 on both
+sides, a merge-on path HEAD's merge-on tuple, which writepath.sh runs on W0 as `off,r,off,t`), and a
+record of any other tuple is refused (finding 14: HEAD's merge-off record on a merge-on path would
+compare merge off with merge off and pass). `plan` prints the writepath.sh calls of one stage in R28's order (head, base, base, head,
 head, base, ...), `judge` reads the records (`labels` set by `plan`'s calls), checks each run's
 evidence, forms each path's per-run statistic, calls `tuples.calibrate` on the A/A set and
 `tuples.decide` on HEAD's pairs, and prints the ledger table.
@@ -29,6 +32,9 @@ from . import readerpaths, releasepaths, tuples
 LOGS = "/Volumes/ExternalData/exp/gate-wp/logs"
 HEAD_BINARY = "head@T11"
 BASE_BINARY = {"t9": "t9", "base": "w0"}
+# Each path's tuple (a,r,m,t), by its baseline side. Merge-off paths: K0 on HEAD and t9 alike (ledger line 628). Merge-on paths: the merge-on
+# tuple nearest K0 (every merge-on tuple of tuples.ORDER has reuse on: K0R with merge on), which writepath.sh runs on W0 as off,on,off,4.
+TUPLE = {"t9": "off,off,off,4", "base": "off,on,on,4"}
 SAMPLE_QUANTILE = {"p50": 50, "p99": 99, "p999": 99.9}
 
 
@@ -49,6 +55,19 @@ class Path:
     @property
     def group(self) -> str:
         return self.gname or self.case or self.command
+
+    @property
+    def tuple_(self) -> str:
+        """HEAD's tuple (and t9's, which runs the same)."""
+        return TUPLE[self.side]
+
+    @property
+    def base_tuple(self) -> str:
+        """The baseline's tuple: t9 runs HEAD's; W0 runs it without its switches (writepath.sh's base mapping)."""
+        if self.side == "t9":
+            return self.tuple_
+        _, r, _, t = self.tuple_.split(",")
+        return f"off,{r},off,{t}"
 
     @property
     def cls(self) -> str:
@@ -145,12 +164,13 @@ def roles(pair: int) -> tuple[str, str]:
     return ("head", "base") if pair % 2 else ("base", "head")
 
 
-def plan(group: str, stage: str, campaign: str, tuple_: str, smoke: bool = False, head_gate: str = "T11", head_side: str = "head") -> list[dict]:
+def plan(group: str, stage: str, campaign: str, smoke: bool = False, head_gate: str = "T11", head_side: str = "head") -> list[dict]:
     """The runs of a stage, in order: `aa` (n1 pairs of the baseline against itself), `n1` (HEAD's n1 pairs), `n2`
-    (pairs n1 + 1 .. n2)."""
+    (pairs n1 + 1 .. n2). Every run names the group's own tuple (writepath.sh maps it for W0)."""
     n1, n2 = stages_for(group)
     pairs = range(1, n1 + 1) if stage in ("aa", "n1") else range(n1 + 1, n2 + 1)
     paths = [p for p in PATHS if p.group == group]
+    tuple_ = paths[0].tuple_
     out = []
     for k in pairs:
         for role in roles(k):
@@ -269,18 +289,19 @@ def _pairs(recs: list[dict], path: Path, dry: bool, head_binary: str):
     out = []
     for k in range(1, n + 1):
         b, h = by[(k, "base")], by[(k, "head")]
-        for r, role in ((b, "base"), (h, "head")):
-            want = BASE_BINARY[path.side] if role == "base" or recs[0]["labels"]["set"] == "aa" else head_binary
+        for r, role in ((h, "head"), (b, "base")):
+            is_head = role == "head" and recs[0]["labels"]["set"] != "aa"
+            want = head_binary if is_head else BASE_BINARY[path.side]
             if r["binary"] != want:
                 return None, f"pair {k} {role} ran on {r['binary']}, not {want}"
+            want = path.tuple_ if is_head else path.base_tuple
+            if r["tuple"] != want:
+                why = f"pair {k} {role} ran {r['tuple']}, not {want}, the tuple of {path.key}"
+                if is_head:  # HEAD's record of another tuple measured another path (a merge-on path with merge off compares merge off with merge off)
+                    return None, f"refused: {why}" + (", which runs merge on" if path.side == "base" else "")
+                return None, why + (" without HEAD's switches" if path.side == "base" else "")
             if bad := run_problems(r, path, dry):
                 return None, f"pair {k} {role}: {bad[0]}"
-        if path.side == "t9" and b["tuple"] != h["tuple"]:
-            return None, f"pair {k}: tuples differ ({b['tuple']} vs {h['tuple']}): a merge-off path runs the same tuple on both sides"
-        if path.side == "base" and recs[0]["labels"]["set"] != "aa":
-            a_, r_, _, t_ = h["tuple"].split(",")
-            if b["tuple"] != f"off,{r_},off,{t_}":
-                return None, f"pair {k}: W0 ran {b['tuple']}, not off,{r_},off,{t_} (HEAD's tuple without its switches)"
         if path.matched and recs[0]["labels"]["set"] != "aa":  # HEAD's class against the baseline's statements at its ordinals
             at = h["evidence"]["positions"][path.split]
             if not at or max(at) > len(b["splits"]["flush"]):
@@ -365,7 +386,6 @@ def main(argv: list[str] | None = None) -> int:
     pl.add_argument("--group", required=True, choices=GROUPS)
     pl.add_argument("--stage", required=True, choices=("aa", "n1", "n2"))
     pl.add_argument("--campaign", required=True)
-    pl.add_argument("--tuple", required=True)
     pl.add_argument("--smoke", action="store_true")
     pl.add_argument("--gate", default="T11")
     pl.add_argument("--head-side", default="head", choices=("head", "t9"), help="t9: the baseline in HEAD's place (a dry run of the machinery)")
@@ -381,7 +401,7 @@ def main(argv: list[str] | None = None) -> int:
     j.add_argument("--json", help="also write the ledger here")
     a = ap.parse_args(argv)
     if a.cmd == "plan":
-        for r in plan(a.group, a.stage, a.campaign, a.tuple, a.smoke, a.gate, a.head_side):
+        for r in plan(a.group, a.stage, a.campaign, a.smoke, a.gate, a.head_side):
             print("\t".join([r["command"], r["name"], r["side"], " ".join(r["args"])]))
         return 0
     paths = [p for p in PATHS if (a.all or (a.core and p.core) or p.group == a.group)]
