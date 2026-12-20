@@ -75,6 +75,19 @@ def test_reader_release_contract_negatives():
     assert any("no publication wait" in p for p in readerpaths.check(rec(**{**on, "writers": [dict(w, publish_wait_ms=0, structure_waits=0) for w in on["writers"]]})))
 
 
+def test_each_measured_writer_shows_its_own_publication_wait():
+    """Finding 18 (review M6): writer_flush times every flushing writer's statements, so each of those writers must show its own
+    publication wait (publish_wait_ms or structure_waits); one waiting writer doesn't stand in for the others."""
+    ws = [{"w": i, "flushes": 3, "pressure": False, "merges": 4, "publish_wait_ms": 1.5, "structure_waits": 2} for i in range(4)]
+    ev = {"case": "empty", "merge_on": True, "shared_buffers": "1GB", "expected_shared_buffers": "1GB", "growth_blocks": 50, "generation_delta": 30,
+          "segments_delta": 8, "io_delta": None, "writers": ws}
+    assert readerpaths.check({"evidence": ev}) == []
+    one = [dict(w, publish_wait_ms=0, structure_waits=0) if w["w"] else w for w in ws]  # writer 0 waited, writers 1-3 never did
+    assert any("writers [1, 2, 3]" in p and "publication wait" in p for p in readerpaths.check({"evidence": dict(ev, writers=one)}))
+    pressure = ws + [{"w": 100, "flushes": 9, "pressure": True, "merges": 2, "publish_wait_ms": 0, "structure_waits": 0}]  # not timed: no wait needed
+    assert readerpaths.check({"evidence": dict(ev, writers=pressure)}) == []
+
+
 # ---- extending_readers' windows ----
 
 P = readerpaths.extending_params("empty", False)

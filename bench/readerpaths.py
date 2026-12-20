@@ -162,8 +162,9 @@ def check(rec: dict) -> list[str]:
             out.append(f"generation +{e['generation_delta']} for {total} flushes: no merge swap beyond them")
         if e["segments_delta"] >= total:
             out.append(f"segments +{e['segments_delta']} for {total} flushes: the count never fell short of the flushes")
-        if not any(x["publish_wait_ms"] or x["structure_waits"] for x in flushing):
-            out.append("no publication wait observed (publish_wait_ms and structure_waits both 0): contention isn't shown")
+        idle = [x["w"] for x in flushing if not (x["publish_wait_ms"] or x["structure_waits"])]
+        if idle:  # each timed writer's own: one writer's waits don't show another's statements contended (finding 18)
+            out.append(f"no publication wait observed for writers {idle} (publish_wait_ms and structure_waits both 0): their flushing statements' contention isn't shown")
     return out
 
 
