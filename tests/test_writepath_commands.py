@@ -340,6 +340,16 @@ def test_records_and_server_logs_are_outside_spotlight():
         assert "\nLOGS=$G/logs.noindex\n" in text, script
 
 
+def test_release_paths_run_without_autovacuum():
+    """Task 10 U9: each release-path repetition creates and drops a table, so with autovacuum on at a 1 s naptime a worker
+    vacuumed or analyzed a catalog about every second of a timed run. An analyze holds a snapshot: when one was open across
+    a bulk delete's DELETE, the timed VACUUM couldn't remove the deleted rows and excluded none (8 of 1,480 repetitions,
+    on both sides, always 0 of 10). No release path times or needs autovacuum (their tables have it off), so their server
+    runs without it; copy, which times autovacuum's clearing, keeps it."""
+    assert " autovacuum=off data=" in _sh("release_paths", "n", "t9", "--case", "bulk_delete_warm")
+    assert " autovacuum=on data=" in _sh("copy", "n", "t9")
+
+
 def test_script_pressure_case_has_its_own_buffers():
     text = open(SCRIPT).read()
     assert '[ "$CASE" = pressure ] && SB=16MB' in text and "shared_buffers = $SB" in text

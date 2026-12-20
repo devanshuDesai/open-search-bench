@@ -67,7 +67,12 @@ args="$cmd --dsn postgresql://localhost:$PORT/postgres --out $OUT.json --binary 
 [ -n "$SMOKE" ] && args="$args --smoke"
 COMMIT=$(cat $P/wp.commit 2>/dev/null) || true
 [ -n "$COMMIT" ] && args="$args --commit $COMMIT"
-[ -n "${WRITEPATH_DRY:-}" ] && { echo "$P $BINARY $TUPLE $args data=$D"; exit 0; }  # the arguments, no server (tests)
+# autovacuum: on with a 1 s naptime (copy times its clearing of the COPY's segments; every other command's tables have it off),
+# off for release_paths: its repetitions create and drop tables, and a catalog analyze's snapshot open across a bulk delete
+# left the timed VACUUM nothing it could remove (Task 10 U9)
+AV=on
+[ $cmd = release_paths ] && AV=off
+[ -n "${WRITEPATH_DRY:-}" ] && { echo "$P $BINARY $TUPLE $args autovacuum=$AV data=$D"; exit 0; }  # the arguments, no server (tests)
 [ -x $P/bin/postgres ] || { echo "no install at $P: setup.sh install $side${BUILD#release}"; exit 2; }
 mkdir -p $LOGS
 while [ -e /Volumes/ExternalData/quiet.lock ]; do log "waiting: quiet.lock"; sleep 30; done
@@ -84,8 +89,7 @@ cleanup() {
 trap cleanup EXIT; trap 'exit 143' INT TERM
 /bin/rm -rf $D
 $B/initdb -D $D -A trust -U "$(whoami)" -E UTF8 --locale=C > /dev/null
-# writes.sh's settings; autovacuum on with a 1 s naptime (copy times its clearing of the COPY's
-# segments; every other command's tables have autovacuum off)
+# writes.sh's settings, autovacuum as above
 cat >> $D/postgresql.conf <<CONF
 listen_addresses = 'localhost'
 port = $PORT
@@ -94,7 +98,7 @@ fsync = $FSYNC
 work_mem = 64MB
 maintenance_work_mem = 1GB
 jit = off
-autovacuum = on
+autovacuum = $AV
 autovacuum_naptime = 1s
 log_autovacuum_min_duration = 0
 CONF
