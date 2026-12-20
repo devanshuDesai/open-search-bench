@@ -15835,3 +15835,156 @@ levels=128,128,256,256	clip=4	k=10	probe=316/316	recall=1.0000	identical=20/20	m
 2026-12-19T19:24:27	int16_paired	cohere-1m	cell=p64	on_us=722.4	off_us=679.5	ratio_med=1.0060	ratio_q1=0.9589	ratio_q3=1.0962	rounds=40	R=200	build=e99db835-shared
 2026-12-19T19:24:27	int16_paired	cohere-1m	cell=half-r0.99	on_us=1103.8	off_us=1125.8	ratio_med=0.9977	ratio_q1=0.9587	ratio_q3=1.0808	rounds=40	R=200	build=e99db835-shared
 2026-12-19T19:24:27	int16_paired	glove-1m	cell=glove-r0.99	on_us=7407.4	off_us=7333.2	ratio_med=1.0292	ratio_q1=0.9470	ratio_q3=1.1656	rounds=30	R=50	build=e99db835-shared
+2026-12-20T01:19:40	int16_block	cohere-1m	cell=1/10000 exact	block=0	int16=on	cpu_us=274.2	wall_us=360.5	first_ms=8.4	anon_kB=7040	buf=66.5	lists=15627	n=900	build=2ae386ae-cache
+2026-12-20T01:19:40	int16_block	cohere-1m	cell=1/10000 exact	block=1	int16=off	cpu_us=222.6	wall_us=283.6	first_ms=7.1	anon_kB=7040	buf=66.2	lists=15627	n=900	build=2ae386ae-cache
+2026-12-20T01:19:40	int16_block	cohere-1m	cell=1/10000 exact	block=2	int16=off	cpu_us=285.2	wall_us=380.1	first_ms=7.4	anon_kB=7040	buf=66.2	lists=15627	n=900	build=2ae386ae-cache
+2026-12-20T01:19:40	int16_block	cohere-1m	cell=1/10000 exact	block=3	int16=on	cpu_us=176.8	wall_us=234.6	first_ms=6.6	anon_kB=7040	buf=66.5	lists=15627	n=900	build=2ae386ae-cache
+2026-12-20T01:19:40	int16_check	cohere-1m	cell=1/10000 exact	check=exact: same ids on and off in 100/100 queries	build=2ae386ae-cache
+2026-12-20T01:19:40	int16_block	cohere-1m	cell=1/1000 exact	block=0	int16=on	cpu_us=319.4	wall_us=395.9	first_ms=10.0	anon_kB=7056	buf=75.5	lists=15627	n=900	build=2ae386ae-cache
+2026-12-20T01:19:40	int16_block	cohere-1m	cell=1/1000 exact	block=1	int16=off	cpu_us=371.3	wall_us=443.6	first_ms=9.8	anon_kB=7056	buf=74.8	lists=15627	n=900	build=2ae386ae-cache
+2026-12-20T01:19:40	int16_block	cohere-1m	cell=1/1000 exact	block=2	int16=off	cpu_us=377.8	wall_us=442.1	first_ms=9.3	anon_kB=7056	buf=74.8	lists=15627	n=900	build=2ae386ae-cache
+2026-12-20T01:19:40	int16_block	cohere-1m	cell=1/1000 exact	block=3	int16=on	cpu_us=366.4	wall_us=451.6	first_ms=9.8	anon_kB=7056	buf=75.5	lists=15627	n=900	build=2ae386ae-cache
+2026-12-20T01:19:40	int16_check	cohere-1m	cell=1/1000 exact	check=exact: same ids on and off in 100/100 queries	build=2ae386ae-cache
+2026-12-20T01:19:40	int16_block	cohere-1m	cell=1/1000 exact nc	block=0	int16=on	cpu_us=476.4	wall_us=590.8	first_ms=17.1	anon_kB=7056	buf=74.8	lists=15627	n=900	build=2ae386ae-cache
+2026-12-20T01:19:40	int16_block	cohere-1m	cell=1/1000 exact nc	block=1	int16=off	cpu_us=343.0	wall_us=426.5	first_ms=5.7	anon_kB=7060	buf=74.8	lists=15627	n=900	build=2ae386ae-cache
+2026-12-20T01:19:40	int16_block	cohere-1m	cell=1/1000 exact nc	block=2	int16=off	cpu_us=503.0	wall_us=636.6	first_ms=6.7	anon_kB=7060	buf=74.8	lists=15627	n=900	build=2ae386ae-cache
+2026-12-20T01:19:40	int16_block	cohere-1m	cell=1/1000 exact nc	block=3	int16=on	cpu_us=408.6	wall_us=487.3	first_ms=6.1	anon_kB=7060	buf=74.8	lists=15627	n=900	build=2ae386ae-cache
+2026-12-20T01:19:40	int16_check	cohere-1m	cell=1/1000 exact nc	check=exact: same ids on and off in 100/100 queries	build=2ae386ae-cache
+2026-12-20T01:19:40	int16_block	cohere-1m	cell=1/100 p3072	block=0	int16=on	cpu_us=697.9	wall_us=790.8	first_ms=14.8	anon_kB=7552	buf=81.2	lists=3072	n=600	build=2ae386ae-cache
+2026-12-20T01:19:40	int16_block	cohere-1m	cell=1/100 p3072	block=1	int16=off	cpu_us=694.1	wall_us=764.3	first_ms=11.2	anon_kB=7552	buf=81.2	lists=3072	n=600	build=2ae386ae-cache
+2026-12-20T01:19:40	int16_block	cohere-1m	cell=1/100 p3072	block=2	int16=off	cpu_us=703.1	wall_us=772.9	first_ms=10.6	anon_kB=7552	buf=81.2	lists=3072	n=600	build=2ae386ae-cache
+2026-12-20T01:19:40	int16_block	cohere-1m	cell=1/100 p3072	block=3	int16=on	cpu_us=673.4	wall_us=738.3	first_ms=10.9	anon_kB=7552	buf=81.2	lists=3072	n=600	build=2ae386ae-cache
+2026-12-20T01:19:40	int16_check	cohere-1m	cell=1/100 p3072	check=recall on 0.0090 off 0.0090; same ids 100/100	build=2ae386ae-cache
+2026-12-20T01:19:40	int16_block	cohere-1m	cell=1/100 exact	block=0	int16=on	cpu_us=933.5	wall_us=997.1	first_ms=22.5	anon_kB=7504	buf=83.8	lists=15627	n=300	build=2ae386ae-cache
+2026-12-20T01:19:40	int16_block	cohere-1m	cell=1/100 exact	block=1	int16=off	cpu_us=890.9	wall_us=953.8	first_ms=24.2	anon_kB=7620	buf=83.8	lists=15627	n=300	build=2ae386ae-cache
+2026-12-20T01:19:40	int16_block	cohere-1m	cell=1/100 exact	block=2	int16=off	cpu_us=951.0	wall_us=1039.9	first_ms=23.8	anon_kB=7620	buf=83.8	lists=15627	n=300	build=2ae386ae-cache
+2026-12-20T01:19:40	int16_block	cohere-1m	cell=1/100 exact	block=3	int16=on	cpu_us=879.3	wall_us=949.3	first_ms=24.2	anon_kB=7504	buf=83.8	lists=15627	n=300	build=2ae386ae-cache
+2026-12-20T01:19:40	int16_check	cohere-1m	cell=1/100 exact	check=exact: same ids on and off in 100/100 queries	build=2ae386ae-cache
+2026-12-20T01:19:40	int16_block	cohere-1m	cell=all exact	block=0	int16=on	cpu_us=25128.4	wall_us=25626.5	first_ms=589.0	anon_kB=7256	buf=84.0	lists=15627	n=60	build=2ae386ae-cache
+2026-12-20T01:19:40	int16_block	cohere-1m	cell=all exact	block=1	int16=off	cpu_us=20435.0	wall_us=20639.7	first_ms=41.2	anon_kB=7256	buf=83.8	lists=15627	n=60	build=2ae386ae-cache
+2026-12-20T01:19:40	int16_block	cohere-1m	cell=all exact	block=2	int16=off	cpu_us=21588.2	wall_us=21987.2	first_ms=31.8	anon_kB=7256	buf=83.8	lists=15627	n=60	build=2ae386ae-cache
+2026-12-20T01:19:40	int16_block	cohere-1m	cell=all exact	block=3	int16=on	cpu_us=23709.3	wall_us=24259.2	first_ms=31.7	anon_kB=7256	buf=84.0	lists=15627	n=60	build=2ae386ae-cache
+2026-12-20T01:19:40	int16_check	cohere-1m	cell=all exact	check=exact: same ids on and off in 100/100 queries	build=2ae386ae-cache
+2026-12-20T01:19:40	int16_block	cohere-1m	cell=all r0.95	block=0	int16=on	cpu_us=868.1	wall_us=1085.3	first_ms=11.4	anon_kB=7008	buf=77.8	lists=256	n=300	build=2ae386ae-cache
+2026-12-20T01:19:40	int16_block	cohere-1m	cell=all r0.95	block=1	int16=off	cpu_us=1034.5	wall_us=1183.2	first_ms=7.0	anon_kB=7012	buf=77.5	lists=256	n=300	build=2ae386ae-cache
+2026-12-20T01:19:40	int16_block	cohere-1m	cell=all r0.95	block=2	int16=off	cpu_us=696.0	wall_us=785.7	first_ms=6.5	anon_kB=7012	buf=77.5	lists=256	n=300	build=2ae386ae-cache
+2026-12-20T01:19:40	int16_block	cohere-1m	cell=all r0.95	block=3	int16=on	cpu_us=703.1	wall_us=790.0	first_ms=5.5	anon_kB=7008	buf=77.8	lists=256	n=300	build=2ae386ae-cache
+2026-12-20T01:19:40	int16_check	cohere-1m	cell=all r0.95	check=recall on 0.9680 off 0.9680; same ids 100/100	build=2ae386ae-cache
+2026-12-20T01:19:40	int16_block	cohere-1m	cell=all r0.99	block=0	int16=on	cpu_us=1516.0	wall_us=1715.8	first_ms=8.1	anon_kB=7036	buf=78.8	lists=1024	n=300	build=2ae386ae-cache
+2026-12-20T01:19:40	int16_block	cohere-1m	cell=all r0.99	block=1	int16=off	cpu_us=1440.7	wall_us=1678.5	first_ms=7.7	anon_kB=7052	buf=78.5	lists=1024	n=300	build=2ae386ae-cache
+2026-12-20T01:19:40	int16_block	cohere-1m	cell=all r0.99	block=2	int16=off	cpu_us=1198.6	wall_us=1341.4	first_ms=7.4	anon_kB=7052	buf=78.5	lists=1024	n=300	build=2ae386ae-cache
+2026-12-20T01:19:40	int16_block	cohere-1m	cell=all r0.99	block=3	int16=on	cpu_us=1193.7	wall_us=1303.4	first_ms=7.8	anon_kB=7036	buf=78.8	lists=1024	n=300	build=2ae386ae-cache
+2026-12-20T01:19:40	int16_check	cohere-1m	cell=all r0.99	check=recall on 0.9980 off 0.9980; same ids 100/100	build=2ae386ae-cache
+2026-12-20T01:19:40	int16_block	cohere-1m	cell=all p64	block=0	int16=on	cpu_us=659.6	wall_us=757.2	first_ms=5.5	anon_kB=6988	buf=74.5	lists=64	n=300	build=2ae386ae-cache
+2026-12-20T01:19:40	int16_block	cohere-1m	cell=all p64	block=1	int16=off	cpu_us=680.5	wall_us=742.2	first_ms=5.5	anon_kB=6992	buf=74.2	lists=64	n=300	build=2ae386ae-cache
+2026-12-20T01:19:40	int16_block	cohere-1m	cell=all p64	block=2	int16=off	cpu_us=804.4	wall_us=886.3	first_ms=5.4	anon_kB=6992	buf=74.2	lists=64	n=300	build=2ae386ae-cache
+2026-12-20T01:19:40	int16_block	cohere-1m	cell=all p64	block=3	int16=on	cpu_us=654.0	wall_us=721.0	first_ms=5.4	anon_kB=6988	buf=74.5	lists=64	n=300	build=2ae386ae-cache
+2026-12-20T01:19:40	int16_check	cohere-1m	cell=all p64	check=recall on 0.8850 off 0.8850; same ids 100/100	build=2ae386ae-cache
+2026-12-20T01:19:40	int16_block	cohere-1m	cell=half all exact	block=0	int16=on	cpu_us=26939.4	wall_us=27486.7	first_ms=35.7	anon_kB=7248	buf=17.6	lists=15626	n=50	build=2ae386ae-cache
+2026-12-20T01:19:40	int16_block	cohere-1m	cell=half all exact	block=1	int16=off	cpu_us=25332.0	wall_us=25940.5	first_ms=34.2	anon_kB=7240	buf=17.6	lists=15626	n=50	build=2ae386ae-cache
+2026-12-20T01:19:40	int16_block	cohere-1m	cell=half all exact	block=2	int16=off	cpu_us=20347.7	wall_us=20671.9	first_ms=33.6	anon_kB=7240	buf=17.6	lists=15626	n=50	build=2ae386ae-cache
+2026-12-20T01:19:40	int16_block	cohere-1m	cell=half all exact	block=3	int16=on	cpu_us=25084.7	wall_us=25656.7	first_ms=34.4	anon_kB=7248	buf=17.6	lists=15626	n=50	build=2ae386ae-cache
+2026-12-20T01:19:40	int16_check	cohere-1m	cell=half all exact	check=exact: same ids on and off in 100/100 queries	build=2ae386ae-cache
+2026-12-20T01:19:40	int16_block	cohere-1m	cell=half all r0.99	block=0	int16=on	cpu_us=1311.9	wall_us=1494.0	first_ms=8.2	anon_kB=7044	buf=25.6	lists=1024	n=300	build=2ae386ae-cache
+2026-12-20T01:19:40	int16_block	cohere-1m	cell=half all r0.99	block=1	int16=off	cpu_us=1201.3	wall_us=1369.2	first_ms=7.6	anon_kB=7044	buf=25.6	lists=1024	n=300	build=2ae386ae-cache
+2026-12-20T01:19:40	int16_block	cohere-1m	cell=half all r0.99	block=2	int16=off	cpu_us=917.8	wall_us=1000.2	first_ms=6.5	anon_kB=7044	buf=25.6	lists=1024	n=300	build=2ae386ae-cache
+2026-12-20T01:19:40	int16_block	cohere-1m	cell=half all r0.99	block=3	int16=on	cpu_us=850.9	wall_us=914.2	first_ms=6.0	anon_kB=7044	buf=25.6	lists=1024	n=300	build=2ae386ae-cache
+2026-12-20T01:19:40	int16_check	cohere-1m	cell=half all r0.99	check=recall on 0.9940 off 0.9940; same ids 100/100	build=2ae386ae-cache
+2026-12-20T01:19:40	int16_block	glove-1m	cell=glove exact	block=0	int16=on	cpu_us=76803.1	wall_us=77302.5	first_ms=127.5	anon_kB=7264	buf=19.3	lists=15624	n=50	build=2ae386ae-cache
+2026-12-20T01:19:40	int16_block	glove-1m	cell=glove exact	block=1	int16=off	cpu_us=97457.1	wall_us=98140.1	first_ms=124.9	anon_kB=7256	buf=19.1	lists=15624	n=50	build=2ae386ae-cache
+2026-12-20T01:19:40	int16_block	glove-1m	cell=glove exact	block=2	int16=off	cpu_us=75279.7	wall_us=75692.5	first_ms=138.8	anon_kB=7256	buf=19.1	lists=15624	n=50	build=2ae386ae-cache
+2026-12-20T01:19:40	int16_block	glove-1m	cell=glove exact	block=3	int16=on	cpu_us=96438.9	wall_us=97113.4	first_ms=123.9	anon_kB=7260	buf=19.3	lists=15624	n=50	build=2ae386ae-cache
+2026-12-20T01:19:40	int16_check	glove-1m	cell=glove exact	check=exact: same ids on and off in 100/100 queries	build=2ae386ae-cache
+2026-12-20T01:19:40	int16_block	glove-1m	cell=glove r0.99	block=0	int16=on	cpu_us=4949.9	wall_us=5205.6	first_ms=28.3	anon_kB=7316	buf=32.1	lists=8192	n=300	build=2ae386ae-cache
+2026-12-20T01:19:40	int16_block	glove-1m	cell=glove r0.99	block=1	int16=off	cpu_us=5367.1	wall_us=5572.5	first_ms=26.3	anon_kB=7316	buf=32.0	lists=8192	n=300	build=2ae386ae-cache
+2026-12-20T01:19:40	int16_block	glove-1m	cell=glove r0.99	block=2	int16=off	cpu_us=5810.0	wall_us=6072.8	first_ms=27.0	anon_kB=7316	buf=32.0	lists=8192	n=300	build=2ae386ae-cache
+2026-12-20T01:19:40	int16_block	glove-1m	cell=glove r0.99	block=3	int16=on	cpu_us=4648.0	wall_us=4839.4	first_ms=27.8	anon_kB=7316	buf=32.1	lists=8192	n=300	build=2ae386ae-cache
+2026-12-20T01:19:40	int16_check	glove-1m	cell=glove r0.99	check=recall on 0.9890 off 0.9890; same ids 100/100	build=2ae386ae-cache
+2026-12-20T01:03:45	int16_paired	cohere-1m	cell=1/10000	on_us=269.0	off_us=346.9	ratio_med=0.8038	ratio_q1=0.7560	ratio_q3=0.8936	rounds=40	R=200	build=2ae386ae-cache
+2026-12-20T01:03:45	int16_paired	cohere-1m	cell=1/1000	on_us=387.1	off_us=428.7	ratio_med=0.8782	ratio_q1=0.8181	ratio_q3=0.9263	rounds=40	R=200	build=2ae386ae-cache
+2026-12-20T01:03:45	int16_paired	cohere-1m	cell=1/1000nc	on_us=332.3	off_us=342.1	ratio_med=0.9932	ratio_q1=0.9673	ratio_q3=1.0202	rounds=40	R=200	build=2ae386ae-cache
+2026-12-20T01:03:45	int16_paired	cohere-1m	cell=1/100p3072	on_us=832.1	off_us=751.3	ratio_med=1.0390	ratio_q1=0.9461	ratio_q3=1.2058	rounds=40	R=200	build=2ae386ae-cache
+2026-12-20T01:03:45	int16_paired	cohere-1m	cell=1/100	on_us=970.5	off_us=949.2	ratio_med=0.9813	ratio_q1=0.9673	ratio_q3=1.0293	rounds=40	R=200	build=2ae386ae-cache
+2026-12-20T01:03:45	int16_paired	cohere-1m	cell=r0.95	on_us=754.0	off_us=748.7	ratio_med=0.9795	ratio_q1=0.9482	ratio_q3=1.0319	rounds=40	R=200	build=2ae386ae-cache
+2026-12-20T01:03:45	int16_paired	cohere-1m	cell=r0.99	on_us=974.5	off_us=961.7	ratio_med=0.9818	ratio_q1=0.9660	ratio_q3=1.0227	rounds=40	R=200	build=2ae386ae-cache
+2026-12-20T01:03:45	int16_paired	cohere-1m	cell=p64	on_us=656.2	off_us=722.2	ratio_med=0.9786	ratio_q1=0.9418	ratio_q3=1.0124	rounds=40	R=200	build=2ae386ae-cache
+2026-12-20T01:03:45	int16_paired	cohere-1m	cell=half-r0.99	on_us=1035.7	off_us=1031.2	ratio_med=0.9888	ratio_q1=0.9582	ratio_q3=1.0247	rounds=40	R=200	build=2ae386ae-cache
+2026-12-20T01:03:45	int16_paired	glove-1m	cell=glove-r0.99	on_us=4722.1	off_us=4727.7	ratio_med=1.0032	ratio_q1=0.9526	ratio_q3=1.0543	rounds=40	R=200	build=2ae386ae-cache
+2026-12-20T01:03:45	int16_paired	cohere-1m	cell=all	on_us=21726.8	off_us=21489.8	ratio_med=1.0285	ratio_q1=0.9817	ratio_q3=1.1050	rounds=20	R=25	build=2ae386ae-cache
+2026-12-20T01:03:45	int16_paired	cohere-1m	cell=half-all	on_us=20673.2	off_us=22087.0	ratio_med=0.9615	ratio_q1=0.9209	ratio_q3=0.9900	rounds=20	R=25	build=2ae386ae-cache
+2026-12-20T01:03:45	int16_paired	glove-1m	cell=glove-all	on_us=77683.6	off_us=78175.9	ratio_med=1.0055	ratio_q1=0.9880	ratio_q3=1.0657	rounds=20	R=25	build=2ae386ae-cache
+2026-12-20T01:22:30	int16_paired	cohere-1m	cell=1/100p3072 (recheck)	on_us=658.4	off_us=696.1	ratio_med=0.9699	ratio_q1=0.8859	ratio_q3=1.0126	rounds=80	R=200	build=2ae386ae-cache
+2026-12-20T01:22:30	int16_paired	cohere-1m	cell=1/100 (recheck)	on_us=882.2	off_us=937.6	ratio_med=0.9687	ratio_q1=0.9280	ratio_q3=0.9906	rounds=80	R=200	build=2ae386ae-cache
+2026-12-20T01:15:48	int16_clients3	cohere-1m	engine=proven	setting=probes=0	keep_one_in=1000	k=10	clients=8	int16=off	rep=0	qps=6383	lat_ms=1.253	build=2ae386ae-cache
+2026-12-20T01:15:48	int16_clients3	cohere-1m	engine=proven	setting=probes=0	keep_one_in=1000	k=10	clients=8	int16=on	rep=0	qps=6209	lat_ms=1.288	build=2ae386ae-cache
+2026-12-20T01:15:48	int16_clients3	cohere-1m	engine=proven	setting=probes=0	keep_one_in=1000	k=10	clients=8	int16=on	rep=0	qps=6318	lat_ms=1.266	build=2ae386ae-cache
+2026-12-20T01:15:48	int16_clients3	cohere-1m	engine=proven	setting=probes=0	keep_one_in=1000	k=10	clients=8	int16=off	rep=0	qps=6326	lat_ms=1.265	build=2ae386ae-cache
+2026-12-20T01:15:48	int16_clients3	cohere-1m	engine=proven	setting=probes=0	keep_one_in=1000	k=10	clients=32	int16=off	rep=0	qps=5359	lat_ms=5.972	build=2ae386ae-cache
+2026-12-20T01:15:48	int16_clients3	cohere-1m	engine=proven	setting=probes=0	keep_one_in=1000	k=10	clients=32	int16=on	rep=0	qps=5885	lat_ms=5.437	build=2ae386ae-cache
+2026-12-20T01:15:48	int16_clients3	cohere-1m	engine=proven	setting=probes=0	keep_one_in=1000	k=10	clients=32	int16=on	rep=0	qps=5542	lat_ms=5.774	build=2ae386ae-cache
+2026-12-20T01:15:48	int16_clients3	cohere-1m	engine=proven	setting=probes=0	keep_one_in=1000	k=10	clients=32	int16=off	rep=0	qps=5406	lat_ms=5.920	build=2ae386ae-cache
+2026-12-20T01:15:48	int16_clients3	cohere-1m	engine=proven	setting=probes=0	keep_one_in=1000	k=10	clients=64	int16=off	rep=0	qps=5115	lat_ms=12.513	build=2ae386ae-cache
+2026-12-20T01:15:48	int16_clients3	cohere-1m	engine=proven	setting=probes=0	keep_one_in=1000	k=10	clients=64	int16=on	rep=0	qps=5571	lat_ms=11.489	build=2ae386ae-cache
+2026-12-20T01:15:48	int16_clients3	cohere-1m	engine=proven	setting=probes=0	keep_one_in=1000	k=10	clients=64	int16=on	rep=0	qps=5189	lat_ms=12.335	build=2ae386ae-cache
+2026-12-20T01:15:48	int16_clients3	cohere-1m	engine=proven	setting=probes=0	keep_one_in=1000	k=10	clients=64	int16=off	rep=0	qps=4758	lat_ms=13.451	build=2ae386ae-cache
+2026-12-20T01:15:48	int16_clients3	cohere-1m	engine=proven	setting=probes=0	keep_one_in=1000	k=10	clients=8	int16=off	rep=1	qps=6017	lat_ms=1.329	build=2ae386ae-cache
+2026-12-20T01:15:48	int16_clients3	cohere-1m	engine=proven	setting=probes=0	keep_one_in=1000	k=10	clients=8	int16=on	rep=1	qps=6553	lat_ms=1.221	build=2ae386ae-cache
+2026-12-20T01:15:48	int16_clients3	cohere-1m	engine=proven	setting=probes=0	keep_one_in=1000	k=10	clients=8	int16=on	rep=1	qps=6533	lat_ms=1.224	build=2ae386ae-cache
+2026-12-20T01:15:48	int16_clients3	cohere-1m	engine=proven	setting=probes=0	keep_one_in=1000	k=10	clients=8	int16=off	rep=1	qps=6645	lat_ms=1.204	build=2ae386ae-cache
+2026-12-20T01:15:48	int16_clients3	cohere-1m	engine=proven	setting=probes=0	keep_one_in=1000	k=10	clients=32	int16=off	rep=1	qps=5623	lat_ms=5.690	build=2ae386ae-cache
+2026-12-20T01:15:48	int16_clients3	cohere-1m	engine=proven	setting=probes=0	keep_one_in=1000	k=10	clients=32	int16=on	rep=1	qps=5776	lat_ms=5.540	build=2ae386ae-cache
+2026-12-20T01:15:48	int16_clients3	cohere-1m	engine=proven	setting=probes=0	keep_one_in=1000	k=10	clients=32	int16=on	rep=1	qps=5671	lat_ms=5.642	build=2ae386ae-cache
+2026-12-20T01:15:48	int16_clients3	cohere-1m	engine=proven	setting=probes=0	keep_one_in=1000	k=10	clients=32	int16=off	rep=1	qps=5284	lat_ms=6.056	build=2ae386ae-cache
+2026-12-20T01:15:48	int16_clients3	cohere-1m	engine=proven	setting=probes=0	keep_one_in=1000	k=10	clients=64	int16=off	rep=1	qps=4555	lat_ms=14.050	build=2ae386ae-cache
+2026-12-20T01:15:48	int16_clients3	cohere-1m	engine=proven	setting=probes=0	keep_one_in=1000	k=10	clients=64	int16=on	rep=1	qps=5200	lat_ms=12.307	build=2ae386ae-cache
+2026-12-20T01:15:48	int16_clients3	cohere-1m	engine=proven	setting=probes=0	keep_one_in=1000	k=10	clients=64	int16=on	rep=1	qps=5033	lat_ms=12.716	build=2ae386ae-cache
+2026-12-20T01:15:48	int16_clients3	cohere-1m	engine=proven	setting=probes=0	keep_one_in=1000	k=10	clients=64	int16=off	rep=1	qps=4859	lat_ms=13.170	build=2ae386ae-cache
+2026-12-20T01:12:00	int16_first	cohere-1m	index=cohere_1m_proven	round=0	int16=off	first_ms=11.3	later_ms=2.28	VmLck=2312	RssAnon=11996	RssFile=601980	RssShmem=142688	build=2ae386ae-cache
+2026-12-20T01:12:00	int16_first	cohere-1m	index=cohere_1m_proven	round=0	int16=on	first_ms=11.6	later_ms=2.19	VmLck=2312	RssAnon=11996	RssFile=601852	RssShmem=152880	build=2ae386ae-cache
+2026-12-20T01:12:00	int16_first	cohere-1m	index=cohere_1m_proven	round=1	int16=on	first_ms=11.9	later_ms=2.44	VmLck=2312	RssAnon=11996	RssFile=602172	RssShmem=149816	build=2ae386ae-cache
+2026-12-20T01:12:00	int16_first	cohere-1m	index=cohere_1m_proven	round=1	int16=off	first_ms=11.0	later_ms=2.23	VmLck=2312	RssAnon=12004	RssFile=600892	RssShmem=154220	build=2ae386ae-cache
+2026-12-20T01:12:00	int16_first	cohere-1m	index=cohere_1m_proven	round=2	int16=off	first_ms=11.1	later_ms=2.36	VmLck=2312	RssAnon=11996	RssFile=602108	RssShmem=160816	build=2ae386ae-cache
+2026-12-20T01:12:00	int16_first	cohere-1m	index=cohere_1m_proven	round=2	int16=on	first_ms=11.1	later_ms=2.13	VmLck=2312	RssAnon=12036	RssFile=601532	RssShmem=153972	build=2ae386ae-cache
+2026-12-20T01:12:00	int16_first	cohere-1m	index=cohere_1m_proven	round=3	int16=on	first_ms=10.9	later_ms=2.14	VmLck=2312	RssAnon=11956	RssFile=602108	RssShmem=159340	build=2ae386ae-cache
+2026-12-20T01:12:00	int16_first	cohere-1m	index=cohere_1m_proven	round=3	int16=off	first_ms=11.8	later_ms=2.53	VmLck=2312	RssAnon=11996	RssFile=602044	RssShmem=158836	build=2ae386ae-cache
+2026-12-20T01:12:00	int16_first	cohere-1m	index=cohere_1m_proven	round=4	int16=off	first_ms=11.0	later_ms=2.31	VmLck=2312	RssAnon=12172	RssFile=601788	RssShmem=162676	build=2ae386ae-cache
+2026-12-20T01:12:00	int16_first	cohere-1m	index=cohere_1m_proven	round=4	int16=on	first_ms=11.2	later_ms=2.40	VmLck=2312	RssAnon=11996	RssFile=601660	RssShmem=163440	build=2ae386ae-cache
+2026-12-20T01:12:00	int16_first	cohere-1m	index=cohere_1m_proven	round=5	int16=on	first_ms=11.4	later_ms=2.31	VmLck=2312	RssAnon=11996	RssFile=601916	RssShmem=166704	build=2ae386ae-cache
+2026-12-20T01:12:00	int16_first	cohere-1m	index=cohere_1m_proven	round=5	int16=off	first_ms=11.8	later_ms=2.15	VmLck=2312	RssAnon=11996	RssFile=601724	RssShmem=162548	build=2ae386ae-cache
+2026-12-20T01:12:00	int16_first	cohere-1m	index=cohere_1m_proven	round=6	int16=off	first_ms=12.2	later_ms=2.53	VmLck=2312	RssAnon=11996	RssFile=601404	RssShmem=161520	build=2ae386ae-cache
+2026-12-20T01:12:00	int16_first	cohere-1m	index=cohere_1m_proven	round=6	int16=on	first_ms=11.6	later_ms=2.17	VmLck=2312	RssAnon=12004	RssFile=601916	RssShmem=166524	build=2ae386ae-cache
+2026-12-20T01:12:00	int16_first	cohere-1m	index=cohere_1m_proven	round=7	int16=on	first_ms=12.8	later_ms=2.72	VmLck=2312	RssAnon=11984	RssFile=602044	RssShmem=162028	build=2ae386ae-cache
+2026-12-20T01:12:00	int16_first	cohere-1m	index=cohere_1m_proven	round=7	int16=off	first_ms=11.0	later_ms=2.16	VmLck=2312	RssAnon=11948	RssFile=601916	RssShmem=169900	build=2ae386ae-cache
+2026-12-20T01:12:00	int16_first	cohere-1m	index=cohere_1m_proven	round=8	int16=off	first_ms=12.9	later_ms=2.55	VmLck=2312	RssAnon=11944	RssFile=601468	RssShmem=168624	build=2ae386ae-cache
+2026-12-20T01:12:00	int16_first	cohere-1m	index=cohere_1m_proven	round=8	int16=on	first_ms=11.4	later_ms=2.48	VmLck=2312	RssAnon=12004	RssFile=601980	RssShmem=163572	build=2ae386ae-cache
+2026-12-20T01:12:00	int16_first	cohere-1m	index=cohere_1m_proven	round=9	int16=on	first_ms=12.7	later_ms=2.59	VmLck=2312	RssAnon=11996	RssFile=601084	RssShmem=167212	build=2ae386ae-cache
+2026-12-20T01:12:00	int16_first	cohere-1m	index=cohere_1m_proven	round=9	int16=off	first_ms=12.2	later_ms=2.60	VmLck=2312	RssAnon=12004	RssFile=601532	RssShmem=169780	build=2ae386ae-cache
+2026-12-20T01:12:00	int16_first	cohere-1m	index=cohere_1m_proven	round=10	int16=off	first_ms=12.8	later_ms=2.72	VmLck=2312	RssAnon=11996	RssFile=601340	RssShmem=167028	build=2ae386ae-cache
+2026-12-20T01:12:00	int16_first	cohere-1m	index=cohere_1m_proven	round=10	int16=on	first_ms=11.4	later_ms=1.99	VmLck=2312	RssAnon=12000	RssFile=601788	RssShmem=164272	build=2ae386ae-cache
+2026-12-20T01:12:00	int16_first	cohere-1m	index=cohere_1m_proven	round=11	int16=on	first_ms=11.8	later_ms=2.51	VmLck=2312	RssAnon=12004	RssFile=602236	RssShmem=167672	build=2ae386ae-cache
+2026-12-20T01:12:00	int16_first	cohere-1m	index=cohere_1m_proven	round=11	int16=off	first_ms=10.6	later_ms=2.50	VmLck=2312	RssAnon=12100	RssFile=601340	RssShmem=169456	build=2ae386ae-cache
+2026-12-20T01:12:00	int16_first	cohere-1m	index=cohere_1m_proven	round=12	int16=off	first_ms=12.0	later_ms=2.61	VmLck=2312	RssAnon=11972	RssFile=601340	RssShmem=170608	build=2ae386ae-cache
+2026-12-20T01:12:00	int16_first	cohere-1m	index=cohere_1m_proven	round=12	int16=on	first_ms=11.8	later_ms=2.48	VmLck=2312	RssAnon=12004	RssFile=601596	RssShmem=165808	build=2ae386ae-cache
+2026-12-20T01:12:00	int16_first	cohere-1m	index=cohere_1m_proven	round=13	int16=on	first_ms=12.3	later_ms=2.54	VmLck=2312	RssAnon=11996	RssFile=602172	RssShmem=167360	build=2ae386ae-cache
+2026-12-20T01:12:00	int16_first	cohere-1m	index=cohere_1m_proven	round=13	int16=off	first_ms=12.3	later_ms=2.44	VmLck=2312	RssAnon=12000	RssFile=602108	RssShmem=166064	build=2ae386ae-cache
+2026-12-20T01:12:00	int16_first	cohere-1m	index=cohere_1m_proven	round=14	int16=off	first_ms=12.7	later_ms=2.50	VmLck=2312	RssAnon=12172	RssFile=601660	RssShmem=167284	build=2ae386ae-cache
+2026-12-20T01:12:00	int16_first	cohere-1m	index=cohere_1m_proven	round=14	int16=on	first_ms=12.2	later_ms=2.43	VmLck=2312	RssAnon=11996	RssFile=601660	RssShmem=169024	build=2ae386ae-cache
+2026-12-20T01:12:00	int16_first	cohere-1m	index=cohere_1m_proven	round=15	int16=on	first_ms=12.5	later_ms=2.46	VmLck=2312	RssAnon=12064	RssFile=601980	RssShmem=168492	build=2ae386ae-cache
+2026-12-20T01:12:00	int16_first	cohere-1m	index=cohere_1m_proven	round=15	int16=off	first_ms=11.8	later_ms=2.27	VmLck=2312	RssAnon=12000	RssFile=602300	RssShmem=165240	build=2ae386ae-cache
+2026-12-20T01:12:00	int16_first	cohere-1m	index=cohere_1m_proven	round=16	int16=off	first_ms=11.5	later_ms=2.54	VmLck=2312	RssAnon=11996	RssFile=602108	RssShmem=167616	build=2ae386ae-cache
+2026-12-20T01:12:00	int16_first	cohere-1m	index=cohere_1m_proven	round=16	int16=on	first_ms=12.6	later_ms=2.35	VmLck=2312	RssAnon=12036	RssFile=601980	RssShmem=164656	build=2ae386ae-cache
+2026-12-20T01:12:00	int16_first	cohere-1m	index=cohere_1m_proven	round=17	int16=on	first_ms=12.0	later_ms=2.37	VmLck=2312	RssAnon=11996	RssFile=602108	RssShmem=171884	build=2ae386ae-cache
+2026-12-20T01:12:00	int16_first	cohere-1m	index=cohere_1m_proven	round=17	int16=off	first_ms=12.3	later_ms=2.54	VmLck=2312	RssAnon=11996	RssFile=602428	RssShmem=171248	build=2ae386ae-cache
+2026-12-20T01:12:00	int16_first	cohere-1m	index=cohere_1m_proven	round=18	int16=off	first_ms=12.6	later_ms=2.46	VmLck=2312	RssAnon=12180	RssFile=602044	RssShmem=163764	build=2ae386ae-cache
+2026-12-20T01:12:00	int16_first	cohere-1m	index=cohere_1m_proven	round=18	int16=on	first_ms=12.7	later_ms=2.57	VmLck=2312	RssAnon=11996	RssFile=601980	RssShmem=172076	build=2ae386ae-cache
+2026-12-20T01:12:00	int16_first	cohere-1m	index=cohere_1m_proven	round=19	int16=on	first_ms=12.3	later_ms=2.30	VmLck=2312	RssAnon=12004	RssFile=601916	RssShmem=166920	build=2ae386ae-cache
+2026-12-20T01:12:00	int16_first	cohere-1m	index=cohere_1m_proven	round=19	int16=off	first_ms=12.0	later_ms=2.65	VmLck=2312	RssAnon=11988	RssFile=602300	RssShmem=173036	build=2ae386ae-cache
+2026-12-20T00:57:51	int16_reindex	cohere-1m	index=cohere_1m_proven	reindex_s=54.1	before=PROVEN09:809538328	after=PROVEN10:810326872	build=2ae386ae-cache
+2026-12-20T00:57:51	int16_reindex	cohere-1m	index=cohere_1m_proven_nc	reindex_s=49.0	before=PROVEN08:784536984	after=PROVEN08:784536984	build=2ae386ae-cache
+2026-12-20T00:57:51	int16_reindex	cohere-1m	index=cohere_1m_s_proven	reindex_s=49.4	before=PROVEN08:768300680	after=PROVEN10:794089992	build=2ae386ae-cache
+2026-12-20T00:57:51	int16_reindex	glove-1m	index=glove_1m_h_proven	reindex_s=35.9	before=PROVEN09:415864008	after=PROVEN10:415948104	build=2ae386ae-cache
+2026-12-20T01:27:30	int16_rollback	synthetic-64d	rows=20000	branch=PROVEN10 3955000 bytes	session_search=ERROR: proven: not a proven segment, or one from another format version	file=kept	after_reindex=PROVEN09 3946488 bytes	answers=same 5 ids as a sequential scan	build=2ae386ae-cache to 9e0845da
+2026-12-20T01:26:41	int16_reindex	cohere-1m	index=cohere_1m_proven	reindex_s=54.0	after=PROVEN09:809538328	build=9e0845da
+2026-12-20T01:26:41	int16_reindex	cohere-1m	index=cohere_1m_proven_nc	reindex_s=49.2	after=PROVEN08:784536984	build=9e0845da
+2026-12-20T01:26:41	int16_reindex	cohere-1m	index=cohere_1m_s_proven	reindex_s=47.2	after=PROVEN09:793301448	build=9e0845da
+2026-12-20T01:26:41	int16_reindex	glove-1m	index=glove_1m_h_proven	reindex_s=34.0	after=PROVEN09:415864008	build=9e0845da

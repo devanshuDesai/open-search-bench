@@ -14147,3 +14147,153 @@ pg_proven `7ad3cbb` on `claude/int16-basis-experiment` (draft PR devanshuDesai/p
 are unchanged, and the session library (9e0845da) is installed again. Scripts in the session's scratch space:
 abi16.py (blocks), abi16p.py (paired), abi16t.py and abi16s.py (pgbench); their rows are in log.tsv
 (`int16_*`).
+
+## P146. Experiment: the int16 copy of the basis stored in the cache file (2026-12-20)
+
+**Why.** P145's copy cut 11% to 19% of one backend's CPU under tenant filters. But each backend made the copy
+and its bound at its first search (about 25 ms at 768 dimensions), kept 4.8 MB of private memory, and needed a
+shared file under the data directory so that many clients did not lose throughput. The user asked for the
+version that stores the copy in the index's cache file at build time.
+
+**The format.** A new kernel format, PROVEN10, is PROVEN09 byte for byte plus one section after the check
+sections: the proved bound on the copy's error (8 bytes), one f32 scale for each basis row, and the int16
+codes (0.8 MB at 768 dimensions; the Cohere cache file grows by 788,544 bytes, 0.1%). An unused small check
+slot (11) holds the section's CRC, so the check layout does not change. A build, a fold, a REINDEX and a cache
+made again from the table write the section. A fold copies a sound section and makes a damaged one again from
+the f32 basis. The kernel's model of a segment knows the section, so its reencoder writes the same bytes. Only
+format 5 indexes with read checks get the section; PROVEN08 (no read checks) and format 4 do not change.
+Builds without this branch refuse PROVEN10 ("not a proven segment, or one from another format version"), so
+to go back from the branch, REINDEX each such index under the earlier build.
+
+**Trust.** A backend reads the copy only after it locks the section's pages in memory (mlock, counted with
+the basis under pg_proven's 32 MB cap and RLIMIT_MEMLOCK) and checks the section's CRC and that its scales
+and bound are finite (`Segment::trust_short_basis`, once a process). A locked page is never dropped and read
+again, so the bytes checked are the bytes read. Where the lock or the check fails, the backend rotates with
+the f32 basis as before; a failed check logs at LOG, and a whole read of the file (`proven_verify`, the
+trailer checksum) reports the damage. No backend makes a copy or proves a bound. The shared file and
+`proven.int16_shared` are gone. `proven.int16_basis` (on by default on the branch) still selects the copy.
+
+**Tests.**
+- Kernel (`303a74c`): `cargo test --release`, all pass (lib 52, exact 25 and 1 ignored, four 7, review 8,
+  review_four 22, model 6, lists_used 1). New: the section reads back as made; a segment built with the copy
+  is PROVEN10 with the same model and rows as the PROVEN09 one, trusts the copy, gives the same 5 nearest rows
+  under filters of every share, and checks about the basis's size fewer bytes a search (it does not read the
+  f32 basis); a copy with one bit changed is not trusted, and searches then rotate with the f32 basis and give
+  the same answers; a fold of a sound and of a damaged segment writes the sound copy again; the model's reencoder writes the same segment. Three older tests
+  changed: tests/exact.rs builds its segment with the copy and trusts it before it checks that the bounds are
+  wider and still hold; tests/four.rs uses PROVEN11 as the unknown format; the check test compares the 5
+  nearest exact distances, because wider bounds may hand back one row more.
+- pg_proven (`2c693d0`, library 2ae386ae, Postgres 18.7): whole once.py, 298 of 301 passed. V7, V9 and V10
+  failed only because they expected the name PROVEN09 for a cache with read checks; their searches matched and
+  the damage was found. With the expected name made PROVEN10 for format 5, the three passed. The kept server
+  logs hold the same 3 injected PANICs and 1 test kill as at P145. check.sql: the same
+  result as the last gate (the five expected ERROR lines; no false lines). The fuzzer, 15 minutes: only the
+  known classes (A4 32, K4 5, A2 4, K1 1 comparisons), no unexpected errors.
+- V12, rewritten (its test index has a basis of 1.5 MB): a backend that searches a PROVEN10 index locks
+  2,297,856 bytes (the basis, 1,523,712, and the copy, 763,904), with `proven.int16_basis` on or off; on the index without read checks (PROVEN08) it locks
+  nothing. A backend with RLIMIT_MEMLOCK 0 locks nothing, never reads the copy, and its searches match a
+  sequential scan. Damage to the copy under that backend: 0 of 10 searches differ, no warning, the file kept
+  (the backend does not read the copy). Damage to the basis then: 0 of 10 differ, the WARNING names the damage,
+  and the file is removed, as before.
+- Postgres 17 was not run on this branch.
+
+**Measurements** (library 2ae386ae; pg-fold, Postgres 18.7, shared_buffers 4 GB, prewarmed; Cohere 1M in TOAST,
+cohere_1m_proven, 15,627 lists; GloVe 1M halfvec). Each proven index was REINDEXed under the branch first:
+
+| index | before | after | REINDEX, branch | REINDEX, session build |
+|---|---|---|---|---|
+| cohere_1m_proven | PROVEN09, 809,538,328 bytes | PROVEN10, 810,326,872 | 54.1 s | 54.0 s |
+| cohere_1m_proven_nc (no read checks) | PROVEN08, 784,536,984 | PROVEN08, the same size | 49.0 s | 49.2 s |
+| cohere_1m_s_proven (halfvec) | PROVEN08, 768,300,680 | PROVEN10, 794,089,992 | 49.4 s | 47.2 s |
+| glove_1m_h_proven | PROVEN09, 415,864,008 | PROVEN10, 415,948,104 | 35.9 s | 34.0 s |
+
+cohere_1m_s_proven was an old cache without read checks; its REINDEX gave it read checks (and, on the branch,
+the copy), so its cells are not P145's setup.
+
+- Answers: exact searches gave the same ids with the copy and without in 100 of 100 queries in every exact cell
+  (1 in 10,000, 1 in 1,000, the same on the index without read checks, 1 in 100, all rows of Cohere, of the
+  halfvec index and of GloVe). Searches at `proven.recall` 0.95 and 0.99, at 64 lists, and at 3,072 lists under
+  1 in 100 chose the same rows (100/100), so recall did not move (0.9680 and 0.9980 at 0.95 and 0.99 on Cohere,
+  0.8850 at 64 lists, 0.9940 on the halfvec index at 0.99, 0.9890 on GloVe at 0.99).
+- Rows rechecked from the table: up by 0.2 to 0.7 buffers a query, as in P145 (66.2 to 66.5 under 1 in 10,000,
+  74.8 to 75.5 under 1 in 1,000; no change on the index without read checks, which has no copy).
+- First search in a new backend (20 backends each way, in turn): 11.9 ms with the copy and 11.9 ms without
+  (quartiles 11.4 to 12.5 and 11.3 to 12.3); later searches 2.42 and 2.50 ms. Private memory (RssAnon) 11,996 kB
+  both ways; locked memory 2,312 kB both ways. In P145 the copy added about 25 ms to the first search and
+  4.8 MB of private memory; both are gone.
+- One backend, paired (two connections, one with the copy and one without, 40 rounds of 200 queries in turn;
+  server CPU a query from schedstat; median of the per-round ratios with quartiles):
+
+| cell | with copy | without | ratio (q1 to q3) | P145, shared copy |
+|---|---|---|---|---|
+| 1 in 10,000, exact | 269 µs | 347 | 0.80 (0.76 to 0.89) | 0.82 |
+| 1 in 1,000, exact | 387 | 429 | 0.88 (0.82 to 0.93) | 0.91 |
+| 1 in 1,000, exact, no read checks (no copy stored) | 332 | 342 | 0.99 (0.97 to 1.02) | 0.98 |
+| 1 in 100, 3,072 lists | 832 | 751 | 1.04 (0.95 to 1.21) | 0.99 |
+| the same, 80 rounds, again | 658 | 696 | 0.97 (0.89 to 1.01) | |
+| 1 in 100, exact | 971 | 949 | 0.98 (0.97 to 1.03) | 0.96 |
+| the same, 80 rounds, again | 882 | 938 | 0.97 (0.93 to 0.99) | |
+| all rows, recall 0.95 | 754 | 749 | 0.98 (0.95 to 1.03) | 0.98 |
+| all rows, recall 0.99 | 975 | 962 | 0.98 (0.97 to 1.02) | 0.99 |
+| all rows, 64 lists | 656 | 722 | 0.98 (0.94 to 1.01) | 1.01 |
+| halfvec, recall 0.99 | 1,036 | 1,031 | 0.99 (0.96 to 1.02) | 1.00 |
+| GloVe, recall 0.99 | 4,722 | 4,728 | 1.00 (0.95 to 1.05) | 1.03 |
+| all rows, exact (20 rounds of 25) | 21,727 | 21,490 | 1.03 (0.98 to 1.11) | 1.02 (own copy) |
+| halfvec, all rows, exact | 20,673 | 22,087 | 0.96 (0.92 to 0.99) | 0.98 (own copy) |
+| GloVe, all rows, exact | 77,684 | 78,176 | 1.01 (0.99 to 1.07) | 1.01 (own copy) |
+
+  The index without read checks has no copy, so its row is a test of the same code against itself: its 0.99
+  (0.97 to 1.02) is the noise of this method. The first run at 1 in 100 with 3,072 lists had wide quartiles;
+  80 rounds again gave 0.97. Exact searches of every list of cohere_1m_proven may cost a little more with the
+  copy: the paired median is 1.03 with q1 0.98, and in the check script's blocks (one connection a block, 60
+  queries) the blocks with the copy took 23.7 and 25.1 ms against 20.4 and 21.6 ms without. The halfvec index
+  shows the opposite (0.96), and P145 gave 1.02. This is not settled; the wider bounds keep a few more rows
+  at each level of such a search, which can cost more than the half-size basis saves.
+- Many clients (pgbench, prepared, 30 s a run, a random tenant of 1,000 a query; off, on, on, off; 2 repeats;
+  mean of 4 runs):
+
+| clients | no copy | copy in the cache | runs the copy won (of 4 pairs) | P145, shared copy |
+|---|---|---|---|---|
+| 8 | 6,343 | 6,403 (+0.9%) | 1 | +0.8% |
+| 32 | 5,418 | 5,719 (+5.5%) | 4 | -1.5% |
+| 64 | 4,822 | 5,248 (+8.8%) | 4 | +12% |
+
+  The clients run on the same 4 cores, so a 12% cut in server CPU gives less than 12% more queries a second.
+
+Storing the copy adds no REINDEX time that this test can see (54.1 s and 54.0 s on cohere_1m_proven; within
+2.2 s, 6%, on the others, with the session build faster on two).
+
+**Going back.** On a table of 20,000 rows (64 dimensions), an index built under the branch library was PROVEN10.
+With the session library (9e0845da) installed, its search failed with `ERROR: proven: not a proven segment, or
+one from another format version (pg_proven/5/...seg)` and the file was kept. After `REINDEX INDEX` the cache
+was PROVEN09, and the index gave the same 5 rows as a sequential scan. The four pg-fold indexes were REINDEXed
+under the session library too (times in the table above). The three with read checks are PROVEN09 again (cohere_1m_s_proven
+keeps the read checks its REINDEX gave it: 793,301,448 bytes), and the fourth is PROVEN08.
+
+**What it costs, in short.**
+- Every row's bound is a little wider: 0.2 to 0.7 more rows rechecked from the table a query on Cohere.
+- Exact searches of every list may be up to a few percent slower (above; not settled).
+- 0.8 MB more in each cache file at 768 dimensions (0.1%), and the same more locked memory in each backend
+  for each such index. A backend locks only up to RLIMIT_MEMLOCK (8 MB by default on this host) and pg_proven's
+  32 MB cap; with the copy, a backend locks the basis and the copy of about 3 Cohere-size indexes, not the
+  bases of 5. Past that it locks the basis alone (no copy), and past the limit it checks the basis at each
+  search, as before. This build locks the copy also when `proven.int16_basis` is off; locking it only when
+  the setting is on would remove that cost for users who turn the copy off.
+- An index without read checks (PROVEN08) gets no copy, so it loses P145's gain there (0.89 at 1 in 1,000 in
+  P145, 0.99 here). Storing the copy in those caches too, unchecked as their basis is, is possible.
+- A new format: going back from the branch needs a REINDEX of each index with read checks.
+- x86 with AVX2 only; elsewhere the f32 basis is used.
+
+**Verdict.** The cache-file version keeps P145's gain under tenant filters (0.80 at 1 in 10,000 and 0.88 at
+1 in 1,000 of a backend's CPU), gives the same exact answers and the same recall, and removes the first-search
+cost, the private memory and the shared file. At 32 and 64 clients it gives 5.5% and 8.8% more queries a
+second, and the copy won all 8 of those pairs. It costs a new format (REINDEX to go back), 0.8 MB more locked
+memory a backend for each 768-dimension index, and possibly a few percent on exact searches of every list. It
+stays on the experiment branches; whether to merge it is the user's decision.
+
+**Commits.** proven `303a74c` on `claude/int16-basis-experiment` (draft PR devanshuDesai/proven#3); pg_proven
+`2c693d0` on `claude/int16-basis-experiment` (draft PR devanshuDesai/pg_proven#3). The session branches are
+unchanged. Scripts in the session's scratch space: abi16p.py (paired), abi16c.py (pgbench), abi16f.py (first
+search), abi16.py (blocks and answers), pf146.sh (REINDEX and runs), rs146.sh (going back). Rows in log.tsv:
+`int16_block`, `int16_check`, `int16_paired`, `int16_clients3`, `int16_first` and `int16_reindex` with
+`build=2ae386ae-cache`.
