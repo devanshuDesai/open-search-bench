@@ -338,9 +338,9 @@ def test_records_and_server_logs_are_outside_spotlight():
 
     assert "--out /Volumes/ExternalData/exp/gate-wp/logs.noindex/writepath-insert-n.json " in _sh("insert", "n", "t9")
     assert pertask.LOGS == "/Volumes/ExternalData/exp/gate-wp/logs.noindex"
-    for script in ("pertask.sh", "writes.sh"):
+    for script, line in (("pertask.sh", "\nLOGS=${PERTASK_LOGS:-$G/logs.noindex} "), ("writes.sh", "\nLOGS=$G/logs.noindex\n")):
         text = open(os.path.join(os.path.dirname(SCRIPT), script)).read()
-        assert "\nLOGS=$G/logs.noindex\n" in text, script
+        assert line in text, script
 
 
 def test_release_paths_run_without_autovacuum():

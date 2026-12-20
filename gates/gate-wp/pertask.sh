@@ -11,13 +11,15 @@
 # --head-side t9 runs the baseline in HEAD's place (a dry run of the machinery before HEAD has the paths).
 # A group whose case has a measure twin (bench.releasepaths.TWINS: the free list release can't read) runs it once after n1: the
 # same case and schedule on HEAD's measure build; the judge holds the group missing without it (finding 17).
+# A run whose machine report (writepath.sh, bench.machine) says other processes used more than QUIET_CORES cores (default 0.6)
+# goes to logs.noindex/disturbed/ and runs again, QUIET_TRIES runs at most (default 3), the last kept (Task 10 U9).
 # --stage runs one stage only (aa, n1, n2, twin; default all). Records go to gate-wp/logs.noindex, the judge's table to
 # logs.noindex/pertask-<campaign>-<group>.txt. Merge-off paths pair HEAD with side t9, merge-on paths with W0 (side base). Each path's
 # tuple is its own (bench.pertask.TUPLE: K0 merge off, off,on,on,4 merge on, W0 run as off,on,off,4); there is no --tuple,
 # and the judge refuses a record of any other tuple (finding 14).
 set -e
 G=/Volumes/ExternalData/exp/gate-wp OSB=/Volumes/ExternalData/exp/osb-wp
-LOGS=$G/logs.noindex
+LOGS=${PERTASK_LOGS:-$G/logs.noindex} WRITEPATH=${PERTASK_WRITEPATH:-$G/writepath.sh}  # tests name a stub and its folder
 log() { echo "[$(date +%H:%M:%S)] $*"; }
 usage() { sed -n '3,17p' "$0"; exit 2; }
 [ $# -ge 2 ] || usage
@@ -36,13 +38,29 @@ while [ $# -gt 0 ]; do
 done
 case $STAGE in aa|n1|n2|twin|all) ;; *) usage ;; esac
 HEAD_BINARY=head@$GATE; [ $HEAD_SIDE = t9 ] && HEAD_BINARY=t9  # --head-side t9: a dry run with the baseline in HEAD's place
-UV="env UV_CACHE_DIR=/Volumes/ExternalData/XDG/uv-cache uv run --offline python -m bench.pertask"
+PY="env UV_CACHE_DIR=/Volumes/ExternalData/XDG/uv-cache uv run --offline python" UV="env UV_CACHE_DIR=/Volumes/ExternalData/XDG/uv-cache uv run --offline python -m bench.pertask"
 TAB=$(printf '\t')
+QUIET_CORES=${QUIET_CORES:-0.6} QUIET_TRIES=${QUIET_TRIES:-3}
+run_quiet() { # one writepath.sh call; a run the rest of the machine disturbed (writepath.sh's machine report: other processes
+  # over QUIET_CORES cores on average, bench.machine) goes to disturbed/ and runs again, QUIET_TRIES runs at most, the last kept
+  cmd=$1 name=$2 try=1
+  while :; do
+    sh $WRITEPATH "$@" > $LOGS/$name.run.log 2>&1 || return 1
+    m=$LOGS/writepath-$cmd-$name.machine.json
+    [ -f $m ] || { log "no machine report: $m"; return 1; }
+    (cd $OSB && $PY -m bench.machine --quiet $QUIET_CORES < $m) && return 0
+    if [ $try -ge $QUIET_TRIES ]; then log "disturbed in all $try tries, the last kept: $name $(cat $m)"; return 0; fi
+    log "disturbed, set aside and run again: $name $(cat $m)"
+    mkdir -p $LOGS/disturbed
+    for f in $LOGS/writepath-$cmd-$name.*; do /bin/mv "$f" "$LOGS/disturbed/try$try-${f##*/}"; done
+    try=$((try + 1))
+  done
+}
 run_stage() { # one stage's writepath.sh calls, in the order bench.pertask plan prints them
   (cd $OSB && $UV plan --group $group --stage $1 --campaign $campaign --gate $GATE --head-side $HEAD_SIDE ${SMOKE:+--smoke}) | while IFS=$TAB read -r cmd name side args; do
     log "$campaign $group $1: $cmd $name ($side)"
     # shellcheck disable=SC2086
-    sh $G/writepath.sh $cmd $name $side $args > $LOGS/$name.run.log 2>&1 || { log "FAILED: $name (see $LOGS/$name.run.log)"; exit 1; }
+    run_quiet $cmd $name $side $args || { log "FAILED: $name (see $LOGS/$name.run.log)"; exit 1; }
   done
 }
 judge() { # the judge's table, and its exit status (a pipe to tee would lose it)

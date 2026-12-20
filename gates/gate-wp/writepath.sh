@@ -105,5 +105,12 @@ CONF
 $B/pg_ctl -D $D -l $OUT.server.log -w start > /dev/null
 $B/psql -X -q -h localhost -p $PORT -d postgres -c "CREATE EXTENSION pg_bitbm25"
 log "bench.writepath $cmd $name: $BINARY ($(cat $P/wp.commit 2>/dev/null)) fsync=$FSYNC $args $*"
+# the rest of the machine across the client's run (bench.machine: other processes' CPU, the server's tree left out; vm_stat;
+# load, swap, free memory), in $OUT.machine.json; pertask.sh runs a disturbed run again (Task 10 U9)
+snap() { ps -A -o pid=,ppid=,time=,comm= > $OUT.ps$1; { vm_stat; sysctl vm.loadavg vm.swapusage; } > $OUT.vm$1; }
+snap 0; t0=$(python3 -c 'import time; print(time.time())')
 (cd $OSB && PG_BIN=$B PG_LOG=$OUT.server.log UV_CACHE_DIR=/Volumes/ExternalData/XDG/uv-cache uv run --offline python -m bench.writepath $args "$@") > $OUT.log 2>&1
-log "done: $OUT.json"
+snap 1; wall=$(python3 -c "import time; print(round(time.time() - $t0, 3))") pm=$(head -1 $D/postmaster.pid 2>/dev/null) || true
+(cd $OSB && UV_CACHE_DIR=/Volumes/ExternalData/XDG/uv-cache uv run --offline python -m bench.machine --ps0 $OUT.ps0 --ps1 $OUT.ps1 \
+  --vm0 $OUT.vm0 --vm1 $OUT.vm1 --wall $wall ${pm:+--exclude-tree $pm}) > $OUT.machine.json
+log "done: $OUT.json (machine: $(cat $OUT.machine.json))"
