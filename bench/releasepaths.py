@@ -88,12 +88,15 @@ def params(name: str | None, smoke: bool) -> dict:
     if name == "pending_flush_overflow":
         return {"need": {"flush": 20 if smoke else 40}, "batch": 50, "pool": 400 if smoke else 2000, "words": 440, "min_pages": 1000, "margin": 1.1}
     if name == "vacuum_noop":
-        # a no-op VACUUM takes about 85 us, and it sits 2-3% higher or lower for a whole server start, so the run's 20,000 are spread
-        # over 20 starts of 1,000; each start warms up first, since the first ~400 VACUUMs after the setup ran up to 120 us (Task 10 U9)
-        return {"need": {"vacuum": 20 if smoke else 20_000}, "rows": 2_000 if smoke else 20_000, "warmup": 2 if smoke else 500, "check_every": 5 if smoke else 100,
-                "starts": 1 if smoke else 20}
+        # a no-op VACUUM takes about 85 us, and its level moves 2-3% with the server start and with the machine's state over seconds,
+        # so the run's 80,000 are spread over 40 starts of 2,000 (about 20 s); each start warms up first, since the first ~400
+        # VACUUMs after the setup ran up to 120 us (Task 10 U9)
+        return {"need": {"vacuum": 20 if smoke else 80_000}, "rows": 2_000 if smoke else 20_000, "warmup": 2 if smoke else 500, "check_every": 5 if smoke else 100,
+                "starts": 1 if smoke else 40}
     if name in ("bulk_delete_warm", "bulk_delete_cold"):
-        return {"need": {"vacuum": 20 if smoke else 60}, "rows": 2_000 if smoke else 10_000, "deleted": 10, "pending": 1000}
+        # a VACUUM here is either fast (about 930 us) or slow (1,150-1,700 us, with the machine's memory pressure), and the p50 is
+        # the fast one while fewer than half the repetitions are slow: 180 (about 75 s) outlast a slow stretch (Task 10 U9)
+        return {"need": {"vacuum": 20 if smoke else 180}, "rows": 2_000 if smoke else 10_000, "deleted": 10, "pending": 1000}
     if name == "flush_concurrent":
         return {"need": {"flush": 30 if smoke else 1000}, "sessions": 4, "threshold": tuples.MIN_THRESHOLD, "words": 160, "pool": 400 if smoke else 2000,
                 "cap": 40_000 if smoke else 1_500_000, "pages": (1, 8)}

@@ -95,10 +95,11 @@ def test_vacuum_noop_generation_unchanged(monkeypatch):
 def test_vacuum_noop_spreads_its_vacuums_over_server_starts(monkeypatch):
     """Task 10 U9: a no-op VACUUM (about 85 us) sat 2-3% higher or lower for a whole server start: twenty backends of one start
     shared its level, so 100,000 VACUUMs on one start, or 20,000 over twenty backends of one, still read A/A noise 0.025-0.035
-    against tau 0.02, while twenty starts of 1,000 each read 0.013 (u9x-nooprs20). The first ~400 VACUUMs after the setup ran
-    up to 120 us, so each start warms up before it is timed. The case stops and starts its server between stretches."""
+    against tau 0.02. Twenty starts of 1,000 (8 s) read 0.013 and 0.022, the machine's state still moving whole runs; forty
+    starts of 2,000 (20 s) read 0.010 (u9x-noop40). The first ~400 VACUUMs after the setup ran up to 120 us, so each start
+    warms up before it is timed. The case stops and starts its server between stretches."""
     full = releasepaths.params("vacuum_noop", False)
-    assert full["starts"] >= 20 and full["warmup"] >= 400 and full["need"]["vacuum"] == 1000 * full["starts"]
+    assert full["starts"] >= 40 and full["warmup"] >= 400 and full["need"]["vacuum"] == 2000 * full["starts"]
     calls = []
     monkeypatch.setattr(releasepaths, "_pg_ctl", lambda *a: calls.append(a[0]))
     small = {**releasepaths.params("vacuum_noop", True), "need": {"vacuum": 20}, "starts": 4, "warmup": 3, "check_every": 5}
@@ -107,6 +108,16 @@ def test_vacuum_noop_spreads_its_vacuums_over_server_starts(monkeypatch):
     assert rec["invalid"] is None, rec["problems"]
     assert calls == ["stop", "start"] * 3
     assert len(rec["splits"]["vacuum"]) == 20 and [r["start"] for r in rec["evidence"]["reps"]] == [0, 1, 2, 3]
+
+
+def test_bulk_delete_runs_180_repetitions():
+    """Task 10 U9: a bulk delete's VACUUM takes either about 930 us or 1,150-1,700 us (the machine's memory pressure: page-ins
+    and decompressions in every run), and the run's p50 is the fast one only while fewer than half its repetitions are slow.
+    At 60 repetitions (22 s) a run could sit inside one slow stretch: the first run after an idle minute read p50 +30% in
+    three probes of three, and the A/A sets read 0.031 and over. At 180 (about 75 s) no stretch covered half a run, and the
+    A/A set read 0.0145 with mediaanalysisd busy for its last pair (u9x-bulk180)."""
+    for case in ("bulk_delete_warm", "bulk_delete_cold"):
+        assert releasepaths.params(case, False)["need"]["vacuum"] == 180
 
 
 @pytest.mark.parametrize("case", ["bulk_delete_warm", "bulk_delete_cold"])
