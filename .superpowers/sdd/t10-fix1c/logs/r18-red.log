@@ -1,0 +1,11 @@
+
+==================================== ERRORS ====================================
+____________________ ERROR collecting tests/test_writes.py _____________________
+tests/test_writes.py:657: in <module>
+    SAMPLES = [writes.ManifestSample(IDX, g, n) for g, n in ((10, 4), (13, 5), (15, 4), (17, 4), (19, 5))]
+               ^^^^^^^^^^^^^^^^^^^^^
+E   AttributeError: module 'bench.writes' has no attribute 'ManifestSample'
+=========================== short test summary info ============================
+ERROR tests/test_writes.py - AttributeError: module 'bench.writes' has no att...
+!!!!!!!!!!!!!!!!!!!! Interrupted: 1 error during collection !!!!!!!!!!!!!!!!!!!!
+1 error in 0.20s

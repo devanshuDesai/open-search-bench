@@ -61,10 +61,10 @@ The plan names them (plan lines 7077–7240). Five appear by name (two as test f
 
 | plan name | osb tests | status |
 |---|---|---|
-| accounting_negative_controls | test_writes.py::test_accounting_identity (its `gap` cases: missing lines, census, replay, a generation twice) | partial: no empty-trace-with-generation-change, no missing anchor line, no op id on two tables; the R18 accounting rewrite (anchors, kind=validate, -end fields) isn't done (fix 1's ledger line 711, item 1) |
-| accounting_positive_controls | test_writes.py::test_accounting_identity | partial (the same rewrite) |
-| accounting_census_exact | test_writes.py::test_accounting_identity (`match="census"`) | partial: no Δ = C ± 1 pair |
-| accounting_op_format | test_writes.py::test_accounting_reads_both_formats | partial: t9 and head line formats; no `3/17` or hex rejection |
+| accounting_negative_controls | test_writes.py::test_accounting_negative_controls (and test_accounting_identity's gaps) | exists (fix 1c, 47116ce): empty trace with generation 10 → 11, no census, unmatched sample, missing anchor, one op on two tables, a maintenance line naming another table, incomplete, a VACUUM swap outside its operation, track_counts off or a VACUUM in progress at an anchor |
+| accounting_positive_controls | test_writes.py::test_accounting_positive_controls | exists (fix 1c, 47116ce): two indexes, one op, Δcensus 1; 2 → 3 segments beside a concurrent INSERT; t/052's real main and rounds traces (tests/fixtures/r18) |
+| accounting_census_exact | test_writes.py::test_accounting_census_exact | exists (fix 1c, 47116ce): C9's history (Δ = committed ± 1 fails), an abort after cleanup-end ambiguous (real 052_cancelled trace), a two-index table traced once |
+| accounting_op_format | test_writes.py::test_accounting_op_format, test_trace_builders_print_the_engines_lines | exists (fix 1c, 47116ce): `3/17`, hex, negative and past-u64 ops, and a field past the last one the engine prints, make the trace incomplete; a swap line's op differing from its maintenance lines' (the lxid alone), a duplicate op and a VACUUM swap with op=0 are gaps; t9's maintenance line without table= is refused (test_accounting_reads_both_formats removed) |
 | outcomes_deterministic | test_ceiling.py::test_registry_control_rows_observers_and_reader_rows (row kind), test_summary.py::test_a_setting_is_needed_apart_from_observers, test_writepath_commands.py::test_outcomes_on_w0_reads_flushing_statements | partial: the row and its needs; the outcomes command's on-purpose schedule isn't asserted by name |
 | storage_row_all_sessions | test_ceiling.py::test_storage_row_reads_the_largest_session_and_a_missing_session_is_missing | exists |
 | ceiling_run_identities | test_ceiling.py (test_declared_identities_pass_and_choose_picks_the_tuple and the six after it, test_ceiling_members_come_from_records_with_identities), test_writes.py::test_a_writes_run_emits_the_ceilings_counters_and_identity, test_readerpaths.py::test_reader_release_emits_the_ceilings_counters_and_identity | exists |
@@ -75,7 +75,7 @@ The plan names them (plan lines 7077–7240). Five appear by name (two as test f
 | pertask_decisions | tests/test_pertask.py (module) | exists (name) |
 | observer_round_trips_matched | test_writes.py::test_observer_matrix (observe_txn against each binary's OBSERVERS) | exists, other name |
 | pressure_case_verified | test_readerpaths.py::test_pressure_and_fragmented_cases_carry_their_own_evidence, test_writepath_commands.py::test_script_pressure_case_has_its_own_buffers | exists, other name |
-| accounting_refused_merge_replay | none (no `refused=1` swap line in any test trace) | missing (the R18 rewrite) |
+| accounting_refused_merge_replay | test_writes.py::test_accounting_refused_merge_replay | exists (fix 1c, 47116ce): refused=1 swaps from t/051's log replay as no change; a refused swap claiming a change is a gap |
 | waits_publication_case | test_writes.py::test_waits_handshake (publication events), test_summary.py::test_publication_waits_w0_side_needs_no_merges | partial: the waits command's run of the publication case on both binaries isn't asserted |
 | observer_signatures | test_writes.py::test_observer_matrix (recorded fixtures, 3-column measure_mappings, measure_waits), test_writes.py::test_capture_needs_the_capture_columns, test_readerpaths.py::test_a_four_column_window_record_is_invalid, test_writepath_commands.py::test_scratch_server_signature_is_checked | exists, other names |
 | registry_new_rows | test_writes.py::test_observer_matrix, test_ceiling.py::test_registry_control_rows_observers_and_reader_rows | exists; the plan's text is superseded twice: W0m has no measure_extension_windows (review M7) and measure_publication_gate is a setting (item 5) |
