@@ -178,7 +178,7 @@ class SimConn:
         elif sql.startswith(("DROP TABLE", "CREATE TABLE")):
             if sql.startswith("DROP"):
                 t = Sim(s.binary, s.data_dir, s.ratio, s.capacity, s.merge_at, s.delay, s.cold_builds)
-                t.lock, t.shared_buffers = s.lock, s.shared_buffers
+                t.lock, t.shared_buffers, t.events = s.lock, s.shared_buffers, s.events  # a server's statement log outlives its tables
                 s.__dict__.update(t.__dict__)
         elif sql.startswith("INSERT INTO") and "unnest" in sql:
             self._count(s.insert(params[1]))

@@ -79,12 +79,15 @@ def params(name: str | None, smoke: bool) -> dict:
         # has reps x need of each, and its p99 is over 30,000 statements, not the 1,000 minimum: at 10 repetitions a run's p99 moved
         # 5-15% with one episode of the machine's; 30 keep the run's WAL (about 25 segments) under a checkpoint (Task 10 U9)
         return {"need": {"tail": 30, "new_page": 30} if smoke else {"tail": 1000, "new_page": 1000}, "reps": 2 if smoke else 30,
-                "cap": 1_500 if smoke else 15_000, "words": 440, "pool": 400 if smoke else 2000, "warmup": 20 if smoke else 200}
+                "cap": 1_500 if smoke else 15_000, "words": 440, "pool": 400 if smoke else 2000, "warmup": 20 if smoke else 200,
+                "wal_segments": 2 if smoke else 32}  # a run writes about 25 segments
     if name in ("flush_small", "flush_large"):
         small = name == "flush_small"
+        # flush_small writes about 26 WAL segments a run, made before it; flush_large writes several GB, more than making them
+        # first would be worth (Task 10 U9)
         return {"need": {"flush": (20 if small else 3) if smoke else 1000}, "cap": (40_000 if smoke else 400_000) if small else (30_000 if smoke else 5_000_000),
                 "threshold": tuples.MIN_THRESHOLD if small else 2_621_440, "words": 160, "pool": 400 if smoke else (2000 if small else 20_000),
-                "pages": (1, 8) if small else (65, None)}
+                "pages": (1, 8) if small else (65, None), "wal_segments": (2 if smoke else 32) if small else 0}
     if name == "pending_flush_overflow":
         return {"need": {"flush": 20 if smoke else 40}, "batch": 50, "pool": 400 if smoke else 2000, "words": 440, "min_pages": 1000, "margin": 1.1}
     if name == "vacuum_noop":
@@ -1301,8 +1304,19 @@ def case_fragmented_in_flight(ctx) -> dict:
     return run.record()
 
 
+def make_wal(ctx, segments: int) -> None:
+    """`segments` WAL segment files made, then recycled by a CHECKPOINT (writepath.sh keeps 2 GB for recycling and runs no other
+    checkpoint), so the case's statements reuse them as a running server does: a fresh cluster creates each segment it
+    writes into, and the statement that crossed into one paid for it, 17 ms to 2 s (Task 10 U9)."""
+    with ctx.connect("rp-wal") as c:
+        c.execute(f"DO $$ BEGIN FOR i IN 1..{segments} LOOP PERFORM pg_logical_emit_message(false, 'wp', 'x'); PERFORM pg_switch_wal(); END LOOP; END $$")
+        c.execute("CHECKPOINT")
+
+
 def run_case(ctx) -> dict:
     name = ctx.a.case
     if name not in CASES:
         raise SystemExit(f"release_paths --case {name!r}: one of {', '.join(sorted(CASES))}")
+    if ctx.p.get("wal_segments"):
+        make_wal(ctx, ctx.p["wal_segments"])
     return CASES[name](ctx)

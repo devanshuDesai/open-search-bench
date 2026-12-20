@@ -110,6 +110,19 @@ def test_vacuum_noop_spreads_its_vacuums_over_server_starts(monkeypatch):
     assert len(rec["splits"]["vacuum"]) == 20 and [r["start"] for r in rec["evidence"]["reps"]] == [0, 1, 2, 3]
 
 
+def test_flushing_cases_make_their_wal_before_timing(monkeypatch):
+    """Task 10 U9 (test_release_paths_run_without_checkpoints): flush_small and insert make their WAL segments, and a
+    CHECKPOINT recycles them, before any statement of the case."""
+    for case in ("flush_small", "insert"):
+        _, sim, rec = run(monkeypatch, case)
+        assert rec["invalid"] is None, rec["problems"]
+        first = [e for e in sim.events if e[0] == "rp-wal"]
+        assert [verb for _, verb, _ in first] == ["DO", "CHECKPOINT"] and "1..2 LOOP" in first[0][2]
+        assert sim.events[:2] == first, sim.events[:3]
+    assert releasepaths.params("flush_small", False)["wal_segments"] == releasepaths.params("insert", False)["wal_segments"] == 32
+    assert not releasepaths.params("flush_large", False)["wal_segments"]
+
+
 def test_bulk_delete_runs_180_repetitions():
     """Task 10 U9: a bulk delete's VACUUM takes either about 930 us or 1,150-1,700 us (the machine's memory pressure: page-ins
     and decompressions in every run), and the run's p50 is the fast one only while fewer than half its repetitions are slow.

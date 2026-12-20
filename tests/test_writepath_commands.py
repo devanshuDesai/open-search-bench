@@ -349,8 +349,19 @@ def test_release_paths_run_without_autovacuum():
     a bulk delete's DELETE, the timed VACUUM couldn't remove the deleted rows and excluded none (8 of 1,480 repetitions,
     on both sides, always 0 of 10). No release path times or needs autovacuum (their tables have it off), so their server
     runs without it; copy, which times autovacuum's clearing, keeps it."""
-    assert " autovacuum=off data=" in _sh("release_paths", "n", "t9", "--case", "bulk_delete_warm")
-    assert " autovacuum=on data=" in _sh("copy", "n", "t9")
+    assert " autovacuum=off " in _sh("release_paths", "n", "t9", "--case", "bulk_delete_warm")
+    assert " autovacuum=on " in _sh("copy", "n", "t9")
+
+
+def test_release_paths_run_without_checkpoints():
+    """Task 10 U9: a fresh cluster creates every WAL segment it writes into, and in flush_small the flush that crossed into a
+    new one took 17-20 ms against 5.3 (eight ordinals, the same in all ten runs) and up to 2 s when the drive was slow; made
+    and recycled before the run (releasepaths.make_wal), they went (u9x-fswal: p99 8-9.5 ms in quiet runs, against 17).
+    Recycling needs the WAL kept (min_wal_size 2GB), and a bulk delete's two WAL checkpoints a run raised its slow VACUUMs
+    from 24% to 37% while they ran: a release-path server runs no checkpoint but its last."""
+    assert " checkpoints=off " in _sh("release_paths", "n", "t9", "--case", "flush_small")
+    assert " checkpoints=on " in _sh("copy", "n", "t9")
+    assert "min_wal_size = 2GB\\nmax_wal_size = 32GB\\ncheckpoint_timeout = 1h" in open(SCRIPT).read()
 
 
 def test_script_pressure_case_has_its_own_buffers():

@@ -72,7 +72,13 @@ COMMIT=$(cat $P/wp.commit 2>/dev/null) || true
 # left the timed VACUUM nothing it could remove (Task 10 U9)
 AV=on
 [ $cmd = release_paths ] && AV=off
-[ -n "${WRITEPATH_DRY:-}" ] && { echo "$P $BINARY $TUPLE $args autovacuum=$AV data=$D"; exit 0; }  # the arguments, no server (tests)
+# checkpoints: none during a release_paths run (max_wal_size 32GB, checkpoint_timeout 1h), and 2 GB of WAL kept for recycling,
+# so a case can make its segments before timing (releasepaths: wal_segments): a fresh cluster creates every segment it
+# writes, and a flush that crossed into a new one took 17 ms to 2 s at the same ordinals in every run; a bulk delete's two
+# checkpoints a run raised its slow VACUUMs from 24% to 37% while they ran (Task 10 U9)
+CK=on
+[ $cmd = release_paths ] && CK=off
+[ -n "${WRITEPATH_DRY:-}" ] && { echo "$P $BINARY $TUPLE $args autovacuum=$AV checkpoints=$CK data=$D"; exit 0; }  # the arguments, no server (tests)
 [ -x $P/bin/postgres ] || { echo "no install at $P: setup.sh install $side${BUILD#release}"; exit 2; }
 mkdir -p $LOGS
 while [ -e /Volumes/ExternalData/quiet.lock ]; do log "waiting: quiet.lock"; sleep 30; done
@@ -102,6 +108,7 @@ autovacuum = $AV
 autovacuum_naptime = 1s
 log_autovacuum_min_duration = 0
 CONF
+[ $CK = off ] && printf 'min_wal_size = 2GB\nmax_wal_size = 32GB\ncheckpoint_timeout = 1h\n' >> $D/postgresql.conf
 $B/pg_ctl -D $D -l $OUT.server.log -w start > /dev/null
 $B/psql -X -q -h localhost -p $PORT -d postgres -c "CREATE EXTENSION pg_bitbm25"
 log "bench.writepath $cmd $name: $BINARY ($(cat $P/wp.commit 2>/dev/null)) fsync=$FSYNC $args $*"
