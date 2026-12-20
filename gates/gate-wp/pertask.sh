@@ -11,13 +11,13 @@
 # --head-side t9 runs the baseline in HEAD's place (a dry run of the machinery before HEAD has the paths).
 # A group whose case has a measure twin (bench.releasepaths.TWINS: the free list release can't read) runs it once after n1: the
 # same case and schedule on HEAD's measure build; the judge holds the group missing without it (finding 17).
-# --stage runs one stage only (aa, n1, n2, twin; default all). Records go to gate-wp/logs, the judge's table to
-# logs/pertask-<campaign>-<group>.txt. Merge-off paths pair HEAD with side t9, merge-on paths with W0 (side base). Each path's
+# --stage runs one stage only (aa, n1, n2, twin; default all). Records go to gate-wp/logs.noindex, the judge's table to
+# logs.noindex/pertask-<campaign>-<group>.txt. Merge-off paths pair HEAD with side t9, merge-on paths with W0 (side base). Each path's
 # tuple is its own (bench.pertask.TUPLE: K0 merge off, off,on,on,4 merge on, W0 run as off,on,off,4); there is no --tuple,
 # and the judge refuses a record of any other tuple (finding 14).
 set -e
 G=/Volumes/ExternalData/exp/gate-wp OSB=/Volumes/ExternalData/exp/osb-wp
-LOGS=$G/logs
+LOGS=$G/logs.noindex
 log() { echo "[$(date +%H:%M:%S)] $*"; }
 usage() { sed -n '3,17p' "$0"; exit 2; }
 [ $# -ge 2 ] || usage

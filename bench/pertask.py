@@ -33,7 +33,7 @@ from dataclasses import dataclass
 
 from . import readerpaths, releasepaths, tuples
 
-LOGS = "/Volumes/ExternalData/exp/gate-wp/logs"
+LOGS = "/Volumes/ExternalData/exp/gate-wp/logs.noindex"  # a *.noindex folder: Spotlight imported the records while runs were timed (U9)
 HEAD_BINARY = "head@T11"
 BASE_BINARY = {"t9": "t9", "base": "w0"}
 # Each path's tuple (a,r,m,t), by its baseline side. Merge-off paths: K0 on HEAD and t9 alike (ledger line 628). Merge-on paths: the merge-on

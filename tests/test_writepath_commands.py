@@ -319,6 +319,27 @@ def test_script_refuses_t9_measure_and_unknown_sides():
     _sh("nonsense", "n", "t9", expect=2)
 
 
+def test_script_data_directory_is_outside_spotlight():
+    """Task 10 U9: Spotlight indexes the external drive, and its importers (mds, mds_stores, corespotlightd) ran at up to
+    190% CPU on the drive's fresh data directories during timed runs (u9-machine.tsv); a folder named *.noindex is never
+    indexed, so each run's cluster lives in one and the four performance cores are left to the run."""
+    line = _sh("insert", "n", "t9", "--tuple", "off,off,off,4")
+    assert line.endswith(" data=/Volumes/ExternalData/exp/gate-wp/data-writepath-n.noindex"), line
+
+
+def test_records_and_server_logs_are_outside_spotlight():
+    """Task 10 U9: Spotlight imported each run's JSON record and server log under gate-wp/logs (corespotlightd at 290% CPU
+    a minute after a run, while the next one was timed); the records live in logs.noindex, which the scripts and the
+    judge all name (gate-wp/logs is left as a link to it for older paths)."""
+    from bench import pertask
+
+    assert "--out /Volumes/ExternalData/exp/gate-wp/logs.noindex/writepath-insert-n.json " in _sh("insert", "n", "t9")
+    assert pertask.LOGS == "/Volumes/ExternalData/exp/gate-wp/logs.noindex"
+    for script in ("pertask.sh", "writes.sh"):
+        text = open(os.path.join(os.path.dirname(SCRIPT), script)).read()
+        assert "\nLOGS=$G/logs.noindex\n" in text, script
+
+
 def test_script_pressure_case_has_its_own_buffers():
     text = open(SCRIPT).read()
     assert '[ "$CASE" = pressure ] && SB=16MB' in text and "shared_buffers = $SB" in text

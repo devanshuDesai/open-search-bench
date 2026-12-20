@@ -19,7 +19,7 @@
 #   given on both sides (it maps each neighbour for W0 itself).
 set -e
 G=/Volumes/ExternalData/exp/gate-wp OSB=/Volumes/ExternalData/exp/osb-wp
-LOGS=$G/logs
+LOGS=$G/logs.noindex  # outside Spotlight, as each run's cluster (Task 10 U9)
 L=/Volumes/ExternalData/bench.lock
 PORT=29706
 COMMANDS="insert update upsert firstuse sparse copy build static policy vacuum widevacuum waits outcomes neighbours concurrent disk extending_readers reader_release cold_race release_paths"
@@ -58,14 +58,16 @@ case ${BASE_REUSE:-} in ''|on|off) ;; *) usage ;; esac
 if [ $side = base ] && [ -n "$TUPLE" ] && [ $cmd != neighbours ]; then
   TUPLE=$(echo "$TUPLE" | awk -F, -v r="${BASE_REUSE:-}" '{ print "off," (r != "" ? r : $2) ",off," $4 }')
 fi
-B=$P/bin D=$G/data-writepath-$name OUT=$LOGS/writepath-$cmd-$name
+# the cluster's folder is named *.noindex: Spotlight indexes the drive, and its importers took up to 190% CPU on each run's
+# fresh cluster while the run was timed (Task 10 U9)
+B=$P/bin D=$G/data-writepath-$name.noindex OUT=$LOGS/writepath-$cmd-$name
 args="$cmd --dsn postgresql://localhost:$PORT/postgres --out $OUT.json --binary $BINARY"
 [ -n "$TUPLE" ] && args="$args --tuple $TUPLE"
 [ -n "$CASE" ] && args="$args --case $CASE"
 [ -n "$SMOKE" ] && args="$args --smoke"
 COMMIT=$(cat $P/wp.commit 2>/dev/null) || true
 [ -n "$COMMIT" ] && args="$args --commit $COMMIT"
-[ -n "${WRITEPATH_DRY:-}" ] && { echo "$P $BINARY $TUPLE $args"; exit 0; }  # the arguments, no server (tests)
+[ -n "${WRITEPATH_DRY:-}" ] && { echo "$P $BINARY $TUPLE $args data=$D"; exit 0; }  # the arguments, no server (tests)
 [ -x $P/bin/postgres ] || { echo "no install at $P: setup.sh install $side${BUILD#release}"; exit 2; }
 mkdir -p $LOGS
 while [ -e /Volumes/ExternalData/quiet.lock ]; do log "waiting: quiet.lock"; sleep 30; done

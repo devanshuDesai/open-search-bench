@@ -15,7 +15,7 @@
 #   the tuple's unless BASE_REUSE=on|off names the other W0 baseline, as writepath.sh and gate.sh
 set -e
 G=/Volumes/ExternalData/exp/gate-wp OSB=/Volumes/ExternalData/exp/osb-wp
-LOGS=$G/logs
+LOGS=$G/logs.noindex
 L=/Volumes/ExternalData/bench.lock
 PORT=29708 SPORT=29709
 log() { echo "[$(date +%H:%M:%S)] $*"; }
