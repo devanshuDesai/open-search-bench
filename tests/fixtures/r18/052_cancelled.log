@@ -1,0 +1,87 @@
+2026-12-20 00:11:49.969 PST [95374] 052_segment_accounting.pl LOG:  statement: CREATE INDEX tr_idx ON tr USING bitbm25 (body) WITH (max_mutable_segment_size = 131072, pending_analyzed = false)
+2026-12-20 00:11:49.974 PST [95374] 052_segment_accounting.pl LOG:  bitbm25 manifest claim: index=21444 incarnation=11727536692126436044 generation=2 pages=2-2 holds=1 free_scans=1 pre_extended=0 hold_extended=1 max_hold_extended=1 lsn=0/00000000
+2026-12-20 00:11:49.974 PST [95374] 052_segment_accounting.pl STATEMENT:  CREATE INDEX tr_idx ON tr USING bitbm25 (body) WITH (max_mutable_segment_size = 131072, pending_analyzed = false)
+2026-12-20 00:11:49.974 PST [95374] 052_segment_accounting.pl LOG:  bitbm25 swap: index=21444 incarnation=11727536692126436044 generation=2 lsn=0/00000000 kind=schema who=other op=0 before=0 added=0 removed=0 manifest_claim_lsn=0/00000000 refused=0
+2026-12-20 00:11:49.974 PST [95374] 052_segment_accounting.pl STATEMENT:  CREATE INDEX tr_idx ON tr USING bitbm25 (body) WITH (max_mutable_segment_size = 131072, pending_analyzed = false)
+2026-12-20 00:11:50.250 PST [95374] 052_segment_accounting.pl LOG:  bitbm25 manifest claim: index=21444 incarnation=11727536692126436044 generation=3 pages=131-131 holds=1 free_scans=1 pre_extended=0 hold_extended=1 max_hold_extended=1 lsn=0/00000000
+2026-12-20 00:11:50.250 PST [95374] 052_segment_accounting.pl STATEMENT:  CREATE INDEX tr_idx ON tr USING bitbm25 (body) WITH (max_mutable_segment_size = 131072, pending_analyzed = false)
+2026-12-20 00:11:50.251 PST [95374] 052_segment_accounting.pl LOG:  bitbm25 swap: index=21444 incarnation=11727536692126436044 generation=3 lsn=0/00000000 kind=add who=other op=0 before=0 added=1 removed=0 manifest_claim_lsn=0/00000000 refused=0
+2026-12-20 00:11:50.251 PST [95374] 052_segment_accounting.pl STATEMENT:  CREATE INDEX tr_idx ON tr USING bitbm25 (body) WITH (max_mutable_segment_size = 131072, pending_analyzed = false)
+2026-12-20 00:11:50.260 PST [95382] 052_segment_accounting.pl LOG:  statement: SELECT 'tr'::regclass::oid
+2026-12-20 00:11:50.267 PST [95384] 052_segment_accounting.pl LOG:  statement: SELECT 'tr_idx'::regclass::oid
+2026-12-20 00:11:50.275 PST [95386] 052_segment_accounting.pl LOG:  statement: DELETE FROM tr WHERE id > 12000
+2026-12-20 00:11:50.290 PST [95388] 052_segment_accounting.pl LOG:  statement: SELECT count(*) FROM pg_stat_progress_vacuum
+2026-12-20 00:11:50.301 PST [95390] 052_segment_accounting.pl LOG:  statement: SELECT count(*) FROM pg_stat_activity WHERE state <> 'idle' AND pid <> pg_backend_pid() AND backend_type = 'client backend'
+2026-12-20 00:11:50.313 PST [95392] 052_segment_accounting.pl LOG:  statement: SHOW track_counts
+2026-12-20 00:11:50.320 PST [95394] 052_segment_accounting.pl LOG:  statement: SELECT * FROM bitbm25.measure_anchor('tr_idx'::regclass, 'start')
+2026-12-20 00:11:50.323 PST [95394] 052_segment_accounting.pl LOG:  bitbm25 anchor: label=start index=21444 incarnation=-6719207381583115572 generation=3 segments=1
+2026-12-20 00:11:50.323 PST [95394] 052_segment_accounting.pl STATEMENT:  SELECT * FROM bitbm25.measure_anchor('tr_idx'::regclass, 'start')
+2026-12-20 00:11:50.330 PST [95396] 052_segment_accounting.pl LOG:  statement: SELECT pg_stat_clear_snapshot();
+2026-12-20 00:11:50.330 PST [95396] 052_segment_accounting.pl LOG:  statement: SELECT vacuum_count + autovacuum_count FROM pg_stat_all_tables WHERE relid = 'tr'::regclass
+2026-12-20 00:11:50.346 PST [95398] 052_segment_accounting.pl LOG:  statement: ;
+2026-12-20 00:11:50.346 PST [95398] 052_segment_accounting.pl LOG:  statement: SELECT injection_points_set_local()
+	;
+2026-12-20 00:11:50.347 PST [95398] 052_segment_accounting.pl LOG:  statement: SELECT pg_backend_pid()
+	;
+2026-12-20 00:11:50.347 PST [95398] 052_segment_accounting.pl LOG:  statement: BEGIN;
+2026-12-20 00:11:50.347 PST [95398] 052_segment_accounting.pl LOG:  statement: LOCK TABLE tr IN ACCESS SHARE MODE
+	;
+2026-12-20 00:11:50.355 PST [95400] 052_segment_accounting.pl LOG:  statement: ;
+2026-12-20 00:11:50.356 PST [95400] 052_segment_accounting.pl LOG:  statement: SELECT injection_points_set_local()
+	;
+2026-12-20 00:11:50.357 PST [95400] 052_segment_accounting.pl LOG:  statement: SELECT pg_backend_pid()
+	;
+2026-12-20 00:11:50.357 PST [95400] 052_segment_accounting.pl LOG:  statement: VACUUM tr;
+2026-12-20 00:11:50.361 PST [95400] 052_segment_accounting.pl LOG:  bitbm25 maintenance: index=21444 table=21437 op=85899345941 kind=vacuum phase=start generation=3 segments=1
+2026-12-20 00:11:50.361 PST [95400] 052_segment_accounting.pl CONTEXT:  while vacuuming index "tr_idx" of relation "public.tr"
+2026-12-20 00:11:50.361 PST [95400] 052_segment_accounting.pl STATEMENT:  VACUUM tr;
+2026-12-20 00:11:50.362 PST [95400] 052_segment_accounting.pl LOG:  bitbm25 maintenance: index=21444 table=21437 op=85899345941 kind=vacuum phase=bulkdelete-start generation=3 segments=1
+2026-12-20 00:11:50.362 PST [95400] 052_segment_accounting.pl CONTEXT:  while vacuuming index "tr_idx" of relation "public.tr"
+2026-12-20 00:11:50.362 PST [95400] 052_segment_accounting.pl STATEMENT:  VACUUM tr;
+2026-12-20 00:11:50.366 PST [95400] 052_segment_accounting.pl LOG:  bitbm25 manifest claim: index=21444 incarnation=11727536692126436044 generation=4 pages=69-69 holds=1 free_scans=1 pre_extended=0 hold_extended=0 max_hold_extended=0 lsn=0/0CB96728
+2026-12-20 00:11:50.366 PST [95400] 052_segment_accounting.pl CONTEXT:  while vacuuming index "tr_idx" of relation "public.tr"
+2026-12-20 00:11:50.366 PST [95400] 052_segment_accounting.pl STATEMENT:  VACUUM tr;
+2026-12-20 00:11:50.367 PST [95400] 052_segment_accounting.pl LOG:  bitbm25 swap: index=21444 incarnation=11727536692126436044 generation=4 lsn=0/0CB968C0 kind=exclusions who=vacuum op=85899345941 before=1 added=0 removed=0 manifest_claim_lsn=0/0CB96728 refused=0
+2026-12-20 00:11:50.367 PST [95400] 052_segment_accounting.pl CONTEXT:  while vacuuming index "tr_idx" of relation "public.tr"
+2026-12-20 00:11:50.367 PST [95400] 052_segment_accounting.pl STATEMENT:  VACUUM tr;
+2026-12-20 00:11:50.367 PST [95400] 052_segment_accounting.pl LOG:  bitbm25 maintenance: index=21444 table=21437 op=85899345941 kind=vacuum phase=bulkdelete-end generation=4 segments=1 num_pages=132 num_index_tuples=12000 estimated_count=false tuples_removed=18000 pages_free=0
+2026-12-20 00:11:50.367 PST [95400] 052_segment_accounting.pl CONTEXT:  while vacuuming index "tr_idx" of relation "public.tr"
+2026-12-20 00:11:50.367 PST [95400] 052_segment_accounting.pl STATEMENT:  VACUUM tr;
+2026-12-20 00:11:50.367 PST [95400] 052_segment_accounting.pl LOG:  bitbm25 maintenance: index=21444 table=21437 op=85899345941 kind=vacuum phase=cleanup-start generation=4 segments=1
+2026-12-20 00:11:50.367 PST [95400] 052_segment_accounting.pl CONTEXT:  while cleaning up index "tr_idx" of relation "public.tr"
+2026-12-20 00:11:50.367 PST [95400] 052_segment_accounting.pl STATEMENT:  VACUUM tr;
+2026-12-20 00:11:50.367 PST [95402] 052_segment_accounting.pl LOG:  statement: SELECT count(*) = 1 FROM pg_stat_activity WHERE pid = 95400 AND wait_event = 'VacuumTruncate'
+2026-12-20 00:11:50.389 PST [95404] 052_segment_accounting.pl LOG:  statement: SELECT count(*) = 1 FROM pg_stat_activity WHERE pid = 95400 AND wait_event = 'VacuumTruncate'
+2026-12-20 00:11:50.412 PST [95406] 052_segment_accounting.pl LOG:  statement: SELECT count(*) = 1 FROM pg_stat_activity WHERE pid = 95400 AND wait_event = 'VacuumTruncate'
+2026-12-20 00:11:50.432 PST [95408] 052_segment_accounting.pl LOG:  statement: SELECT count(*) = 1 FROM pg_stat_activity WHERE pid = 95400 AND wait_event = 'VacuumTruncate'
+2026-12-20 00:11:50.449 PST [95400] 052_segment_accounting.pl LOG:  bitbm25 manifest claim: index=21444 incarnation=11727536692126436044 generation=5 pages=135-135 holds=1 free_scans=1 pre_extended=0 hold_extended=1 max_hold_extended=1 lsn=0/0CBDB668
+2026-12-20 00:11:50.449 PST [95400] 052_segment_accounting.pl CONTEXT:  while cleaning up index "tr_idx" of relation "public.tr"
+2026-12-20 00:11:50.449 PST [95400] 052_segment_accounting.pl STATEMENT:  VACUUM tr;
+2026-12-20 00:11:50.450 PST [95400] 052_segment_accounting.pl LOG:  bitbm25 swap: index=21444 incarnation=11727536692126436044 generation=5 lsn=0/0CBDB870 kind=merge who=vacuum op=85899345941 before=1 added=1 removed=1 manifest_claim_lsn=0/0CBDB668 refused=0
+2026-12-20 00:11:50.450 PST [95400] 052_segment_accounting.pl CONTEXT:  while cleaning up index "tr_idx" of relation "public.tr"
+2026-12-20 00:11:50.450 PST [95400] 052_segment_accounting.pl STATEMENT:  VACUUM tr;
+2026-12-20 00:11:50.450 PST [95400] 052_segment_accounting.pl LOG:  bitbm25 manifest claim: index=21444 incarnation=11727536692126436044 generation=6 pages=96-96 holds=1 free_scans=1 pre_extended=0 hold_extended=0 max_hold_extended=0 lsn=0/0CBDB8C0
+2026-12-20 00:11:50.450 PST [95400] 052_segment_accounting.pl CONTEXT:  while cleaning up index "tr_idx" of relation "public.tr"
+2026-12-20 00:11:50.450 PST [95400] 052_segment_accounting.pl STATEMENT:  VACUUM tr;
+2026-12-20 00:11:50.450 PST [95400] 052_segment_accounting.pl LOG:  bitbm25 swap: index=21444 incarnation=11727536692126436044 generation=6 lsn=0/0CBDBAD0 kind=recycle who=vacuum op=85899345941 before=1 added=0 removed=0 manifest_claim_lsn=0/0CBDB8C0 refused=0
+2026-12-20 00:11:50.450 PST [95400] 052_segment_accounting.pl CONTEXT:  while cleaning up index "tr_idx" of relation "public.tr"
+2026-12-20 00:11:50.450 PST [95400] 052_segment_accounting.pl STATEMENT:  VACUUM tr;
+2026-12-20 00:11:50.450 PST [95400] 052_segment_accounting.pl LOG:  bitbm25 maintenance: index=21444 table=21437 op=85899345941 kind=vacuum phase=cleanup-end generation=6 segments=1 num_pages=136 num_index_tuples=12000 estimated_count=false tuples_removed=18000 pages_free=38
+2026-12-20 00:11:50.450 PST [95400] 052_segment_accounting.pl CONTEXT:  while cleaning up index "tr_idx" of relation "public.tr"
+2026-12-20 00:11:50.450 PST [95400] 052_segment_accounting.pl STATEMENT:  VACUUM tr;
+2026-12-20 00:11:50.454 PST [95414] 052_segment_accounting.pl LOG:  statement: SELECT count(*) = 1 FROM pg_stat_activity WHERE pid = 95400 AND wait_event = 'VacuumTruncate'
+2026-12-20 00:11:50.466 PST [95417] 052_segment_accounting.pl LOG:  statement: SELECT pg_cancel_backend(95400)
+2026-12-20 00:11:50.467 PST [95400] 052_segment_accounting.pl ERROR:  canceling statement due to user request
+2026-12-20 00:11:50.467 PST [95400] 052_segment_accounting.pl CONTEXT:  while truncating relation "public.tr" to 65 blocks
+2026-12-20 00:11:50.467 PST [95400] 052_segment_accounting.pl STATEMENT:  VACUUM tr;
+2026-12-20 00:11:50.467 PST [95400] 052_segment_accounting.pl LOG:  bitbm25 maintenance: index=21444 table=21437 op=85899345941 kind=vacuum phase=abort generation=6 segments=1
+2026-12-20 00:11:50.468 PST [95400] 052_segment_accounting.pl LOG:  statement: SELECT 'finished'
+	;
+2026-12-20 00:11:50.468 PST [95398] 052_segment_accounting.pl LOG:  statement: COMMIT
+	;
+2026-12-20 00:11:50.476 PST [95420] 052_segment_accounting.pl LOG:  statement: SELECT count(*) FROM pg_stat_progress_vacuum
+2026-12-20 00:11:50.491 PST [95422] 052_segment_accounting.pl LOG:  statement: SELECT count(*) FROM pg_stat_activity WHERE state <> 'idle' AND pid <> pg_backend_pid() AND backend_type = 'client backend'
+2026-12-20 00:11:50.508 PST [95426] 052_segment_accounting.pl LOG:  statement: SHOW track_counts
+2026-12-20 00:11:50.522 PST [95429] 052_segment_accounting.pl LOG:  statement: SELECT * FROM bitbm25.measure_anchor('tr_idx'::regclass, 'end')
+2026-12-20 00:11:50.525 PST [95429] 052_segment_accounting.pl LOG:  bitbm25 anchor: label=end index=21444 incarnation=-6719207381583115572 generation=6 segments=1
+2026-12-20 00:11:50.525 PST [95429] 052_segment_accounting.pl STATEMENT:  SELECT * FROM bitbm25.measure_anchor('tr_idx'::regclass, 'end')

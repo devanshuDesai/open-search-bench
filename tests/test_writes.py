@@ -5,6 +5,7 @@ index, the sampler and the container's sequence), without a server or Docker."""
 import contextlib
 import json
 import math
+import pathlib
 import time
 from typing import ClassVar
 
@@ -577,85 +578,355 @@ def test_waiting_inserts():
     assert all(x.waits is None for x in out) and not any("measure_waits" in s for s in c.log)
 
 
-# trace lines as Postgres logs them (log_line_prefix included)
-P = "2026-12-16 10:00:00.000 PST [4242] LOG:  "
+# ---- R18: the swap trace between two anchors, reconciled with the census (writes.accounting) ----
+# The synthetic lines below print what the engine prints at piece-wp (maintenance.rs:127, measure.rs:636 and :1049, the
+# anchor's incarnation as an i64); test_trace_builders_print_the_engines_lines holds them to the real lines in
+# tests/fixtures/r18, which extract.py cuts from the engine's GREEN TAP run t10-tf-run18b and names.
+
+P = "2026-12-16 10:00:00.000 PST [4242] LOG:  "  # log_line_prefix's default, as the gate's servers log
+IDX, TBL = 16401, 16400
+FIXTURES = pathlib.Path(__file__).parent / "fixtures" / "r18"
 
 
-def swap(g, kind, who, op, before, added=0, removed=0, index=16401, inc=1):
-    return f"{P}bitbm25 swap: index={index} incarnation={inc} generation={g} lsn=0/{g:X}00 kind={kind} who={who} op={op} before={before} added={added} removed={removed} manifest_claim_lsn=0/{g:X}00 refused=0"
+def op(k):
+    """An op id as the engine makes one: (procNumber << 32) | lxid."""
+    return (7 << 32) | k
 
 
-def maint(op, phase, g, n, kind="vacuum", index=16401, table=16400):
-    # head's format (Task 10): the table after the index
-    return f"{P}bitbm25 maintenance: index={index} table={table} op={op} kind={kind} phase={phase} generation={g} segments={n}"
+def swap(g, kind, who, o, before, added=0, removed=0, index=IDX, inc=1, refused=0):
+    return (f"{P}bitbm25 swap: index={index} incarnation={inc} generation={g} lsn=0/{g:X}00 kind={kind} who={who} op={o} before={before} "
+            f"added={added} removed={removed} manifest_claim_lsn=0/{g:X}00 refused={refused}")
+
+
+def maint(o, phase, g, n, kind="vacuum", index=IDX, table=TBL):
+    returned = " num_pages=10 num_index_tuples=100 estimated_count=false tuples_removed=4 pages_free=0" if phase.endswith("-end") else ""
+    return f"{P}bitbm25 maintenance: index={index} table={table} op={o} kind={kind} phase={phase} generation={g} segments={n}{returned}"
+
+
+def anchor_line(label, g, n, index=IDX, inc=1):
+    return f"{P}bitbm25 anchor: label={label} index={index} incarnation={inc - 2**64 if inc >= 2**63 else inc} generation={g} segments={n}"
+
+
+def tracked(before=0, after=0, indexes=(IDX,), table=TBL):
+    """One table, its tracked bitbm25 indexes and its census at the start and end anchors (track_counts on, quiescent)."""
+    return {table: writes.Tracked(tuple(indexes), writes.Census(before, "on", False), writes.Census(after, "on", False))}
+
+
+def account(lines, samples=(), tables=None):
+    return writes.accounting(list(lines), list(samples), tracked() if tables is None else tables)
+
+
+def gap(match, lines, samples=(), tables=None):
+    with pytest.raises(writes.TraceGap, match="trace_gaps_detected: .*" + re.escape(match)):
+        account(lines, samples, tables)
+
+
+def fixture(name):
+    return (FIXTURES / name).read_text().splitlines()
 
 
 def trace():
+    """Three VACUUM shapes (two bulk deletes; cleanup only; ordinary), a zero-swap VACUUM, a validation pass and an abort, with
+    inserters between: generation 10 (4 segments) to 19 (5). Four VACUUMs committed."""
     return [
+        anchor_line("start", 10, 4),
         # op 1: two bulk deletes, a flush and a merge in cleanup
-        maint(1, "start", 10, 4), maint(1, "bulkdelete-start", 10, 4), swap(11, "exclusions", "vacuum", 1, 4), maint(1, "bulkdelete-end", 11, 4),
-        maint(1, "bulkdelete-start", 11, 4), swap(12, "exclusions", "vacuum", 1, 4), maint(1, "bulkdelete-end", 12, 4),
-        maint(1, "cleanup-start", 12, 4), swap(13, "flush", "vacuum", 1, 4, added=1), swap(14, "merge", "vacuum", 1, 5, added=1, removed=3),
-        maint(1, "cleanup-end", 14, 3), maint(1, "end", 14, 3),
+        maint(op(1), "start", 10, 4), maint(op(1), "bulkdelete-start", 10, 4), swap(11, "exclusions", "vacuum", op(1), 4),
+        maint(op(1), "bulkdelete-end", 11, 4), maint(op(1), "bulkdelete-start", 11, 4), swap(12, "exclusions", "vacuum", op(1), 4),
+        maint(op(1), "bulkdelete-end", 12, 4), maint(op(1), "cleanup-start", 12, 4), swap(13, "flush", "vacuum", op(1), 4, added=1),
+        swap(14, "merge", "vacuum", op(1), 5, added=1, removed=3), maint(op(1), "cleanup-end", 14, 3), maint(op(1), "end", 14, 3),
         # inserters between
         swap(15, "flush", "inserter", 0, 3, added=1), swap(16, "flush", "inserter", 0, 4, added=1),
         # op 2: cleanup only (no bulk delete)
-        maint(2, "start", 16, 5), maint(2, "cleanup-start", 16, 5), swap(17, "merge", "vacuum", 2, 5, added=1, removed=2), maint(2, "cleanup-end", 17, 4),
-        maint(2, "end", 17, 4),
+        maint(op(2), "start", 16, 5), maint(op(2), "cleanup-start", 16, 5), swap(17, "merge", "vacuum", op(2), 5, added=1, removed=2),
+        maint(op(2), "cleanup-end", 17, 4), maint(op(2), "end", 17, 4),
         # op 3: ordinary, one bulk delete
-        maint(3, "start", 17, 4), maint(3, "bulkdelete-start", 17, 4), swap(18, "exclusions", "vacuum", 3, 4), maint(3, "bulkdelete-end", 18, 4),
-        maint(3, "cleanup-start", 18, 4), maint(3, "cleanup-end", 18, 4), maint(3, "end", 18, 4),
+        maint(op(3), "start", 17, 4), maint(op(3), "bulkdelete-start", 17, 4), swap(18, "exclusions", "vacuum", op(3), 4),
+        maint(op(3), "bulkdelete-end", 18, 4), maint(op(3), "cleanup-start", 18, 4), maint(op(3), "cleanup-end", 18, 4), maint(op(3), "end", 18, 4),
         # op 4: a VACUUM with no swap at all
-        maint(4, "start", 18, 4), maint(4, "cleanup-start", 18, 4), maint(4, "cleanup-end", 18, 4), maint(4, "end", 18, 4),
-        # op 5: CREATE INDEX CONCURRENTLY's validation pass: its flush counts, it's no VACUUM
-        maint(5, "start", 18, 4, kind="validate"), swap(19, "flush", "vacuum", 5, 4, added=1), maint(5, "end", 19, 5, kind="validate"),
-        # op 6: a VACUUM that aborted
-        maint(6, "start", 19, 5), maint(6, "abort", 19, 5),
+        maint(op(4), "start", 18, 4), maint(op(4), "cleanup-start", 18, 4), maint(op(4), "cleanup-end", 18, 4), maint(op(4), "end", 18, 4),
+        # op 5: CREATE INDEX CONCURRENTLY's validation pass: its flush counts, it is no VACUUM, it ends at its bulk delete
+        maint(op(5), "start", 18, 4, kind="validate"), maint(op(5), "bulkdelete-start", 18, 4, kind="validate"),
+        swap(19, "flush", "vacuum", op(5), 4, added=1), maint(op(5), "bulkdelete-end", 19, 5, kind="validate"), maint(op(5), "end", 19, 5, kind="validate"),
+        # op 6: a VACUUM that aborted in its first bulk delete
+        maint(op(6), "start", 19, 5), maint(op(6), "bulkdelete-start", 19, 5), maint(op(6), "abort", 19, 5),
+        anchor_line("end", 19, 5),
     ]
 
 
-def ticks(over=None):
-    over = over or {}
-    rows = [(0.0, 10, 4, 0), (1.0, 13, 5, 0), (2.0, 15, 4, 1), (3.0, 17, 4, 2), (4.0, 19, 5, 4)]
-    return [writes.Tick(t=t, size=0, generation=g, manifest_segments=over.get(t, s), vacuums=v) for t, g, s, v in rows]
-
-
-def test_accounting_reads_both_formats():
-    """t9 logs no `table=` and no `refused=`; Task 10's head logs both: the accounting is the same."""
-    head = trace()
-    t9 = [line.replace(" table=16400", "").replace(" refused=0", "") for line in head]
-    assert t9 != head
-    key = lambda ops: [(o.op, o.kind, o.start_segments, o.added, o.merged_away, o.end_segments, o.bulk_deletes, o.ended) for o in ops]
-    assert key(writes.accounting(t9, ticks())) == key(writes.accounting(head, ticks()))
+SAMPLES = [writes.ManifestSample(IDX, g, n) for g, n in ((10, 4), (13, 5), (15, 4), (17, 4), (19, 5))]
+T4 = tracked(0, 4)  # the four committed VACUUMs of trace()
 
 
 def test_accounting_identity():
-    ops = writes.accounting(trace(), ticks())
-    got = {o.op: (o.kind, o.start_segments, o.added, o.merged_away, o.end_segments, o.bulk_deletes, o.ended) for o in ops}
-    assert got == {1: ("vacuum", 4, 1, 2, 3, 2, "end"), 2: ("vacuum", 5, 0, 1, 4, 0, "end"), 3: ("vacuum", 4, 0, 0, 4, 1, "end"),
-                   4: ("vacuum", 4, 0, 0, 4, 0, "end"), 5: ("validate", 4, 1, 0, 5, 0, "end"), 6: ("vacuum", 5, 0, 0, None, 0, "abort")}
-    for o in ops:  # C_end = C_start + added by flushes - (inputs removed - outputs added) by merges
-        if o.end_segments is not None:
-            assert o.end_segments == o.start_segments + o.added - o.merged_away
-
-    def gap(lines, tk=None, match=""):
-        with pytest.raises(writes.TraceGap, match="trace_gaps_detected" + (".*" + match if match else "")):
-            writes.accounting(lines, tk or ticks())
-
+    """R18's terms by hand (plan Task 10, test_accounting_identity): the global identity between the anchors, each operation's
+    own contribution beside it, the samples matched. Then trace_gaps_detected (Task 5): each gap below makes the trace incomplete."""
+    acc = account(trace(), SAMPLES, T4)
+    assert acc.replays == [writes.Replay(IDX, 1, (10, 19), 4, 5, 9, 6, 5)]  # 4 + 6 added - 5 removed = 5, the end anchor's
+    got = {o.op: (o.kind, o.start_segments, o.end_segments, o.added, o.removed, o.bulk_deletes) for o in acc.operations}
+    assert got == {op(1): ("vacuum", 4, 3, 2, 3, 2), op(2): ("vacuum", 5, 4, 1, 2, 0), op(3): ("vacuum", 4, 4, 0, 0, 1),
+                   op(4): ("vacuum", 4, 4, 0, 0, 0), op(5): ("validate", 4, 5, 1, 0, 1)}
+    # an abort ends its operation, which is reported with its phase and kept out of the per-operation table
+    assert [(o.op, o.ended, o.cleanup_ended) for o in acc.aborted] == [(op(6), "abort", False)]
+    assert acc.tables == {TBL: {"committed": 4, "census": 4, "aborted": [f"{op(6)} before cleanup-end"], "ambiguous": False}}
+    assert acc.ambiguous == []
     t = trace()
-    gap([x for x in t if "generation=11 " not in x or "maintenance" in x], match="generation")  # a missing exclusion line
-    gap([x for x in t if not ("generation=15 " in x and "swap" in x) and not ("generation=17 " in x and "swap" in x)], match="generation")
-    gap([x for x in t if x != maint(1, "start", 10, 4)], match="start")
-    gap([x for x in t if x != maint(1, "end", 14, 3)], match="end")
-    gap([x for x in t if "op=2 " not in x], match="generation")  # all of one operation's lines (it swapped)
-    gap([x for x in t if "op=4 " not in x], match="census")  # a zero-swap VACUUM: no gap, the census fails
-    gap(t, ticks({3.0: 5}), match="replay")  # a sample whose count disagrees with the replayed trace
-    gap(t + [swap(19, "flush", "inserter", 0, 4, added=1)], match="generation")  # a generation twice
-    # P11 (Task 7): a VACUUM swap with no operation identity is accepted where operations aren't traced yet
-    t7 = [swap(11, "exclusions", "vacuum", 0, 4), swap(12, "flush", "inserter", 0, 4, added=1)]
-    t7k = [writes.Tick(t=0.0, size=0, generation=10, manifest_segments=4, vacuums=0), writes.Tick(t=1.0, size=0, generation=12, manifest_segments=5, vacuums=1)]
-    assert writes.accounting(t7, t7k, require_ops=False) == []
-    gap(t7, t7k, match="operation")
+
+    def without(*drop):
+        return [x for x in t if x not in drop]
+
+    gap("generation 11 never swapped", without(swap(11, "exclusions", "vacuum", op(1), 4)), SAMPLES, T4)  # a missing exclusion line
+    # a missing addition with a missing removal of the same size: the counts still end right, the generations don't
+    gap("generations 15, 17 never swapped", without(swap(15, "flush", "inserter", 0, 3, added=1), swap(17, "merge", "vacuum", op(2), 5, added=1, removed=2)),
+        tables=T4)
+    gap(f"index {IDX} op {op(1)}: no start line", without(maint(op(1), "start", 10, 4)), SAMPLES, T4)
+    gap(f"index {IDX} op {op(1)}: no end, incomplete or abort line", without(maint(op(1), "end", 14, 3)), SAMPLES, T4)
+    gap("generation 17 never swapped", [x for x in t if f"op={op(2)} " not in x], tables=T4)  # all of one operation's lines (it swapped)
+    # all lines of a zero-swap VACUUM removed (C7): no generation is missing, but the census is
+    gap(f"table {TBL}: the census moved by 4, the committed table operations are 3", [x for x in t if f"op={op(4)} " not in x], SAMPLES, T4)
+    gap(f"table {TBL}: the census moved by 5", t, SAMPLES, tracked(0, 5))  # the validation pass is not counted against the census
+    gap("the sample at generation 17 read 5 segments, the trace replays 4", t, [*SAMPLES, writes.ManifestSample(IDX, 17, 5)], T4)
+    gap("generation 16 never swapped", without(swap(16, "flush", "inserter", 0, 4, added=1)), tables=T4)  # one interior generation
+
+
+def test_accounting_negative_controls():
+    """R18's negative controls (plan Task 10, accounting_negative_controls; C5): each is judged incomplete. The first two are the
+    review's fixtures that accounting() as built at e98663c passed (it iterated only what the trace showed and skipped a census of
+    fewer than two readings)."""
+    gap("generation 11 never swapped", [anchor_line("start", 10, 2), anchor_line("end", 11, 3)])  # empty, generation 10 -> 11, 2 -> 3
+    # an empty trace with no census: no anchors, no census; and anchored, the census unread at one anchor
+    gap(f"table {TBL}: no census at the start anchor", [], tables={TBL: writes.Tracked((IDX,), None, None)})
+    gap(f"index {IDX}: 0 start anchor lines", [], tables={TBL: writes.Tracked((IDX,), None, None)})
+    gap(f"table {TBL}: no census at the end anchor", [anchor_line("start", 10, 2), anchor_line("end", 10, 2)],
+        tables={TBL: writes.Tracked((IDX,), writes.Census(0, "on", False), None)})
+    # unmatched samples: one past the end anchor, one before the start anchor, one of an index no table tracks
+    gap("a sample at generation 20 lies outside the anchors", trace(), [*SAMPLES, writes.ManifestSample(IDX, 20, 5)], T4)
+    gap("a sample at generation 9 lies outside the anchors", trace(), [writes.ManifestSample(IDX, 9, 4)], T4)
+    gap("a sample of index 99, which no table tracks", trace(), [writes.ManifestSample(99, 12, 4)], T4)
+    # a missing anchor line
+    gap(f"index {IDX}: 0 start anchor lines", trace()[1:], SAMPLES, T4)
+    gap(f"index {IDX}: 0 end anchor lines", trace()[:-1], SAMPLES, T4)
+    # one op id on two tables: each table's own operation is whole and its census moved by one
+    two = {**tracked(0, 1), **tracked(0, 1, (16501,), 16500)}
+    on = lambda index, table: [maint(op(1), p, 3, 1, index=index, table=table) for p in ("start", "cleanup-start", "cleanup-end", "end")]
+    lines = [anchor_line("start", 3, 1), anchor_line("start", 3, 1, index=16501), *on(IDX, TBL), *on(16501, 16500),
+             anchor_line("end", 3, 1), anchor_line("end", 3, 1, index=16501)]
+    account([x.replace(f"op={op(1)} ", f"op={op(2)} ") if "index=16501 " in x else x for x in lines], tables=two)  # two op ids: whole
+    gap(f"op {op(1)} names tables 16400, 16500", lines, tables=two)
+    # a maintenance line naming a table that isn't its index's
+    gap(f"index {IDX} op {op(1)}: names table 16500, but index {IDX} is table {TBL}'s",
+        [x.replace(f"table={TBL} ", "table=16500 ") if f"op={op(1)} " in x and "phase=cleanup-start" in x else x for x in trace()], SAMPLES, T4)
+    # an operation open at commit: incomplete
+    gap(f"index {IDX} op {op(3)}: incomplete (open at commit)", [x.replace("phase=end ", "phase=incomplete ") if f"op={op(3)} " in x else x for x in trace()],
+        SAMPLES, tracked(0, 3))
+    # a VACUUM's swap outside its own operation: logged before its start line, or after its end line
+    t = trace()
+    moved = t.index(swap(18, "exclusions", "vacuum", op(3), 4))
+    early, late = list(t), list(t)
+    early.insert(t.index(maint(op(3), "start", 17, 4)), early.pop(moved))
+    late.insert(t.index(maint(op(3), "end", 18, 4)), late.pop(moved))
+    for lines in (early, late):
+        gap(f"index {IDX} generation 18: op {op(3)}, which no operation of index {IDX} has open", lines, SAMPLES, T4)
+    # track_counts off, or a VACUUM in progress, at an anchor: no census to reconcile
+    gap(f"table {TBL}: track_counts is off at the end anchor", trace(), SAMPLES,
+        {TBL: writes.Tracked((IDX,), writes.Census(0, "on", False), writes.Census(4, "off", False))})
+    gap(f"table {TBL}: a VACUUM of it was in progress at the start anchor", trace(), SAMPLES,
+        {TBL: writes.Tracked((IDX,), writes.Census(0, "on", True), writes.Census(4, "on", False))})
+
+
+def test_accounting_census_exact():
+    """C9 (plan Task 10, accounting_census_exact): the census reconciles exactly, per table. t/052's main interval (052_main.log;
+    its regress log line 952 has census 4, committed 4) passes at Δ = C and fails at C - 1 and C + 1. C9's history fails. An abort
+    after cleanup-end is ambiguous (invalid, rerun), however the census moved (t/052's cancelled interval, 052_cancelled.log; regress
+    log line 1089: the census moved by 0). A table of two tracked indexes whose VACUUM traced only one is incomplete."""
+    main = fixture("052_main.log")
+    account(main, tables=tracked(0, 4, (16607, 16608), 16600))
+    gap("table 16600: the census moved by 3, the committed table operations are 4", main, tables=tracked(0, 3, (16607, 16608), 16600))
+    gap("table 16600: the census moved by 5, the committed table operations are 4", main, tables=tracked(0, 5, (16607, 16608), 16600))
+    # C9's history: a committed zero-swap VACUUM (op 1) removed from the trace, one traced abort before cleanup-end (op 2), Δ = 1
+    c9 = [anchor_line("start", 3, 1), *(maint(op(1), p, 3, 1) for p in ("start", "cleanup-start", "cleanup-end", "end")),
+          maint(op(2), "start", 3, 1), maint(op(2), "bulkdelete-start", 3, 1), maint(op(2), "abort", 3, 1), anchor_line("end", 3, 1)]
+    assert account(c9, tables=tracked(0, 1)).tables[TBL] == {"committed": 1, "census": 1, "aborted": [f"{op(2)} before cleanup-end"], "ambiguous": False}
+    gap(f"table {TBL}: the census moved by 1, the committed table operations are 0", [x for x in c9 if f"op={op(1)} " not in x], tables=tracked(0, 1))
+    # an abort after cleanup-end: ambiguous whichever way the census moved, and nothing else is wrong
+    cancelled = fixture("052_cancelled.log")
+    for delta in (0, 1):
+        acc = account(cancelled, tables=tracked(0, delta, (21444,), 21437))
+        assert acc.ambiguous == ["table 21437 op 85899345941: aborted after cleanup-end, so the census can't tell whether it counted"]
+        assert acc.tables[21437]["ambiguous"] and [(o.op, o.cleanup_ended) for o in acc.aborted] == [(85899345941, True)] and acc.operations == []
+    # two tracked indexes, a VACUUM cancelled in the second's cleanup after the first's ended: it never reached the report
+    b = IDX + 1
+    two = [anchor_line("start", 3, 1), anchor_line("start", 3, 1, index=b),
+           *(maint(op(1), p, 3, 1) for p in ("start", "cleanup-start", "cleanup-end")), maint(op(1), "start", 3, 1, index=b),
+           maint(op(1), "cleanup-start", 3, 1, index=b), maint(op(1), "abort", 3, 1), maint(op(1), "abort", 3, 1, index=b),
+           anchor_line("end", 3, 1), anchor_line("end", 3, 1, index=b)]
+    assert account(two, tables=tracked(0, 0, (IDX, b))).ambiguous == []
+    # a table of two tracked indexes whose VACUUM traced only one (the other's operation swapped nothing, so no generation is missing)
+    both = [anchor_line("start", 3, 1), anchor_line("start", 3, 1, index=b),
+            *(maint(op(1), p, 3, 1, index=i) for i in (IDX, b) for p in ("start", "cleanup-start", "cleanup-end", "end")),
+            anchor_line("end", 3, 1), anchor_line("end", 3, 1, index=b)]
+    account(both, tables=tracked(0, 1, (IDX, b)))
+    gap(f"table {TBL} op {op(1)}: index operations on ({IDX}), the table tracks ({IDX}, {b})",
+        [x for x in both if not ("maintenance:" in x and f"index={b} " in x)], tables=tracked(0, 1, (IDX, b)))
+
+
+def test_accounting_positive_controls():
+    """R18's positive controls (plan Task 10, accounting_positive_controls; C5, I14), each passing. A VACUUM from 2 segments to 3
+    while an INSERT adds one: the global identity holds and the operation reports its own zero, with no identity per operation. One
+    VACUUM of a table of two bitbm25 indexes: two index operations, one op id, Δcensus 1 (t/052's rounds interval, 052_rounds.log;
+    regress log line 976: the census moved by one). And t/052's main interval (052_main.log, census 4) gives the numbers t/052's own
+    accounting reported for it (regress log lines 925-952)."""
+    insert = [anchor_line("start", 10, 2), maint(op(1), "start", 10, 2), maint(op(1), "cleanup-start", 10, 2), swap(11, "flush", "inserter", 0, 2, added=1),
+              maint(op(1), "cleanup-end", 11, 3), maint(op(1), "end", 11, 3), anchor_line("end", 11, 3)]
+    acc = account(insert, [writes.ManifestSample(IDX, 10, 2), writes.ManifestSample(IDX, 11, 3)], tracked(0, 1))
+    assert acc.replays == [writes.Replay(IDX, 1, (10, 11), 2, 3, 1, 1, 0)]
+    assert [(o.start_segments, o.end_segments, o.added, o.removed) for o in acc.operations] == [(2, 3, 0, 0)]
+    rounds = account(fixture("052_rounds.log"), tables=tracked(0, 1, (21412, 21413), 21405))
+    assert [(o.index, o.table, o.op, o.bulk_deletes, o.added, o.removed) for o in rounds.operations] == [
+        (21412, 21405, 115964117004, 2, 0, 0), (21413, 21405, 115964117004, 2, 0, 0)]
+    assert rounds.tables == {21405: {"committed": 1, "census": 1, "aborted": [], "ambiguous": False}}
+    # the -end fields: what cleanup returned, the second round's removed rows included
+    assert rounds.operations[0].returned == {"num_pages": 196, "num_index_tuples": 55500.0, "estimated_count": False, "tuples_removed": 4500.0, "pages_free": 57}
+    # the anchors print the incarnation as an i64, the swap lines as a u64: one incarnation
+    assert [r.incarnation for r in rounds.replays] == [10873315973133686037, 14866491021795596330]
+    main = account(fixture("052_main.log"), tables=tracked(0, 4, (16607, 16608), 16600))
+    assert [(r.index, r.generations, r.start, r.end, r.swaps, r.added, r.removed) for r in main.replays] == [
+        (16607, (10, 138), 8, 32, 128, 445, 421), (16608, (3, 93), 1, 87, 90, 86, 0)]
+    assert main.tables == {16600: {"committed": 4, "census": 4, "aborted": ["395136991245 before cleanup-end"], "ambiguous": False}}
+    # main (3): an inserter's flush lies inside the VACUUM's operation, which reports its own swaps alone (t/052 test 62)
+    assert {(o.index, o.op): (o.added, o.removed) for o in main.operations}[(16607, 365072220173)] == (1, 2)
+
+
+def test_accounting_op_format():
+    """I14, M16 (plan Task 10, accounting_op_format): the op is one decimal u64 on maintenance and swap lines alike, as the engine
+    prints (procNumber << 32) | lxid. Any other form leaves the line unparsable and the trace incomplete: `3/17` (a VXID), hex, a
+    negative number, leading zeros, a value past u64. So does a swap line whose op differs from its maintenance lines', and an
+    (index, op) opened twice in one interval (duplicate-op)."""
+    top = 2**64 - 1
+    ok = [anchor_line("start", 3, 1), maint(top, "start", 3, 1), maint(top, "bulkdelete-start", 3, 1), swap(4, "exclusions", "vacuum", top, 1),
+          maint(top, "bulkdelete-end", 4, 1), maint(top, "cleanup-start", 4, 1), maint(top, "cleanup-end", 4, 1), maint(top, "end", 4, 1),
+          anchor_line("end", 4, 1)]
+    assert [o.op for o in account(ok, tables=tracked(0, 1)).operations] == [top]
+    for bad in ("3/17", "0x7", "-5", "007", str(2**64)):
+        for k in (1, 3):  # the operation's start line; its swap line
+            lines = list(ok)
+            lines[k] = lines[k].replace(f"op={top} ", f"op={bad} ")
+            gap(f"line {k + 1}: not the engine's", lines, tables=tracked(0, 1))
+    # the swap line names the transaction's lxid alone, the maintenance lines the whole op id
+    gap(f"index {IDX} generation 4: op 4294967295, which no operation of index {IDX} has open",
+        [x.replace(f"op={top} ", "op=4294967295 ") if "swap:" in x else x for x in ok], tables=tracked(0, 1))
+    again = [maint(top, p, 4, 1) for p in ("start", "cleanup-start", "cleanup-end", "end")]
+    gap(f"index {IDX} op {top}: 2 start lines (duplicate-op)", [*ok[:-1], *again, ok[-1]], tables=tracked(0, 1))
+    # a field the engine doesn't print, after the last one it does
+    for k in (2, 7, 8):  # a bulkdelete-start line; the end line; the end anchor
+        gap(f"line {k + 1}: not the engine's", [x + " extra=1" if j == k else x for j, x in enumerate(ok)], tables=tracked(0, 1))
+    # a VACUUM's swap without its operation
+    gap(f"index {IDX} generation 4: a VACUUM swap without its operation (op=0)",
+        [x.replace(f"op={top} ", "op=0 ") if "swap:" in x else x for x in ok], tables=tracked(0, 1))
+
+
+def test_accounting_refused_merge_replay():
+    """RC-I19 (plan Task 10, accounting_refused_merge_replay): a refused swap (`refused=1`, `added=0 removed=0`) takes its generation
+    and changes no count. Real lines (051_refused.log) between anchors in the engine's form: index 16987, an inserter's merge refused
+    at generation 8 inside a VACUUM's cleanup; index 17000, a VACUUM's exclusion swap refused at generation 8, that VACUUM's abort
+    before cleanup-end, then a VACUUM that completes. A line without `refused=` reads as 0 (Task 3's form, extended only); a swap of
+    an unknown kind is unparsable; a refused line claiming a change is refused."""
+    lines = fixture("051_refused.log")
+
+    def anchored(index, start, end):
+        mine = [x for x in lines if f"index={index} " in x]
+        inc = int(re.search(r"incarnation=(\d+)", mine[0]).group(1))
+        first = next(k for k, x in enumerate(mine) if "maintenance:" in x)
+        return [*mine[:first], anchor_line("start", *start, index=index, inc=inc), *mine[first:], anchor_line("end", *end, index=index, inc=inc)]
+
+    merge = anchored(16987, (6, 4), (10, 1))
+    acc = account(merge, [writes.ManifestSample(16987, g, n) for g, n in ((7, 4), (8, 4), (9, 1))], tracked(0, 1, (16987,), 16980))
+    assert acc.replays[0][2:] == ((6, 10), 4, 1, 4, 1, 4)  # generations 7, 8 (refused), 9, 10; 4 + 1 - 4 = 1
+    assert [(o.op, o.added, o.removed) for o in acc.operations] == [(38654705734, 1, 4)]  # the refused merge is the inserter's (op=0)
+    excl = anchored(17000, (5, 3), (11, 1))
+    acc = account(excl, [writes.ManifestSample(17000, 8, 3)], tracked(0, 1, (17000,), 16993))
+    assert [(o.op, o.ended, o.cleanup_ended) for o in acc.aborted] == [(270582939718, "abort", False)]
+    assert acc.tables[16993] == {"committed": 1, "census": 1, "aborted": ["270582939718 before cleanup-end"], "ambiguous": False}
+    # no refused= reads as refused=0
+    t = trace()
+    assert account([x.replace(" refused=0", "") for x in t], SAMPLES, T4) == account(t, SAMPLES, T4)
+    gap("not the engine's swap line", [x.replace("kind=exclusions", "kind=compaction") for x in t], SAMPLES, T4)
+    gap("not the engine's swap line", [x.replace("refused=0", "refused=2") for x in t], SAMPLES, T4)  # refused is 0 or 1
+    gap("index 16987 generation 8: a refused swap with added=1 removed=0", [x.replace("before=4 added=0 removed=0 manifest_claim_lsn=0/064D1128 refused=1",
+        "before=4 added=1 removed=0 manifest_claim_lsn=0/064D1128 refused=1") for x in merge], tables=tracked(0, 1, (16987,), 16980))
+
+
+def test_trace_builders_print_the_engines_lines():
+    """The synthetic lines above carry the engine's fields in the engine's order: each builder's keys are a real line's of its kind
+    (tests/fixtures/r18, cut from the engine's TAP run by extract.py)."""
+    real = fixture("052_rounds.log") + fixture("051_refused.log")
+
+    def keys(line):
+        return re.findall(r"(\w+)=", line.split("LOG:  ", 1)[1])
+
+    def first(part):
+        return keys(next(x for x in real if part in x))
+
+    assert keys(swap(4, "exclusions", "vacuum", op(1), 1)) == first("bitbm25 swap:")
+    assert keys(maint(op(1), "start", 3, 1)) == first("phase=start ")
+    assert keys(maint(op(1), "bulkdelete-end", 3, 1)) == first("phase=bulkdelete-end ")
+    assert keys(maint(op(1), "cleanup-end", 3, 1)) == first("phase=cleanup-end ")
+    assert keys(anchor_line("start", 3, 1)) == first("bitbm25 anchor:")
+
+
+class AnchorConn:
+    """A connection for writes.anchor: pg_stat_progress_vacuum shows `busy`'s counts in turn, the census reads 7."""
+
+    def __init__(self, busy):
+        self.busy, self.sql = list(busy), []
+
+    def execute(self, sql, params=None):
+        self.sql.append((sql, params))
+        if "pg_stat_progress_vacuum" in sql:
+            self.row = (self.busy.pop(0) if self.busy else 0,)
+        elif "vacuum_count" in sql:
+            self.row = (7,)
+        elif sql == "SHOW track_counts":
+            self.row = ("on",)
+        else:
+            self.row = (1, 2, 3)
+        return self
+
+    def fetchone(self):
+        return self.row
+
+
+def test_anchor_is_taken_quiescent_then_reads_the_census(monkeypatch):
+    """R18's anchor: once no VACUUM of the table is in progress, each tracked index's measure_anchor line, then the census
+    (vacuum_count + autovacuum_count from pg_stat_all_tables after pg_stat_clear_snapshot()) and track_counts read back. A VACUUM
+    still running at the deadline leaves the anchor marked, and the accounting refuses it."""
+    monkeypatch.setattr(writes.time, "sleep", lambda s: None)
+    c = AnchorConn([1, 1, 0])
+    assert writes.anchor(c, "t", (16401, 16402), "start") == writes.Census(7, "on", False)
+    sql = [s for s, _ in c.sql]
+    assert sum("pg_stat_progress_vacuum" in s for s in sql) == 3
+    assert [p for s, p in c.sql if "measure_anchor" in s] == [[16401, "start"], [16402, "start"]]
+    last_anchor = max(k for k, s in enumerate(sql) if "measure_anchor" in s)
+    assert sql[last_anchor + 1] == "SELECT pg_stat_clear_snapshot()" and "pg_stat_all_tables" in sql[last_anchor + 2] and sql[-1] == "SHOW track_counts"
+    clock = iter(range(0, 10_000, 100))
+    monkeypatch.setattr(writes.time, "monotonic", lambda: next(clock))
+    assert writes.anchor(AnchorConn([1] * 50), "t", (16401,), "end", timeout_s=250) == writes.Census(7, "on", True)
+
+
+def test_a_measure_run_without_a_complete_trace_is_invalid():
+    """The run's R18 verdict (writes.trace_verdict): a passing accounting's record; a gap's `trace_gaps`; an ambiguous interval's
+    `trace_ambiguous` (invalid, rerun); and, by name, a binary without anchors (head-m@T7) or a run without its server log. Each
+    reaches the rows that read the trace as their invalid reason."""
+    have = tuples.OBSERVERS["head-m@T11"]
+    rec, inv = writes.trace_verdict("head-m@T11", have, "server.log", "\n".join(trace()), SAMPLES, T4)
+    assert inv == {} and rec["tables"][TBL]["committed"] == 4 and json.loads(json.dumps(rec))["replays"][0]["end"] == 5
+    assert writes.trace_verdict("head-m@T11", have, "server.log", "\n".join(trace()[1:]), SAMPLES, T4)[1]["trace_gaps"].startswith("trace_gaps_detected: ")
+    rec, inv = writes.trace_verdict("head-m@T11", have, "server.log", "\n".join(fixture("052_cancelled.log")), [], tracked(0, 0, (21444,), 21437))
+    assert inv == {"trace_ambiguous": "table 21437 op 85899345941: aborted after cleanup-end, so the census can't tell whether it counted"} and rec is not None
+    assert writes.trace_verdict("head-m@T7", tuples.OBSERVERS["head-m@T7"], "server.log", "", [], T4) == (
+        None, {"trace_gaps": "head-m@T7 logs no anchors (measure_anchor): R18's accounting can't be complete"})
+    assert writes.trace_verdict("head-m@T11", have, None, "", [], T4) == (None, {"trace_gaps": "no server log: the swap trace wasn't read"})
+    assert tuples._invalid("trace")({"trace_ambiguous": "x"}) == "trace ambiguous (rerun): x"
 
 
 AV_LOG = """\
@@ -787,6 +1058,8 @@ def test_observer_matrix():
         writes.count_after(c, have)
         writes.reference(c, have, "t")
         writes.mappings(c, have, "t")
+        if "measure_anchor" in have:  # R18's anchors, where the binary logs them
+            writes.anchor(c, "t", (16401,), "start")
         called = set(c.called) & every
         assert called == have & writes.USES, (kind, called ^ (have & writes.USES))
         assert "index_info" not in sampled  # the sampler opens no segment

@@ -119,6 +119,7 @@ def _writes_ctx(rec: dict) -> dict:
     samples = rec.get("samples") or {}
     return {
         "incomplete": inv.get("incomplete"), "wal_not_retained": inv.get("wal_not_retained"), "trace_gaps": inv.get("trace_gaps"),
+        "trace_ambiguous": inv.get("trace_ambiguous"),
         "standby_invalid": inv.get("standby_invalid"), "sampler_gaps": inv.get("sampler_gaps"),
         "samples_skipped": samples.get("skipped"), "invalid_samples": samples.get("fraction"),
         "zero_passes": sum(v.get("zero_passes", 0) for v in counted),

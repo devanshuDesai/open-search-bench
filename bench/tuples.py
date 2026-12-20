@@ -142,7 +142,8 @@ def _invalid(*extra: str, own_incompleteness: bool = False) -> Callable[[dict], 
         "flush": lambda r: "a flush in a no-flush row" if r.get("flushes") else None,
         "standby": lambda r: f"standby: {r['standby_invalid']}" if r.get("standby_invalid") else None,
         "wal": lambda r: "the phase's WAL was recycled" if r.get("wal_not_retained") else None,
-        "trace": lambda r: f"trace gaps: {r['trace_gaps']}" if r.get("trace_gaps") else None,
+        "trace": lambda r: f"trace gaps: {r['trace_gaps']}" if r.get("trace_gaps") else
+        (f"trace ambiguous (rerun): {r['trace_ambiguous']}" if r.get("trace_ambiguous") else None),
         "zero_passes": lambda r: "a count statement with 0 passes" if r.get("zero_passes") else None,
         "list": lambda r: f"the list missed its target: {r['list_invalid']}" if r.get("list_invalid") else None,
     }

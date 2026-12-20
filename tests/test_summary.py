@@ -114,6 +114,8 @@ def test_invalid_conditions_reach_rows():
     measure = "head-m@T7"
     assert one([writes_record(measure, readers=[reader("count", zero=1)])], "count_retries").invalid == "a count statement with 0 passes"
     assert one([writes_record(measure, invalid={"trace_gaps": "generation 4 twice"})], "count_retries").invalid == "trace gaps: generation 4 twice"
+    assert one([writes_record(measure, invalid={"trace_ambiguous": "table 1 op 2: aborted after cleanup-end"})], "count_retries").invalid \
+        == "trace ambiguous (rerun): table 1 op 2: aborted after cleanup-end"
     assert one([writes_record("w0")], "count_retries").invalid.startswith("observer absent on this binary: measure_count_passes")
     assert one([writes_record(measure, invalid={"reference": "the reference's capture never matched in 3 tries"})], "reader_memory_heap:top10:peak").invalid \
         == "the reference's capture never matched in 3 tries"

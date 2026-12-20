@@ -518,11 +518,11 @@ def ceiling_id(spec: str, seed: int, fsync: bool, workload: str = "writes") -> d
     return {"workload": workload, "variant": kv["variant"], "seed": seed, "fsync": fsync, "build": kv["build"], "repetition": int(kv["repetition"])}
 WAIT_PATHS = ("threshold", "extend", "publication")
 # the observers writes.py itself calls (the waits schedule calls measure_hold_structure_lock and
-# writepath's disk and concurrent read measure_scratch_peak; measure_pending_ids and trace_swaps are
-# read by the gate's checks, not here)
+# writepath's disk and concurrent read measure_scratch_peak; measure_pending_ids is read by the
+# gate's checks, not here; trace_swaps is a setting whose lines accounting() reads)
 USES = {"backend_flushes", "backend_merges", "segment_count", "measure_waits", "measure_manifest_state",
         "measure_page_accounting", "measure_heap_scope", "measure_pending_counters", "measure_pending_peaks", "measure_count_passes",
-        "measure_count_corrections", "measure_single_reference", "measure_mappings"}
+        "measure_count_corrections", "measure_single_reference", "measure_mappings", "measure_anchor"}
 SMOKE = {"rows": 20_000, "work_rows": 20_000, "writers": 2, "readers": 2, "max_seconds": 60}
 G2_MS = tuples.G2_MS
 SAMPLE_EVERY = 20  # every 20th reader statement is sampled by the reader's sampler, off its clock (R24, R25)
@@ -568,18 +568,68 @@ class Tick(NamedTuple):
 
 
 class TraceGap(Exception):
-    """R18: the swap trace and the census disagree; the run is invalid."""
+    """R18: the swap trace is incomplete or the census disagrees with it; the run is invalid."""
+
+
+class Census(NamedTuple):
+    """One table at one anchor (R18)."""
+    vacuums: int | None  # vacuum_count + autovacuum_count from pg_stat_all_tables after pg_stat_clear_snapshot()
+    track_counts: str  # as read back: "on", or pgstat_report_vacuum counts nothing
+    vacuum_in_progress: bool  # pg_stat_progress_vacuum still had a row for the table: not quiescent
+
+
+class Tracked(NamedTuple):
+    """A table the accounting reconciles: its bitbm25 indexes, every one tracked, and its census at the two anchors."""
+    indexes: tuple[int, ...]
+    start: Census | None
+    end: Census | None
+
+
+class ManifestSample(NamedTuple):
+    """A measure_manifest_state reading the sampler took between the anchors."""
+    index: int
+    generation: int
+    segments: int | None
+
+
+class Replay(NamedTuple):
+    """One index between its anchors: the global identity end = start + added - removed over every swap traced."""
+    index: int
+    incarnation: int  # as a u64, the swap lines' form
+    generations: tuple[int, int]  # the anchors'
+    start: int
+    end: int
+    swaps: int
+    added: int
+    removed: int
 
 
 class Operation(NamedTuple):
+    """One index operation, keyed (index, op): a VACUUM's or a validation pass's callbacks on one index in one transaction."""
+    index: int
+    table: int
     op: int
     kind: str  # vacuum | validate
-    start_segments: int | None
-    added: int  # by this operation's flushes
-    merged_away: int  # by its merges: inputs removed - outputs added
-    end_segments: int | None  # None: aborted
-    bulk_deletes: int
     ended: str  # end | abort
+    cleanup_ended: bool  # an abort's phase: before or after cleanup-end
+    bulk_deletes: int
+    start_segments: int
+    end_segments: int  # at its terminal line
+    added: int  # its own swaps' (its contribution, beside the global identity: other writers swap while it runs)
+    removed: int
+    returned: dict | None  # what its last callback returned: its last -end line's fields
+
+
+class Accounting(NamedTuple):
+    replays: list[Replay]
+    operations: list[Operation]  # the index operations that ended `end`
+    aborted: list[Operation]  # reported apart, each with its phase
+    tables: dict[int, dict]  # committed table operations, Δcensus, the aborted ones' phases, ambiguity
+    ambiguous: list[str]  # why the interval is ambiguous (invalid, rerun); empty: it isn't
+
+    def record(self) -> dict:
+        return {"replays": [r._asdict() for r in self.replays], "operations": [o._asdict() for o in self.operations],
+                "aborted": [o._asdict() for o in self.aborted], "tables": self.tables, "ambiguous": self.ambiguous}
 
 
 class AutovacuumRun(NamedTuple):
@@ -754,114 +804,351 @@ def verdicts(txns: list[Txn], *, plan: dict, end_s: float, query_qps: float | No
     }
 
 
-# ---- R18: the swap trace against the census ----
-# Task 10's head logs `table=` after `index=` on maintenance lines and `refused=` at the end of swap lines; t9 logs
-# neither. Both parse: the table is optional and not captured, and SWAP is unanchored at its end.
+# ---- R18: the swap trace between two anchors, reconciled with the census ----
+# The engine's lines at piece-wp (measure builds, bitbm25.trace_swaps on): `bitbm25 swap:` (measure.rs:636; Task 3's form
+# without `refused=` reads as 0), `bitbm25 maintenance:` (maintenance.rs:127; its -end phases add what the callback returned)
+# and `bitbm25 anchor:` (measure.rs:1049, which prints the incarnation as an i64 where the swap lines print a u64). Every
+# number is one decimal, as Rust prints it; a trace line in any other form is no line of this engine's, and the trace is
+# incomplete.
 
-SWAP = re.compile(r"bitbm25 swap: index=(\d+) incarnation=(\d+) generation=(\d+) lsn=(\S+) kind=(\w+) who=(\w+) op=(\d+) before=(\d+) added=(\d+) "
-                  r"removed=(\d+) manifest_claim_lsn=(\S+)")
-MAINT = re.compile(r"bitbm25 maintenance: index=(\d+)(?: table=\d+)? op=(\d+) kind=(\w+) phase=([\w-]+) generation=(\d+) segments=(\d+)")
+ANCHORS = ("start", "end")
+U64 = 2**64
+_N = r"(0|[1-9][0-9]*)"
+_LSN = r"[0-9A-F]+/[0-9A-F]+"
+_F = r"([0-9]+(?:\.[0-9]+)?)"
+SWAP_KINDS = ("flush", "add", "merge", "exclusions", "recycle", "reclaim", "schema")
+PHASES = ("start", "bulkdelete-start", "bulkdelete-end", "cleanup-start", "cleanup-end", "end", "incomplete", "abort")
+TERMINAL = ("end", "incomplete", "abort")
+TRACE = re.compile(r"bitbm25 (swap|maintenance|anchor): ")
+LINES = {
+    "swap": re.compile(rf"bitbm25 swap: index={_N} incarnation={_N} generation={_N} lsn={_LSN} kind=({'|'.join(SWAP_KINDS)}) "
+                       rf"who=(inserter|vacuum|other) op={_N} before={_N} added={_N} removed={_N} manifest_claim_lsn={_LSN}(?: refused=([01]))?"),
+    "maintenance": re.compile(rf"bitbm25 maintenance: index={_N} table={_N} op={_N} kind=(vacuum|validate) phase=({'|'.join(PHASES)}) "
+                              rf"generation={_N} segments={_N}(?: num_pages={_N} num_index_tuples={_F} estimated_count=(true|false) "
+                              rf"tuples_removed={_F} pages_free={_N})?"),
+    "anchor": re.compile(rf"bitbm25 anchor: label=(\S+) index={_N} incarnation=(-?(?:0|[1-9][0-9]*)) generation={_N} segments={_N}"),
+}
 
 
-def accounting(trace_lines: list[str], ticks: list[Tick], require_ops: bool = True, index: int | None = None) -> list[Operation]:
-    """R18's exact accounting: every generation swapped exactly once per incarnation, every swap's
-    `before` and every maintenance line's segments equal to the replayed count, the sampled
-    manifest state equal to the replay, every VACUUM swap inside its open operation, one start and
-    one end or abort per operation, and completed VACUUMs equal to the census's Δ(vacuum_count +
-    autovacuum_count). Raises TraceGap naming every gap. `require_ops=False` (Task 7's head, which
-    traces no operation identity, P11) accepts VACUUM swaps with op=0 and skips the census."""
-    events = []
-    for line in trace_lines:
-        if (m := SWAP.search(line)):
-            events.append(("swap", m))
-        elif (m := MAINT.search(line)):
-            events.append(("maint", m))
-    indexes = {int(m.group(1)) for _, m in events}
-    if index is None and len(indexes) > 1:
-        raise TraceGap(f"trace_gaps_detected: the trace names {len(indexes)} indexes; pass index=")
-    if index is not None:
-        events = [(k, m) for k, m in events if int(m.group(1)) == index]
-    gaps = []
-    # generations, per incarnation
-    by_inc: dict[int, list[int]] = {}
-    for k, m in events:
-        if k == "swap":
-            by_inc.setdefault(int(m.group(2)), []).append(int(m.group(3)))
-    first_tick = next((x for x in ticks if x.generation is not None), None)
-    last_tick = next((x for x in reversed(ticks) if x.generation is not None), None)
-    for inc, gens in by_inc.items():
-        seen = set()
-        for g in gens:
-            if g in seen:
-                gaps.append(f"generation {g} swapped twice (incarnation {inc})")
-            seen.add(g)
-        lo = min(seen)
-        if first_tick is not None and len(by_inc) == 1 and first_tick.generation < lo:
-            lo = first_tick.generation + 1
-        hi = max(seen)
-        if last_tick is not None and len(by_inc) == 1:
-            hi = max(hi, last_tick.generation)
-        missing = sorted(set(range(lo, hi + 1)) - seen)
-        if missing:
-            gaps.append(f"generation {', '.join(map(str, missing[:5]))}{'...' if len(missing) > 5 else ''} never swapped (incarnation {inc})")
-    # the replay: segments after each generation
-    if first_tick is not None and first_tick.manifest_segments is not None:
-        count, at = {first_tick.generation: first_tick.manifest_segments}, first_tick.manifest_segments
-    else:
-        count, at = {}, None
-    ops: dict[int, dict] = {}
-    for k, m in events:
-        if k == "swap":
-            g, kind, who, op, before, added, removed = int(m.group(3)), m.group(5), m.group(6), int(m.group(7)), int(m.group(8)), int(m.group(9)), int(m.group(10))
-            if at is None:
-                at = before
-            elif before != at:
-                gaps.append(f"generation {g}: before={before} but the replay has {at}")
-            at = at + added - removed
-            count[g] = at
-            if who == "vacuum":
-                if op == 0:
-                    if require_ops:
-                        gaps.append(f"generation {g}: a VACUUM swap without its operation (op=0)")
-                elif op not in ops or ops[op]["ended"] is not None or ops[op]["start"] is None:
-                    gaps.append(f"generation {g}: a VACUUM swap of op {op}, which isn't open")
-                else:
-                    o = ops[op]
-                    if kind == "flush":
-                        o["added"] += added
-                    elif kind == "merge":
-                        o["merged_away"] += removed - added
+class _Swap(NamedTuple):
+    pos: int
+    index: int
+    incarnation: int
+    generation: int
+    kind: str
+    who: str
+    op: int
+    before: int
+    added: int
+    removed: int
+    refused: bool
+
+
+class _Maint(NamedTuple):
+    pos: int
+    index: int
+    table: int
+    op: int
+    kind: str
+    phase: str
+    generation: int
+    segments: int
+    returned: dict | None
+
+
+class _Anchor(NamedTuple):
+    pos: int
+    label: str
+    index: int
+    incarnation: int  # as a u64
+    generation: int
+    segments: int
+
+
+def _listed(xs) -> str:
+    xs = list(xs)
+    return ", ".join(map(str, xs[:8])) + (f" and {len(xs) - 8} more" if len(xs) > 8 else "")
+
+
+def _parse(lines: list[str], gaps: list[str]) -> tuple[list[_Swap], list[_Maint], list[_Anchor]]:
+    swaps, maints, anchors = [], [], []
+    for pos, raw in enumerate(lines):
+        line = raw.rstrip("\r\n")
+        if not (m := TRACE.search(line)):
+            continue
+        what = m.group(1)
+        f = LINES[what].fullmatch(line, m.start())
+        g = f.groups() if f else ()
+        past_u64 = any(x.lstrip("-").isdigit() and int(x) >= U64 for x in g if x)
+        returned_off_end = what == "maintenance" and f is not None and (g[7] is not None) != g[4].endswith("-end")
+        if f is None or past_u64 or returned_off_end:
+            gaps.append(f"line {pos + 1}: not the engine's {what} line: {line[m.start():][:200]}")
+            continue
+        if what == "swap":
+            swaps.append(_Swap(pos, int(g[0]), int(g[1]), int(g[2]), g[3], g[4], int(g[5]), int(g[6]), int(g[7]), int(g[8]), g[9] == "1"))
+        elif what == "maintenance":
+            returned = None if g[7] is None else {"num_pages": int(g[7]), "num_index_tuples": float(g[8]), "estimated_count": g[9] == "true",
+                                                 "tuples_removed": float(g[10]), "pages_free": int(g[11])}
+            maints.append(_Maint(pos, int(g[0]), int(g[1]), int(g[2]), g[3], g[4], int(g[5]), int(g[6]), returned))
         else:
-            op, kind, phase, g, n = int(m.group(2)), m.group(3), m.group(4), int(m.group(5)), int(m.group(6))
-            o = ops.setdefault(op, {"kind": kind, "start": None, "end": None, "ended": None, "added": 0, "merged_away": 0, "bulk": 0, "starts": 0, "ends": 0})
-            if g in count and count[g] != n:
-                gaps.append(f"op {op} {phase}: segments={n} at generation {g} but the replay has {count[g]}")
-            if phase == "start":
-                o["starts"] += 1
-                o["start"] = n
-            elif phase in ("end", "abort"):
-                o["ends"] += 1
-                o["ended"] = phase
-                o["end"] = n if phase == "end" else None
-            elif phase == "bulkdelete-start":
-                o["bulk"] += 1
-    for op, o in sorted(ops.items()):
-        if o["starts"] != 1:
-            gaps.append(f"op {op} has {'no' if not o['starts'] else o['starts']} start line{'s' if o['starts'] > 1 else ''}")
-        if o["ends"] != 1:
-            gaps.append(f"op {op} has {'no' if not o['ends'] else o['ends']} end or abort line{'s' if o['ends'] > 1 else ''}")
-    for x in ticks:
-        if x.generation is not None and x.manifest_segments is not None and x.generation in count and count[x.generation] != x.manifest_segments:
-            gaps.append(f"the replay disagrees with the sample at {x.t:.1f} s: generation {x.generation} has {count[x.generation]} segments, the sample {x.manifest_segments}")
-    if require_ops:
-        vac = [x.vacuums for x in ticks if x.vacuums is not None]
-        if len(vac) >= 2:
-            done = sum(1 for o in ops.values() if o["kind"] == "vacuum" and o["ended"] == "end")
-            if done != vac[-1] - vac[0]:
-                gaps.append(f"census: {done} completed VACUUM operations traced, Δ(vacuum_count + autovacuum_count) = {vac[-1] - vac[0]}")
+            anchors.append(_Anchor(pos, g[0], int(g[1]), int(g[2]) % U64, int(g[3]), int(g[4])))
+    return swaps, maints, anchors
+
+
+def _window(index: int, anchors: list[_Anchor], gaps: list[str]) -> tuple[_Anchor, _Anchor] | None:
+    """The index's two anchor lines: the trace counts only what lies between them."""
+    found = {label: [a for a in anchors if a.index == index and a.label == label] for label in ANCHORS}
+    for label, got in found.items():
+        if len(got) != 1:
+            gaps.append(f"index {index}: {len(got)} {label} anchor lines, not one")
+    if any(len(got) != 1 for got in found.values()):
+        return None
+    (s,), (e,) = found["start"], found["end"]
+    if e.pos < s.pos:
+        gaps.append(f"index {index}: the end anchor precedes the start anchor")
+        return None
+    if s.incarnation != e.incarnation:
+        gaps.append(f"index {index}: the incarnation moved between the anchors")
+    return s, e
+
+
+def _replay(index: int, s: _Anchor, e: _Anchor, sw: list[_Swap], gaps: list[str]) -> tuple[Replay, dict[int, int]]:
+    """Every generation in (start, end] swapped exactly once, each swap's `before` the count the swaps before it leave, and the
+    end anchor's count theirs: the global identity. Returns the replay and the count after each generation."""
+    for x in sw:
+        if x.incarnation != s.incarnation:
+            gaps.append(f"index {index} generation {x.generation}: a swap of another incarnation ({x.incarnation})")
+    seen: dict[int, int] = {}
+    for x in sw:
+        seen[x.generation] = seen.get(x.generation, 0) + 1
+    if missing := [g for g in range(s.generation + 1, e.generation + 1) if g not in seen]:
+        gaps.append(f"index {index}: generation{'s' if len(missing) > 1 else ''} {_listed(missing)} never swapped")
+    if twice := sorted(g for g, n in seen.items() if n > 1):
+        gaps.append(f"index {index}: generation{'s' if len(twice) > 1 else ''} {_listed(twice)} swapped twice")
+    if outside := sorted(g for g in seen if not s.generation < g <= e.generation):
+        gaps.append(f"index {index}: generation{'s' if len(outside) > 1 else ''} {_listed(outside)} traced outside the anchors ({s.generation}, {e.generation}]")
+    count, at = s.segments, {s.generation: s.segments}
+    for x in sorted(sw, key=lambda x: (x.generation, x.pos)):
+        if x.before != count:
+            gaps.append(f"index {index} generation {x.generation}: before={x.before} but the replay has {count}")
+        if x.refused:  # a refused swap publishes its claims unused and changes no count
+            if x.added or x.removed:
+                gaps.append(f"index {index} generation {x.generation}: a refused swap with added={x.added} removed={x.removed}")
+        else:
+            count += x.added - x.removed
+        at[x.generation] = count
+    if count != e.segments:
+        gaps.append(f"index {index}: the end anchor has {e.segments} segments, the trace replays {count}")
+    counted = [x for x in sw if not x.refused]
+    return Replay(index, s.incarnation, (s.generation, e.generation), s.segments, e.segments, len(sw), sum(x.added for x in counted),
+                  sum(x.removed for x in counted)), at
+
+
+def _operations(maints: list[_Maint], owner: dict[int, int], gaps: list[str]) -> dict[tuple[int, int], dict]:
+    """The index operations, keyed (index, op), each one start then one terminal line, of one kind, on its index's table."""
+    by: dict[tuple[int, int], list[_Maint]] = {}
+    for m in maints:
+        by.setdefault((m.index, m.op), []).append(m)
+    ops = {}
+    for (i, o), ms in by.items():
+        where = f"index {i} op {o}"
+        starts = [m for m in ms if m.phase == "start"]
+        terms = [m for m in ms if m.phase in TERMINAL]
+        if not starts:
+            gaps.append(f"{where}: no start line")
+        elif len(starts) > 1:
+            gaps.append(f"{where}: {len(starts)} start lines (duplicate-op)")
+        if not terms:
+            gaps.append(f"{where}: no end, incomplete or abort line")
+        elif len(terms) > 1:
+            gaps.append(f"{where}: {len(terms)} terminal lines ({', '.join(m.phase for m in terms)})")
+        elif len(starts) == 1 and (ms[0] is not starts[0] or ms[-1] is not terms[0]):
+            gaps.append(f"{where}: its lines don't run from its start to its {terms[0].phase} line")
+        if any(m.phase == "incomplete" for m in terms):
+            gaps.append(f"{where}: incomplete (open at commit)")
+        if len({m.kind for m in ms}) > 1:
+            gaps.append(f"{where}: of kinds {', '.join(sorted({m.kind for m in ms}))}")
+        for t in sorted({m.table for m in ms} - {owner[i]}):
+            gaps.append(f"{where}: names table {t}, but index {i} is table {owner[i]}'s")
+        cleanup = any(m.phase == "cleanup-end" for m in ms)
+        end = terms[-1] if terms else None
+        if end is not None and end.phase == "end" and ms[0].kind == "vacuum" and not cleanup:
+            gaps.append(f"{where}: a VACUUM's end without its cleanup-end")
+        returned = [m.returned for m in ms if m.returned is not None]
+        ops[(i, o)] = {"index": i, "table": owner[i], "op": o, "kind": ms[0].kind, "start": starts[0] if starts else ms[0], "end": end,
+                       "cleanup_ended": cleanup, "bulk_deletes": sum(m.phase == "bulkdelete-end" for m in ms),
+                       "returned": returned[-1] if returned else None, "added": 0, "removed": 0, "tables": {m.table for m in ms}}
+    tables_of: dict[int, set[int]] = {}
+    for (_, o), x in ops.items():
+        tables_of.setdefault(o, set()).update(x["tables"] | {x["table"]})
+    for o, ts in sorted(tables_of.items()):
+        if len(ts) > 1:
+            gaps.append(f"op {o} names tables {_listed(sorted(ts))}")
+    return ops
+
+
+def _contributions(sw: list[_Swap], ops: dict[tuple[int, int], dict], gaps: list[str]) -> None:
+    """Every VACUUM swap names an operation open where it lies, and each operation's swaps are its own contribution."""
+    for x in sorted(sw, key=lambda x: x.pos):
+        where = f"index {x.index} generation {x.generation}"
+        if x.op == 0:
+            if x.who == "vacuum":
+                gaps.append(f"{where}: a VACUUM swap without its operation (op=0)")
+            continue
+        o = ops.get((x.index, x.op))
+        if o is None or not o["start"].pos < x.pos < (o["end"].pos if o["end"] is not None else math.inf):
+            gaps.append(f"{where}: op {x.op}, which no operation of index {x.index} has open")
+        elif not x.refused:
+            o["added"] += x.added
+            o["removed"] += x.removed
+
+
+def _samples(samples: list[ManifestSample], owner: dict[int, int], windows: dict, at: dict[int, dict[int, int]], gaps: list[str]) -> None:
+    """Every sample lies between its index's anchors and equals the replay at its generation; none is skipped."""
+    for x in samples:
+        if x.index not in owner:
+            gaps.append(f"a sample of index {x.index}, which no table tracks")
+        elif x.index in windows:  # else its missing anchors are a gap already
+            s, e = windows[x.index]
+            if not s.generation <= x.generation <= e.generation:
+                gaps.append(f"index {x.index}: a sample at generation {x.generation} lies outside the anchors ({s.generation} to {e.generation})")
+            elif x.generation not in at[x.index]:
+                gaps.append(f"index {x.index}: a sample at generation {x.generation}, which no line replays")
+            elif at[x.index][x.generation] != x.segments:
+                gaps.append(f"index {x.index}: the sample at generation {x.generation} read {x.segments} segments, the trace replays {at[x.index][x.generation]}")
+
+
+def _census(tables: dict[int, Tracked], ops: dict[tuple[int, int], dict], gaps: list[str]) -> tuple[dict[int, dict], list[str]]:
+    """Per table, its VACUUM table operations (its index operations grouped by op): every tracked index in each committed one,
+    and Δcensus equal to the committed ones exactly. An abort before every tracked index's cleanup ended never reached
+    pgstat_report_vacuum and isn't counted; one after may have: the interval is ambiguous."""
+    out, ambiguous = {}, []
+    for t, tr in sorted(tables.items()):
+        for label, c in zip(ANCHORS, (tr.start, tr.end)):
+            if c is None or c.vacuums is None:
+                gaps.append(f"table {t}: no census at the {label} anchor")
+                continue
+            if c.track_counts != "on":
+                gaps.append(f"table {t}: track_counts is {c.track_counts} at the {label} anchor")
+            if c.vacuum_in_progress:
+                gaps.append(f"table {t}: a VACUUM of it was in progress at the {label} anchor")
+        by_op: dict[int, list[dict]] = {}
+        for x in ops.values():
+            if x["table"] == t and x["kind"] == "vacuum":
+                by_op.setdefault(x["op"], []).append(x)
+        tracked = tuple(sorted(tr.indexes))
+        committed, aborted, late = 0, [], False
+        for o, xs in sorted(by_op.items(), key=lambda kv: min(x["start"].pos for x in kv[1])):
+            ends = {x["end"].phase if x["end"] is not None else None for x in xs}
+            have = tuple(sorted(x["index"] for x in xs))
+            if ends == {"end"}:
+                committed += 1
+                if have != tracked:
+                    gaps.append(f"table {t} op {o}: index operations on ({_listed(have)}), the table tracks ({_listed(tracked)})")
+            elif ends == {"abort"}:
+                after = have == tracked and all(x["cleanup_ended"] for x in xs)
+                aborted.append(f"{o} {'after' if after else 'before'} cleanup-end")
+                if after:
+                    late = True
+                    ambiguous.append(f"table {t} op {o}: aborted after cleanup-end, so the census can't tell whether it counted")
+            elif ends <= {"end", "abort"}:
+                gaps.append(f"table {t} op {o}: its index operations ended differently")
+        known = tr.start is not None and tr.end is not None and tr.start.vacuums is not None and tr.end.vacuums is not None
+        delta = tr.end.vacuums - tr.start.vacuums if known else None
+        if known and not late and delta != committed:
+            gaps.append(f"table {t}: the census moved by {delta}, the committed table operations are {committed}")
+        out[t] = {"committed": committed, "census": delta, "aborted": aborted, "ambiguous": late}
+    return out, ambiguous
+
+
+def _operation(x: dict) -> Operation:
+    return Operation(x["index"], x["table"], x["op"], x["kind"], x["end"].phase, x["cleanup_ended"], x["bulk_deletes"], x["start"].segments,
+                     x["end"].segments, x["added"], x["removed"], x["returned"])
+
+
+def accounting(trace_lines: list[str], samples: list[ManifestSample], tables: dict[int, Tracked]) -> Accounting:
+    """R18's exact accounting of the server log's lines over one run: between each tracked index's start and end anchor, every
+    generation swapped once and replayed (the global identity), every sample matched, every index operation whole with every
+    VACUUM swap inside its own, and each table's census exact against its committed table operations. Raises TraceGap naming
+    every gap. An interval with an abort after cleanup-end is returned with `ambiguous` set: invalid, and rerun, not failed."""
+    gaps: list[str] = []
+    swaps, maints, anchors = _parse(trace_lines, gaps)
+    owner: dict[int, int] = {}
+    for t, tr in sorted(tables.items()):
+        if not tr.indexes:
+            gaps.append(f"table {t}: tracks no bitbm25 index")
+        for i in tr.indexes:
+            if owner.setdefault(i, t) != t:
+                gaps.append(f"index {i} is tracked by tables {owner[i]} and {t}")
+    windows, replays, at = {}, [], {}
+    for i in sorted(owner):
+        if (w := _window(i, anchors, gaps)) is not None:
+            windows[i] = w
+            r, at[i] = _replay(i, *w, [x for x in swaps if x.index == i and w[0].pos < x.pos < w[1].pos], gaps)
+            replays.append(r)
+
+    def inside(x) -> bool:
+        return x.index in windows and windows[x.index][0].pos < x.pos < windows[x.index][1].pos
+
+    mine = [m for m in maints if inside(m)]
+    for m in mine:  # each callback's observation is the replay's at its generation
+        s, e = windows[m.index]
+        if not s.generation <= m.generation <= e.generation:
+            gaps.append(f"index {m.index} op {m.op} {m.phase}: generation {m.generation} lies outside the anchors")
+        elif at[m.index].get(m.generation) != m.segments:
+            gaps.append(f"index {m.index} op {m.op} {m.phase}: segments={m.segments} at generation {m.generation}, the replay has {at[m.index].get(m.generation)}")
+    ops = _operations(mine, owner, gaps)
+    _contributions([x for x in swaps if inside(x)], ops, gaps)
+    _samples(samples, owner, windows, at, gaps)
+    census, ambiguous = _census(tables, ops, gaps)
     if gaps:
         raise TraceGap("trace_gaps_detected: " + "; ".join(gaps))
-    return [Operation(op, o["kind"], o["start"], o["added"], o["merged_away"], o["end"], o["bulk"], o["ended"]) for op, o in sorted(ops.items())]
+    ordered = sorted(ops.values(), key=lambda x: x["start"].pos)
+    return Accounting(replays, [_operation(x) for x in ordered if x["end"].phase == "end"], [_operation(x) for x in ordered if x["end"].phase == "abort"],
+                      census, ambiguous)
+
+
+PROGRESS = "SELECT count(*) FROM pg_stat_progress_vacuum WHERE relid = %s::regclass"
+TRACKED = ("SELECT c.oid::bigint FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid JOIN pg_am a ON a.oid = c.relam "
+           "WHERE i.indrelid = %s::regclass AND a.amname = 'bitbm25' ORDER BY 1")
+
+
+def tracked_indexes(conn, table: str) -> tuple[int, tuple[int, ...]]:
+    """The table's oid and its bitbm25 indexes' (R18 tracks every one)."""
+    oid = int(conn.execute("SELECT %s::regclass::oid::bigint", [table]).fetchone()[0])
+    return oid, tuple(int(r[0]) for r in conn.execute(TRACKED, [table]).fetchall())
+
+
+def anchor(conn, table: str, indexes: tuple[int, ...], label: str, timeout_s: float = 120.0, poll_s: float = 0.5) -> Census:
+    """R18's anchor of `table`, taken with every writer still: once no VACUUM of the table is in progress (pg_stat_progress_vacuum,
+    polled up to `timeout_s`; one still running then is recorded, and the accounting refuses the anchor), each tracked index's
+    `measure_anchor(index, label)` line, then the census, vacuum_count + autovacuum_count from pg_stat_all_tables after
+    pg_stat_clear_snapshot(), and track_counts as read back."""
+    deadline = time.monotonic() + timeout_s
+    while (busy := bool(conn.execute(PROGRESS, [table]).fetchone()[0])) and time.monotonic() <= deadline:
+        time.sleep(poll_s)
+    for i in indexes:
+        conn.execute("SELECT * FROM bitbm25.measure_anchor(%s::oid::regclass, %s)", [i, label])
+    conn.execute("SELECT pg_stat_clear_snapshot()")
+    vacuums = conn.execute("SELECT vacuum_count + autovacuum_count FROM pg_stat_all_tables WHERE relid = %s::regclass", [table]).fetchone()[0]
+    track = conn.execute("SHOW track_counts").fetchone()[0]
+    return Census(int(vacuums) if vacuums is not None else None, str(track), busy)
+
+
+def trace_verdict(binary: str, have: set[str], server_log: str | None, log_text: str, samples: list[ManifestSample],
+                  tables: dict[int, Tracked]) -> tuple[dict | None, dict]:
+    """R18 on a measure run of a binary that traces swaps: the accounting's record, and the run's invalid entries (`trace_gaps`
+    for a gap, `trace_ambiguous` for an interval to rerun). A binary that logs no anchors (head-m@T7) or a run without its server
+    log can't be accounted, and says so: the trace is never skipped."""
+    if "measure_anchor" not in have:
+        return None, {"trace_gaps": f"{binary} logs no anchors (measure_anchor): R18's accounting can't be complete"}
+    if not server_log:
+        return None, {"trace_gaps": "no server log: the swap trace wasn't read"}
+    try:
+        acc = accounting(log_text.splitlines(), samples, tables)
+    except TraceGap as e:
+        return None, {"trace_gaps": str(e)}
+    return acc.record(), ({"trace_ambiguous": "; ".join(acc.ambiguous)} if acc.ambiguous else {})
 
 
 # ---- autovacuum from the server log ----
@@ -1542,14 +1829,17 @@ def run(dsn: str, *, work_rows: int = 960_000, max_seconds: int = 900, writers: 
     `tuples.OBSERVERS`; `build` "measure" for W0m and head-m): a fresh table of `rows` rows and its
     index (`index_ddl`), G1's readers-alone reference, then the writers' `work_rows` with `mix`'s
     readers and the sampler, WAL attributed between the phase's insert positions, the debt and
-    autovacuum read before a manual VACUUM, and R18's accounting where the trace is on. Returns the
-    run's numbers, its validity and its settings read back."""
+    autovacuum read before a manual VACUUM, and R18's accounting where the trace is on: its anchors
+    taken before the writers start and after every client has exited, with no VACUUM of the table in
+    progress. Returns the run's numbers, its validity and its settings read back."""
     import multiprocessing as mp
 
     from . import corpus, walattr
 
     mix = mix or Mix()
     have = tuples.OBSERVERS[binary]
+    traced = build == "measure" and "trace_swaps" in have
+    anchored = traced and "measure_anchor" in have
     if (build == "measure") != (binary in ("w0m",) or binary.startswith("head-m")):
         raise ValueError(f"build {build!r} doesn't match binary {binary!r}")
     shares(work_rows, writers, batch)
@@ -1598,7 +1888,13 @@ def run(dsn: str, *, work_rows: int = 960_000, max_seconds: int = 900, writers: 
     sampled: list[str] = []
     completed, end_s, start_lsn, end_lsn = False, 0.0, None, None
     quiesced = {"capture": None, "reference": None, "invalid": None, "pause_s": 0.0}
+    table_oid, indexes, index_oid, census = None, (), None, {}
     if not errors:
+        if anchored:  # R18's start anchor: no client has begun
+            with _connect(dsn, "anchor") as c:
+                table_oid, indexes = tracked_indexes(c, table)
+                index_oid = int(c.execute("SELECT %s::regclass::oid::bigint", [_index(table)]).fetchone()[0])
+                census["start"] = anchor(c, table, indexes, "start")
         with _connect(dsn, "wal") as c:
             if _pss(c):
                 c.execute("SELECT pg_stat_statements_reset()")
@@ -1623,6 +1919,9 @@ def run(dsn: str, *, work_rows: int = 960_000, max_seconds: int = 900, writers: 
     errors += [e for _, _, _, e in got if e] + sampled
     if errors:
         raise RuntimeError("write benchmark: " + "; ".join(dict.fromkeys(errors)))
+    if anchored:  # R18's end anchor: every client has exited, the sampler's last reading taken
+        with _connect(dsn, "anchor") as c:
+            census["end"] = anchor(c, table, indexes, "end")
     txns = [Txn(*x) for r, _, out, _ in got if r == "writer" for x in out]
     readers_out = [out for r, _, out, _ in got if r == "reader"]
     standby_out = [out for r, _, out, _ in got if r == "standby"]
@@ -1653,11 +1952,11 @@ def run(dsn: str, *, work_rows: int = 960_000, max_seconds: int = 900, writers: 
     if samples["fraction"] is not None and samples["fraction"] > 0.10:
         invalid["invalid_samples"] = samples["fraction"]
     trace = None
-    if build == "measure" and "trace_swaps" in have and server_log:
-        try:
-            trace = [o._asdict() for o in accounting(log_text.splitlines(), ticks, require_ops=binary != "head-m@T7")]
-        except TraceGap as e:
-            invalid["trace_gaps"] = str(e)
+    if traced:
+        manifest = [ManifestSample(index_oid, x.generation, x.manifest_segments) for x in ticks if x.generation is not None] if anchored else []
+        tracked = {table_oid: Tracked(indexes, census.get("start"), census.get("end"))} if anchored else {}
+        trace, bad = trace_verdict(binary, have, server_log, log_text, manifest, tracked)
+        invalid.update(bad)
     if not completed:
         invalid["incomplete"] = True
     standby = None
