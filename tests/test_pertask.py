@@ -264,6 +264,32 @@ def test_merge_on_judges_heads_class_against_w0_at_the_same_ordinals(tmp_path):
     assert "not off,on,off,4" in line(run(tmp_path, "merge_on"), "merge_on/merged", "p50").note
 
 
+def test_a_matched_paths_aa_reads_the_ordinals_its_comparison_reads(tmp_path):
+    """Finding 15 (review M7): a matched path compares HEAD's class with the baseline's statements at that class's ordinals (here
+    1,000 of 4,000), so its A/A check reads the same ordinals of both A/A runs, not every flushing statement: A/A runs 10% apart
+    at exactly those ordinals are over tau, though every statement's p50 reads them equal."""
+    pos = {"merged": list(range(2, 2001, 2)), "not_merged": list(range(1, 2000, 2))}
+    at, recs, t = set(pos["merged"]), [], 0.0
+    for set_ in ("aa", "head"):
+        for k in range(1, 6):
+            for role in pertask.roles(k):
+                t += 1
+                head = role == "head" and set_ == "head"
+                r = merge_on_rec("head@T11" if head else "w0", role, k, set_, t, 100.0, "off,on,on,4" if head else "off,on,off,4", pos if head else None)
+                if set_ == "aa" and role == "head":
+                    r["splits"]["flush"] = [110.0 if i in at else 100.0 for i in range(1, 4001)]  # the merged class's ordinals 10% slower
+                recs.append(r)
+    write(tmp_path, recs)
+    got = line(run(tmp_path, "merge_on"), "merge_on/merged", "p50")
+    assert got.noise == pytest.approx(0.1) and "A/A noise 0.100 over tau" in got.note, got
+    assert line(run(tmp_path, "merge_on"), "merge_on/not_merged", "p50").noise == 0  # the other class's ordinals ran equal
+    for f in tmp_path.iterdir():
+        f.unlink()
+    write(tmp_path, [r for r in recs if r["labels"]["set"] == "aa"])
+    got = line(run(tmp_path, "merge_on"), "merge_on/merged", "p50")
+    assert got.noise is None and "HEAD's ordinals" in got.note, got  # nothing to read A/A at before HEAD's class is known
+
+
 def test_reader_paths_judge_every_query_and_check_their_contract(tmp_path):
     base = {"case": "empty", "merge_on": False, "shared_buffers": "1GB", "expected_shared_buffers": "1GB", "growth_blocks": 50, "generation_delta": 10, "segments_delta": 10,
             "io_delta": None, "writers": [{"w": i, "flushes": 3, "pressure": False, "merges": None, "publish_wait_ms": None, "structure_waits": None} for i in range(4)]}

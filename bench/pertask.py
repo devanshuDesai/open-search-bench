@@ -270,8 +270,16 @@ def _order_problem(recs: list[dict]) -> str | None:
     return None
 
 
-def _pairs(recs: list[dict], path: Path, dry: bool, head_binary: str):
-    """((base, head) values per pair, problem): one record per (pair, role), the right binaries and the same build."""
+def _head_ordinals(head: list[dict], path: Path) -> list[list[int]] | None:
+    """A matched path's comparison ordinals: HEAD's class positions in each HEAD pair, in pair order (None without them)."""
+    got = sorted((int(r["labels"]["pair"]), r["evidence"]["positions"].get(path.split)) for r in head
+                 if r["labels"]["role"] == "head" and (r.get("evidence") or {}).get("positions"))
+    return [at for _, at in got] if got and all(at for _, at in got) else None
+
+
+def _pairs(recs: list[dict], path: Path, dry: bool, head_binary: str, ordinals: list[list[int]] | None = None):
+    """((base, head) values per pair, problem): one record per (pair, role), the right binaries and the same build. A matched
+    path's A/A pairs read both runs at `ordinals` (HEAD pair k's, cycled), the statements its comparison reads (finding 15)."""
     by = {}
     for r in recs:
         key = (int(r["labels"]["pair"]), r["labels"]["role"])
@@ -302,7 +310,13 @@ def _pairs(recs: list[dict], path: Path, dry: bool, head_binary: str):
                 return None, why + (" without HEAD's switches" if path.side == "base" else "")
             if bad := run_problems(r, path, dry):
                 return None, f"pair {k} {role}: {bad[0]}"
-        if path.matched and recs[0]["labels"]["set"] != "aa":  # HEAD's class against the baseline's statements at its ordinals
+        if path.matched and recs[0]["labels"]["set"] == "aa":
+            at = ordinals[(k - 1) % len(ordinals)]
+            if max(at) > min(len(b["splits"]["flush"]), len(h["splits"]["flush"])):
+                return None, f"pair {k}: an A/A run has fewer flushing statements than HEAD's class reaches (ordinal {max(at)})"
+            out.append(tuple(statistic([r["splits"]["flush"][i - 1] for i in at], path.stat) for r in (b, h)))
+            continue
+        if path.matched:  # HEAD's class against the baseline's statements at its ordinals
             at = h["evidence"]["positions"][path.split]
             if not at or max(at) > len(b["splits"]["flush"]):
                 return None, f"pair {k}: the baseline has {len(b['splits']['flush'])} flushing statements, HEAD's class reaches ordinal {max(at or [0])}"
@@ -319,7 +333,11 @@ def judge_path(path: Path, aa: list[dict], head: list[dict], dry: bool = False, 
         line.note = "no A/A records"
         return line
     n1, _ = tuples.stages(row)
-    apairs, problem = _pairs(aa, path, dry, head_binary)
+    ordinals = _head_ordinals(head, path) if path.matched else None
+    if path.matched and ordinals is None:
+        line.note = "a matched path's A/A reads HEAD's ordinals: no HEAD record with its class's positions"
+        return line
+    apairs, problem = _pairs(aa, path, dry, head_binary, ordinals)
     if problem:
         line.verdict = line.cost = "invalid"
         line.note = f"A/A: {problem}"
@@ -327,7 +345,7 @@ def judge_path(path: Path, aa: list[dict], head: list[dict], dry: bool = False, 
     if len(apairs) < n1:
         line.note = f"A/A set has {len(apairs)} pairs, {n1} needed"
         return line
-    qs = [tuples.q(b, h, True) for b, h in apairs]  # every A/A pair run for the group, so the set's noise is the set's for every line
+    qs = [tuples.q(b, h, True) for b, h in apairs]  # every A/A pair run for the group (a matched path: at its comparison's ordinals)
     line.noise = max(abs(x - 1) for x in qs)
     calibrated = tuples.calibrate(row.cls, qs)
     if not head:
