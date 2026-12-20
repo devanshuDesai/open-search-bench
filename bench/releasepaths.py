@@ -97,9 +97,10 @@ def params(name: str | None, smoke: bool) -> dict:
         return {"need": {"vacuum": 20 if smoke else 80_000}, "rows": 2_000 if smoke else 20_000, "warmup": 2 if smoke else 500, "check_every": 5 if smoke else 100,
                 "starts": 1 if smoke else 40}
     if name in ("bulk_delete_warm", "bulk_delete_cold"):
-        # a VACUUM here is either fast (about 930 us) or slow (1,150-1,700 us, with the machine's memory pressure), and the p50 is
-        # the fast one while fewer than half the repetitions are slow: 180 (about 75 s) outlast a slow stretch (Task 10 U9)
-        return {"need": {"vacuum": 20 if smoke else 180}, "rows": 2_000 if smoke else 10_000, "deleted": 10, "pending": 1000}
+        # 180 repetitions (about 75 s) outlast a slow stretch of the machine (Task 10 U9)
+        # the table unkeyed: a primary key's btree is VACUUMed in the timed statement too, core's work and its slow mode
+        # (test_bulk_delete_tables_have_no_btree)
+        return {"need": {"vacuum": 20 if smoke else 180}, "rows": 2_000 if smoke else 10_000, "deleted": 10, "pending": 1000, "key": False}
     if name == "flush_concurrent":
         return {"need": {"flush": 30 if smoke else 1000}, "sessions": 4, "threshold": tuples.MIN_THRESHOLD, "words": 160, "pool": 400 if smoke else 2000,
                 "cap": 40_000 if smoke else 1_500_000, "pages": (1, 8)}
@@ -506,11 +507,11 @@ CHECKS = {"merge_on": _check_merge_on, "recovered_repair": _check_repair, "cold_
 # ---- the cases ----
 
 
-def _setup(ctx, run: Run, t: str, threshold: int, rows: int = 0, extra: list[str] | None = None):
+def _setup(ctx, run: Run, t: str, threshold: int, rows: int = 0, extra: list[str] | None = None, key: bool = True):
     from . import writepath as wp
 
     c = ctx.connect(f"rp-{run.name}")
-    wp.table(c, t)
+    wp.table(c, t, key=key)
     if rows:
         wp._fill(c, t, rows, ctx.seed)
     wp.create_index(c, t, ctx.index_options(extra or [], threshold))
@@ -729,7 +730,7 @@ def _bulk_delete(ctx, cold: bool) -> dict:
     docs, t, reps = pool(400, 120, ctx.seed + 7), "rp_bulk", []
     data = None
     for rep in range(p["need"]["vacuum"]):
-        c, idx = _setup(ctx, run, t, wp.NO_FLUSH, rows=p["rows"])
+        c, idx = _setup(ctx, run, t, wp.NO_FLUSH, rows=p["rows"], key=p["key"])
         try:
             data = data or c.execute("SHOW data_directory").fetchone()[0]
             if cold and p["pending"]:

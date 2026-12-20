@@ -177,10 +177,10 @@ class Ctx:
         return got
 
 
-def table(c, name: str, column: str = "body text", autovacuum: bool = False) -> None:
+def table(c, name: str, column: str = "body text", autovacuum: bool = False, key: bool = True) -> None:
     grp = ", grp int GENERATED ALWAYS AS ((id % 8)::int) STORED" if column.startswith("body") else ""
     c.execute(f"DROP TABLE IF EXISTS {name}")
-    c.execute(f"CREATE TABLE {name} (id bigint PRIMARY KEY, {column}{grp}) WITH (autovacuum_enabled = {str(autovacuum).lower()})")
+    c.execute(f"CREATE TABLE {name} (id bigint{' PRIMARY KEY' if key else ''}, {column}{grp}) WITH (autovacuum_enabled = {str(autovacuum).lower()})")
 
 
 def index_columns(column: str, opts: list[str]) -> str:

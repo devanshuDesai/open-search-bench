@@ -124,13 +124,29 @@ def test_flushing_cases_make_their_wal_before_timing(monkeypatch):
 
 
 def test_bulk_delete_runs_180_repetitions():
-    """Task 10 U9: a bulk delete's VACUUM takes either about 930 us or 1,150-1,700 us (the machine's memory pressure: page-ins
-    and decompressions in every run), and the run's p50 is the fast one only while fewer than half its repetitions are slow.
+    """Task 10 U9: a bulk delete's VACUUM took either about 930 us or 1,150-1,700 us (its table's btree, since removed:
+    test_bulk_delete_tables_have_no_btree), and the run's p50 is the fast one only while fewer than half its repetitions are slow.
     At 60 repetitions (22 s) a run could sit inside one slow stretch: the first run after an idle minute read p50 +30% in
     three probes of three, and the A/A sets read 0.031 and over. At 180 (about 75 s) no stretch covered half a run, and the
     A/A set read 0.0145 with mediaanalysisd busy for its last pair (u9x-bulk180)."""
     for case in ("bulk_delete_warm", "bulk_delete_cold"):
         assert releasepaths.params(case, False)["need"]["vacuum"] == 180
+
+
+@pytest.mark.parametrize("case", ["bulk_delete_warm", "bulk_delete_cold"])
+def test_bulk_delete_tables_have_no_btree(monkeypatch, case):
+    """Task 10 U9: the timed VACUUM vacuums every index of the table, and with the id column's primary key its btree's
+    VACUUM (core's, the same on both sides) took about 200 of the statement's 930 us and carried its slow mode: one
+    uninstrumented sleep of 200-500 us in 10-40% of the repetitions, more of them as the run went on (u9x-bulkru,
+    u9x-bulkwait). Without it, the heap alone read p50 664-681 us and heap and bitbm25 733-737 (u9x-bulkheap2,
+    u9x-bulknopk), the slow share 1-14% and flat through the run. The table keeps its id column, unkeyed; other cases keep
+    their key."""
+    _, sim, rec = run(monkeypatch, case)
+    assert rec["invalid"] is None, rec["problems"]
+    made = [sql for _, verb, sql in sim.events if verb == "CREATE" and sql.startswith("CREATE TABLE")]
+    assert made and not any("PRIMARY KEY" in sql for sql in made), made[:2]
+    _, sim, _ = run(monkeypatch, "insert")
+    assert any(sql.startswith("CREATE TABLE") and "PRIMARY KEY" in sql for _, _, sql in sim.events)
 
 
 @pytest.mark.parametrize("case", ["bulk_delete_warm", "bulk_delete_cold"])
