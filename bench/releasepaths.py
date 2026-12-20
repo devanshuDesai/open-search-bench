@@ -76,8 +76,9 @@ def params(name: str | None, smoke: bool) -> dict:
         return {}
     if name == "insert":
         # the fixture repeats `reps` times in the run (a fresh index each): each repetition reaches `need` of both outcomes, so the run
-        # has reps x need of each, and its p99 is over 10,000 statements, not the 1,000 minimum
-        return {"need": {"tail": 30, "new_page": 30} if smoke else {"tail": 1000, "new_page": 1000}, "reps": 2 if smoke else 10,
+        # has reps x need of each, and its p99 is over 30,000 statements, not the 1,000 minimum: at 10 repetitions a run's p99 moved
+        # 5-15% with one episode of the machine's; 30 keep the run's WAL (about 25 segments) under a checkpoint (Task 10 U9)
+        return {"need": {"tail": 30, "new_page": 30} if smoke else {"tail": 1000, "new_page": 1000}, "reps": 2 if smoke else 30,
                 "cap": 1_500 if smoke else 15_000, "words": 440, "pool": 400 if smoke else 2000, "warmup": 20 if smoke else 200}
     if name in ("flush_small", "flush_large"):
         small = name == "flush_small"

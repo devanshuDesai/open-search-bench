@@ -117,6 +117,16 @@ def test_min_obs_are_the_quantiles_minimum():
             assert releasepaths.params(case, False)["need"][split] >= releasepaths.MIN_OBS[q], (case, split)
 
 
+def test_insert_runs_thirty_repetitions_a_run():
+    """Task 10 U9: at 10 repetitions (4 s a run) one run in ten moved its p99 by 5-15% (a second-long drive or scheduler
+    episode inside a 4 s run), so the A/A sets read p99 noise 0.05-0.15 against tau 0.03 in four campaigns; at 30 (15 s,
+    about 25 WAL segments, under the 33 that start a checkpoint at max_wal_size 1GB) the A/A set read 0.017 and 0.028
+    (u9x-reps30), though a set that meets a longer episode still reads more (t10-final-5). More than 30 would checkpoint inside
+    some runs and not others."""
+    p = releasepaths.params("insert", False)
+    assert p["reps"] == 30 and p["reps"] * p["need"]["tail"] == 30_000 and p["cap"] >= 15 * p["need"]["tail"]
+
+
 def test_vacuum_merge_must_lower_the_segment_count(monkeypatch):
     _, _, rec = run(monkeypatch, "vacuum_merge")
     assert rec["invalid"] is None and len(rec["splits"]["vacuum"]) == 20
