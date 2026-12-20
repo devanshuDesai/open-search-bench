@@ -68,7 +68,7 @@ def params(command: str, smoke: bool) -> dict:
     if command == "build":
         return {"rows": 20_000} if smoke else {"rows": 500_000}
     if command == "static":
-        return {"list_bytes": 200_000, "readers": 2, "queries": 20} if smoke else {"list_bytes": 3_000_000, "readers": 8, "queries": 60_000}
+        return {"list_bytes": 200_000, "readers": 2, "queries": 20} if smoke else {"list_bytes": 3_000_000, "readers": 8, "queries": 240_000}
     if command == "policy":
         return {"list_bytes": 200_000, "readers": 2, "queries": 20, "statements": 200} if smoke else {"list_bytes": None, "readers": 8, "queries": 1000, "statements": 2000}
     p = dict(OPS_SMOKE if smoke else OPS_DEFAULT)

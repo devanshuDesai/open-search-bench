@@ -370,12 +370,15 @@ def test_static_keeps_every_query_for_its_p99(monkeypatch):
     assert full["readers"] * full["queries"] >= 1000  # R28's p99 minimum, 10 / (1 - 0.99)
 
 
-def test_static_times_sixty_thousand_queries_a_reader():
+def test_static_times_240_thousand_queries_a_reader():
     """Task 10 U9: with reader processes a query takes about 116 us, so 1,000 a reader timed 0.15 s and 10,000 (1.2 s) read
     A/A warm p50 0.023 and p99 0.057 (u9x-staticp10k). At 60,000 (about 8 s a side, 21 s a run) the runs the rest of the
     machine left alone read warm p50 114.6-116.7 us; the three whose others used 0.73-1.57 cores read 2.5-6.8% high
-    (u9x-staticp60k), and pertask.sh now runs those again."""
-    assert writepath.params("static", False)["queries"] == 60_000
+    (u9x-staticp60k), and pertask.sh now runs those again. Campaign t10-final-8 then read warm p50 0.012 and p99 0.015 but
+    fresh p50 0.036: one-second stretches 10-20% slow moved all eight readers together, and an 8 s phase holds too few of
+    them to average out (starting the fresh readers' processes earlier didn't change it: u9x-staticlazy, 0.026). 240,000
+    a reader (about 32 s a phase, 75 s a run) averages four times as many."""
+    assert writepath.params("static", False)["queries"] == 240_000
 
 
 def test_static_readers_closed_before_their_run_exit_without_reading():

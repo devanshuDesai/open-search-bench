@@ -186,7 +186,7 @@ def test_smoke_args():
     assert smoke["build"] == {"rows": 20_000} and full["build"] == {"rows": 500_000}
     for c in ("static", "policy"):
         assert (smoke[c]["list_bytes"], smoke[c]["readers"], smoke[c]["queries"]) == (200_000, 2, 20)
-    assert (full["static"]["readers"], full["static"]["queries"]) == (8, 60_000)  # test_static_times_sixty_thousand_queries_a_reader
+    assert (full["static"]["readers"], full["static"]["queries"]) == (8, 240_000)  # test_static_times_240_thousand_queries_a_reader
     assert (full["policy"]["readers"], full["policy"]["queries"]) == (8, 1000)
     assert full["static"]["list_bytes"] == 3_000_000
     for c in ("vacuum", "widevacuum", "waits", "outcomes", "neighbours", "concurrent", "disk"):
