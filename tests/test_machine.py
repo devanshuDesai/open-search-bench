@@ -33,6 +33,12 @@ def test_a_run_is_quiet_while_the_others_stay_under_the_limit():
     assert not machine.quiet({"other_cores": None}, 0.6)
 
 
+def test_a_run_paging_in_fast_is_not_quiet():
+    rec = {"other_cores": 0.3, "wall_s": 20.0, "vm_pages": {"pageins": 30_000}}  # 1,500 a second
+    assert machine.quiet(rec, 0.6) and not machine.quiet(rec, 0.6, 800) and machine.quiet(rec, 0.6, 2000)
+    assert not machine.quiet({"other_cores": 0.3, "wall_s": 20.0}, 0.6, 800)  # a report without the counters proves nothing
+
+
 def test_vm_counters_change_and_the_state_at_each_end():
     vm0 = 'Mach Virtual Memory Statistics: (page size of 16384 bytes)\nPages free:   1280.\nPageins:   100.\nCompressions:    50.\n"Translation faults":  7.\n'
     vm1 = 'Mach Virtual Memory Statistics: (page size of 16384 bytes)\nPages free:   640.\nPageins:   160.\nCompressions:    80.\n"Translation faults":  9.\n'
@@ -43,6 +49,6 @@ def test_vm_counters_change_and_the_state_at_each_end():
 
 
 def test_cli_quiet_exit_status(monkeypatch):
-    for cores, want in ((0.3, 0), (0.9, 1)):
-        monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps({"other_cores": cores})))
-        assert machine.main(["--quiet", "0.6"]) == want
+    for cores, pageins, want in ((0.3, 1_000, 0), (0.9, 1_000, 1), (0.3, 20_000, 1)):
+        monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps({"other_cores": cores, "wall_s": 10.0, "vm_pages": {"pageins": pageins}})))
+        assert machine.main(["--quiet", "0.6", "--pageins", "800"]) == want

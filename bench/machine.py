@@ -9,7 +9,7 @@ others at 0.81 and 1.57 cores, the eight others 0.22-0.73. `writepath.sh` writes
 runs again a run whose others used more than its quiet limit.
 
     python -m bench.machine --ps0 F --ps1 F --wall S [--vm0 F --vm1 F] [--exclude-tree PID]   # JSON on stdout
-    python -m bench.machine --quiet CORES < machine.json                                       # exit 0 quiet, 1 disturbed
+    python -m bench.machine --quiet CORES [--pageins RATE] < machine.json                       # exit 0 quiet, 1 disturbed
 """
 
 from __future__ import annotations
@@ -90,8 +90,16 @@ def report(before: str, after: str, wall_s: float, vm0: str | None = None, vm1: 
     return rec
 
 
-def quiet(rec: dict, cores: float) -> bool:
-    return rec.get("other_cores") is not None and rec["other_cores"] <= cores
+def quiet(rec: dict, cores: float, pageins_per_s: float | None = None) -> bool:
+    """Other processes used at most `cores` on average and, when given, pages came in from disk at most `pageins_per_s` a
+    second: across 83 runs the median was 228 a second, and the runs over 900 were the outliers of their sets (flush_small's
+    p99 of 228 ms against 17, static fresh p50 +3%, vacuum_noop +1.5%)."""
+    if rec.get("other_cores") is None or rec["other_cores"] > cores:
+        return False
+    if pageins_per_s is None:
+        return True
+    pageins, wall = (rec.get("vm_pages") or {}).get("pageins"), rec.get("wall_s")
+    return pageins is not None and bool(wall) and pageins / wall <= pageins_per_s
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -103,9 +111,10 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--wall", type=float)
     ap.add_argument("--exclude-tree", type=int)
     ap.add_argument("--quiet", type=float, metavar="CORES", help="read a report on stdin: exit 0 if the others used at most CORES, else 1")
+    ap.add_argument("--pageins", type=float, metavar="RATE", help="with --quiet: and pages came in at most RATE a second")
     a = ap.parse_args(argv)
     if a.quiet is not None:
-        return 0 if quiet(json.load(sys.stdin), a.quiet) else 1
+        return 0 if quiet(json.load(sys.stdin), a.quiet, a.pageins) else 1
     read = lambda p: open(p).read() if p else None  # noqa: E731
     print(json.dumps(report(read(a.ps0), read(a.ps1), a.wall, read(a.vm0), read(a.vm1), a.exclude_tree)))
     return 0
