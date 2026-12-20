@@ -68,7 +68,7 @@ def params(command: str, smoke: bool) -> dict:
     if command == "build":
         return {"rows": 20_000} if smoke else {"rows": 500_000}
     if command == "static":
-        return {"list_bytes": 200_000, "readers": 2, "queries": 20} if smoke else {"list_bytes": 3_000_000, "readers": 8, "queries": 1000}
+        return {"list_bytes": 200_000, "readers": 2, "queries": 20} if smoke else {"list_bytes": 3_000_000, "readers": 8, "queries": 60_000}
     if command == "policy":
         return {"list_bytes": 200_000, "readers": 2, "queries": 20, "statements": 200} if smoke else {"list_bytes": None, "readers": 8, "queries": 1000, "statements": 2000}
     p = dict(OPS_SMOKE if smoke else OPS_DEFAULT)
@@ -132,6 +132,12 @@ class Ctx:
 
     def connect(self, name: str):
         return writes._connect_as(self.dsn, name, self.tuple_)
+
+    def reader_connector(self):
+        """How a reader process connects: picklable, so a spawned process can call it with its session name."""
+        import functools
+
+        return functools.partial(_reader_connection, self.dsn, self.tuple_)
 
     def observer(self) -> "releasepaths.Observer":
         """The command's observer session: index_info read apart from every timed session (review M7)."""
@@ -445,24 +451,6 @@ def _queries(n: int, seed: int) -> list[str]:
     return [f"{rng.choice(words)} OR {rng.choice(words)}" for _ in range(n)]
 
 
-def _read_many(ctx: Ctx, t: str, qs: list[str], k: int, out: list, errors: list, warm_conn=None) -> None:
-    sql = writes.TOP10.format(t=t)
-    try:
-        c = warm_conn or ctx.connect(f"fresh{k}")
-        try:
-            lat, s0 = [], time.perf_counter()
-            for q in qs:
-                s = time.perf_counter_ns()
-                c.execute(sql, [q]).fetchall()
-                lat.append((time.perf_counter_ns() - s) / 1000)
-            out.append({"k": k, "first_us": lat[0], "p50_us": pct(lat, 50), "qps": len(qs) / (time.perf_counter() - s0), "lat_us": lat})
-        finally:
-            if warm_conn is None:
-                c.close()
-    except Exception as e:  # noqa: BLE001 - raised by the caller
-        errors.append(f"reader {k}: {e!r}")
-
-
 def _pending_ids_digest(c, ctx: Ctx, t: str) -> str | None:
     """measure_pending_ids' (ordinal, tid) list, hashed: equal on both sides of the measure pair."""
     if "measure_pending_ids" not in ctx.have:
@@ -471,16 +459,91 @@ def _pending_ids_digest(c, ctx: Ctx, t: str) -> str | None:
     return hashlib.sha256(json.dumps(rows).encode()).hexdigest()
 
 
-def _readers(ctx: Ctx, t: str, qs: list[str], conns: list | None, n: int) -> list[dict]:
-    out, errors = [], []
-    ths = [threading.Thread(target=_read_many, args=(ctx, t, qs, k, out, errors, conns[k] if conns else None)) for k in range(n)]
-    for th in ths:
-        th.start()
-    for th in ths:
-        th.join()
-    if errors:
-        raise RuntimeError("; ".join(errors))
-    return out
+def _reader_connection(dsn: str, tuple_, name: str):
+    return writes._connect_as(dsn, name, tuple_)
+
+
+def _reader_main(connect, name: str, sql: str, qs: list[str], k: int, ctl) -> None:
+    """One reader process: its own interpreter and connection. Answers "warm" with one untimed query, and "go" with the timed
+    queries and their latencies, then exits; "stop" (or its parent gone) ends it before its run. An error is sent back as a
+    string."""
+    try:
+        c = connect(name)
+        try:
+            ctl.send("ready")
+            warmed = 0
+            while (msg := ctl.recv()) == "warm":
+                c.execute(sql, [qs[0]]).fetchall()
+                warmed += 1
+                ctl.send("ok")
+            if msg != "go":
+                return
+            lat, s0 = [], time.perf_counter()
+            for q in qs:
+                s = time.perf_counter_ns()
+                c.execute(sql, [q]).fetchall()
+                lat.append((time.perf_counter_ns() - s) / 1000)
+            ctl.send({"k": k, "pid": os.getpid(), "warm_queries": warmed, "first_us": lat[0], "p50_us": pct(lat, 50),
+                      "qps": len(qs) / (time.perf_counter() - s0), "lat_us": lat})
+        finally:
+            c.close()
+    except EOFError:  # the parent closed its end: nothing to answer
+        pass
+    except Exception as e:  # noqa: BLE001 - sent to the parent, which raises it
+        ctl.send(f"reader {k}: {e!r}")
+
+
+class _Readers:
+    """`n` reader processes, each connected before it is used (spawned, so no state of this process is shared, and no
+    interpreter lock: as threads of one process the readers spent most of their time waiting for it). `warm()` has each run
+    one untimed query and waits for all; `run()` starts every reader's timed queries together and returns their results."""
+
+    def __init__(self, connect, sql: str, qs: list[str], n: int, prefix: str):
+        import multiprocessing
+
+        mp = multiprocessing.get_context("spawn")
+        self.ends, self.procs = [], []
+        for k in range(n):
+            mine, theirs = mp.Pipe()
+            p = mp.Process(target=_reader_main, args=(connect, f"{prefix}{k}", sql, qs, k, theirs), daemon=True)
+            p.start()
+            theirs.close()  # the child's end lives in the child only, so a child that dies unheard is EOFError here, not a hang
+            self.ends.append(mine)
+            self.procs.append(p)
+        try:
+            self._all("ready")
+        except BaseException:
+            self.close()
+            raise
+
+    def _all(self, want: str | None) -> list:
+        got = [e.recv() for e in self.ends]
+        errors = [g for g in got if isinstance(g, str) and g != want]
+        if errors:
+            raise RuntimeError("; ".join(errors))
+        return got
+
+    def warm(self) -> None:
+        for e in self.ends:
+            e.send("warm")
+        self._all("ok")
+
+    def run(self) -> list[dict]:
+        for e in self.ends:
+            e.send("go")
+        return self._all(None)
+
+    def close(self) -> None:
+        """Ends every reader: one that has not run leaves on "stop"; one still running a query is stopped after 10 s."""
+        for e in self.ends:
+            with contextlib.suppress(OSError):
+                e.send("stop")
+            e.close()
+        for p in self.procs:
+            p.join(timeout=10)
+            if p.is_alive():
+                p.terminate()
+                p.join()
 
 
 def static_list(ctx: Ctx, rows: list[str], threshold: int, allow_flush: bool, readers: int, queries: int, check=None) -> dict:
@@ -493,24 +556,29 @@ def static_list(ctx: Ctx, rows: list[str], threshold: int, allow_flush: bool, re
         table(c, t)
         create_index(c, t, ctx.index_options([], threshold))
         settings = ctx.read_back(c, t)
-        warm = [ctx.connect(f"warm{k}") for k in range(readers)]
+        sql = writes.TOP10.format(t=t)
+        warm = _Readers(ctx.reader_connector(), sql, qs, readers, "warm")
         try:
             f0 = flushes(c, ctx.have)
             for at in range(0, len(rows), 10):
                 with c.transaction():
                     c.execute(f"INSERT INTO {t} (id, body) SELECT * FROM unnest(%s::bigint[], %s::text[])", [list(range(at, min(at + 10, len(rows)))), rows[at:at + 10]])
                 if at % 500 == 0:
-                    for w in warm:
-                        w.execute(writes.TOP10.format(t=t), [qs[0]]).fetchall()
+                    warm.warm()
             f1 = flushes(c, ctx.have)
             pend = info(c, t)["pending"]
             ids = _pending_ids_digest(c, ctx, t)
             list_invalid = check(pend) if check else None
-            warm_out = None if list_invalid else _readers(ctx, t, qs, warm, readers)
+            warm_out = None if list_invalid else warm.run()
         finally:
-            for w in warm:
-                w.close()
-        fresh_out = None if list_invalid else _readers(ctx, t, qs, None, readers)
+            warm.close()
+        fresh_out = None
+        if not list_invalid:
+            fresh = _Readers(ctx.reader_connector(), sql, qs, readers, "fresh")
+            try:
+                fresh_out = fresh.run()
+            finally:
+                fresh.close()
     d = None if f0 is None else f1 - f0
     invalid = None
     if not allow_flush and d is None:

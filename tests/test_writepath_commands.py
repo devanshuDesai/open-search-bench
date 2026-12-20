@@ -106,7 +106,10 @@ class FakeConn:
 
 
 def ctx_for(monkeypatch, server: Server, command: str, *extra) -> writepath.Ctx:
+    import fakereader
+
     monkeypatch.setattr(writes, "_connect_as", lambda dsn, name, tuple_: FakeConn(server, name))
+    monkeypatch.setattr(writepath.Ctx, "reader_connector", lambda self: fakereader.connect)  # the readers are processes: no shared fake
     return writepath.Ctx(writepath.parse([command, "--dsn", "fake", "--out", "/dev/null", "--smoke", "--binary", server.binary, *extra]))
 
 
@@ -134,7 +137,7 @@ def test_policy_checks_the_list_before_reading(monkeypatch):
     srv = Server()
     ctx = ctx_for(monkeypatch, srv, "policy")
     reads = []
-    monkeypatch.setattr(writepath, "_readers", lambda *a, **k: reads.append(a) or [{"k": 0, "first_us": 1.0, "p50_us": 1.0, "qps": 10.0, "lat_us": [1.0]}])
+    monkeypatch.setattr(writepath._Readers, "run", lambda self: reads.append(self) or [{"k": 0, "first_us": 1.0, "p50_us": 1.0, "qps": 10.0, "lat_us": [1.0]}])
     monkeypatch.setattr(writepath.writepath_rows, "policy_rows", lambda threshold, seed: ["x" * 10] * 20)  # 200 bytes: far under 0.9 T
     rec = writepath.cmd_policy(ctx)
     assert rec["list_invalid"].startswith("the list reached") and rec["invalid"] == rec["list_invalid"]
@@ -365,6 +368,64 @@ def test_static_keeps_every_query_for_its_p99(monkeypatch):
         assert len(rec[side]["samples_us"]) == ctx.p["readers"] * ctx.p["queries"] and all(x >= 0 for x in rec[side]["samples_us"])
     full = writepath.params("static", False)
     assert full["readers"] * full["queries"] >= 1000  # R28's p99 minimum, 10 / (1 - 0.99)
+
+
+def test_static_times_sixty_thousand_queries_a_reader():
+    """Task 10 U9: with reader processes a query takes about 116 us, so 1,000 a reader timed 0.15 s and 10,000 (1.2 s) read
+    A/A warm p50 0.023 and p99 0.057 (u9x-staticp10k). At 60,000 (about 8 s a side, 21 s a run) the runs the rest of the
+    machine left alone read warm p50 114.6-116.7 us; the three whose others used 0.73-1.57 cores read 2.5-6.8% high
+    (u9x-staticp60k), and pertask.sh now runs those again."""
+    assert writepath.params("static", False)["queries"] == 60_000
+
+
+def test_static_readers_closed_before_their_run_exit_without_reading():
+    """A list found invalid closes its warm readers before their timed run: each leaves at once, cleanly, and reads
+    nothing more (the first version left them waiting for a word, then killed each after 10 s)."""
+    import fakereader
+
+    readers = writepath._Readers(fakereader.connect, "SELECT %s", ["q"], 3, "warm")
+    readers.warm()
+    t0 = time.monotonic()
+    readers.close()
+    assert time.monotonic() - t0 < 5 and [p.exitcode for p in readers.procs] == [0, 0, 0]
+
+
+def test_a_reader_that_dies_unheard_is_an_error_not_a_hang():
+    import fakereader
+
+    out = []
+
+    def start():
+        try:
+            writepath._Readers(fakereader.dying, "SELECT %s", ["q"], 1, "warm")
+        except Exception as e:  # noqa: BLE001
+            out.append(e)
+
+    th = threading.Thread(target=start, daemon=True)
+    th.start()
+    th.join(timeout=30)
+    assert not th.is_alive() and out and isinstance(out[0], (EOFError, RuntimeError))
+
+
+def test_static_readers_run_in_their_own_processes():
+    """Task 10 U9: static's eight readers were threads of one Python process, and a profile of the client in the timed phase
+    (u9prof-static-q10k) found them waiting for the GIL in about 70% of their samples and for the server in about 15%: the
+    query latency the run reported was the client's queue for the interpreter, and it moved 3-5% from run to run with
+    every server. Each reader is now a process of its own (its own interpreter and connection), warmed on request
+    and timed together on `go`."""
+    import fakereader
+
+    qs = [f"q{i}" for i in range(50)]
+    readers = writepath._Readers(fakereader.connect, "SELECT %s", qs, 3, "warm")
+    try:
+        readers.warm()
+        readers.warm()
+        out = readers.run()
+    finally:
+        readers.close()
+    pids = {r["pid"] for r in out}
+    assert len(pids) == 3 and os.getpid() not in pids
+    assert sorted(r["k"] for r in out) == [0, 1, 2] and all(len(r["lat_us"]) == 50 and r["warm_queries"] == 2 for r in out)
 
 
 def test_commands_registered_in_python_and_the_script():
