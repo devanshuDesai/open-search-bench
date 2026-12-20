@@ -737,10 +737,12 @@ def verdicts(txns: list[Txn], *, plan: dict, end_s: float, query_qps: float | No
 
 
 # ---- R18: the swap trace against the census ----
+# Task 10's head logs `table=` after `index=` on maintenance lines and `refused=` at the end of swap lines; t9 logs
+# neither. Both parse: the table is optional and not captured, and SWAP is unanchored at its end.
 
 SWAP = re.compile(r"bitbm25 swap: index=(\d+) incarnation=(\d+) generation=(\d+) lsn=(\S+) kind=(\w+) who=(\w+) op=(\d+) before=(\d+) added=(\d+) "
                   r"removed=(\d+) manifest_claim_lsn=(\S+)")
-MAINT = re.compile(r"bitbm25 maintenance: index=(\d+) op=(\d+) kind=(\w+) phase=([\w-]+) generation=(\d+) segments=(\d+)")
+MAINT = re.compile(r"bitbm25 maintenance: index=(\d+)(?: table=\d+)? op=(\d+) kind=(\w+) phase=([\w-]+) generation=(\d+) segments=(\d+)")
 
 
 def accounting(trace_lines: list[str], ticks: list[Tick], require_ops: bool = True, index: int | None = None) -> list[Operation]:

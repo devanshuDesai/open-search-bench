@@ -582,11 +582,12 @@ P = "2026-12-16 10:00:00.000 PST [4242] LOG:  "
 
 
 def swap(g, kind, who, op, before, added=0, removed=0, index=16401, inc=1):
-    return f"{P}bitbm25 swap: index={index} incarnation={inc} generation={g} lsn=0/{g:X}00 kind={kind} who={who} op={op} before={before} added={added} removed={removed} manifest_claim_lsn=0/{g:X}00"
+    return f"{P}bitbm25 swap: index={index} incarnation={inc} generation={g} lsn=0/{g:X}00 kind={kind} who={who} op={op} before={before} added={added} removed={removed} manifest_claim_lsn=0/{g:X}00 refused=0"
 
 
-def maint(op, phase, g, n, kind="vacuum", index=16401):
-    return f"{P}bitbm25 maintenance: index={index} op={op} kind={kind} phase={phase} generation={g} segments={n}"
+def maint(op, phase, g, n, kind="vacuum", index=16401, table=16400):
+    # head's format (Task 10): the table after the index
+    return f"{P}bitbm25 maintenance: index={index} table={table} op={op} kind={kind} phase={phase} generation={g} segments={n}"
 
 
 def trace():
@@ -617,6 +618,15 @@ def ticks(over=None):
     over = over or {}
     rows = [(0.0, 10, 4, 0), (1.0, 13, 5, 0), (2.0, 15, 4, 1), (3.0, 17, 4, 2), (4.0, 19, 5, 4)]
     return [writes.Tick(t=t, size=0, generation=g, manifest_segments=over.get(t, s), vacuums=v) for t, g, s, v in rows]
+
+
+def test_accounting_reads_both_formats():
+    """t9 logs no `table=` and no `refused=`; Task 10's head logs both: the accounting is the same."""
+    head = trace()
+    t9 = [line.replace(" table=16400", "").replace(" refused=0", "") for line in head]
+    assert t9 != head
+    key = lambda ops: [(o.op, o.kind, o.start_segments, o.added, o.merged_away, o.end_segments, o.bulk_deletes, o.ended) for o in ops]
+    assert key(writes.accounting(t9, ticks())) == key(writes.accounting(head, ticks()))
 
 
 def test_accounting_identity():
