@@ -1,7 +1,7 @@
 """The per-task release check's verdicts (bitbm25 write-path plan, Task 10 Step 4): HEAD against a
 baseline on release builds, path by path, judged by R28's procedure.
 
-    uv run python -m bench.pertask plan  --group insert --stage aa|n1|n2 --campaign C [--smoke]
+    uv run python -m bench.pertask plan  --group insert --stage aa|n1|n2|twin --campaign C [--smoke]
     uv run python -m bench.pertask judge --campaign C [--group G | --core | --all] [--dir DIR] [--dry-run]
 
 `PATHS` is the only list of what Step 4 covers: one row per ledger line (case, split, statistic,
@@ -12,7 +12,9 @@ record of any other tuple is refused (finding 14: HEAD's merge-off record on a m
 compare merge off with merge off and pass). `plan` prints the writepath.sh calls of one stage in R28's order (head, base, base, head,
 head, base, ...), `judge` reads the records (`labels` set by `plan`'s calls), checks each run's
 evidence, forms each path's per-run statistic, calls `tuples.calibrate` on the A/A set and
-`tuples.decide` on HEAD's pairs, and prints the ledger table.
+`tuples.decide` on HEAD's pairs, and prints the ledger table. A path whose release record can't show its path (the free
+list: `releasepaths.TWINS`) also needs its measure twin, the same case and schedule run once on HEAD's measure build
+(`plan --stage twin`), whose record must pass `releasepaths.check_twin`: without it the path is missing (finding 17).
 
 Exit status: 0 every line passes with no cost; 1 any `fail`, `ineligible`, `cost`, `invalid`,
 `refused` or missing line; 10 only `needs n2` lines are outstanding (run the n2 stage and judge
@@ -124,9 +126,9 @@ PATHS: tuple[Path, ...] = (
     _p("merge_on", "not_merged", "p99", "per statement: one no_run, generation +1, segments +1", side="base", judged="outcome_p99", matched=True),
     _p("recovered_repair", "first_insert", "p50", "file shorter than before the truncation when the server returned, back to it after; the INSERT flushed once"),
     _p("recovered_repair", "first_query", "p50", "the cold start of a new backend after the repair (apart from the repair)"),
-    _p("cold_race", "query", "p99", "VACUUM merged the two cold segments into one, a query overlapped it; measure twin: two backends built one chain"),
+    _p("cold_race", "query", "p99", "VACUUM merged the two cold segments into one; VACUUM and a query built one cache file at once (two temporary names in one listing)"),
     _p("vacuum_merge", "vacuum", "p50", "segments.count fell, generation advanced"),
-    _p("vacuum_recycle", "vacuum", "p50", "segments kept, the flush after it reused pages; measure twin separates recycled from spare"),
+    _p("vacuum_recycle", "vacuum", "p50", "segments and claims kept, a control flush before it grew by its pages, the flush after it reused pages; measure twin: free runs rose"),
     _p("vacuum_reclaim", "vacuum", "p50", "8 abandoned claims before, metapage.claims 0 after"),
     _p("aftermath", "flush", "p50", "100 cancelled flushes, claims > 0 before the VACUUM and 0 after"),
     _p("aftermath", "flush", "p99", "100 cancelled flushes, claims > 0 before the VACUUM and 0 after"),
@@ -166,11 +168,18 @@ def roles(pair: int) -> tuple[str, str]:
 
 def plan(group: str, stage: str, campaign: str, smoke: bool = False, head_gate: str = "T11", head_side: str = "head") -> list[dict]:
     """The runs of a stage, in order: `aa` (n1 pairs of the baseline against itself), `n1` (HEAD's n1 pairs), `n2`
-    (pairs n1 + 1 .. n2). Every run names the group's own tuple (writepath.sh maps it for W0)."""
-    n1, n2 = stages_for(group)
-    pairs = range(1, n1 + 1) if stage in ("aa", "n1") else range(n1 + 1, n2 + 1)
+    (pairs n1 + 1 .. n2), `twin` (a group whose case has a measure twin: the same case and schedule once on HEAD's measure
+    build; none otherwise). Every run names the group's own tuple (writepath.sh maps it for W0)."""
     paths = [p for p in PATHS if p.group == group]
     tuple_ = paths[0].tuple_
+    if stage == "twin":
+        if paths[0].case not in releasepaths.TWINS:
+            return []
+        label = f"pt={campaign},group={group},set=twin,pair=1,role=head"
+        args = ["--build", "measure", "--gate", head_gate, "--tuple", tuple_, "--case", paths[0].case] + (["--smoke"] if smoke else [])
+        return [{"command": paths[0].command, "name": f"pt-{campaign}-{group}-twin-1-head", "side": "head", "args": args + ["--", "--label", label]}]
+    n1, n2 = stages_for(group)
+    pairs = range(1, n1 + 1) if stage in ("aa", "n1") else range(n1 + 1, n2 + 1)
     out = []
     for k in pairs:
         for role in roles(k):
@@ -326,7 +335,40 @@ def _pairs(recs: list[dict], path: Path, dry: bool, head_binary: str, ordinals: 
     return out, None
 
 
-def judge_path(path: Path, aa: list[dict], head: list[dict], dry: bool = False, head_binary: str = HEAD_BINARY) -> Line:
+def twin_binary(head_binary: str) -> str:
+    return head_binary.replace("head@", "head-m@", 1)
+
+
+def _twin_problem(path: Path, twin: list[dict], head: list[dict], head_binary: str) -> str | None:
+    """Why a path's measure twin can't stand for the evidence its release record lacks (finding 17): no record, another binary,
+    tuple or schedule than HEAD's runs, an invalid run, or its twin check failing."""
+    want = twin_binary(head_binary)
+    if not twin:
+        return f"no measure twin record (the same case and schedule on {want}: pertask plan --stage twin)"
+    mine = [r for r in head if r["labels"]["role"] == "head"]
+    for r in twin:
+        if r["binary"] != want:
+            return f"twin: ran on {r['binary']}, not {want}"
+        if r["tuple"] != path.tuple_:
+            return f"twin: ran {r['tuple']}, not {path.tuple_}"
+        if any((h.get("params"), h.get("seed"), bool(h.get("smoke"))) != (r.get("params"), r.get("seed"), bool(r.get("smoke"))) for h in mine):
+            return "twin: its schedule (params, seed, smoke) isn't HEAD's"
+        if r.get("invalid"):
+            return f"twin: run invalid: {r['invalid']}"
+        if bad := releasepaths.check_twin(r):
+            return f"twin: {bad[0]}"
+    return None
+
+
+def judge_path(path: Path, aa: list[dict], head: list[dict], dry: bool = False, head_binary: str = HEAD_BINARY, twin: list[dict] | None = None) -> Line:
+    line = _judge(path, aa, head, dry, head_binary)
+    if path.case in releasepaths.TWINS and line.verdict not in ("invalid", "refused") and (bad := _twin_problem(path, twin or [], head, head_binary)):
+        line.verdict = line.cost = "missing" if bad.startswith("no measure twin") else "invalid"
+        line.note = "; ".join(x for x in (line.note, bad) if x)
+    return line
+
+
+def _judge(path: Path, aa: list[dict], head: list[dict], dry: bool, head_binary: str) -> Line:
     row = row_for(path)
     line = Line(path.key, path.stat, judged_as=path.judged_as)
     if not aa:
@@ -371,9 +413,9 @@ def judge(directory: str, campaign: str, paths: list[Path], dry: bool = False, h
     for p in paths:
         if p.group not in cache:
             recs = load(directory, campaign, p.group)
-            cache[p.group] = ([r for r in recs if r["labels"]["set"] == "aa"], [r for r in recs if r["labels"]["set"] == "head"])
-        aa, head = cache[p.group]
-        lines.append(judge_path(p, aa, head, dry, head_binary))
+            cache[p.group] = tuple([r for r in recs if r["labels"]["set"] == s] for s in ("aa", "head", "twin"))
+        aa, head, twin = cache[p.group]
+        lines.append(judge_path(p, aa, head, dry, head_binary, twin))
     return lines
 
 
@@ -402,7 +444,7 @@ def main(argv: list[str] | None = None) -> int:
     sub = ap.add_subparsers(dest="cmd", required=True)
     pl = sub.add_parser("plan")
     pl.add_argument("--group", required=True, choices=GROUPS)
-    pl.add_argument("--stage", required=True, choices=("aa", "n1", "n2"))
+    pl.add_argument("--stage", required=True, choices=("aa", "n1", "n2", "twin"))
     pl.add_argument("--campaign", required=True)
     pl.add_argument("--smoke", action="store_true")
     pl.add_argument("--gate", default="T11")

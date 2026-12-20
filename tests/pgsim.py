@@ -216,6 +216,8 @@ class SimConn:
             self.row = (s.blocks * BLOCK,)
         elif "index_info" in sql:
             self.row = (s.info(),)
+        elif "measure_manifest_state" in sql and "free_runs" in sql:
+            self.row = (s.free,)  # one page a run: the sim's free pages are never adjacent
         elif "pg_settings WHERE name LIKE" in sql:
             self.all = [("bitbm25.enable_pending_reuse", "on")]
         elif "reloptions" in sql and "pg_class" in sql:

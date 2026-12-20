@@ -377,3 +377,47 @@ def test_a_record_of_another_tuple_is_refused(tmp_path):
     x = line(run(tmp_path), "insert/tail", "p50")
     assert x.verdict == "invalid" and "A/A" in x.note and "off,off,off,4" in x.note, x
 
+
+
+def recycle_rec(us, *, pair, role, set_, started, binary="t9", seed=0, params=None, free=(0, 6)):
+    r = {"control_pages": 3, "control_growth": 4, "claims_before": 0, "claims_after": 0, "segments_before": 7, "segments_after": 7, "pages": 3, "growth_after": 1,
+         "free_runs_before": free[0] if binary.startswith("head-m") else None, "free_runs_after": free[1] if binary.startswith("head-m") else None}
+    return {"command": "release_paths", "case": "vacuum_recycle", "binary": binary, "tuple": TUPLE, "smoke": False, "started": started, "invalid": None,
+            "splits": {"vacuum": [us] * 40}, "evidence": {"reps": [r] * 40}, "need": {"vacuum": 40}, "seed": seed, "params": params or releasepaths.params("vacuum_recycle", False),
+            "labels": {"pt": "c", "group": "vacuum_recycle", "set": set_, "pair": str(pair), "role": role}, "commit": "h" if role == "head" and set_ == "head" else "b"}
+
+
+def recycle_campaign(tmp_path, twin=None):
+    recs, t = [], 0.0
+    for set_ in ("aa", "head"):
+        for k in range(1, 6):
+            for role in pertask.roles(k):
+                t += 1
+                recs.append(recycle_rec(99.0 if role == "head" and set_ == "head" else 100.0, pair=k, role=role, set_=set_, started=t,
+                                        binary="head@T11" if role == "head" and set_ == "head" else "t9"))
+    write(tmp_path, recs + ([twin] if twin else []))
+
+
+def test_a_path_with_a_measure_twin_needs_its_record(tmp_path):
+    """Finding 17 (review M6): the twin pertask names is run and judged. A path whose evidence release can't read (the free runs)
+    is missing without its twin's record, invalid when the twin's evidence fails or its schedule isn't HEAD's, and judged otherwise."""
+    twin = lambda **kw: recycle_rec(100.0, **{"pair": 1, "role": "head", "set_": "twin", "started": 99.0, "binary": "head-m@T11", **kw})
+    recycle_campaign(tmp_path)
+    x = run(tmp_path, "vacuum_recycle")[0]
+    assert (x.verdict, x.cost) == ("missing", "missing") and "measure twin" in x.note, x
+    recycle_campaign(tmp_path, twin())
+    x = run(tmp_path, "vacuum_recycle")[0]
+    assert (x.verdict, x.cost) == ("pass", "no cost"), x
+    recycle_campaign(tmp_path, twin(free=(0, 0)))
+    x = run(tmp_path, "vacuum_recycle")[0]
+    assert x.verdict == "invalid" and "twin" in x.note and "free runs" in x.note, x
+    recycle_campaign(tmp_path, twin(seed=7))
+    x = run(tmp_path, "vacuum_recycle")[0]
+    assert x.verdict == "invalid" and "schedule" in x.note, x
+    recycle_campaign(tmp_path, twin(binary="head@T11"))
+    x = run(tmp_path, "vacuum_recycle")[0]
+    assert x.verdict == "invalid" and "head-m@T11" in x.note, x
+    plan = pertask.plan("vacuum_recycle", "twin", "c")
+    assert len(plan) == 1 and plan[0]["side"] == "head" and plan[0]["args"][:2] == ["--build", "measure"] and "set=twin" in plan[0]["args"][-1]
+    assert pertask.plan("insert", "twin", "c") == []  # no twin: nothing to run
+    assert {p.group for p in pertask.PATHS if p.case in releasepaths.TWINS} == {"flush_fragmented", "fragmented_in_flight", "vacuum_recycle"}

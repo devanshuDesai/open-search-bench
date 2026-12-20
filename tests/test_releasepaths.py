@@ -149,8 +149,8 @@ def test_flush_fragmented_keeps_the_live_segments_apart_and_reuses_free_runs(mon
     assert any("stay apart" in p for p in releasepaths.check(bad))
     bad = dict(rec, evidence=dict(e, flushes=[dict(e["flushes"][0], growth_blocks=7)] + e["flushes"][1:]))
     assert any("reused" in p for p in releasepaths.check(bad))
-    bad = dict(rec, evidence=dict(e, free_runs=3))  # a measure twin's reading
-    assert any("free_runs 3" in p for p in releasepaths.check(bad))
+    bad = dict(rec, evidence=dict(e, free_runs=3, free_runs_end=3))  # a measure twin's reading: judged as the twin (check_twin)
+    assert any("free runs 3 at the start" in p for p in releasepaths.check_twin(bad))
 
 
 def test_vacuum_recycle_needs_the_flush_after_it_to_reuse_pages(monkeypatch):
@@ -354,8 +354,40 @@ def test_cold_race_needs_vacuum_and_a_query_building_one_file_at_once(monkeypatc
     _, _, rec = run(monkeypatch, "cold_race", sim)
     e = rec["evidence"]
     assert rec["invalid"] is None, rec["problems"]
-    assert all(r["raced"] and r["vacuum_pid"] in r["built_together"][0] and len(r["built_together"][0]) >= 2 for r in e["reps"]), e["reps"][0]
+    assert all(r["raced"] and any(r["vacuum_pid"] in g and len(g) >= 2 for g in r["built_together"]) for r in e["reps"]), e["reps"][0]
     overlap_only = dict(rec, evidence=dict(e, reps=[dict(r, raced=False, built_together=[], overlapped=8) for r in e["reps"]]))
     assert any("building one cache file at once" in p for p in releasepaths.check(overlap_only))
     queries_only = dict(rec, evidence=dict(e, reps=[dict(r, raced=False, built_together=[[1, 2]]) for r in e["reps"]]))  # two queries, not VACUUM
     assert any("building one cache file at once" in p for p in releasepaths.check(queries_only))
+
+
+def test_vacuum_recycle_tells_recycled_pages_from_spare_ones_and_from_a_reclaim(monkeypatch):
+    """Finding 17 (review M6): a flush that doesn't grow the file can reuse spare or already free pages. Release shows the reuse
+    came from the VACUUM's recycling: a control flush before it grew the file by its pages (nothing was free), and the VACUUM
+    left every claim (no reclaim). The measure twin reads the free runs on both sides of the VACUUM."""
+    _, _, rec = run(monkeypatch, "vacuum_recycle")
+    assert rec["invalid"] is None, rec["problems"]
+    r = rec["evidence"]["reps"][0]
+    assert r["control_growth"] >= r["control_pages"] and r["claims_before"] == r["claims_after"] and r["free_runs_before"] is None
+    bad = lambda **kw: releasepaths.check({"case": "vacuum_recycle", "evidence": {"reps": [dict(r, **kw)]}})
+    assert any("spare" in p for p in bad(control_growth=r["control_pages"] - 1))
+    assert any("reclaim" in p for p in bad(claims_after=r["claims_before"] - 1))
+    _, _, twin = run(monkeypatch, "vacuum_recycle", binary="head-m@T11")
+    t = twin["evidence"]["reps"][0]
+    assert t["free_runs_before"] == 0 < t["free_runs_after"] and releasepaths.check_twin(twin) == []
+    flat = {"case": "vacuum_recycle", "evidence": {"reps": [dict(t, free_runs_after=t["free_runs_before"])]}}
+    assert any("free runs" in p for p in releasepaths.check_twin(flat))
+    assert any("measure build" in p for p in releasepaths.check_twin(rec))  # a release record is no twin
+
+
+def test_the_fragmented_twin_reads_free_runs_where_the_timed_flushes_start_and_end(monkeypatch):
+    """Finding 17: release can't read the free list, so the fragmented paths' twin (the same case and schedule on HEAD's measure
+    build) shows the free runs at least min_free_runs when the timed flushes start and when they end, read on the observer."""
+    _, sim, twin = run(monkeypatch, "flush_fragmented", binary="head-m@T11")
+    e = twin["evidence"]
+    assert e["free_runs"] is not None and e["free_runs_end"] is not None
+    ok = dict(twin, evidence=dict(e, free_runs=200, free_runs_end=160, min_free_runs=150))
+    assert releasepaths.check_twin(ok) == []
+    assert any("at the end" in p for p in releasepaths.check_twin(dict(ok, evidence=dict(ok["evidence"], free_runs_end=40))))
+    reads = [x for x in sim.events if "measure_manifest_state" in x[2]]
+    assert reads and {x[0] for x in reads} == {"rp-observer"}

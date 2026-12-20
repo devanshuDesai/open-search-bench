@@ -1,6 +1,6 @@
 #!/bin/sh
 # bitbm25 write-path plan, Task 10 Step 4: one group of the per-task release check, through writepath.sh.
-# Usage: pertask.sh <campaign> <group> [--gate T11] [--head-side head|t9] [--smoke] [--stage aa|n1|n2|all] [--dir DIR]
+# Usage: pertask.sh <campaign> <group> [--gate T11] [--head-side head|t9] [--smoke] [--stage aa|n1|n2|twin|all] [--dir DIR]
 #   <group>     a path group of bench.pertask.PATHS (python -m bench.pertask plan --help lists them):
 #               insert flush_small flush_large pending_flush_overflow bulk_delete_warm vacuum_noop static ...
 #   <campaign>  names the run set: its records carry it, and a rerun is a new campaign (never over an old one)
@@ -9,7 +9,9 @@
 # `bench.pertask judge` exits 10 (needs n2), the n2 pairs run and the group is judged again. Exit status is the judge's:
 # 0 pass with no cost, 1 any fail, cost, invalid, refused or missing path, 10 never (n2 runs here).
 # --head-side t9 runs the baseline in HEAD's place (a dry run of the machinery before HEAD has the paths).
-# --stage runs one stage only (aa, n1, n2; default all). Records go to gate-wp/logs, the judge's table to
+# A group whose case has a measure twin (bench.releasepaths.TWINS: the free list release can't read) runs it once after n1: the
+# same case and schedule on HEAD's measure build; the judge holds the group missing without it (finding 17).
+# --stage runs one stage only (aa, n1, n2, twin; default all). Records go to gate-wp/logs, the judge's table to
 # logs/pertask-<campaign>-<group>.txt. Merge-off paths pair HEAD with side t9, merge-on paths with W0 (side base). Each path's
 # tuple is its own (bench.pertask.TUPLE: K0 merge off, off,on,on,4 merge on, W0 run as off,on,off,4); there is no --tuple,
 # and the judge refuses a record of any other tuple (finding 14).
@@ -17,7 +19,7 @@ set -e
 G=/Volumes/ExternalData/exp/gate-wp OSB=/Volumes/ExternalData/exp/osb-wp
 LOGS=$G/logs
 log() { echo "[$(date +%H:%M:%S)] $*"; }
-usage() { sed -n '3,15p' "$0"; exit 2; }
+usage() { sed -n '3,17p' "$0"; exit 2; }
 [ $# -ge 2 ] || usage
 campaign=$1 group=$2; shift 2
 GATE=T11 SMOKE= STAGE=all DIR=$LOGS HEAD_SIDE=head
@@ -32,7 +34,7 @@ while [ $# -gt 0 ]; do
   esac
   shift
 done
-case $STAGE in aa|n1|n2|all) ;; *) usage ;; esac
+case $STAGE in aa|n1|n2|twin|all) ;; *) usage ;; esac
 HEAD_BINARY=head@$GATE; [ $HEAD_SIDE = t9 ] && HEAD_BINARY=t9  # --head-side t9: a dry run with the baseline in HEAD's place
 UV="env UV_CACHE_DIR=/Volumes/ExternalData/XDG/uv-cache uv run --offline python -m bench.pertask"
 TAB=$(printf '\t')
@@ -51,7 +53,7 @@ judge() { # the judge's table, and its exit status (a pipe to tee would lose it)
 }
 case $STAGE in
   all)
-    run_stage aa; run_stage n1
+    run_stage aa; run_stage n1; run_stage twin
     rc=0; judge || rc=$?
     if [ $rc -eq 10 ]; then run_stage n2; rc=0; judge || rc=$?; fi
     exit $rc ;;
