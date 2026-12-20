@@ -31,6 +31,7 @@ fixture repeats inside the run until it has them (or its cap says invalid).
 
 import math
 import os
+import re
 import time
 
 from . import tuples, writepath_rows, writes
@@ -337,10 +338,45 @@ def _check_cold_race(rec: dict) -> list[str]:
             out.append(f"repetition {k}: segments {r['segments_before']} -> {r['segments_after']}, not 2 -> 1 (VACUUM didn't merge the two cold inputs)")
         if r["cache_files_at_start"] != 0:
             out.append(f"repetition {k}: {r['cache_files_at_start']} cache files left at the start")
-    raced = sum(1 for r in reps if r["overlapped"] >= 1)
+    raced = sum(1 for r in reps if r["raced"])
     if reps and raced < rec["evidence"]["min_raced"] * len(reps):
-        out.append(f"only {raced} of {len(reps)} cold starts had a query overlapping VACUUM's run (a query can finish building the file before VACUUM opens it)")
+        out.append(f"only {raced} of {len(reps)} cold starts showed VACUUM and a query building one cache file at once (two temporary names of one file in one listing; "
+                   f"overlap alone isn't the race: a query can finish building the file before VACUUM opens it)")
     return out[:3]
+
+
+TEMP_NAME = re.compile(r"^(?P<file>.+)\.tmp\.(?P<pid>\d+)\.\d+\.[0-9a-f]{8}$")  # cache.rs's `<file>.tmp.<pid>.<backend start>.<random>`
+
+
+class Builders:
+    """The cold race's own marker (finding 19), read from the cache directory alone: a thread listing it until stopped, keeping
+    each set of two or more backends (by the pid in their temporary names) seen building one cache file in one listing."""
+
+    def __init__(self, data: str):
+        import threading
+
+        self.root, self.together, self.stop = os.path.join(data, "bitbm25_cache"), [], threading.Event()
+        self.th = threading.Thread(target=self._watch, daemon=True)
+
+    def _watch(self):
+        while not self.stop.is_set():
+            at: dict[str, set[int]] = {}
+            for root, _, fs in os.walk(self.root):
+                for f in fs:
+                    if m := TEMP_NAME.match(f):
+                        at.setdefault(os.path.join(root, m["file"]), set()).add(int(m["pid"]))
+            for pids in at.values():
+                if len(pids) > 1 and sorted(pids) not in self.together:
+                    self.together.append(sorted(pids))
+
+    def __enter__(self):
+        self.th.start()
+        return self
+
+    def __exit__(self, *exc):
+        self.stop.set()
+        self.th.join()
+        return False
 
 
 def _check_recycle(rec: dict) -> list[str]:
@@ -673,18 +709,19 @@ def _cancel_claims(ctx, c, idx: str, feed: Feeder, run: Run, threshold: int, wan
     cancels it (pg_cancel_backend) as soon as the file has grown by more than the pending append's page: a fresh index has
     no free page, so the flush's claim extends the file. On a fresh index with no completed flush no free page exists, so the pending list holds no claim of its own
     and `claims` is the abandoned writers' alone; a flush that completes anyway (the monitor missed it, or free pages exist
-    by then) can leave the pending list one claim record of its own, so the abandoned count the contract reads is `claims`
-    less one. Runs until `want_cancelled` flushes were cancelled and `want_claims` claims stand, or
-    `cap` cancellations (the plan's 200; more is invalid)."""
+    by then) can leave the pending list one claim record of its own, so the abandoned count the contract reads is no difference of
+    totals: it is each cancelled statement's own claim delta, read on the observer before and after it, summed (finding 17). Runs
+    until `want_cancelled` flushes were cancelled and `want_claims` claims stand, or `cap` cancellations (the plan's 200; more is
+    invalid)."""
     import threading
 
     pid = int(c.execute("SELECT pg_backend_pid()").fetchone()[0])
     cancelled = completed = attempts = 0
-    cancel_base = None
+    cancel_base, deltas = None, []  # each cancelled statement's own claim delta, read on the observer around it (finding 17)
     with ctx.connect("rp-claim-monitor") as m:
         while cancelled < cap and attempts < 3 * cap:
             cur = feed.fill(c, idx, threshold)
-            if cancelled >= want_cancelled and cur["claims"] - 1 >= want_claims:
+            if cancelled >= want_cancelled and sum(deltas) >= want_claims:
                 break
             base, stop = (cur["claims"] if by_claims else blocks(c, idx)), threading.Event()
 
@@ -705,12 +742,13 @@ def _cancel_claims(ctx, c, idx: str, feed: Feeder, run: Run, threshold: int, wan
             except Exception:  # noqa: BLE001 - the cancellation is the point
                 cancelled += 1
                 cancel_base = base
+                deltas.append(snap(ctx.observer(), idx)["claims"] - cur["claims"])  # the claim this dead writer left, if it got that far
             finally:
                 stop.set()
                 th.join()
             feed.next_id, feed.rows, attempts = feed.next_id + 1, feed.rows + 1, attempts + 1
     cur = snap(ctx.observer(), idx)
-    return {"cancelled": cancelled, "completed": completed, "attempts": attempts, "abandoned_before": max(cur["claims"] - 1, 0), "claims_before": cur["claims"],
+    return {"cancelled": cancelled, "completed": completed, "attempts": attempts, "abandoned_before": sum(deltas), "claim_deltas": deltas, "claims_before": cur["claims"],
             "want": want_claims, "want_cancelled": want_cancelled, "pending_rows": cur["pending_rows"], "segments": cur["segments"],
             "cancel_base_blocks": cancel_base}
 
@@ -932,10 +970,10 @@ def case_cold_race(ctx) -> dict:
     """The cold cache race: per repetition a fresh index of exactly two segments (two flushes), its settings and state read
     first (index_info opens the cache files), then every cache file removed, then `readers` new backends, each running one
     top-10 query, and one new backend running VACUUM, released together; the VACUUM must merge the two cold inputs
-    (segments 2 -> 1) and a query must overlap its run. The statistic is every reader's first query (the cold one), over
-    independent cold starts. That two backends build the same chain at once is the measure build's to show (its control);
-    this record shows that queries and the VACUUM ran at the same time. Nothing reads index_info between the removal and the
-    race."""
+    (segments 2 -> 1), and in `min_raced` of the repetitions VACUUM and a query must build one cache file at once: two
+    temporary names of one file, VACUUM's pid in one, seen in one listing of the cache directory (`Builders`; finding 19:
+    overlap alone isn't the race). The statistic is every reader's first query (the cold one), over independent cold
+    starts. Nothing reads index_info between the removal and the race."""
     import threading
 
     from . import writepath as wp
@@ -965,6 +1003,7 @@ def case_cold_race(ctx) -> dict:
 
         def vacuum(barrier=barrier, out=out):
             with ctx.connect("rp-cold-vacuum") as v:
+                out["vpid"] = int(v.execute("SELECT pg_backend_pid()").fetchone()[0])
                 barrier.wait()
                 a = time.time()
                 us = run.timed(v, f"VACUUM {t}")
@@ -975,15 +1014,17 @@ def case_cold_race(ctx) -> dict:
         ths = [threading.Thread(target=reader, args=(k,)) for k in range(p["readers"])] + [threading.Thread(target=vacuum)]
         for th in ths:
             th.start()
-        barrier.wait()
-        for th in ths:
-            th.join()
+        with Builders(data) as built:
+            barrier.wait()
+            for th in ths:
+                th.join()
         with ctx.connect("rp-cold-after") as a:
             after = snap(ctx.observer(), idx)
         va, vb, _ = out["v"]
         overlapped = sum(1 for k in range(p["readers"]) if out[f"r{k}"][0] < vb and out[f"r{k}"][1] > va)
         run.us["query"] += [out[f"r{k}"][2] for k in range(p["readers"])]
         reps.append({"segments_before": before["segments"], "segments_after": after["segments"], "cache_files_at_start": start, "overlapped": overlapped,
+                     "vacuum_pid": out["vpid"], "built_together": built.together, "raced": any(out["vpid"] in g for g in built.together),
                      "vacuum_us": out["v"][2], "first_query_us": [out[f"r{k}"][2] for k in range(p["readers"])],
                      "unlinked_bytes": sum(v for k, v in out.items() if k.startswith("m")) if "measure_mappings" in ctx.have else None})
     run.evidence = {"reps": reps, "min_raced": p["min_raced"]}

@@ -3,6 +3,7 @@
 JSON and pg_relation_size. Not Postgres: it keeps the numbers the cases read consistent."""
 
 import contextlib
+import os
 import re
 import threading
 import time
@@ -13,8 +14,9 @@ BLOCK = 8192
 
 
 class Sim:
-    def __init__(self, binary="t9", data_dir="/nonexistent", ratio=0.4, capacity=8100, merge_at=4, delay=0.0):
+    def __init__(self, binary="t9", data_dir="/nonexistent", ratio=0.4, capacity=8100, merge_at=4, delay=0.0, cold_builds=False):
         self.merge_at, self.delay = merge_at, delay  # delay: seconds a VACUUM or a query takes
+        self.cold_builds = cold_builds  # a VACUUM or a query builds one cache file to a temporary name of its own while it runs (cache.rs)
         self.binary, self.data_dir, self.ratio, self.capacity = binary, data_dir, ratio, capacity
         self.threshold, self.blocks, self.free, self.retired = 64 << 20, 2, 0, 0
         self.generation, self.segments, self.seg_bytes, self.excluded, self.seg_rows = 0, 0, 0, 0, 0
@@ -138,6 +140,22 @@ class SimConn:
     def fetchone(self):
         return self.row
 
+    def pid(self) -> int:
+        return abs(hash(self.name)) % 100_000
+
+    @contextlib.contextmanager
+    def _building(self):
+        """With cold_builds, this backend's temporary file of the index's first cache file while the statement runs."""
+        if not self.s.cold_builds:
+            yield
+            return
+        tmp = os.path.join(self.s.data_dir, "bitbm25_cache", "x", f"16384.1.tmp.{self.pid()}.1.0000abcd")
+        open(tmp, "w").close()
+        try:
+            yield
+        finally:
+            os.remove(tmp)
+
     def fetchall(self):
         return getattr(self, "all", [self.row])
 
@@ -158,7 +176,7 @@ class SimConn:
                 s.cache_files = 1
         elif sql.startswith(("DROP TABLE", "CREATE TABLE")):
             if sql.startswith("DROP"):
-                t = Sim(s.binary, s.data_dir, s.ratio, s.capacity, s.merge_at, s.delay)
+                t = Sim(s.binary, s.data_dir, s.ratio, s.capacity, s.merge_at, s.delay, s.cold_builds)
                 t.lock, t.shared_buffers = s.lock, s.shared_buffers
                 s.__dict__.update(t.__dict__)
         elif sql.startswith("INSERT INTO") and "unnest" in sql:
@@ -180,7 +198,8 @@ class SimConn:
             s.deleted += n
             self.rowcount = n
         elif sql.startswith("VACUUM") and "ANALYZE" not in sql:
-            time.sleep(s.delay)
+            with self._building():
+                time.sleep(s.delay)
             s.vacuum()
         elif "bitbm25.backend_flushes(), pg_relation_size" in sql:
             self.row = (self.flushes, s.blocks * BLOCK)
@@ -208,8 +227,9 @@ class SimConn:
         elif "SHOW data_directory" in sql:
             self.row = (s.data_dir,)
         elif sql.startswith("SELECT id FROM"):
-            time.sleep(s.delay)
+            with self._building():
+                time.sleep(s.delay)
             self.all = []
         elif "pg_backend_pid" in sql:
-            self.row = (abs(hash(self.name)) % 100_000,)
+            self.row = (self.pid(),)
         return self

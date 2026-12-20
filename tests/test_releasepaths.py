@@ -173,10 +173,10 @@ def test_claim_contracts_read_abandoned_claims_not_cancellations():
     assert releasepaths.check({"case": "fragmented_in_flight", "evidence": dict(frag, claims_before=9)}) == []
 
 
-def test_cold_race_removes_the_cache_after_reading_settings_and_needs_the_merge_and_an_overlap(monkeypatch, tmp_path):
+def test_cold_race_removes_the_cache_after_reading_settings_and_needs_the_merge(monkeypatch, tmp_path):
     cache = tmp_path / "bitbm25_cache" / "x"
     cache.mkdir(parents=True)
-    sim = Sim(data_dir=str(tmp_path), merge_at=2, delay=0.03)
+    sim = Sim(data_dir=str(tmp_path), merge_at=2, delay=0.03, cold_builds=True)
     seen = []
     orig = releasepaths._remove_cache
     monkeypatch.setattr(releasepaths, "_remove_cache", lambda d: (seen.append([e for e in sim.events if e[1] in ("SELECT",) and "index_info" in e[2]]), orig(d))[1])
@@ -188,8 +188,6 @@ def test_cold_race_removes_the_cache_after_reading_settings_and_needs_the_merge_
     assert len(rec["splits"]["query"]) == 40 and all(seen)  # index_info (the settings and state) ran before every removal
     no_merge = dict(rec, evidence=dict(e, reps=[dict(e["reps"][0], segments_after=2)] + e["reps"][1:]))
     assert any("2 -> 2" in p for p in releasepaths.check(no_merge))
-    no_race = dict(rec, evidence=dict(e, reps=[dict(r, overlapped=0) for r in e["reps"]]))
-    assert any("overlapping VACUUM" in p for p in releasepaths.check(no_race))
     warm = dict(rec, evidence=dict(e, reps=[dict(e["reps"][0], cache_files_at_start=3)] + e["reps"][1:]))
     assert any("cache files left" in p for p in releasepaths.check(warm))
 
@@ -295,3 +293,69 @@ def test_index_info_is_read_apart_from_every_timed_session(monkeypatch, tmp_path
     assert readers == {"rp-observer"} and not readers & workers, (readers, workers)
     with pytest.raises(TypeError, match="observer"):
         releasepaths.snap(SimConn(sim, "timed"), "t_idx")
+
+
+class ClaimServer:
+    """A server for _cancel_claims alone: statement k of `cancel_at` is cancelled after its claim (it leaves one in the metapage), every
+    other completes, and the pending list holds no claim of its own (a fresh index with no free page)."""
+
+    def __init__(self, cancel_at, threshold):
+        self.cancel_at, self.threshold, self.claims, self.n, self.events = set(cancel_at), threshold, 0, 0, []
+
+    def connect(self, name):
+        srv = self
+
+        class Conn:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def execute(self, sql, args=None, prepare=None):
+                srv.events.append((name, sql.split()[0]))
+                row = (0,)
+                if "index_info" in sql:
+                    row = ({"generation": 1, "segments": {"count": 0, "bytes": 0, "excluded": 0, "rows": 0}, "pending": {"rows": 10, "bytes": srv.threshold},
+                            "metapage": {"claims": srv.claims, "capacity": 8000}, "cache": {"files": 0}},)
+                elif sql.startswith("INSERT INTO") and "VALUES" in sql:
+                    srv.n += 1
+                    if srv.n in srv.cancel_at:
+                        srv.claims += 1
+                        raise RuntimeError("canceling statement due to user request")
+                elif "pg_backend_pid" in sql:
+                    row = (1,)
+                return types.SimpleNamespace(fetchone=lambda: row, fetchall=lambda: [row])
+
+        return Conn()
+
+
+def test_abandoned_claims_are_counted_directly_not_as_claims_less_one(monkeypatch):
+    """Finding 17 (review M6): each cancelled flush's own claim delta, read on the observer around its statement, counts the claims the
+    dead writers left; `claims - 1` assumed the pending list always holds one of its own, which a fresh index's doesn't."""
+    srv = ClaimServer(cancel_at={1, 2, 3}, threshold=1_000_000)
+    ctx = types.SimpleNamespace(connect=srv.connect, have=set(), p={"cap": 5_000_000})
+    obs = releasepaths.Observer(ctx)
+    ctx.observer = lambda: obs
+    run = types.SimpleNamespace(ctx=ctx, p=ctx.p)
+    feed = releasepaths.Feeder(ctx, "t", ["a b c"])
+    got = releasepaths._cancel_claims(ctx, srv.connect("rp-timed"), "t_idx", feed, run, srv.threshold, 3, 3, 20)
+    assert got["cancelled"] == 3 and got["abandoned_before"] == 3 == srv.claims and got["claim_deltas"] == [1, 1, 1], got
+    assert got["attempts"] == 3  # it stopped once three claims were shown: claims - 1 read two and ran on
+    assert not [e for e in srv.events if e[0] == "rp-timed" and "index_info" in e[1]]
+
+
+def test_cold_race_needs_vacuum_and_a_query_building_one_file_at_once(monkeypatch, tmp_path):
+    """Finding 19 (review M6): overlap alone isn't the race (a query can finish building the file before VACUUM opens it). Its own
+    marker is two backends building one cache file at once, VACUUM among them: two temporary names of one file
+    (`<file>.tmp.<pid>.<start>.<random>`, cache.rs, on HEAD and t9 alike) in one listing of the cache directory."""
+    (tmp_path / "bitbm25_cache" / "x").mkdir(parents=True)
+    sim = Sim(data_dir=str(tmp_path), merge_at=2, delay=0.03, cold_builds=True)
+    _, _, rec = run(monkeypatch, "cold_race", sim)
+    e = rec["evidence"]
+    assert rec["invalid"] is None, rec["problems"]
+    assert all(r["raced"] and r["vacuum_pid"] in r["built_together"][0] and len(r["built_together"][0]) >= 2 for r in e["reps"]), e["reps"][0]
+    overlap_only = dict(rec, evidence=dict(e, reps=[dict(r, raced=False, built_together=[], overlapped=8) for r in e["reps"]]))
+    assert any("building one cache file at once" in p for p in releasepaths.check(overlap_only))
+    queries_only = dict(rec, evidence=dict(e, reps=[dict(r, raced=False, built_together=[[1, 2]]) for r in e["reps"]]))  # two queries, not VACUUM
+    assert any("building one cache file at once" in p for p in releasepaths.check(queries_only))
