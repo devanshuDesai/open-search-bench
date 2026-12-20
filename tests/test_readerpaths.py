@@ -80,20 +80,24 @@ def test_reader_release_contract_negatives():
 P = readerpaths.extending_params("empty", False)
 
 
-def win(kind, site, start, end, blocks=1, pages=0):
-    return {"kind": kind, "site": site, "blocks": blocks, "pages": pages, "start_us": start, "end_us": end}
+def win(kind, site, start, end, blocks=1, pages=0, writer=0, statement=0):
+    return {"kind": kind, "site": site, "blocks": blocks, "pages": pages, "start_us": start, "end_us": end, "writer": writer, "statement": statement}
 
 
-def synthetic(kind="flush", sites=readerpaths.SITES, per_site=120, queries_each=1):
-    """Windows of `kind` at `sites`, each with `per_site` queries inside it, plus an append window of 5 blocks."""
+def synthetic(kind="flush", sites=None, per_site=140, queries_each=1, pages=None):
+    """`per_site` claims of `kind`, each one writer's statement with a window at each of `sites` and `queries_each` queries inside each,
+    plus an append window of 5 blocks. Each claim has its path's shape unless `pages` says otherwise: a flush claim is one hold of 8 pages
+    that extended them, a merge claim 65 pages whose first hold extended none (its blocks extended outside it)."""
     ws, qs, t = [], [], 0
-    for s in sites:
-        for _ in range(per_site):
-            ws.append(win(kind, s, t, t + 10))
+    sites = sites or (readerpaths.required_sites(kind) if kind in readerpaths.PATH_SHAPE else readerpaths.SITES)  # the sites the kind's path has
+    pages = pages if pages is not None else (65 if kind == "merge" else 8)
+    for i in range(per_site):
+        for s in sites:
+            ws.append(win(kind, s, t, t + 10, blocks=0 if s == "hold" and pages > 64 else 1, pages=pages if s == "hold" else 0, statement=i))
             qs += [(t + 1, t + 9)] * queries_each
             t += 20
-    ws.append(win("append", "extend", t, t + 5, blocks=5))
-    return qs, ws, len(ws) - 1 + 5  # growth: one block per window plus the append's five
+    ws.append(win("append", "extend", t, t + 5, blocks=5, statement=per_site))
+    return qs, ws, sum(w["blocks"] for w in ws)
 
 
 def check(qs, ws, growth, **kw):
@@ -103,9 +107,9 @@ def check(qs, ws, growth, **kw):
 
 
 def test_valid_case_has_the_four_sites_each_counted_and_the_growth_attributed():
-    qs, ws, growth = synthetic(queries_each=1)
-    assert check(qs, ws, growth) == []
-    got = readerpaths.overlapping(qs, ws, "flush")
+    qs, ws, growth = synthetic(kind="merge", per_site=120, queries_each=1)
+    assert check(qs, ws, growth, intended="merge") == []
+    got = readerpaths.overlapping(qs, ws, "merge")
     assert got["extend"] == got["hold"] == got["swap"] == got["publish"] == 120 and got["any"] == 480
 
 
@@ -198,6 +202,26 @@ def test_reader_rows_summarize_from_their_records():
     assert summary.observe([x], tuples.ROW["extending_reader_max_w0"])["extending_reader_max_w0:empty"].value == 9.0
     assert summary.needs("extending_reader_p999_w0", "head-m@T11") == {"backend_merges", "measure_extension_windows", "backend_flushes"}
     assert summary.needs("reader_release_p999_w0", "w0") == {"backend_flushes"} and on.merge
+
+
+def test_claims_are_identified_and_counted_only_on_their_paths_shape():
+    """Finding 12 (review M6): alloc.rs extends a claim of at most 64 pages inside its one hold and a larger one outside its holds (the
+    first extending nothing), so each claim is recorded by identity (the writer, and the statement after which it drained the windows)
+    and size (its holds' pages), and a query counts only over windows of claims with the path's shape: a merge-off run whose flush claims
+    exceed 64 pages measured the other path, and windows without a claim identity are refused."""
+    qs, ws, growth = synthetic(sites=("hold", "swap", "publish"), per_site=140)
+    assert check(qs, ws, growth) == []
+    cl = readerpaths.claims(ws, "flush")
+    assert len(cl) == 140 and cl[0] == {"writer": 0, "statement": 0, "pages": 8, "holds": 1, "extends": 0, "shape": "in_hold"}
+    qs, ws, growth = synthetic(sites=("hold", "swap", "publish"), per_site=140, pages=80)  # flush claims of 80 pages: the pre-extension path
+    why = check(qs, ws, growth)
+    assert any("under 100" in p and "140 of 140 flush claims aren't the in_hold path" in p for p in why), why
+    qs, ws, growth = synthetic(kind="merge", per_site=140)
+    assert check(qs, ws, growth, intended="merge") == [] and {c["shape"] for c in readerpaths.claims(ws, "merge")} == {"pre_extended"}
+    qs, ws, growth = synthetic(kind="merge", per_site=140, pages=40)  # merges this small extend inside their hold: not the merge path
+    assert any("aren't the pre_extended path" in p for p in check(qs, ws, growth, intended="merge"))
+    anon = [{k: v for k, v in w.items() if k not in ("writer", "statement")} for w in ws]
+    assert "claim identity" in check(qs, anon, growth, intended="merge")[0]
 
 
 def test_a_merge_off_case_needs_no_extend_overlap_a_merge_case_needs_all_four():

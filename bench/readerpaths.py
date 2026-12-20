@@ -201,27 +201,64 @@ def overlapping(queries: list[tuple[int, int]], windows: list[dict], kind: str) 
     return out
 
 
+EXTEND_STEP = 64  # pages: alloc.rs extends a claim of at most this many inside its one hold, a larger one outside its holds
+PATH_SHAPE = {"flush": "in_hold", "merge": "pre_extended"}  # the claim shape each intended kind's path takes
+
+
+def claims(windows: list[dict], kind: str) -> list[dict]:
+    """Each claim of `kind`, by identity (the writer that drained its windows and the statement after which it did) and size (its holds'
+    pages), with its shape: `in_hold` (at most EXTEND_STEP pages, one hold, nothing extended outside it), `pre_extended` (over EXTEND_STEP
+    pages, the first hold extending nothing, the rest extended outside holds), or `other`."""
+    by: dict[tuple, list[dict]] = {}
+    for w in windows:
+        if w["kind"] == kind:
+            by.setdefault((w["writer"], w["statement"]), []).append(w)
+    out = []
+    for (writer, statement), ws in sorted(by.items()):
+        holds = sorted((w for w in ws if w["site"] == "hold"), key=lambda w: w["start_us"])
+        extends = sum(1 for w in ws if w["site"] == "extend")
+        pages = sum(h["pages"] for h in holds)
+        shape = ("in_hold" if len(holds) == 1 and not extends and pages <= EXTEND_STEP
+                 else "pre_extended" if pages > EXTEND_STEP and holds and holds[0]["blocks"] == 0 else "other")
+        out.append({"writer": writer, "statement": statement, "pages": pages, "holds": len(holds), "extends": extends, "shape": shape})
+    return out
+
+
+def path_windows(windows: list[dict], intended: str) -> tuple[list[dict], list[dict]]:
+    """The windows of `intended` whose claim has the path's shape (only these count a reader's query), and every claim of that kind."""
+    cl = claims(windows, intended)
+    ok = {(c["writer"], c["statement"]) for c in cl if c["shape"] == PATH_SHAPE[intended]}
+    return [w for w in windows if w["kind"] == intended and (w["writer"], w["statement"]) in ok], cl
+
+
 def required_sites(intended: str) -> tuple[str, ...]:
     """The sites a case must reach. A merge's claim over 64 pages extends outside any metapage hold, so all four exist; a flush claim of at most
-    64 pages extends inside its hold on both W0m and head (alloc.rs), so no `extend` window outside a hold exists to overlap: requiring it would
-    make every merge-off case invalid however many holds, swaps and publications the readers overlap (finding 12)."""
+    64 pages extends inside its hold (alloc.rs), so no `extend` window outside a hold exists to overlap: requiring it would make every
+    merge-off case invalid however many holds, swaps and publications the readers overlap. A claim of the other shape isn't counted at all
+    (`path_windows`; finding 12)."""
     return SITES if intended == "merge" else ("hold", "swap", "publish")
 
 
 def validate_case(case: str, intended: str, queries: list[tuple[int, int]], windows: list[dict], growth_blocks: int, p: dict, *, merge_extended: int | None = None,
                   io_delta: tuple[int, int] | None = None, shared_buffers: str | None = None, free_runs: tuple[int, int] | None = None) -> list[str]:
-    """Why a case's record can't be read (R28's missing): the four sites each below `need_per_site` queries of the intended kind, windows
+    """Why a case's record can't be read (R28's missing): the four sites each below `need_per_site` queries over windows of the intended
+    kind whose claim has the path's shape (`path_windows`; finding 12), windows without a claim identity, windows
     whose blocks (every kind, `append` included, every writer) don't sum to the file's growth, a head merge-on case whose `merge` windows'
     blocks differ from its `extended_blocks` delta, too few counted queries for a p999, no buffer pressure in the pressure case, a
     fragmented case that lost its free runs, a window record with no `site`."""
     out = []
     if any(not all(c in w for c in WINDOW_COLUMNS) for w in windows):
         return [f"windows without the {len(WINDOW_COLUMNS)} columns {WINDOW_COLUMNS} (a four-column record has no site)"]
-    got = overlapping(queries, windows, intended)
+    if any("writer" not in w or "statement" not in w for w in windows):
+        return ["windows without their claim identity (the writer and statement that drained them): no claim's size or shape can be read"]
+    counted, cl = path_windows(windows, intended)
+    got = overlapping(queries, counted, intended)
     sites = required_sites(intended)
     low = {s: got[s] for s in sites if got[s] < p["need_per_site"]}
     if low:
-        out.append(f"queries overlapping `{intended}` windows by site {got}: under {p['need_per_site']} at {sorted(low)} (growth of other kinds never makes a case valid)")
+        off = [c for c in cl if c["shape"] != PATH_SHAPE[intended]]
+        why = f"; {len(off)} of {len(cl)} {intended} claims aren't the {PATH_SHAPE[intended]} path (first {off[0]}), so their windows don't count" if off else ""
+        out.append(f"queries overlapping `{intended}` windows by site {got}: under {p['need_per_site']} at {sorted(low)} (growth of other kinds never makes a case valid){why}")
     total = sum(w["blocks"] for w in windows)
     if total != growth_blocks:
         out.append(f"the windows' blocks sum to {total}, the file grew {growth_blocks}: an extension went unattributed")
@@ -292,7 +329,7 @@ def cmd_extending_readers(ctx) -> dict:
                         k += 1
                         i = 100_000_000 * (w + 1) + k
                         wc.execute(rp.INSERT.format(t=t), [i, docs[(i + w) % len(docs)]], prepare=True)
-                        got = _window_rows(wc.execute(WINDOWS))
+                        got = [{**x, "writer": w, "statement": k} for x in _window_rows(wc.execute(WINDOWS))]  # each claim's identity
                         if got:
                             with lock:
                                 windows.extend(got)
@@ -324,7 +361,7 @@ def cmd_extending_readers(ctx) -> dict:
         while time.monotonic() < end and not errors:
             time.sleep(0.5)
             with lock:
-                done = overlapping(list(queries), list(windows), intended)
+                done = overlapping(list(queries), path_windows(list(windows), intended)[0], intended)
             if all(done[s] >= p["need_per_site"] for s in required_sites(intended)) and done["any"] >= p["need"]["counted"]:
                 break
         stop.set()
@@ -339,9 +376,11 @@ def cmd_extending_readers(ctx) -> dict:
     merge_extended = sum(extended) if merge_on else None  # the merges ran in the writers' sessions: their own extended_blocks deltas
     why = validate_case(case, intended, queries, windows, blocks1 - blocks0, p, merge_extended=merge_extended, shared_buffers=sb,
                         io_delta=None if io0 is None else (io1[0] - io0[0], io1[1] - io0[1]), free_runs=free_runs)
-    counted = [b - a for a, b in queries if any(w["kind"] == intended and w["start_us"] < b and w["end_us"] > a for w in windows)]
+    on_path, cl = path_windows(windows, intended)
+    counted = [b - a for a, b in queries if any(w["start_us"] < b and w["end_us"] > a for w in on_path)]
     return {"case": case, "intended": intended, "merge_on": merge_on, "evidence": {"case": case, "shared_buffers": sb, "growth_blocks": blocks1 - blocks0, "free_runs": free_runs,
-            "overlap": overlapping(queries, windows, intended), "hold_pages": hold_pages(windows), "windows": len(windows), "queries": len(queries),
+            "overlap": overlapping(queries, on_path, intended), "hold_pages": hold_pages(windows), "windows": len(windows), "queries": len(queries),
+            "claims": cl, "path_shape": PATH_SHAPE[intended],
             "generation_delta": after["generation"] - before["generation"]}, "overlapped_us": counted, "problems": why, "invalid": "; ".join(why) or None,
             "windows": windows, "query_spans": queries}
 
