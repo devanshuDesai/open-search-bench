@@ -738,9 +738,16 @@ def test_accounting_census_exact():
     """C9 (plan Task 10, accounting_census_exact): the census reconciles exactly, per table. t/052's main interval (052_main.log;
     its regress log line 952 has census 4, committed 4) passes at Δ = C and fails at C - 1 and C + 1. C9's history fails. An abort
     after cleanup-end is ambiguous (invalid, rerun), however the census moved (t/052's cancelled interval, 052_cancelled.log; regress
-    log line 1089: the census moved by 0). A table of two tracked indexes whose VACUUM traced only one is incomplete."""
+    log line 1089: the census moved by 0). A table of two tracked indexes whose VACUUM traced only one is incomplete. The census
+    counts on only with the failsafe asserted not to have run (it skips index cleanup): its warning between the anchors fails."""
     main = fixture("052_main.log")
     account(main, tables=tracked(0, 4, (16607, 16608), 16600))
+    # PostgreSQL 18's failsafe warning (vacuumlazy.c:3006) between the anchors fails the trace; before them it is no part of the run
+    warn = ('2026-12-20 00:10:30.000 PST [84790] WARNING:  bypassing nonessential maintenance of table "postgres.public.m" as a failsafe '
+            "after 0 index scans")
+    gap("line 101: VACUUM's failsafe ran (it skips index cleanup, so the census can't reconcile)", [*main[:100], warn, *main[100:]],
+        tables=tracked(0, 4, (16607, 16608), 16600))
+    account([warn, *main], tables=tracked(0, 4, (16607, 16608), 16600))
     gap("table 16600: the census moved by 3, the committed table operations are 4", main, tables=tracked(0, 3, (16607, 16608), 16600))
     gap("table 16600: the census moved by 5, the committed table operations are 4", main, tables=tracked(0, 5, (16607, 16608), 16600))
     # C9's history: a committed zero-swap VACUUM (op 1) removed from the trace, one traced abort before cleanup-end (op 2), Δ = 1

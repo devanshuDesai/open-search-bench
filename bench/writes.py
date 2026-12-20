@@ -820,6 +820,9 @@ SWAP_KINDS = ("flush", "add", "merge", "exclusions", "recycle", "reclaim", "sche
 PHASES = ("start", "bulkdelete-start", "bulkdelete-end", "cleanup-start", "cleanup-end", "end", "incomplete", "abort")
 TERMINAL = ("end", "incomplete", "abort")
 TRACE = re.compile(r"bitbm25 (swap|maintenance|anchor): ")
+# PostgreSQL's wraparound failsafe skips index cleanup (vacuumlazy.c:3006, PG18), so its VACUUM counts in the census with no
+# index operation: R18's census reconciles only with the failsafe asserted not to have run
+FAILSAFE = re.compile(r'WARNING:  bypassing nonessential maintenance of table ".*" as a failsafe after \d+ index scans')
 LINES = {
     "swap": re.compile(rf"bitbm25 swap: index={_N} incarnation={_N} generation={_N} lsn={_LSN} kind=({'|'.join(SWAP_KINDS)}) "
                        rf"who=(inserter|vacuum|other) op={_N} before={_N} added={_N} removed={_N} manifest_claim_lsn={_LSN}(?: refused=([01]))?"),
@@ -1086,6 +1089,11 @@ def accounting(trace_lines: list[str], samples: list[ManifestSample], tables: di
             windows[i] = w
             r, at[i] = _replay(i, *w, [x for x in swaps if x.index == i and w[0].pos < x.pos < w[1].pos], gaps)
             replays.append(r)
+
+    if windows:
+        lo, hi = min(w[0].pos for w in windows.values()), max(w[1].pos for w in windows.values())
+        gaps += [f"line {k + 1}: VACUUM's failsafe ran (it skips index cleanup, so the census can't reconcile)" for k in range(lo + 1, hi)
+                 if FAILSAFE.search(trace_lines[k])]
 
     def inside(x) -> bool:
         return x.index in windows and windows[x.index][0].pos < x.pos < windows[x.index][1].pos
