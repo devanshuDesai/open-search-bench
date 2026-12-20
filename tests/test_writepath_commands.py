@@ -22,6 +22,7 @@ class Server:
         self.binary, self.data_dir, self.flush_every, self.reuse = binary, data_dir, flush_every, reuse
         self.reloptions, self.rows, self.bytes, self.flushes, self.events = {}, 0, 0, 0, []
         self.scratch = scratch or {}  # application name prefix -> measure_scratch_peak() value
+        self.meter = {"live": 0, "peak": 0, "columns": ("live", "peak")}  # measure_scratch_server's segment
         self.lock = threading.Lock()
 
 
@@ -86,6 +87,11 @@ class FakeConn:
                 self.row = ([f"{k}={v}" for k, v in s.reloptions.items()],)
             elif "maintenance_work_mem" in sql:
                 self.row = (1 << 30,)
+            elif "measure_scratch_server" in sql:
+                m = s.meter
+                m["peak"] = m["live"] if params[0] else max(m["peak"], m.get("grows", 0))  # a read after the write phase: what it held at most
+                self.description = [types.SimpleNamespace(name=c) for c in m["columns"]]
+                self.row = (m["live"], m["peak"])[:len(m["columns"])]
             elif "measure_scratch_peak" in sql:
                 self.row = (next((v for k, v in s.scratch.items() if self.name.startswith(k)), 0),)
             elif "SHOW data_directory" in sql:
@@ -164,22 +170,54 @@ def test_disk_scratch_on_the_merging_processes(monkeypatch, tmp_path):
     table. W0's VACUUMs run one at a time, so their high-water is the server's; head with
     merge_on_insert merges in concurrent writers, and the record says it isn't server-wide."""
     srv = Server("w0m", str(tmp_path), scratch={"disk-vacuum": 7000, "writer": 0})
+    srv.meter["grows"] = 7000
     ctx = ctx_for(monkeypatch, srv, "disk")
     ctx.p.update(seconds=0.3, vacuum_every_s=0.1, cancelled=1, cycles=1)
     monkeypatch.setattr(writes, "mappings", lambda c, have, t: {"slots": 1, "mapped_bytes": 4096, "unlinked": 0})
     rec = writepath.cmd_disk(ctx)
     assert rec["scratch_peak"] == 7000 and rec["scratch_server_wide"] is True and len(rec["scratch_by"]["vacuums"]) >= 2
-    assert "autovacuum off" in rec["scratch_scope"]
+    assert set(rec["scratch_by"]["vacuums"]) == {7000}  # the per-process cross-check, each read on its VACUUM's connection
     sql = [e for e in srv.events if e[0] == "sql" and e[1] == "disk-vacuum"]
     assert [x[2] for x in sql[:2]] == ["VACUUM", "SELECT"]  # the peak read right after its VACUUM, on its connection
     assert rec["mapped_after_last_vacuum"]["mapped_bytes"] == 4096  # W0m runs the pooled cycle too (both sides of the row)
-    head = Server("head-m@T11", str(tmp_path), scratch={"writer": 9000, "disk-vacuum": 100})
+    head = Server("head-m@T7", str(tmp_path), scratch={"writer": 9000, "disk-vacuum": 100})
     hctx = ctx_for(monkeypatch, head, "disk", "--tuple", "on,on,on,4")
     hctx.p.update(seconds=0.3, vacuum_every_s=0.1, cancelled=1, cycles=1)
     hrec = writepath.cmd_disk(hctx)
-    assert hrec["scratch_peak"] == 9000 and hrec["scratch_server_wide"] is False
-    obs = summary.observe([{"command": "disk", "binary": "head-m@T11", **hrec}], tuples.ROW["outside_peak"])["outside_peak"]
+    assert hrec["scratch_peak"] == 9000 and hrec["scratch_server_wide"] is False  # a binary without the server-wide meter
+    obs = summary.observe([{"command": "disk", "binary": "head-m@T7", **hrec}], tuples.ROW["outside_peak"])["outside_peak"]
     assert obs.invalid.startswith("per-process high-water")
+
+
+@pytest.mark.parametrize("binary,tuple_", [("w0m", "off,on,off,4"), ("head-m@T11", "on,on,on,4")])
+def test_disk_reads_the_server_wide_meter(monkeypatch, tmp_path, binary, tuple_):
+    """Both measure binaries have measure_scratch_server(reset) -> (live, peak) (I8; W0m since review M4): the disk
+    record's peak is the server's, reset on a meter session before any writer starts and read after every writer
+    and VACUUM stopped, so head's concurrent inserter merges are counted together and outside_peak is valid on both
+    sides; the per-process high-waters stay as a cross-check."""
+    srv = Server(binary, str(tmp_path), scratch={"writer": 300, "disk-vacuum": 200})
+    srv.meter["grows"] = 12_345
+    ctx = ctx_for(monkeypatch, srv, "disk", "--tuple", tuple_)
+    ctx.p.update(seconds=0.3, vacuum_every_s=0.1, cancelled=1, cycles=1)
+    monkeypatch.setattr(writes, "mappings", lambda c, have, t: {"slots": 1, "mapped_bytes": 4096, "unlinked": 0})
+    rec = writepath.cmd_disk(ctx)
+    assert rec["scratch_peak"] == 12_345 and rec["scratch_server_wide"] is True and rec["scratch_live_after"] == 0
+    assert rec["scratch_by"]["vacuums"] and "measure_scratch_server" in rec["scratch_scope"]
+    ev = [(i, e[1], e[2]) for i, e in enumerate(srv.events) if e[0] == "sql"]
+    meter = [i for i, who, _ in ev if who == "disk-meter"]
+    work = [i for i, who, verb in ev if who.startswith(("writer", "disk-vacuum")) and verb in ("INSERT", "VACUUM")]
+    assert len(meter) == 2 and meter[0] < min(work) and meter[1] > max(work)  # reset before the write phase, read after it
+    obs = summary.observe([{"command": "disk", "binary": binary, **rec, "fs_peak_cache": 5}], tuples.ROW["outside_peak"])["outside_peak"]
+    assert obs.valid and obs.value == 12_345 + 5
+
+
+def test_scratch_server_signature_is_checked():
+    """measure_scratch_server's result is (live, peak): another shape is refused, not read by position."""
+    srv = Server("w0m")
+    assert writepath.scratch_server(FakeConn(srv, "m"), True) == {"live": 0, "peak": 0}
+    srv.meter["columns"] = ("peak",)
+    with pytest.raises(ValueError, match="live, peak"):
+        writepath.scratch_server(FakeConn(srv, "m"), False)
 
 
 def test_outcomes_on_w0_reads_flushing_statements(monkeypatch):

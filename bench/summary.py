@@ -59,9 +59,9 @@ NEEDS: dict[str, set[str]] = {
     "at_flush_p99": {"backend_flushes"},
     "at_flush_max": {"backend_flushes"},
     "flush_merge_share_p99": {"backend_flushes"},
-    "publish_busy_p99": {"measure_publication_gate", "measure_hold_structure_lock", "measure_waits"},
-    "publish_busy_max": {"measure_publication_gate", "measure_hold_structure_lock", "measure_waits"},
-    "outcomes_deterministic": {"backend_merges", "measure_publication_gate"},
+    "publish_busy_p99": {"measure_hold_structure_lock", "measure_waits"},
+    "publish_busy_max": {"measure_hold_structure_lock", "measure_waits"},
+    "outcomes_deterministic": {"backend_merges"},
     "cold_race_unlinked_bytes": {"measure_mappings"},
 }
 for _n in ("extending_reader_p999_w0", "extending_reader_max_w0", "extending_reader_p999_control", "extending_reader_max_control", "extending_reader_flush_p999",
@@ -72,6 +72,16 @@ for _n in ("reader_release_flush_p999", "reader_release_flush_max"):
 for _r in tuples.ROWS:
     if _r.name.startswith(("single_row_", "sparse_", "static_")):
         NEEDS[_r.name] = {"backend_flushes"}
+
+
+# the measure settings a row needs on head's side (tuples.SETTINGS); W0m's publish_busy side is timed from statement start (I16)
+SETTING_NEEDS = {r: {"bitbm25.measure_publication_gate"} for r in ("publish_busy_p99", "publish_busy_max", "outcomes_deterministic")}
+
+
+def absent(row: str, binary: str) -> list[str]:
+    """The observers and settings `row` needs that `binary` lacks: a row reading any of them is invalid there, never zero."""
+    settings = set() if binary in W0_KINDS else SETTING_NEEDS.get(row, set())
+    return sorted(needs(row, binary) - tuples.OBSERVERS[binary]) + sorted(settings - tuples.SETTINGS.get(binary, set()))
 
 
 def needs(row: str, binary: str) -> set[str]:
@@ -573,8 +583,7 @@ def observe(records: list[dict], row: tuples.Row) -> dict[str, Obs]:
         if "missing" in ctx:
             out[key] = Obs(None, f"missing: {ctx['missing']}", exposure=row.exposure)
             continue
-        absent = sorted(needs(row.name, binary) - tuples.OBSERVERS[binary])
-        ctx = {**ctx, "observers_absent": [*ctx.get("observers_absent", []), *absent]}
+        ctx = {**ctx, "observers_absent": [*ctx.get("observers_absent", []), *absent(row.name, binary)]}
         why = row.invalid(ctx)
         if why is None and value is None:
             why = "missing: the observer reported nothing"

@@ -137,6 +137,17 @@ def test_invalid_conditions_reach_rows():
     assert one([copy], "copy_clear_s").invalid == "autovacuum didn't clear" and one([copy], "copy_rows_s").valid
 
 
+def test_a_setting_is_needed_apart_from_observers():
+    """bitbm25.measure_publication_gate is a GUC head's publication schedules set (I16), not an observer: a row
+    needing it is absent on a binary that doesn't define it, present on head-m@T11, and W0m's side, timed from
+    statement start, needs no gate (review item 5)."""
+    for row in ("publish_busy_p99", "publish_busy_max", "outcomes_deterministic"):
+        assert "bitbm25.measure_publication_gate" in summary.absent(row, "head-m@T7")
+        assert "bitbm25.measure_publication_gate" not in summary.absent(row, "head-m@T11")
+    assert summary.absent("publish_busy_p99", "head-m@T11") == [] and summary.absent("publish_busy_p99", "w0m") == []
+    assert all("measure_publication_gate" not in n for names in summary.NEEDS.values() for n in names)  # observers only
+
+
 def test_baselines_of_r28():
     """At-merge rows read W0's at-flush (R28's baseline); peak size against its own after-VACUUM
     size; the merge-lock wait against head's own at-merge p99; the concurrent ceiling with the

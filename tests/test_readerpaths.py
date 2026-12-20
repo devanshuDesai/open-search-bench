@@ -144,6 +144,23 @@ def test_extending_readers_needs_a_measure_build(monkeypatch):
         writepath.HANDLERS["extending_readers"](ctx)
 
 
+def test_w0m_says_it_has_no_extension_windows(monkeypatch):
+    """Review M7: W0m (69b3852) defines no measure_extension_windows, so its extending_readers side says so: the command
+    refuses on W0m, and a W0m record that reads none is invalid for the absent observer, never a zero overlap."""
+    assert "measure_extension_windows" not in tuples.OBSERVERS["w0m"] and "measure_extension_windows" in tuples.OBSERVERS["head-m@T11"]
+    sim = Sim("w0m")
+    monkeypatch.setattr(writes, "_connect_as", lambda dsn, name, tuple_: SimConn(sim, name))
+    ctx = writepath.Ctx(writepath.parse(["extending_readers", "--dsn", "fake", "--out", "/dev/null", "--smoke", "--binary", "w0m",
+                                         "--tuple", "off,on,off,4", "--case", "empty"]))
+    with pytest.raises(SystemExit, match="w0m defines no measure_extension_windows"):
+        writepath.HANDLERS["extending_readers"](ctx)
+    rec = {"command": "extending_readers", "binary": "w0m", "evidence": {"case": "empty"}, "overlapped_us": [1.0, 2.0], "invalid": None,
+           "settings": [["max_mutable_segment_size", str(tuples.MIN_THRESHOLD)]]}
+    for row in ("extending_reader_p999_w0", "extending_reader_max_w0", "extending_reader_flush_p999"):
+        got = summary.observe([rec], tuples.ROW[row])[f"{row}:empty"]
+        assert got.invalid == "observer absent on this binary: measure_extension_windows", (row, got)
+
+
 def test_reader_rows_summarize_from_their_records():
     on = tuples.Tuple(True, True, True, 4.0)
     rec = {"command": "reader_release", "binary": "head@T11", "evidence": {"case": "empty"}, "splits": {"query": [float(i) for i in range(1, 10_001)]}, "invalid": None,

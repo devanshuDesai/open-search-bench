@@ -764,11 +764,15 @@ def test_observer_matrix():
     t3 = {"measure_count_passes", "measure_count_corrections", "measure_pending_counters", "measure_heap_scope", "measure_pending_ids",
           "measure_page_accounting", "measure_manifest_state", "measure_waits", "measure_hold_structure_lock", "measure_scratch_peak"}
     t4 = {"measure_pending_peaks", "measure_single_reference"}
-    windows = {"measure_scratch_server", "measure_extension_windows"}  # both measure binaries (I8, I44)
-    head_only = {"measure_anchor", "measure_publication_gate", "measure_claims"}
-    assert tuples.OBSERVERS["w0m"] == {"backend_flushes"} | t3 | t4 | {"measure_mappings"} | windows
+    # both measure binaries have the server-wide scratch meter (I8; W0m since review M4); only head has
+    # extension windows (W0m 69b3852 defines no measure_extension_windows: review M7)
+    head_only = {"measure_anchor", "measure_claims", "measure_extension_windows"}
+    assert tuples.OBSERVERS["w0m"] == {"backend_flushes"} | t3 | t4 | {"measure_mappings", "measure_scratch_server"}
     assert tuples.OBSERVERS["head-m@T7"] == {"backend_flushes", "trace_swaps"} | t3 | t4
-    assert tuples.OBSERVERS["head-m@T11"] == tuples.OBSERVERS["head-m@T7"] | {"backend_merges", "segment_count", "measure_mappings"} | windows | head_only
+    assert tuples.OBSERVERS["head-m@T11"] == tuples.OBSERVERS["head-m@T7"] | {"backend_merges", "segment_count", "measure_mappings", "measure_scratch_server"} | head_only
+    # bitbm25.measure_publication_gate is a setting head's schedules SET, not a function anything calls
+    assert not any("measure_publication_gate" in have for have in tuples.OBSERVERS.values())
+    assert tuples.SETTINGS == {"head-m@T11": {"bitbm25.measure_publication_gate"}}
     assert tuples.OBSERVERS["t9"] == {"backend_flushes"}
     assert tuples.EXTENSION_WINDOW_COLUMNS == ("kind", "site", "blocks", "pages", "start_us", "end_us")  # six, on both binaries (finding 13)
     for kind, have in tuples.OBSERVERS.items():

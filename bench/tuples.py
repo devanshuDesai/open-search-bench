@@ -943,18 +943,20 @@ def confirmation_set(choice: Choice, ev: Evidence) -> list[Planned]:
 T3 = {"measure_count_passes", "measure_count_corrections", "measure_pending_counters", "measure_heap_scope", "measure_pending_ids",
       "measure_page_accounting", "measure_manifest_state", "measure_waits", "measure_hold_structure_lock", "measure_scratch_peak"}
 T4 = {"measure_pending_peaks", "measure_single_reference"}
-# measure_extension_windows' columns, the same on W0m and head (I15, I44, RC-I20)
+# measure_extension_windows' columns (I15, I44, RC-I20); head's alone: W0m defines no extension windows (review M7)
 EXTENSION_WINDOW_COLUMNS = ("kind", "site", "blocks", "pages", "start_us", "end_us")
-WINDOWS = {"measure_scratch_server", "measure_extension_windows"}  # both measure binaries have them
-HEAD_ONLY = {"measure_anchor", "measure_publication_gate", "measure_claims"}
+SCRATCH_SERVER = {"measure_scratch_server"}  # (reset) -> (live, peak), the server-wide scratch meter: both measure binaries (I8; W0m since review M4)
+HEAD_ONLY = {"measure_anchor", "measure_claims", "measure_extension_windows"}
 OBSERVERS: dict[str, set[str]] = {
     "w0": {"backend_flushes"},
-    "w0m": {"backend_flushes"} | T3 | T4 | {"measure_mappings"} | WINDOWS,
+    "w0m": {"backend_flushes"} | T3 | T4 | {"measure_mappings"} | SCRATCH_SERVER,
     # t9: Task 10's base commit (Task 9 plus its bulk-delete fix), the release baseline of the
     # per-task release check (bench.pertask); a Task 9 binary has backend_flushes and no merge counters
     "t9": {"backend_flushes"},
     "head@T7": {"backend_flushes"},
     "head-m@T7": {"backend_flushes", "trace_swaps"} | T3 | T4,
     "head@T11": {"backend_flushes", "backend_merges", "segment_count"},
-    "head-m@T11": {"backend_flushes", "trace_swaps", "backend_merges", "segment_count", "measure_mappings"} | T3 | T4 | WINDOWS | HEAD_ONLY,
+    "head-m@T11": {"backend_flushes", "trace_swaps", "backend_merges", "segment_count", "measure_mappings"} | T3 | T4 | SCRATCH_SERVER | HEAD_ONLY,
 }
+# the measure settings a binary defines: GUCs a schedule sets, not functions anything calls (summary.SETTING_NEEDS)
+SETTINGS: dict[str, set[str]] = {"head-m@T11": {"bitbm25.measure_publication_gate"}}

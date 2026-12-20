@@ -30,6 +30,7 @@ observation the binary can't make is None, never 0.
 """
 
 import argparse
+import contextlib
 import hashlib
 import json
 import math
@@ -561,6 +562,20 @@ def scratch_peak(c, have) -> int | None:
     return int(c.execute("SELECT bitbm25.measure_scratch_peak()").fetchone()[0]) if "measure_scratch_peak" in have else None
 
 
+SCRATCH_SERVER_COLUMNS = ("live", "peak")
+
+
+def scratch_server(c, reset: bool) -> dict:
+    """The server's scratch bytes, `measure_scratch_server(reset)` -> (live, peak) on both measure binaries: every backend's and
+    worker's merge scratch summed in one shared segment. With `reset` a new interval begins (peak := live), defined only when no
+    session writes scratch; the server raises `scratch-meter-incomplete` while any process wrote scratch it didn't count."""
+    cur = c.execute("SELECT * FROM bitbm25.measure_scratch_server(%s)", [reset])
+    names = tuple(d.name for d in cur.description)
+    if names != SCRATCH_SERVER_COLUMNS:
+        raise ValueError(f"measure_scratch_server returned {names}, not ({', '.join(SCRATCH_SERVER_COLUMNS)})")
+    return dict(zip(names, (int(x) for x in cur.fetchone())))
+
+
 class Writers:
     """`n` writer threads committing 10-row transactions with a delete each into `t` until stopped.
     In measure builds each reads its own scratch high-water after each commit (inserter merges run
@@ -952,8 +967,12 @@ def cmd_disk(ctx: Ctx) -> dict:
     server-wide (a server-wide meter is the head side's to add). The 1 s filesystem sample is kept as
     a cross-check. Then the cache after the final VACUUM; VACUUMs cancelled at random points leaving
     no scratch or unpublished cache file; a pooled writer-only backend's mapped storage after each
-    VACUUM (C18), on both sides where measure_mappings exists."""
+    VACUUM (C18), on both sides where measure_mappings exists. Where the binary has the server-wide meter
+    (measure_scratch_server: both measure binaries at Task 10) the peak is the server's instead, reset on its own
+    session before the write phase and read after every writer and VACUUM stopped, so concurrent inserter merges
+    count together; the per-process high-waters stay as a cross-check."""
     t, p = "wp_disk", ctx.p
+    server = "measure_scratch_server" in ctx.have
     rows = 20_000 if ctx.smoke else 200_000
     with ctx.connect("disk") as c:
         table(c, t)  # autovacuum off for this table
@@ -970,20 +989,26 @@ def cmd_disk(ctx: Ctx) -> dict:
     th = threading.Thread(target=sample, daemon=True)
     th.start()
     vacuums: list[int | None] = []
+    meter, after = ctx.connect("disk-meter") if server else contextlib.nullcontext(), None
     try:
-        with Writers(ctx, t, p["writers"], rows) as wr, ctx.connect("disk-vacuum") as v:
-            end = time.monotonic() + p["seconds"]
-            while time.monotonic() < end:
-                time.sleep(min(p["vacuum_every_s"], max(0.0, end - time.monotonic())))
-                v.execute(f"VACUUM {t}")
-                vacuums.append(scratch_peak(v, ctx.have))
-            writers_peak = list(wr.scratch)
+        with meter:
+            if server:
+                scratch_server(meter, True)  # quiescent: the index is built and no writer has started
+            with Writers(ctx, t, p["writers"], rows) as wr, ctx.connect("disk-vacuum") as v:
+                end = time.monotonic() + p["seconds"]
+                while time.monotonic() < end:
+                    time.sleep(min(p["vacuum_every_s"], max(0.0, end - time.monotonic())))
+                    v.execute(f"VACUUM {t}")
+                    vacuums.append(scratch_peak(v, ctx.have))
+                writers_peak = list(wr.scratch)
+            if server:
+                after = scratch_server(meter, False)  # every writer and VACUUM has stopped
     finally:
         stop.set()
         th.join()
     measured = [x for x in vacuums + writers_peak if x is not None]
-    peak_scratch = max(measured) if "measure_scratch_peak" in ctx.have and measured else None
-    concurrent = ctx.binary not in writes.W0_KINDS and bool(ctx.tuple_ and ctx.tuple_.merge)
+    peak_scratch = after["peak"] if after else max(measured) if "measure_scratch_peak" in ctx.have and measured else None
+    concurrent = not server and ctx.binary not in writes.W0_KINDS and bool(ctx.tuple_ and ctx.tuple_.merge)
     with ctx.connect("disk-after") as c:
         c.execute(f"VACUUM {t}")
         cache_after = writes._dir_bytes(cache)
@@ -1011,7 +1036,9 @@ def cmd_disk(ctx: Ctx) -> dict:
                     m = writes.mappings(conn, ctx.have, t)
                     sessions[who].append(int(m["mapped_bytes"]) + int(m.get("unlinked_bytes") or 0))
     return {"scratch_peak": peak_scratch, "scratch_by": {"vacuums": vacuums, "writers": writers_peak}, "scratch_server_wide": not concurrent,
-            "scratch_scope": ("per-process high-water of concurrent inserter merges: not the server's (needs a server-wide meter on head)" if concurrent
+            "scratch_live_after": after["live"] if after else None,
+            "scratch_scope": ("the server-wide meter (measure_scratch_server): every process's scratch, reset before the write phase" if server
+                              else "per-process high-water of concurrent inserter merges: not the server's (needs a server-wide meter on head)" if concurrent
                               else "the manual VACUUMs' own high-water, one at a time; autovacuum off for this table"),
             "fs_peak_cache": max((x["cache"] for x in fs), default=None), "fs_peak_scratch": max((x["scratch"] for x in fs), default=None),
             "cache_after_vacuum": cache_after, "orphans": len(left["scratch"]) + len(left["unpublished"]), "orphan_files": left, "cancelled": p["cancelled"],

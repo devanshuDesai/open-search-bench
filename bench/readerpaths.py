@@ -14,7 +14,7 @@ valid only if every writer's own `backend_merges` merges delta is above zero, th
 (each merge is a swap) and the segment count rose by less than the flushes; the writers' flushing statements are the
 "publication under ordinary contention" path (their p99), which also needs observed publication waits.
 
-`extending_readers` runs on measure builds (it reads `measure_extension_windows`): see `cmd_extending_readers`.
+`extending_readers` runs on head's measure build (it reads `measure_extension_windows`, which W0m doesn't define): see `cmd_extending_readers`.
 """
 
 import threading
@@ -250,11 +250,12 @@ def cmd_extending_readers(ctx) -> dict:
     """Eight readers in a closed loop of top-10 queries, each query's start and end in Unix us from this host's clock (the server's), beside
     flushing writers; each writer drains `measure_extension_windows()` after every statement. The intended kind is `merge` on head's merge-on
     runs, `flush` on every other side. See `validate_case` for what makes a case valid; the record keeps every window and query so a verdict
-    can be recomputed. Needs a measure build."""
+    can be recomputed. Needs head's measure build: W0m defines no extension windows."""
     from . import writepath as wp
 
     if "measure_extension_windows" not in ctx.have:
-        raise SystemExit(f"extending_readers needs measure_extension_windows: a measure build (w0m or head-m), not {ctx.binary}")
+        raise SystemExit(f"extending_readers reads measure_extension_windows, and {ctx.binary} defines no measure_extension_windows (head-m@T11 alone does; "
+                         "a W0m side's extending_reader rows read as observer absent, never zero)")
     p, case = ctx.p, ctx.a.case
     merge_on = bool(ctx.tuple_ and ctx.tuple_.merge) and ctx.binary not in writes.W0_KINDS
     intended = "merge" if merge_on else "flush"
