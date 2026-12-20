@@ -493,8 +493,10 @@ class RunSpec:
     seeds: tuple[int, ...] = (0,)
 
 
-# the runs the publication ceiling reads: every non-injected run that reads backend_merges (R28). The waits schedule and the outcome
-# workload are out (their holders are injected); the release readers' runs read backend_merges and are in (finding 13).
+# the runs the publication ceiling reads: every non-injected release run whose writers read their own merge outcomes (R28), each
+# emitting merge_counters and, named by its caller, run_id (writes --run-id; writepath's repetition and build labels). The waits
+# schedule and the outcome workload are out (their holders are injected); the release readers' runs are in (finding 13). The vacuum
+# command reads backend_merges for VACUUM's own merge_lock_wait_ms only, an outcome of no inserter, and its writers read none.
 CEILING_RUNS = (
     RunSpec("writes", "goal", BOTH),
     RunSpec("writes", "autovacuum", (False,)),

@@ -60,7 +60,8 @@ def writes_record(binary="w0", *, tuple_text="off,off,off,4", positions=False, i
         "debt": {"segments": 9, "pending_bytes": 10, "dead_tuples": 0}, "segments_after_build": 4, "size_after_vacuum": 8192 * 110,
         "autovacuum": writes.autovacuum_summary([writes.AutovacuumRun("completed", 2.0, 1), writes.AutovacuumRun("cancelled", None, None)]),
         "standby": {"lag_p99_s": 0.1, "query_p99_s": 0.01, "caught_up": True, "catchup_s": 0.5, "retries_40001": 1, "query_seconds": 100.0},
-        "reference": reference if reference is not None else {"peak": 100, "retained": 60, "complete": True}, "trace": None,
+        "reference": reference if reference is not None else {"peak": 100, "retained": 60, "complete": True}, "trace": None, "fsync": False,
+        "merge_counters": writes.merge_counters([x.merges for x in txns(merges=merges)]),
         "readers": writes._reader_rows(rs, 0.2), "ticks": [x._asdict() for x in ticks], "query_qps": 800.0, "reference_qps": 1000.0, "plan_time_mean_ms": 0.2,
         "observers": sorted(tuples.OBSERVERS[binary]), "plan": PLAN, "mix": {},
     })

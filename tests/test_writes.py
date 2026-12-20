@@ -1430,3 +1430,24 @@ def test_t9_binary_option_construction():
     assert got["pending_analyzed"] == "default" and "merge_on_insert" not in got
     got = dict(writes.settings_read_back(SettingsConn(["pending_analyzed=false", "max_mutable_segment_size=4194304"], 4 << 20), "t", "t9"))
     assert got["pending_analyzed"] == "false" and "merge_on_insert" not in got and "optionless" not in got
+
+
+def test_a_writes_run_emits_the_ceilings_counters_and_identity():
+    """Finding 13 (review M7): the publication ceiling reads each declared run's raw merge counters and its identity
+    (summary.ceiling_members), so the writes command emits both: merge_counters summed over its writers' own backend_merges
+    deltas (None where none was read), fsync read on its server, and run_id when the caller names a declared variant, the
+    repetition and the release build (--run-id); a record so written is a ceiling member as it stands."""
+    from bench import summary
+
+    deltas = [{"attempts": 2, "merges": 1, "refused": 0, "publish_busy": 1, "no_run": 0}, None, {"attempts": 1, "merges": 0, "refused": 1, "publish_busy": 0}]
+    assert writes.merge_counters(deltas) == {"attempts": 3, "merges": 1, "refused": 1, "publish_busy": 1}
+    assert writes.merge_counters([None, None]) is None
+    rid = writes.ceiling_id("variant=goal,repetition=2,build=r1", seed=3, fsync=True)
+    assert rid == {"workload": "writes", "variant": "goal", "seed": 3, "fsync": True, "build": "r1", "repetition": 2}
+    for bad in ("variant=goal,repetition=2", "variant=outcomes,repetition=1,build=r1", "variant=goal,repetition=x,build=r1"):
+        with pytest.raises(SystemExit, match="--run-id"):
+            writes.ceiling_id(bad, seed=0, fsync=False)
+    rec = {"command": "writes", "run_id": rid, "merge_counters": writes.merge_counters(deltas)}
+    (m,) = summary.ceiling_members([rec], tuples.Tuple(True, True, True, 4.0), tuples.Digests(release="r1", measure="m1", w0="w0", w0m="w0m"))
+    assert m.run_id == tuples.RunId(**rid) and m.pairs == (((0, 0), (1, 3)),)
+    assert writes.parse_args(["--dsn", "x", "--run-id", "variant=goal,repetition=1,build=r1"]).run_id == "variant=goal,repetition=1,build=r1"

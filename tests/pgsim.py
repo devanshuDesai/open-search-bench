@@ -203,6 +203,8 @@ class SimConn:
             self.row = ([f"{k}={v}" for k, v in s.reloptions.items()],)
         elif "SHOW shared_buffers" in sql:
             self.row = (s.shared_buffers,)
+        elif "SHOW fsync" in sql:
+            self.row = ("off",)
         elif "SHOW data_directory" in sql:
             self.row = (s.data_dir,)
         elif sql.startswith("SELECT id FROM"):

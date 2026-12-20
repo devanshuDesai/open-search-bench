@@ -31,6 +31,31 @@ def test_reader_release_empty_counts_every_query_and_each_writers_flushes(monkey
     assert e["shared_buffers"] == "1GB"
 
 
+def test_reader_release_emits_the_ceilings_counters_and_identity(monkeypatch, tmp_path):
+    """Finding 13 (review M7): reader_release's empty and pressure runs are declared ceiling runs (CEILING_RUNS), so a merge-on run
+    emits merge_counters summed over every writer's own backend_merges deltas and fsync read on its server; writepath names its
+    run_id from the caller's repetition and build labels, and an unlabelled or undeclared run has none (ceiling_members refuses it)."""
+    rec = run_reader(monkeypatch, "empty", Sim("head@T11"), binary="head@T11", tuple_="off,on,on,4")
+    mc = rec["merge_counters"]
+    assert mc["merges"] == sum(w["merges"] for w in rec["evidence"]["writers"]) > 0 and mc["publish_busy"] == 0 and rec["fsync"] is False
+    labels = {"repetition": "1", "build": "r1"}
+    rid = writepath.ceiling_identity("reader_release", rec, labels, seed=0)
+    assert rid == {"workload": "reader_release", "variant": "empty", "seed": 0, "fsync": False, "build": "r1", "repetition": 1}
+    assert writepath.ceiling_identity("reader_release", rec, {}, seed=0) is None
+    assert writepath.ceiling_identity("reader_release", {**rec, "evidence": {**rec["evidence"], "case": "fragmented"}}, labels, seed=0) is None
+    assert writepath.ceiling_identity("release_paths", rec, labels, seed=0) is None
+    (m,) = summary.ceiling_members([{"command": "reader_release", **rec, "run_id": rid}], tuples.Tuple(False, True, True, 4.0),
+                                   tuples.Digests(release="r1", measure="m1", w0="w0", w0m="w0m"))
+    assert m.run_id.variant == "empty" and m.pairs == (((0, 0), (0, mc["merges"] + mc["refused"])),)
+    monkeypatch.setitem(writepath.HANDLERS, "reader_release", lambda ctx: rec)
+    out = tmp_path / "r.json"
+    writepath.main(["reader_release", "--dsn", "fake", "--out", str(out), "--binary", "head@T11", "--tuple", "off,on,on,4", "--case", "empty",
+                    "--label", "repetition=1,build=r1"])
+    import json
+
+    assert json.loads(out.read_text())["run_id"] == rid
+
+
 def test_reader_release_contract_negatives():
     base = {"case": "empty", "merge_on": False, "shared_buffers": "1GB", "expected_shared_buffers": "1GB", "growth_blocks": 50, "generation_delta": 10, "segments_delta": 10,
             "io_delta": None, "writers": [{"w": i, "flushes": 3, "pressure": False, "merges": None, "publish_wait_ms": None, "structure_waits": None} for i in range(4)]}

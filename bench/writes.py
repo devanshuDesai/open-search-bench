@@ -498,6 +498,24 @@ MERGE_COLUMNS = ("attempts", "merges", "no_run", "deferred_planning", "skipped_b
                  "left_over_budget", "release_deferred", "probes", "maps", "prepares", "examined_bytes", "extended_blocks", "publish_busy", "publish_wait_ms",
                  "plan_ms", "merge_lock_wait_ms", "flushed_segments", "flushed_bytes", "structure_waits", "structure_wait_ms")
 OUTCOMES = ("merges", "no_run", "deferred_planning", "skipped_busy", "output_over_cap", "interrupted")
+CEILING_COUNTERS = ("attempts", "merges", "refused", "publish_busy")  # the publication ceiling's raw counts (summary.merge_counters)
+
+
+def merge_counters(deltas) -> dict | None:
+    """A run's raw counts for the publication ceiling (C10, C23): its writers' own backend_merges deltas summed; None where no
+    delta was read (W0, a binary without the counters)."""
+    ds = [d for d in deltas if d]
+    return {k: sum(int(d.get(k, 0)) for d in ds) for k in CEILING_COUNTERS} if ds else None
+
+
+def ceiling_id(spec: str, seed: int, fsync: bool, workload: str = "writes") -> dict:
+    """The run identity (tuples.RunId) of a declared ceiling run: the caller's `variant=..,repetition=..,build=..` (--run-id; build is
+    the evidence set's release digest), the run's own seed and the fsync read on its server."""
+    kv = dict(x.partition("=")[::2] for x in spec.split(",") if x)
+    declared = {s.variant for s in tuples.CEILING_RUNS if s.workload == workload}
+    if set(kv) != {"variant", "repetition", "build"} or kv["variant"] not in declared or not kv["repetition"].isdigit() or not kv["build"]:
+        raise SystemExit(f"--run-id {spec!r}: variant=<{'|'.join(sorted(declared))}>,repetition=<n>,build=<the release digest>")
+    return {"workload": workload, "variant": kv["variant"], "seed": seed, "fsync": fsync, "build": kv["build"], "repetition": int(kv["repetition"])}
 WAIT_PATHS = ("threshold", "extend", "publication")
 # the observers writes.py itself calls (the waits schedule calls measure_hold_structure_lock and
 # writepath's disk and concurrent read measure_scratch_peak; measure_pending_ids and trace_swaps are
@@ -1554,6 +1572,7 @@ def run(dsn: str, *, work_rows: int = 960_000, max_seconds: int = 900, writers: 
         c.execute(f"VACUUM ANALYZE {table}")
         settings = settings_read_back(c, table, binary)
         data_dir = c.execute("SHOW data_directory").fetchone()[0]
+        fsync = c.execute("SHOW fsync").fetchone()[0] == "on"
         after_build = segment_total(c, table, have)
         loc = walattr.locator(c, _index(table))
     qs = queries(seed=seed)
@@ -1663,7 +1682,7 @@ def run(dsn: str, *, work_rows: int = 960_000, max_seconds: int = 900, writers: 
         "debt": owed, "segments_after_build": after_build, "size_after_vacuum": size_after,
         "autovacuum": autovacuum_summary(av) if av is not None else None, "standby": standby, "reference": ref, "trace": trace,
         "readers": _reader_rows(readers_out, end_s), "ticks": [x._asdict() for x in ticks], "query_qps": query_qps, "reference_qps": reference_qps,
-        "plan_time_mean_ms": plan_ms,
+        "plan_time_mean_ms": plan_ms, "fsync": fsync, "merge_counters": merge_counters([x.merges for x in txns]),
         "observers": sorted(have), "plan": plan, "mix": dataclasses.asdict(mix),
     })
     return out
@@ -1858,7 +1877,7 @@ def parse_tuple(text: str) -> tuples.Tuple:
     return tuples.Tuple(parts[0] == "on", parts[1] == "on", parts[2] == "on", float(parts[3]))
 
 
-def main(argv: list[str] | None = None, lock=None, quiet=None) -> int:
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--dsn", help="the server to run on: the write-path gates' equal-work run (not with --pg-search-docker)")
     ap.add_argument("--minutes", type=float, default=30, help="--pg-search-docker: each phase's minutes (D2's duration run)")
@@ -1891,7 +1910,13 @@ def main(argv: list[str] | None = None, lock=None, quiet=None) -> int:
     ap.add_argument("--ours-setting", action="append", default=[], metavar="NAME=VALUE",
                     help="--pg-search-docker: a setting of ours' database (ALTER DATABASE ours SET), e.g. bitbm25.enable_pending_reuse=on")
     ap.add_argument("--out", help="also write the result's JSON here")
-    a = ap.parse_args(argv)
+    ap.add_argument("--run-id", help="variant=goal|autovacuum|mixed_readers,repetition=<n>,build=<release digest>: the run's identity for the "
+                                     "publication ceiling (tuples.CEILING_RUNS; seed and fsync come from the run)")
+    return ap.parse_args(argv)
+
+
+def main(argv: list[str] | None = None, lock=None, quiet=None) -> int:
+    a = parse_args(argv)
     settings = {}
     for x in a.ours_setting:
         name, eq, value = x.partition("=")
@@ -1910,6 +1935,8 @@ def main(argv: list[str] | None = None, lock=None, quiet=None) -> int:
             raise SystemExit("--dsn (the server to run on) is required, or --pg-search-docker")
         if a.commit or settings:
             raise SystemExit("--commit and --ours-setting are --pg-search-docker's")
+        if a.run_id:
+            ceiling_id(a.run_id, a.seed, False)  # refused before the run, not after it
         if a.smoke:
             a.rows, a.work_rows, a.writers, a.readers, a.max_seconds = (SMOKE[k] for k in ("rows", "work_rows", "writers", "readers", "max_seconds"))
             a.reference_seconds = min(a.reference_seconds, 10.0)
@@ -1919,6 +1946,8 @@ def main(argv: list[str] | None = None, lock=None, quiet=None) -> int:
                   index_options=opts, tuple_=parse_tuple(a.tuple) if a.tuple else None, partition_by="grp" if a.partition_by else None,
                   standby_dsn=a.standby_dsn, standby_readers=a.standby_readers, server_log=a.server_log, build=a.build, binary=a.binary,
                   reference_seconds=a.reference_seconds)
+        if a.run_id:
+            out["run_id"] = ceiling_id(a.run_id, a.seed, out["fsync"])
     text = json.dumps(out, indent=2, default=str)
     print(text)
     if a.out:

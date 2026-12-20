@@ -62,6 +62,7 @@ def cmd_reader_release(ctx) -> dict:
             feed.next_id = 10_000_000  # above the table's rows
             frag = rp._fragment(ctx, c, idx, t, feed, run, {**p, "min_free_runs": 1, "min_segments": p["segments"]})
         sb = c.execute("SHOW shared_buffers").fetchone()[0]
+        fsync = c.execute("SHOW fsync").fetchone()[0] == "on"
         before, blocks0 = rp.snap(c, idx), rp.blocks(c, idx)
         io0 = [int(x) for x in c.execute(IO).fetchone()] if case == "pressure" else None
         stop = threading.Event()
@@ -132,6 +133,8 @@ def cmd_reader_release(ctx) -> dict:
     rec = run.record()
     rec["problems"] += check(rec)
     rec["invalid"] = "; ".join(dict.fromkeys(rec["problems"])) or None
+    # a declared ceiling run (tuples.CEILING_RUNS): every writer's own counters, pressure writers' too; writepath names its run_id
+    rec["fsync"], rec["merge_counters"] = fsync, writes.merge_counters([s["merges"] for s in writers])
     return rec
 
 
