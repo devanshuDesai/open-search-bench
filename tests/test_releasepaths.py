@@ -92,6 +92,23 @@ def test_vacuum_noop_generation_unchanged(monkeypatch):
     assert any("changed the index" in p for p in releasepaths.check(bad))
 
 
+def test_vacuum_noop_spreads_its_vacuums_over_server_starts(monkeypatch):
+    """Task 10 U9: a no-op VACUUM (about 85 us) sat 2-3% higher or lower for a whole server start: twenty backends of one start
+    shared its level, so 100,000 VACUUMs on one start, or 20,000 over twenty backends of one, still read A/A noise 0.025-0.035
+    against tau 0.02, while twenty starts of 1,000 each read 0.013 (u9x-nooprs20). The first ~400 VACUUMs after the setup ran
+    up to 120 us, so each start warms up before it is timed. The case stops and starts its server between stretches."""
+    full = releasepaths.params("vacuum_noop", False)
+    assert full["starts"] >= 20 and full["warmup"] >= 400 and full["need"]["vacuum"] == 1000 * full["starts"]
+    calls = []
+    monkeypatch.setattr(releasepaths, "_pg_ctl", lambda *a: calls.append(a[0]))
+    small = {**releasepaths.params("vacuum_noop", True), "need": {"vacuum": 20}, "starts": 4, "warmup": 3, "check_every": 5}
+    monkeypatch.setattr(releasepaths, "params", lambda name, smoke: small)
+    _, _, rec = run(monkeypatch, "vacuum_noop")
+    assert rec["invalid"] is None, rec["problems"]
+    assert calls == ["stop", "start"] * 3
+    assert len(rec["splits"]["vacuum"]) == 20 and [r["start"] for r in rec["evidence"]["reps"]] == [0, 1, 2, 3]
+
+
 @pytest.mark.parametrize("case", ["bulk_delete_warm", "bulk_delete_cold"])
 def test_bulk_delete_excluded_delta_is_the_deleted_rows(monkeypatch, tmp_path, case):
     cache = tmp_path / "bitbm25_cache" / "x"

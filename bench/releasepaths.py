@@ -88,8 +88,10 @@ def params(name: str | None, smoke: bool) -> dict:
     if name == "pending_flush_overflow":
         return {"need": {"flush": 20 if smoke else 40}, "batch": 50, "pool": 400 if smoke else 2000, "words": 440, "min_pages": 1000, "margin": 1.1}
     if name == "vacuum_noop":
-        # a no-op VACUUM takes about 100 us: a run of 24 is under a millisecond, all inside one burst of the machine's noise; 1,000 span seconds
-        return {"need": {"vacuum": 20 if smoke else 1000}, "rows": 2_000 if smoke else 20_000, "warmup": 2, "check_every": 5 if smoke else 100}
+        # a no-op VACUUM takes about 85 us, and it sits 2-3% higher or lower for a whole server start, so the run's 20,000 are spread
+        # over 20 starts of 1,000; each start warms up first, since the first ~400 VACUUMs after the setup ran up to 120 us (Task 10 U9)
+        return {"need": {"vacuum": 20 if smoke else 20_000}, "rows": 2_000 if smoke else 20_000, "warmup": 2 if smoke else 500, "check_every": 5 if smoke else 100,
+                "starts": 1 if smoke else 20}
     if name in ("bulk_delete_warm", "bulk_delete_cold"):
         return {"need": {"vacuum": 20 if smoke else 60}, "rows": 2_000 if smoke else 10_000, "deleted": 10, "pending": 1000}
     if name == "flush_concurrent":
@@ -684,26 +686,31 @@ def case_overflow(ctx) -> dict:
 
 @case("vacuum_noop")
 def case_vacuum_noop(ctx) -> dict:
-    """VACUUM of a table whose index has nothing to do: after warm-up VACUUMs settle it, each
-    timed VACUUM must leave the generation, segment count and pending list unchanged."""
+    """VACUUM of a table whose index has nothing to do, over `starts` server starts (a clean stop and
+    start between them): on each, a new backend's warm-up VACUUMs settle it, then each timed VACUUM
+    must leave the segments, exclusions, claims and pending list unchanged."""
     from . import writepath as wp
 
     p, run = ctx.p, Run(ctx, "vacuum_noop")
     c, idx = _setup(ctx, run, "rp_noop", wp.NO_FLUSH, rows=p["rows"])
+    c.close()
     t, reps = "rp_noop", []
-    with c:
-        for _ in range(p["warmup"]):
-            c.execute(f"VACUUM {t}")
-        before, n = snap(ctx.observer(), idx), 0
-        while n < p["need"]["vacuum"]:
-            for _ in range(min(p["check_every"], p["need"]["vacuum"] - n)):
-                run.us["vacuum"].append(run.timed(c, f"VACUUM {t}"))
-                n += 1
-            after = snap(ctx.observer(), idx)  # a state read between stretches of VACUUMs: counters only ever grow, so a flat stretch was flat throughout
-            reps.append({"vacuums": len(run.us["vacuum"]) - sum(r["vacuums"] for r in reps), "generation_delta": after["generation"] - before["generation"],
-                         "segments_delta": after["segments"] - before["segments"], "bytes_delta": after["seg_bytes"] - before["seg_bytes"],
-                         "excluded_delta": after["excluded"] - before["excluded"], "claims_delta": after["claims"] - before["claims"], "pending_rows": after["pending_rows"]})
-            before = after
+    for start in range(p["starts"]):
+        if start:
+            _restart(ctx)
+        with ctx.connect(f"rp-vacuum_noop-{start}") as c:
+            for _ in range(p["warmup"]):
+                c.execute(f"VACUUM {t}")
+            before, n, want = snap(ctx.observer(), idx), 0, p["need"]["vacuum"] // p["starts"]
+            while n < want:
+                for _ in range(min(p["check_every"], want - n)):
+                    run.us["vacuum"].append(run.timed(c, f"VACUUM {t}"))
+                    n += 1
+                after = snap(ctx.observer(), idx)  # a state read between stretches of VACUUMs: counters only ever grow, so a flat stretch was flat throughout
+                reps.append({"start": start, "vacuums": len(run.us["vacuum"]) - sum(r["vacuums"] for r in reps), "generation_delta": after["generation"] - before["generation"],
+                             "segments_delta": after["segments"] - before["segments"], "bytes_delta": after["seg_bytes"] - before["seg_bytes"],
+                             "excluded_delta": after["excluded"] - before["excluded"], "claims_delta": after["claims"] - before["claims"], "pending_rows": after["pending_rows"]})
+                before = after
     run.evidence = {"reps": reps}
     return run.record()
 
@@ -921,9 +928,18 @@ def _pg_ctl(*args: str) -> None:
     try:
         bindir, log = os.environ["PG_BIN"], os.environ["PG_LOG"]
     except KeyError as e:
-        raise SystemExit(f"recovered_repair restarts the server: {e.args[0]} names its bin directory and log (writepath.sh sets them)") from e
+        raise SystemExit(f"this case restarts the server: {e.args[0]} names its bin directory and log (writepath.sh sets them)") from e
     extra = ["-l", log] if args[0] == "start" else []
     subprocess.run([os.path.join(bindir, "pg_ctl"), "-D", os.environ["PGDATA_DIR"], *extra, "-w", *args[1:], args[0]], check=True, capture_output=True)
+
+
+def _restart(ctx) -> None:
+    """A clean stop and start of the run's server (its data directory read from it), and the observer's session opened again."""
+    with ctx.connect("rp-restart") as c:
+        os.environ["PGDATA_DIR"] = c.execute("SHOW data_directory").fetchone()[0]
+    _pg_ctl("stop", "-m", "fast")
+    _pg_ctl("start")
+    ctx.observer().reset()
 
 
 @case("recovered_repair")
