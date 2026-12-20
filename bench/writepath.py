@@ -128,9 +128,16 @@ class Ctx:
         if getattr(a, "runs", None):
             self.p["runs"] = a.runs
         self.settings = None  # the settings read back for the command's index (read_back)
+        self._observer = None
 
     def connect(self, name: str):
         return writes._connect_as(self.dsn, name, self.tuple_)
+
+    def observer(self) -> "releasepaths.Observer":
+        """The command's observer session: index_info read apart from every timed session (review M7)."""
+        if self._observer is None:
+            self._observer = releasepaths.Observer(self)
+        return self._observer
 
     def index_options(self, extra: list[str], threshold: int | None = None) -> list[str]:
         """The index's WITH options: `extra`, the tuple's switches (head only; W0 has neither and

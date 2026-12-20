@@ -236,3 +236,22 @@ def test_classify_flush_separates_the_outcomes_and_allows_a_flat_count():
     assert c({"merges": 1}, 1, 1)[0] == "unattributed"  # a merge counted but the generation says no swap
     assert c({"no_run": 1}, 2, 0)[0] == "unattributed"
     assert c({"merges": 2}, 3, -1)[0] == "unattributed" and c({}, 1, 1)[0] == "unattributed"
+
+
+WORK = ("INSERT", "VACUUM", "DELETE", "ALTER")  # what a case times or prepares in its own sessions
+
+
+@pytest.mark.parametrize("case,binary,tuple_", [("insert", "t9", "off,off,off,4"), ("flush_small", "t9", "off,off,off,4"), ("merge_on", "head@T11", "off,off,on,4"),
+                                                ("vacuum_merge", "t9", "off,off,off,4"), ("flush_fragmented", "t9", "off,off,off,4"),
+                                                ("pending_flush_overflow", "t9", "off,off,off,4"), ("vacuum_noop", "t9", "off,off,off,4")])
+def test_index_info_is_read_apart_from_every_timed_session(monkeypatch, tmp_path, case, binary, tuple_):
+    """Review M7: index_info opens every segment's cache file, so read in the session that runs the timed statements it maps the
+    inputs a timed merge then finds warm. Every case reads it on the run's observer session, which runs no work, and snap refuses
+    a connection that isn't the observer."""
+    _, sim, rec = run(monkeypatch, case, Sim(data_dir=str(tmp_path)), binary=binary, tuple_=tuple_)
+    assert rec["invalid"] is None, rec["problems"]
+    readers = {who for who, _, sql in sim.events if "index_info" in sql}
+    workers = {who for who, verb, _ in sim.events if verb in WORK}
+    assert readers == {"rp-observer"} and not readers & workers, (readers, workers)
+    with pytest.raises(TypeError, match="observer"):
+        releasepaths.snap(SimConn(sim, "timed"), "t_idx")

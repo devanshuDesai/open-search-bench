@@ -3,7 +3,8 @@ release_paths --case C`): each path Task 10 touches, timed on a release build, o
 
 A release build has no measure functions, so a case reads what a run does from the public JSON
 (`bitbm25.index_info`, `backend_flushes`, `backend_merges`) and `pg_relation_size`, read outside the
-timing. Every case states its path-validity contract (Codex finding 17) and enforces it on both
+timing; `index_info`, which opens every segment's cache file, on the command's observer session
+(`Observer`), never in a session that runs a timed statement (review M7). Every case states its path-validity contract (Codex finding 17) and enforces it on both
 sides' runs: a path whose precondition or outcome can't be shown is `invalid`, never a pass.
 
 The contracts, one per case:
@@ -132,9 +133,28 @@ def blocks(c, idx: str) -> int:
     return int(c.execute(SIZE, [idx], prepare=True).fetchone()[0]) // BLOCK
 
 
-def snap(c, idx: str) -> dict:
-    """The index's public state: generation, segments, pending list, claims, cache files."""
-    i = c.execute(INFO, [idx]).fetchone()[0]
+class Observer:
+    """The command's own session for the index's public state. `index_info` opens every segment's cache file, so read in a session
+    that runs a timed statement it would map the inputs that statement then finds warm (review M7): no timed statement runs here,
+    and `snap` reads through nothing else. Connected on first use, and again after `reset` (a server restart)."""
+
+    def __init__(self, ctx):
+        self.ctx, self._c = ctx, None
+
+    def execute(self, sql: str, args=None):
+        if self._c is None:
+            self._c = self.ctx.connect("rp-observer")
+        return self._c.execute(sql, args)
+
+    def reset(self) -> None:
+        self._c = None
+
+
+def snap(o: Observer, idx: str) -> dict:
+    """The index's public state, read on the observer: generation, segments, pending list, claims, cache files."""
+    if not isinstance(o, Observer):
+        raise TypeError(f"snap reads index_info on the command's observer session (ctx.observer()), never on a {type(o).__name__}")
+    i = o.execute(INFO, [idx]).fetchone()[0]
     return {"generation": i["generation"], "segments": i["segments"]["count"], "seg_bytes": i["segments"]["bytes"], "excluded": i["segments"]["excluded"],
             "seg_rows": i["segments"]["rows"], "pending_rows": i["pending"]["rows"], "pending_bytes": i["pending"]["bytes"], "claims": i["metapage"]["claims"],
             "capacity": i["metapage"]["capacity"], "cache_files": i["cache"]["files"]}
@@ -355,7 +375,7 @@ def _setup(ctx, run: Run, t: str, threshold: int, rows: int = 0, extra: list[str
     if rows:
         wp._fill(c, t, rows, ctx.seed)
     wp.create_index(c, t, ctx.index_options(extra or [], threshold))
-    ctx.read_back(c, t)  # before any cache file is removed or any timed statement (finding 19)
+    ctx.read_back(ctx.observer(), t)  # before any cache file is removed or any timed statement (finding 19); its index_info on the observer
     return c, f"{t}_idx"
 
 
@@ -372,7 +392,7 @@ def case_insert(ctx) -> dict:
     for rep in range(p["reps"]):
         c, idx = _setup(ctx, run, t, wp.NO_FLUSH)
         with c:
-            s0, f0 = snap(c, idx), wp.flushes(c, ctx.have)
+            s0, f0 = snap(ctx.observer(), idx), wp.flushes(c, ctx.have)
             for k in range(p["warmup"]):
                 c.execute(INSERT.format(t=t), [10_000_001 + k, docs[k % len(docs)]], prepare=True)
             b = b_start = blocks(c, idx)
@@ -390,7 +410,7 @@ def case_insert(ctx) -> dict:
                     grew += 1
                 else:
                     other += 1
-            s1, f1 = snap(c, idx), wp.flushes(c, ctx.have)
+            s1, f1 = snap(ctx.observer(), idx), wp.flushes(c, ctx.have)
         reps.append({"statements": n + p["warmup"], "growth_blocks": b - b_start, "new_page_growth": grew, "other_growth": other, "segments": s1["segments"],
                      "generation_delta": s1["generation"] - s0["generation"], "flushes": None if f1 is None else f1 - f0, "pending_rows": s1["pending_rows"],
                      "start": {k: s0[k] for k in ("segments", "pending_rows", "claims", "generation")}, "tail": tail, "new_page": new})
@@ -413,14 +433,14 @@ class Feeder:
     def fill(self, c, idx: str, threshold: int) -> dict:
         """Batches until fewer than a few rows remain below `threshold`; the index's state after."""
         while True:
-            cur = snap(c, idx)
+            cur = snap(self.ctx.observer(), idx)
             k = min(int((threshold - cur["pending_bytes"]) / self.per_row) - 3, ROW_TRIGGER - 3 - cur["pending_rows"], 400)
             if k < 2:
                 return cur
             c.execute(f"INSERT INTO {self.t} (id, body) SELECT * FROM unnest(%s::bigint[], %s::text[])",
                       [list(range(self.next_id, self.next_id + k)), [self.docs[(self.next_id + j) % len(self.docs)] for j in range(k)]])
             self.next_id, self.rows = self.next_id + k, self.rows + k
-            after = snap(c, idx)
+            after = snap(self.ctx.observer(), idx)
             if after["segments"] != cur["segments"]:
                 self.fill_flushes += 1
                 self.per_row *= 2
@@ -440,7 +460,7 @@ def _flush_loop(c, idx: str, feed: Feeder, run: Run, count: int, threshold: int,
     from . import writepath as wp
 
     flushes, multi, start_rows, took = [], 0, feed.rows, []
-    prev, f_prev, b_prev = snap(c, idx), wp.flushes(c, run.ctx.have), blocks(c, idx)
+    prev, f_prev, b_prev = snap(run.ctx.observer(), idx), wp.flushes(c, run.ctx.have), blocks(c, idx)
     while len(flushes) < count and feed.rows - start_rows < (cap or run.p.get("cap", 5_000_000)):
         cur = feed.fill(c, idx, threshold)
         if cur["segments"] != prev["segments"]:  # a batch flushed: not an observation
@@ -451,7 +471,7 @@ def _flush_loop(c, idx: str, feed: Feeder, run: Run, count: int, threshold: int,
         if f > f_prev:
             if f - f_prev > 1:
                 multi += 1
-            s = snap(c, idx)
+            s = snap(run.ctx.observer(), idx)
             pages = math.ceil((s["seg_bytes"] - prev["seg_bytes"]) / s["capacity"])
             if timed:
                 run.us["flush"].append(us)
@@ -511,7 +531,7 @@ def case_overflow(ctx) -> dict:
         for rep in range(p["need"]["flush"]):
             f0 = wp.flushes(c, ctx.have)
             while True:
-                s = snap(c, idx)
+                s = snap(ctx.observer(), idx)
                 if s["pending_bytes"] > p["min_pages"] * BLOCK * p["margin"]:
                     break
                 ids = list(range(next_id, next_id + p["batch"]))
@@ -522,7 +542,7 @@ def case_overflow(ctx) -> dict:
             c.execute(f"ALTER INDEX {idx} SET (max_mutable_segment_size = {tuples.MIN_THRESHOLD})")
             us = run.timed(c, INSERT.format(t=t), [next_id, docs[k % len(docs)]])
             next_id, k = next_id + 1, k + 1
-            after = snap(c, idx)
+            after = snap(ctx.observer(), idx)
             c.execute(f"ALTER INDEX {idx} SET (max_mutable_segment_size = {wp.NO_FLUSH})")
             run.us["flush"].append(us)
             reps.append({"pending_bytes_before": s["pending_bytes"], "pending_rows_before": s["pending_rows"], "pending_rows_after": after["pending_rows"],
@@ -543,12 +563,12 @@ def case_vacuum_noop(ctx) -> dict:
     with c:
         for _ in range(p["warmup"]):
             c.execute(f"VACUUM {t}")
-        before, n = snap(c, idx), 0
+        before, n = snap(ctx.observer(), idx), 0
         while n < p["need"]["vacuum"]:
             for _ in range(min(p["check_every"], p["need"]["vacuum"] - n)):
                 run.us["vacuum"].append(run.timed(c, f"VACUUM {t}"))
                 n += 1
-            after = snap(c, idx)  # a state read between stretches of VACUUMs: counters only ever grow, so a flat stretch was flat throughout
+            after = snap(ctx.observer(), idx)  # a state read between stretches of VACUUMs: counters only ever grow, so a flat stretch was flat throughout
             reps.append({"vacuums": len(run.us["vacuum"]) - sum(r["vacuums"] for r in reps), "generation_delta": after["generation"] - before["generation"],
                          "segments_delta": after["segments"] - before["segments"], "bytes_delta": after["seg_bytes"] - before["seg_bytes"],
                          "excluded_delta": after["excluded"] - before["excluded"], "claims_delta": after["claims"] - before["claims"], "pending_rows": after["pending_rows"]})
@@ -573,7 +593,7 @@ def _bulk_delete(ctx, cold: bool) -> dict:
                 c.execute(f"INSERT INTO {t} (id, body) SELECT * FROM unnest(%s::bigint[], %s::text[])", [ids, [docs[j % len(docs)] for j in range(p["pending"])]])
             lo = 100 + rep
             c.execute(f"DELETE FROM {t} WHERE id >= %s AND id < %s", [lo, lo + p["deleted"]])
-            before = snap(c, idx)  # read before the cache files go: index_info opens them
+            before = snap(ctx.observer(), idx)  # read before the cache files go: index_info opens them
         finally:
             if cold:
                 c.close()
@@ -586,7 +606,7 @@ def _bulk_delete(ctx, cold: bool) -> dict:
             if not cold:
                 c.execute(writes.TOP10.format(t=t), ["search OR index"]).fetchall()  # maps the inputs in the VACUUMing backend
             run.us["vacuum"].append(run.timed(c, f"VACUUM (INDEX_CLEANUP ON) {t}"))  # a few dead rows would let VACUUM skip the index
-            after = snap(c, idx)
+            after = snap(ctx.observer(), idx)
         finally:
             c.close()
         reps.append({"deleted": p["deleted"], "excluded_delta": after["excluded"] - before["excluded"], "segments_delta": after["segments"] - before["segments"],
@@ -670,7 +690,7 @@ def _cancel_claims(ctx, c, idx: str, feed: Feeder, run: Run, threshold: int, wan
                 stop.set()
                 th.join()
             feed.next_id, feed.rows, attempts = feed.next_id + 1, feed.rows + 1, attempts + 1
-    cur = snap(c, idx)
+    cur = snap(ctx.observer(), idx)
     return {"cancelled": cancelled, "completed": completed, "attempts": attempts, "abandoned_before": max(cur["claims"] - 1, 0), "claims_before": cur["claims"],
             "want": want_claims, "want_cancelled": want_cancelled, "pending_rows": cur["pending_rows"], "segments": cur["segments"],
             "cancel_base_blocks": cancel_base}
@@ -698,7 +718,7 @@ def _claims_case(ctx, name: str) -> dict:
         with c:
             seed = _cancel_claims(ctx, c, idx, feed, run, p["threshold"], p["want_claims"], p["cancel"], p["cancel_cap"])
             run.us["vacuum"].append(run.timed(c, f"VACUUM {t}"))
-            after = snap(c, idx)
+            after = snap(ctx.observer(), idx)
             seed["claims_after"] = after["claims"]
             if name == "aftermath":
                 got = _flush_loop(c, idx, feed, run, flush_per, p["threshold"])
@@ -732,9 +752,9 @@ def case_vacuum_merge(ctx) -> dict:
         feed = Feeder(ctx, t, docs)
         with c:
             _flush_loop(c, idx, feed, run, p["segments"], p["threshold"], timed=False)
-            before = snap(c, idx)
+            before = snap(ctx.observer(), idx)
             run.us["vacuum"].append(run.timed(c, f"VACUUM {t}"))
-            after = snap(c, idx)
+            after = snap(ctx.observer(), idx)
         reps.append({"segments_before": before["segments"], "segments_after": after["segments"], "generation_delta": after["generation"] - before["generation"],
                      "pending_rows_after": after["pending_rows"]})
     run.evidence = {"reps": reps}
@@ -786,6 +806,7 @@ def case_recovered_repair(ctx) -> dict:
             if gap >= p["min_gap"]:
                 os.truncate(path, keep)
             _pg_ctl("start")
+            ctx.observer().reset()  # the restart ended its session
             if gap >= p["min_gap"]:
                 break
         c = ctx.connect("rp-repair-insert")
@@ -842,7 +863,7 @@ def case_merge_on(ctx) -> dict:
     classes, others, unattributed, first_bad = {"merged": 0, "not_merged": 0}, {}, 0, None
     merged_pubs = 0
     with c:
-        prev = snap(c, idx)
+        prev = snap(ctx.observer(), idx)
         f_prev = wp.flushes(c, ctx.have)
         m_prev = writes.observe_txn(c, ctx.have).get("merges") if head else None
         k = 0
@@ -857,7 +878,7 @@ def case_merge_on(ctx) -> dict:
             if f == f_prev:
                 continue
             k += 1
-            s = snap(c, idx)
+            s = snap(ctx.observer(), idx)
             if not head:
                 run.us["flush"].append(us)
             else:
@@ -905,7 +926,7 @@ def case_cold_race(ctx) -> dict:
             data = data or c.execute("SHOW data_directory").fetchone()[0]
             feed = Feeder(ctx, t, docs)
             _flush_loop(c, idx, feed, run, 2, p["threshold"], timed=False, cap=100_000)
-            before = snap(c, idx)  # opens the cache files; read before they are removed
+            before = snap(ctx.observer(), idx)  # opens the cache files; read before they are removed
         _remove_cache(data)
         start = _cache_files(data)
         barrier, out = threading.Barrier(p["readers"] + 2), {}
@@ -935,7 +956,7 @@ def case_cold_race(ctx) -> dict:
         for th in ths:
             th.join()
         with ctx.connect("rp-cold-after") as a:
-            after = snap(a, idx)
+            after = snap(ctx.observer(), idx)
         va, vb, _ = out["v"]
         overlapped = sum(1 for k in range(p["readers"]) if out[f"r{k}"][0] < vb and out[f"r{k}"][1] > va)
         run.us["query"] += [out[f"r{k}"][2] for k in range(p["readers"])]
@@ -959,9 +980,9 @@ def case_vacuum_recycle(ctx) -> dict:
         feed = Feeder(ctx, t, docs)
         with c:
             _flush_loop(c, idx, feed, run, p["segments"], p["threshold"], timed=False, cap=p["segments"] * 1000)
-            before = snap(c, idx)
+            before = snap(ctx.observer(), idx)
             run.us["vacuum"].append(run.timed(c, f"VACUUM {t}"))
-            after = snap(c, idx)
+            after = snap(ctx.observer(), idx)
             got = _flush_loop(c, idx, feed, run, 1, p["threshold"], timed=False, cap=1000)["flushes"][0]
         reps.append({"segments_before": before["segments"], "segments_after": after["segments"], "pages": got["pages"], "growth_after": got["growth_blocks"]})
     run.evidence = {"reps": reps}
@@ -1005,13 +1026,13 @@ def case_flush_concurrent(ctx) -> dict:
             stop.set()
 
     with c0:
-        before = snap(c0, idx)
+        before = snap(ctx.observer(), idx)
         ths = [threading.Thread(target=worker, args=(w,)) for w in range(p["sessions"])]
         for th in ths:
             th.start()
         for th in ths:
             th.join()
-        after = snap(c0, idx)
+        after = snap(ctx.observer(), idx)
     if errors:
         raise RuntimeError("; ".join(errors))
     run.us["flush"] = [x for s in sess for x in s["us"]]
@@ -1031,10 +1052,10 @@ def _fragment(ctx, c, idx: str, t: str, feed: Feeder, run: Run, p: dict) -> dict
     list: no segment merged away and the file's size are the public evidence, and the measure twin's `free_runs` (read here
     where the binary has it) the independent check."""
     _flush_loop(c, idx, feed, run, p["segments"], p.get("frag_threshold", p["threshold"]), timed=False, cap=p["segments"] * 1000)
-    before = snap(c, idx)
+    before = snap(ctx.observer(), idx)
     blocks_before = blocks(c, idx)
     c.execute(f"VACUUM {t}")
-    after = snap(c, idx)
+    after = snap(ctx.observer(), idx)
     runs = None
     if "measure_manifest_state" in ctx.have:
         runs = c.execute("SELECT free_runs FROM bitbm25.measure_manifest_state(%s::regclass)", [idx]).fetchone()[0]

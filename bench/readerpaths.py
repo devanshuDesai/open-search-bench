@@ -63,7 +63,7 @@ def cmd_reader_release(ctx) -> dict:
             frag = rp._fragment(ctx, c, idx, t, feed, run, {**p, "min_free_runs": 1, "min_segments": p["segments"]})
         sb = c.execute("SHOW shared_buffers").fetchone()[0]
         fsync = c.execute("SHOW fsync").fetchone()[0] == "on"
-        before, blocks0 = rp.snap(c, idx), rp.blocks(c, idx)
+        before, blocks0 = rp.snap(ctx.observer(), idx), rp.blocks(c, idx)
         io0 = [int(x) for x in c.execute(IO).fetchone()] if case == "pressure" else None
         stop = threading.Event()
         writers, errors, flushed = [], [], {}
@@ -119,7 +119,7 @@ def cmd_reader_release(ctx) -> dict:
         stop.set()
         for th in ths:
             th.join()
-        after, blocks1 = rp.snap(c, idx), rp.blocks(c, idx)
+        after, blocks1 = rp.snap(ctx.observer(), idx), rp.blocks(c, idx)
         io1 = [int(x) for x in c.execute(IO).fetchone()] if case == "pressure" else None
     if errors:
         raise RuntimeError("; ".join(errors))
@@ -278,7 +278,7 @@ def cmd_extending_readers(ctx) -> dict:
                 c.execute(f"ALTER INDEX {idx} SET (merge_on_insert = true)")
         sb = c.execute("SHOW shared_buffers").fetchone()[0]
         free0 = int(c.execute("SELECT free_runs FROM bitbm25.measure_manifest_state(%s::regclass)", [idx]).fetchone()[0]) if "measure_manifest_state" in ctx.have else None
-        before, blocks0 = rp.snap(c, idx), rp.blocks(c, idx)
+        before, blocks0 = rp.snap(ctx.observer(), idx), rp.blocks(c, idx)
         io0 = [int(x) for x in c.execute(IO).fetchone()] if case == "pressure" else None
         stop, lock = threading.Event(), threading.Lock()
 
@@ -330,7 +330,7 @@ def cmd_extending_readers(ctx) -> dict:
         stop.set()
         for th in ths:
             th.join()
-        after, blocks1 = rp.snap(c, idx), rp.blocks(c, idx)
+        after, blocks1 = rp.snap(ctx.observer(), idx), rp.blocks(c, idx)
         free1 = int(c.execute("SELECT free_runs FROM bitbm25.measure_manifest_state(%s::regclass)", [idx]).fetchone()[0]) if "measure_manifest_state" in ctx.have else None
         io1 = [int(x) for x in c.execute(IO).fetchone()] if case == "pressure" else None
     if errors:
