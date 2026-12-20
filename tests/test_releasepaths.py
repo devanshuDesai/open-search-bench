@@ -16,7 +16,7 @@ from bench import releasepaths, writepath, writes
 
 
 def run(monkeypatch, case, sim=None, *extra, smoke=True, binary="t9", tuple_="off,off,off,4"):
-    sim = sim or Sim()
+    sim = sim or Sim(binary)
     monkeypatch.setattr(writes, "_connect_as", lambda dsn, name, tuple_: SimConn(sim, name))
     a = writepath.parse(["release_paths", "--dsn", "fake", "--out", "/dev/null", *(["--smoke"] if smoke else []), "--binary", binary, "--tuple", tuple_,
                          "--case", case, *extra])
@@ -143,6 +143,7 @@ def test_flush_fragmented_keeps_the_live_segments_apart_and_reuses_free_runs(mon
     e = rec["evidence"]
     assert rec["invalid"] is None, rec["problems"]
     assert e["merged_away"] == 0 and e["segments_after_vacuum"] >= e["min_segments"] and e["free_runs"] is None  # a release build can't read them: the twin's
+    assert e["free_runs_source"] == "file" and e["meta_free_runs"] is None and e["meta_free_runs_end"] is None  # nor can t9's index_info
     assert e["twin"].startswith("measure_manifest_state")
     assert all(f["growth_blocks"] < f["pages"] for f in e["flushes"])
     bad = dict(rec, evidence=dict(e, merged_away=3))
@@ -214,9 +215,11 @@ class Recorded:
         return types.SimpleNamespace(fetchone=lambda: (self.info,))
 
 
-# head's index_info for a recovered index: inspect.rs:283's metapage with fix 1's `blocks` (meta.blocks) as its last key
+# head's index_info for a recovered index: inspect.rs:283's metapage with fix 1's `blocks` (meta.blocks) and `free_runs` (the free list's
+# runs, m.free.runs().len(); 7 is what bitbm25-wp cf5d47c's index_info_reports_blocks reads after test_fragment_free(7)) as its last keys
 HEAD_INFO = {"generation": 7, "segments": {"count": 3, "rows": 2000, "excluded": 0, "bytes": 90_000}, "pending": {"rows": 900, "bytes": 1_000_000,
-             "max_mutable_segment_size": 1_048_576}, "metapage": {"claims": 0, "bytes": 140, "capacity": 8140, "blocks": 435}, "cache": {"files": 3, "bytes": 12_288}}
+             "max_mutable_segment_size": 1_048_576}, "metapage": {"claims": 0, "bytes": 140, "capacity": 8140, "blocks": 435, "free_runs": 7},
+             "cache": {"files": 3, "bytes": 12_288}}
 
 
 def test_recovered_repair_judges_the_gap_against_meta_blocks(monkeypatch):
@@ -381,14 +384,14 @@ def test_vacuum_recycle_tells_recycled_pages_from_spare_ones_and_from_a_reclaim(
 
 
 def test_the_fragmented_twin_reads_free_runs_where_the_timed_flushes_start_and_end(monkeypatch):
-    """Finding 17: release can't read the free list, so the fragmented paths' twin (the same case and schedule on HEAD's measure
-    build) shows the free runs at least min_free_runs when the timed flushes start and when they end, read on the observer."""
+    """Finding 17: the fragmented paths' twin (the same case and schedule on HEAD's measure build) shows the free runs at least
+    min_free_runs when the timed flushes start and when they end, read on the observer."""
     _, sim, twin = run(monkeypatch, "flush_fragmented", binary="head-m@T11")
     e = twin["evidence"]
     assert e["free_runs"] is not None and e["free_runs_end"] is not None
-    ok = dict(twin, evidence=dict(e, free_runs=200, free_runs_end=160, min_free_runs=150))
+    ok = dict(twin, evidence=dict(e, free_runs=200, free_runs_end=160, meta_free_runs=200, meta_free_runs_end=160, min_free_runs=150))
     assert releasepaths.check_twin(ok) == []
-    assert any("at the end" in p for p in releasepaths.check_twin(dict(ok, evidence=dict(ok["evidence"], free_runs_end=40))))
+    assert any("free runs 40 at the end" in p for p in releasepaths.check_twin(dict(ok, evidence=dict(ok["evidence"], free_runs_end=40, meta_free_runs_end=40))))
     reads = [x for x in sim.events if "measure_manifest_state" in x[2]]
     assert reads and {x[0] for x in reads} == {"rp-observer"}
 
@@ -407,3 +410,68 @@ def test_a_read_after_the_restart_leaves_the_cache_as_the_restart_left_it(tmp_pa
     (root / "16384.3").write_text("built")  # missing at the restart, built by the read
     assert releasepaths._unbuild(str(tmp_path), before) == 2
     assert sorted(p.name for p in root.iterdir()) == ["16384.1"] and (root / "16384.1").read_text() == "kept"
+
+
+def without_free_runs(info: dict) -> dict:
+    return {**info, "metapage": {k: v for k, v in info["metapage"].items() if k != "free_runs"}}
+
+
+def test_release_reads_free_runs_from_index_info_and_refuses_a_head_build_without_them(monkeypatch):
+    """Finding 17: fix 1's index_info carries metapage.free_runs (the free list's run count), so a release record reads the
+    fragmentation itself where index_info has it (head); t9's has none, and its fragmented paths show the free space by the file's
+    size alone, as before. A head build without the key is refused by name, before the case builds its fixture."""
+    monkeypatch.setattr(releasepaths, "Observer", Recorded)
+    head, bare = releasepaths.snap(Recorded(HEAD_INFO), "i"), releasepaths.snap(Recorded(without_free_runs(HEAD_INFO)), "i")
+    assert head["meta_free_runs"] == 7 and releasepaths.free_runs_source("head@T11", head) == "meta"
+    assert bare["meta_free_runs"] is None and releasepaths.free_runs_source("t9", bare) == "file"
+    for binary in ("head@T11", "head-m@T11"):
+        with pytest.raises(SystemExit, match=r"metapage\.free_runs \(fix 1\)"):
+            releasepaths.free_runs_source(binary, bare)
+    monkeypatch.undo()
+    for case in ("flush_fragmented", "fragmented_in_flight", "vacuum_recycle"):
+        sim = Sim("t9")  # answers index_info as t9 does, while the run says head
+        with pytest.raises(SystemExit, match=rf"^{case} on head@T11 reads the free runs from index_info's metapage\.free_runs"):
+            run(monkeypatch, case, sim, binary="head@T11")
+        assert sim.flushes == 0, case  # refused before its fixture
+
+
+def test_a_head_release_record_judges_its_own_free_runs(monkeypatch):
+    """Finding 17: on head the release record's own free runs (index_info) must show the path: the fragmented cases at least
+    min_free_runs where the timed flushes start and where they end, vacuum_recycle more runs after the VACUUM than before it."""
+    _, _, rec = run(monkeypatch, "flush_fragmented", binary="head@T11")
+    e = rec["evidence"]
+    assert rec["invalid"] is None, rec["problems"]
+    assert e["free_runs_source"] == "meta" and e["free_runs"] is None  # index_info's reading; no measure observer on release
+    assert e["meta_free_runs"] >= e["min_free_runs"] and e["meta_free_runs_end"] >= e["min_free_runs"]
+    bad = lambda **kw: releasepaths.check(dict(rec, evidence=dict(e, **kw)))
+    assert any("metapage.free_runs 3 at the end" in p for p in bad(meta_free_runs_end=3))
+    assert any("metapage.free_runs 3 at the start" in p for p in bad(meta_free_runs=3))
+    assert any("metapage.free_runs None at the end" in p for p in bad(meta_free_runs_end=None))  # a head record that lost a reading
+    frag = {"merged_away": 0, "segments_after_vacuum": 2800, "min_segments": 2800, "free_runs": None, "min_free_runs": 1400, "claims_before": 9, "want_claims": 8,
+            "pages_range": [1, 8], "flushes": [], "free_runs_source": "meta", "meta_free_runs": 1500, "meta_free_runs_end": 1450}
+    assert releasepaths.check({"case": "fragmented_in_flight", "evidence": frag}) == []
+    assert any("metapage.free_runs 40 at the end" in p for p in releasepaths.check({"case": "fragmented_in_flight", "evidence": dict(frag, meta_free_runs_end=40)}))
+    _, _, rec = run(monkeypatch, "vacuum_recycle", binary="head@T11")
+    assert rec["invalid"] is None, rec["problems"]
+    r = rec["evidence"]["reps"][0]
+    assert rec["evidence"]["free_runs_source"] == "meta" and r["free_runs_before"] is None and r["meta_free_runs_before"] < r["meta_free_runs_after"]
+    flat = dict(rec["evidence"], reps=[dict(r, meta_free_runs_after=r["meta_free_runs_before"])])
+    assert any("metapage.free_runs" in p and "didn't add" in p for p in releasepaths.check(dict(rec, evidence=flat)))
+
+
+def test_the_twin_agrees_with_the_release_reading(monkeypatch):
+    """Finding 17: on HEAD's measure build both readings exist, the twin's (measure_manifest_state free_runs) and release's
+    (index_info's metapage.free_runs), read one after the other on the observer with nothing writing between: they must agree."""
+    _, _, twin = run(monkeypatch, "flush_fragmented", binary="head-m@T11")
+    e = twin["evidence"]
+    assert twin["invalid"] is None, twin["problems"]
+    assert (e["free_runs"], e["free_runs_end"]) == (e["meta_free_runs"], e["meta_free_runs_end"]) and e["free_runs"] is not None
+    assert releasepaths.check_twin(twin) == []
+    off = releasepaths.check_twin(dict(twin, evidence=dict(e, meta_free_runs_end=e["free_runs_end"] + 1)))
+    assert any("disagree" in p and "at the end" in p for p in off), off
+    assert releasepaths.check_twin(dict(twin, evidence=dict(e, meta_free_runs=None, meta_free_runs_end=None))) == []  # only where both exist
+    _, _, twin = run(monkeypatch, "vacuum_recycle", binary="head-m@T11")
+    t = twin["evidence"]["reps"][0]
+    assert (t["free_runs_before"], t["free_runs_after"]) == (t["meta_free_runs_before"], t["meta_free_runs_after"]) and releasepaths.check_twin(twin) == []
+    off = dict(twin["evidence"], reps=[dict(t, meta_free_runs_after=t["free_runs_after"] + 2)])
+    assert any("disagree" in p for p in releasepaths.check_twin(dict(twin, evidence=off)))

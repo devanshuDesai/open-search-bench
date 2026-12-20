@@ -379,22 +379,24 @@ def test_a_record_of_another_tuple_is_refused(tmp_path):
 
 
 
-def recycle_rec(us, *, pair, role, set_, started, binary="t9", seed=0, params=None, free=(0, 6)):
+def recycle_rec(us, *, pair, role, set_, started, binary="t9", seed=0, params=None, free=(0, 6), meta=None):
+    head, twin, meta = binary.startswith("head"), binary.startswith("head-m"), meta or free  # head's index_info reads the free runs (fix 1); a measure build, the twin's too
     r = {"control_pages": 3, "control_growth": 4, "claims_before": 0, "claims_after": 0, "segments_before": 7, "segments_after": 7, "pages": 3, "growth_after": 1,
-         "free_runs_before": free[0] if binary.startswith("head-m") else None, "free_runs_after": free[1] if binary.startswith("head-m") else None}
+         "free_runs_before": free[0] if twin else None, "free_runs_after": free[1] if twin else None,
+         "meta_free_runs_before": meta[0] if head else None, "meta_free_runs_after": meta[1] if head else None}
     return {"command": "release_paths", "case": "vacuum_recycle", "binary": binary, "tuple": TUPLE, "smoke": False, "started": started, "invalid": None,
-            "splits": {"vacuum": [us] * 40}, "evidence": {"reps": [r] * 40}, "need": {"vacuum": 40}, "seed": seed, "params": params or releasepaths.params("vacuum_recycle", False),
+            "splits": {"vacuum": [us] * 40}, "evidence": {"reps": [r] * 40, "free_runs_source": "meta" if head else "file"}, "need": {"vacuum": 40}, "seed": seed, "params": params or releasepaths.params("vacuum_recycle", False),
             "labels": {"pt": "c", "group": "vacuum_recycle", "set": set_, "pair": str(pair), "role": role}, "commit": "h" if role == "head" and set_ == "head" else "b"}
 
 
-def recycle_campaign(tmp_path, twin=None):
+def recycle_campaign(tmp_path, twin=None, meta=None):
     recs, t = [], 0.0
     for set_ in ("aa", "head"):
         for k in range(1, 6):
             for role in pertask.roles(k):
                 t += 1
                 recs.append(recycle_rec(99.0 if role == "head" and set_ == "head" else 100.0, pair=k, role=role, set_=set_, started=t,
-                                        binary="head@T11" if role == "head" and set_ == "head" else "t9"))
+                                        binary="head@T11" if role == "head" and set_ == "head" else "t9", meta=meta))
     write(tmp_path, recs + ([twin] if twin else []))
 
 
@@ -421,3 +423,15 @@ def test_a_path_with_a_measure_twin_needs_its_record(tmp_path):
     assert len(plan) == 1 and plan[0]["side"] == "head" and plan[0]["args"][:2] == ["--build", "measure"] and "set=twin" in plan[0]["args"][-1]
     assert pertask.plan("insert", "twin", "c") == []  # no twin: nothing to run
     assert {p.group for p in pertask.PATHS if p.case in releasepaths.TWINS} == {"flush_fragmented", "fragmented_in_flight", "vacuum_recycle"}
+
+
+def test_a_head_release_records_own_free_runs_reach_the_verdict(tmp_path):
+    """Finding 17: where index_info carries metapage.free_runs (head, fix 1), HEAD's release record judges the free list itself: a
+    VACUUM that, by its own reading, recycled nothing makes the path invalid, whatever its twin shows; the twin's two readings must agree."""
+    twin = lambda **kw: recycle_rec(100.0, **{"pair": 1, "role": "head", "set_": "twin", "started": 99.0, "binary": "head-m@T11", **kw})
+    recycle_campaign(tmp_path, twin(), meta=(3, 3))
+    x = run(tmp_path, "vacuum_recycle")[0]
+    assert x.verdict == "invalid" and "metapage.free_runs" in x.note and "didn't add" in x.note, x
+    recycle_campaign(tmp_path, twin(meta=(0, 5)))
+    x = run(tmp_path, "vacuum_recycle")[0]
+    assert x.verdict == "invalid" and "twin" in x.note and "disagree" in x.note, x

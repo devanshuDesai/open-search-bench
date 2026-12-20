@@ -152,13 +152,15 @@ class Observer:
 
 
 def snap(o: Observer, idx: str) -> dict:
-    """The index's public state, read on the observer: generation, segments, pending list, claims, cache files."""
+    """The index's public state, read on the observer: generation, segments, pending list, claims, cache files, and where index_info
+    carries them (head, fix 1) the metapage's blocks and the free list's runs."""
     if not isinstance(o, Observer):
         raise TypeError(f"snap reads index_info on the command's observer session (ctx.observer()), never on a {type(o).__name__}")
     i = o.execute(INFO, [idx]).fetchone()[0]
     return {"generation": i["generation"], "segments": i["segments"]["count"], "seg_bytes": i["segments"]["bytes"], "excluded": i["segments"]["excluded"],
             "seg_rows": i["segments"]["rows"], "pending_rows": i["pending"]["rows"], "pending_bytes": i["pending"]["bytes"], "claims": i["metapage"]["claims"],
-            "capacity": i["metapage"]["capacity"], "cache_files": i["cache"]["files"], "meta_blocks": i["metapage"].get("blocks")}
+            "capacity": i["metapage"]["capacity"], "cache_files": i["cache"]["files"], "meta_blocks": i["metapage"].get("blocks"),
+            "meta_free_runs": i["metapage"].get("free_runs")}
 
 
 def gap_source(binary: str, s: dict) -> str:
@@ -169,6 +171,16 @@ def gap_source(binary: str, s: dict) -> str:
     if binary in writes.T9_KINDS:
         return "file"
     raise SystemExit(f"recovered_repair on {binary} judges the gap against index_info's metapage.blocks (fix 1), which this build's index_info lacks")
+
+
+def free_runs_source(binary: str, s: dict, case: str = "this case") -> str:
+    """What a release record shows the free list by (finding 17): `meta` (index_info's metapage.free_runs, its run count: head, fix 1)
+    or `file` (t9, whose index_info has none: the file's size alone, as before). A head build without the key is refused."""
+    if s["meta_free_runs"] is not None:
+        return "meta"
+    if binary in writes.T9_KINDS:
+        return "file"
+    raise SystemExit(f"{case} on {binary} reads the free runs from index_info's metapage.free_runs (fix 1), which this build's index_info lacks")
 
 
 def pool(n: int, words: int, seed: int) -> list[str]:
@@ -390,15 +402,28 @@ def _check_recycle(rec: dict) -> list[str]:
     reclaimed = [r for r in reps if r["claims_after"] != r["claims_before"]]
     if reclaimed:
         out.append(f"{len(reclaimed)} repetitions: the VACUUM changed the metapage's claims (a reclaim, not a recycle): first {reclaimed[0]}")
+    if rec["evidence"].get("free_runs_source") == "meta":
+        flat = [r for r in reps if r["meta_free_runs_before"] is None or r["meta_free_runs_after"] is None or r["meta_free_runs_after"] <= r["meta_free_runs_before"]]
+        if flat:
+            out.append(f"{len(flat)} repetitions: index_info's metapage.free_runs says the VACUUM didn't add free runs (it recycled nothing): first {flat[0]}")
     return out
 
 
 def free_runs(ctx, idx: str) -> int | None:
-    """The manifest's free runs (measure_manifest_state's sixth column, measure builds; read on the observer), else None:
-    release builds can't read the free list (finding 17), so a path that needs it judges its measure twin."""
+    """The twin's reading of the manifest's free runs (measure_manifest_state's sixth column, measure builds; read on the
+    observer), else None. Release reads the same count from index_info where it carries it (`snap`'s meta_free_runs: head, fix 1;
+    finding 17)."""
     if "measure_manifest_state" not in ctx.have:
         return None
     return int(ctx.observer().execute("SELECT free_runs FROM bitbm25.measure_manifest_state(%s::regclass)", [idx]).fetchone()[0])
+
+
+def _disagree(at: str, twin, meta) -> list[str]:
+    """The twin's reading against release's, where both exist: one quantity (m.free.runs()), read one after the other on the
+    observer with nothing writing between."""
+    if twin is None or meta is None or twin == meta:
+        return []
+    return [f"measure_manifest_state free_runs {twin} and index_info's metapage.free_runs {meta} {at}: the twin and the release reading disagree"]
 
 
 def _twin_fragmented(rec: dict) -> list[str]:
@@ -408,6 +433,7 @@ def _twin_fragmented(rec: dict) -> list[str]:
             out.append(f"no free runs read {at} of the timed flushes: a twin runs on a measure build")
         elif e[key] < e["min_free_runs"]:
             out.append(f"free runs {e[key]} {at} of the timed flushes, under {e['min_free_runs']}: the free space wasn't fragmented through the interval")
+        out += _disagree(f"{at} of the timed flushes", e.get(key), e.get(f"meta_{key}"))
     return out
 
 
@@ -416,11 +442,15 @@ def _twin_recycle(rec: dict) -> list[str]:
     if any(r.get("free_runs_before") is None or r.get("free_runs_after") is None for r in reps):
         return ["no free runs read around the VACUUM: a twin runs on a measure build"]
     flat = [r for r in reps if r["free_runs_after"] <= r["free_runs_before"]]
-    return [f"{len(flat)} repetitions: the VACUUM didn't add free runs (it recycled nothing): first {flat[0]}"] if flat else []
+    out = [f"{len(flat)} repetitions: the VACUUM didn't add free runs (it recycled nothing): first {flat[0]}"] if flat else []
+    for k, r in enumerate(reps):
+        for side in ("before", "after"):
+            out += _disagree(f"{side} the VACUUM (repetition {k})", r[f"free_runs_{side}"], r.get(f"meta_free_runs_{side}"))
+    return out[:3]
 
 
-# the measure twins: a case whose release record can't show its path (the free list) is judged with the same case and schedule run on
-# HEAD's measure build, whose record must pass these (pertask.py; finding 17)
+# the measure twins: a case whose path is the free list is judged with the same case and schedule run on HEAD's measure build, whose
+# record must pass these (pertask.py; finding 17), its measure_manifest_state free runs agreeing with index_info's metapage.free_runs
 TWINS = {"flush_fragmented": _twin_fragmented, "fragmented_in_flight": _twin_fragmented, "vacuum_recycle": _twin_recycle}
 
 
@@ -452,6 +482,10 @@ def _check_fragmented(rec: dict) -> list[str]:
     reused = [f for f in flushes if f["growth_blocks"] >= f["pages"]]
     if reused:
         out.append(f"{len(reused)} of {len(flushes)} flushes grew the file by their own pages or more (no free run was reused): first {reused[0]}")
+    if e.get("free_runs_source") == "meta":
+        for at, key in (("at the start", "meta_free_runs"), ("at the end", "meta_free_runs_end")):
+            if e.get(key) is None or e[key] < e["min_free_runs"]:
+                out.append(f"index_info's metapage.free_runs {e.get(key)} {at} of the timed flushes, under {e['min_free_runs']}: the free space wasn't fragmented through the interval")
     return out[:3]
 
 
@@ -1102,13 +1136,15 @@ def case_vacuum_recycle(ctx) -> dict:
     only a VACUUM past the horizon moves to the free list) and no merge possible, the timed VACUUM, then one flush, which
     must reuse recycled pages (the file grows by fewer pages than the flush claims). Release tells the recycled pages from
     spare or already free ones and from a reclaim (finding 17): a control flush before the VACUUM grows the file by its
-    pages (nothing was free), and the VACUUM leaves every claim. The measure twin reads the free runs on both sides of it."""
+    pages (nothing was free), and the VACUUM leaves every claim. On head index_info's metapage.free_runs rises across the
+    VACUUM; the measure twin reads the free runs on both sides of it too."""
     p, run = ctx.p, Run(ctx, "vacuum_recycle")
-    docs, t, reps = pool(p["pool"], p["words"], ctx.seed), "rp_recycle", []
+    docs, t, reps, source = pool(p["pool"], p["words"], ctx.seed), "rp_recycle", [], None
     for _ in range(p["need"]["vacuum"]):
         c, idx = _setup(ctx, run, t, p["threshold"], extra=NO_MERGE)
         feed = Feeder(ctx, t, docs)
         with c:
+            source = source or free_runs_source(ctx.binary, snap(ctx.observer(), idx), run.name)
             _flush_loop(c, idx, feed, run, p["segments"], p["threshold"], timed=False, cap=p["segments"] * 1000)
             control = _flush_loop(c, idx, feed, run, 1, p["threshold"], timed=False, cap=1000)["flushes"][0]  # nothing free or spare yet
             before, runs0 = snap(ctx.observer(), idx), free_runs(ctx, idx)
@@ -1117,8 +1153,8 @@ def case_vacuum_recycle(ctx) -> dict:
             got = _flush_loop(c, idx, feed, run, 1, p["threshold"], timed=False, cap=1000)["flushes"][0]
         reps.append({"segments_before": before["segments"], "segments_after": after["segments"], "pages": got["pages"], "growth_after": got["growth_blocks"],
                      "control_pages": control["pages"], "control_growth": control["growth_blocks"], "claims_before": before["claims"], "claims_after": after["claims"],
-                     "free_runs_before": runs0, "free_runs_after": runs1})
-    run.evidence = {"reps": reps}
+                     "free_runs_before": runs0, "free_runs_after": runs1, "meta_free_runs_before": before["meta_free_runs"], "meta_free_runs_after": after["meta_free_runs"]})
+    run.evidence = {"reps": reps, "free_runs_source": source}
     return run.record()
 
 
@@ -1181,18 +1217,24 @@ NO_MERGE = ["max_merged_segment_size = 64"]
 def _fragment(ctx, c, idx: str, t: str, feed: Feeder, run: Run, p: dict) -> dict:
     """The fragmented index: `segments` small flushes, each leaving behind a pending list's pages between the live segments,
     and one VACUUM, which recycles those pages to the free list while (NO_MERGE) it leaves every segment in place: the free
-    space is one run per flush with a live segment between each, not one contiguous stretch. Release builds can't read the free
-    list: no segment merged away and the file's size are the public evidence, and the measure twin's `free_runs` (read here
-    and after the timed flushes where the binary has it, `free_runs_end`) the independent check (`check_twin`)."""
+    space is one run per flush with a live segment between each, not one contiguous stretch. No segment merged away and the file's
+    size are the public evidence; index_info's metapage.free_runs (`meta_free_runs`, head: fix 1) the free list's own; and the
+    measure twin's `free_runs` (read here and after the timed flushes where the binary has it, `free_runs_end`) the independent
+    check (`check_twin`), which must agree with index_info's where a build has both."""
     _flush_loop(c, idx, feed, run, p["segments"], p.get("frag_threshold", p["threshold"]), timed=False, cap=p["segments"] * 1000)
     before = snap(ctx.observer(), idx)
     blocks_before = blocks(c, idx)
     c.execute(f"VACUUM {t}")
-    after = snap(ctx.observer(), idx)
+    after, runs = snap(ctx.observer(), idx), free_runs(ctx, idx)
     return {"segments_before_vacuum": before["segments"], "segments_after_vacuum": after["segments"], "merged_away": before["segments"] - after["segments"],
-            "min_segments": p["min_segments"], "free_runs": free_runs(ctx, idx), "blocks_before_vacuum": blocks_before, "blocks_after_vacuum": blocks(c, idx),
+            "min_segments": p["min_segments"], "free_runs": runs, "meta_free_runs": after["meta_free_runs"], "blocks_before_vacuum": blocks_before, "blocks_after_vacuum": blocks(c, idx),
             "twin": "measure_manifest_state free_runs >= min_free_runs at the start and the end of the timed flushes, the same schedule on a measure build",
             "min_free_runs": p["min_free_runs"]}
+
+
+def _free_runs_end(ctx, idx: str, frag: dict) -> None:
+    """Both readings where the timed flushes end: index_info's (head) and the twin's (measure builds)."""
+    frag["meta_free_runs_end"], frag["free_runs_end"] = snap(ctx.observer(), idx)["meta_free_runs"], free_runs(ctx, idx)
 
 
 @case("flush_fragmented")
@@ -1204,11 +1246,12 @@ def case_flush_fragmented(ctx) -> dict:
     c, idx = _setup(ctx, run, t, p["threshold"], extra=NO_MERGE)
     feed = Feeder(ctx, t, docs)
     with c:
+        source = free_runs_source(ctx.binary, snap(ctx.observer(), idx), run.name)
         frag = _fragment(ctx, c, idx, t, feed, run, p)
         got = _flush_loop(c, idx, feed, run, p["need"]["flush"], p["threshold"])
-        frag["free_runs_end"] = free_runs(ctx, idx)
+        _free_runs_end(ctx, idx, frag)
     got.pop("took_us")
-    run.evidence = {**frag, **got, "pages_range": list(p["pages"]), "threshold": p["threshold"]}
+    run.evidence = {**frag, **got, "pages_range": list(p["pages"]), "threshold": p["threshold"], "free_runs_source": source}
     return run.record()
 
 
@@ -1222,6 +1265,7 @@ def case_fragmented_in_flight(ctx) -> dict:
     feed = Feeder(ctx, t, docs)
     feed.next_id = 10_000_000
     with c:
+        source = free_runs_source(ctx.binary, snap(ctx.observer(), idx), run.name)
         frag = _fragment(ctx, c, idx, t, feed, run, p)
         c.execute(f"ALTER INDEX {idx} SET (max_mutable_segment_size = {p['threshold']})")  # a flush long enough to cancel
         seed = _cancel_claims(ctx, c, idx, feed, run, p["threshold"], p["want_claims"], p["cancel"], p["cancel_cap"], by_claims=True)
@@ -1229,11 +1273,11 @@ def case_fragmented_in_flight(ctx) -> dict:
         feed.one(c, run)  # the big pending list flushes: not an observation
         run.us["flush"].clear()
         got = _flush_loop(c, idx, feed, run, p["need"]["flush"], p["frag_threshold"])
-        frag["free_runs_end"] = free_runs(ctx, idx)
+        _free_runs_end(ctx, idx, frag)
         _queries(ctx, c, t, p["need"]["query"], run)
     got.pop("took_us")
     run.evidence = {**frag, **got, "claims_before": seed["abandoned_before"], "want_claims": p["want_claims"], "cancelled": seed["cancelled"], "attempts": seed["attempts"],
-                    "pages_range": list(p["pages"]), "threshold": p["frag_threshold"]}
+                    "pages_range": list(p["pages"]), "threshold": p["frag_threshold"], "free_runs_source": source}
     return run.record()
 
 

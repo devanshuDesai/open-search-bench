@@ -12,9 +12,11 @@ record of any other tuple is refused (finding 14: HEAD's merge-off record on a m
 compare merge off with merge off and pass). `plan` prints the writepath.sh calls of one stage in R28's order (head, base, base, head,
 head, base, ...), `judge` reads the records (`labels` set by `plan`'s calls), checks each run's
 evidence, forms each path's per-run statistic, calls `tuples.calibrate` on the A/A set and
-`tuples.decide` on HEAD's pairs, and prints the ledger table. A path whose release record can't show its path (the free
-list: `releasepaths.TWINS`) also needs its measure twin, the same case and schedule run once on HEAD's measure build
-(`plan --stage twin`), whose record must pass `releasepaths.check_twin`: without it the path is missing (finding 17).
+`tuples.decide` on HEAD's pairs, and prints the ledger table. A path whose evidence is the free list
+(`releasepaths.TWINS`) also needs its measure twin, the same case and schedule run once on HEAD's measure build
+(`plan --stage twin`), whose record must pass `releasepaths.check_twin`, its free runs agreeing with index_info's: without
+it the path is missing (finding 17). HEAD's release record reads the free runs itself, from index_info's metapage.free_runs
+(fix 1), and its contract judges them.
 
 Exit status: 0 every line passes with no cost; 1 any `fail`, `ineligible`, `cost`, `invalid`,
 `refused` or missing line; 10 only `needs n2` lines are outstanding (run the n2 stage and judge
@@ -112,12 +114,12 @@ PATHS: tuple[Path, ...] = (
     _p("vacuum_noop", "vacuum", "p50", "segments, exclusions, claims and pending list unchanged", core=True),
     _p("bulk_delete_warm", "vacuum", "p50", "segments.excluded rose by the deleted rows, no rewrite", core=True),
     _p("bulk_delete_cold", "vacuum", "p50", "the same, cache files removed, pending list of 1,000 rows flushed"),
-    _p("flush_fragmented", "flush", "p50", "live segments kept apart; each flush reused free pages; measure twin: free_runs >= 1,100"),
-    _p("flush_fragmented", "flush", "p99", "live segments kept apart; each flush reused free pages; measure twin: free_runs >= 1,100"),
+    _p("flush_fragmented", "flush", "p50", "live segments kept apart; each flush reused free pages; free_runs >= 1,100 (index_info on head; the measure twin agreeing)"),
+    _p("flush_fragmented", "flush", "p99", "live segments kept apart; each flush reused free pages; free_runs >= 1,100 (index_info on head; the measure twin agreeing)"),
     _p("flush_concurrent", "flush", "p50", "each session's own flushes counted; they sum to the segments gained"),
     _p("flush_concurrent", "flush", "p99", "each session's own flushes counted; they sum to the segments gained"),
-    _p("fragmented_in_flight", "flush", "p50", "8 abandoned claims before timing, flushes reused free pages; measure twin: free_runs"),
-    _p("fragmented_in_flight", "flush", "p99", "8 abandoned claims before timing, flushes reused free pages; measure twin: free_runs"),
+    _p("fragmented_in_flight", "flush", "p50", "8 abandoned claims before timing, flushes reused free pages; free_runs >= 1,400 (index_info on head; the measure twin agreeing)"),
+    _p("fragmented_in_flight", "flush", "p99", "8 abandoned claims before timing, flushes reused free pages; free_runs >= 1,400 (index_info on head; the measure twin agreeing)"),
     _p("fragmented_in_flight", "query", "p50", "the same"),
     _p("fragmented_in_flight", "query", "p999", "the same"),
     _p("merge_on", "merged", "p50", "per statement: one merge, generation +2, the segment count not up", side="base", matched=True),
@@ -128,7 +130,7 @@ PATHS: tuple[Path, ...] = (
     _p("recovered_repair", "first_query", "p50", "the cold start of a new backend after the repair (apart from the repair)"),
     _p("cold_race", "query", "p99", "VACUUM merged the two cold segments into one; VACUUM and a query built one cache file at once (two temporary names in one listing)"),
     _p("vacuum_merge", "vacuum", "p50", "segments.count fell, generation advanced"),
-    _p("vacuum_recycle", "vacuum", "p50", "segments and claims kept, a control flush before it grew by its pages, the flush after it reused pages; measure twin: free runs rose"),
+    _p("vacuum_recycle", "vacuum", "p50", "segments and claims kept, a control flush before it grew by its pages, the flush after it reused pages; free runs rose (index_info on head; the measure twin agreeing)"),
     _p("vacuum_reclaim", "vacuum", "p50", "8 abandoned claims before, metapage.claims 0 after"),
     _p("aftermath", "flush", "p50", "100 cancelled flushes, claims > 0 before the VACUUM and 0 after"),
     _p("aftermath", "flush", "p99", "100 cancelled flushes, claims > 0 before the VACUUM and 0 after"),
