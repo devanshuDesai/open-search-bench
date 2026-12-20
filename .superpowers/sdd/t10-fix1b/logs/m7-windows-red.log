@@ -1,0 +1,24 @@
+F                                                                        [100%]
+=================================== FAILURES ===================================
+__________________ test_w0m_says_it_has_no_extension_windows ___________________
+
+monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x10b45b710>
+
+    def test_w0m_says_it_has_no_extension_windows(monkeypatch):
+        """Review M7: W0m (69b3852) defines no measure_extension_windows, so its extending_readers side says so: the command
+        refuses on W0m, and a W0m record that reads none is invalid for the absent observer, never a zero overlap."""
+        assert "measure_extension_windows" not in tuples.OBSERVERS["w0m"] and "measure_extension_windows" in tuples.OBSERVERS["head-m@T11"]
+        sim = Sim("w0m")
+        monkeypatch.setattr(writes, "_connect_as", lambda dsn, name, tuple_: SimConn(sim, name))
+        ctx = writepath.Ctx(writepath.parse(["extending_readers", "--dsn", "fake", "--out", "/dev/null", "--smoke", "--binary", "w0m",
+                                             "--tuple", "off,on,off,4", "--case", "empty"]))
+>       with pytest.raises(SystemExit, match="w0m defines no measure_extension_windows"):
+             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+E       AssertionError: Regex pattern did not match.
+E         Expected regex: 'w0m defines no measure_extension_windows'
+E         Actual message: 'extending_readers needs measure_extension_windows: a measure build (w0m or head-m), not w0m'
+
+tests/test_readerpaths.py:155: AssertionError
+=========================== short test summary info ============================
+FAILED tests/test_readerpaths.py::test_w0m_says_it_has_no_extension_windows
+1 failed, 13 deselected in 0.12s

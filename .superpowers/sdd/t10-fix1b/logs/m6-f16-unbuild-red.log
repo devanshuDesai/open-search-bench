@@ -1,0 +1,22 @@
+F                                                                        [100%]
+=================================== FAILURES ===================================
+____ test_a_read_after_the_restart_leaves_the_cache_as_the_restart_left_it _____
+
+tmp_path = PosixPath('/private/var/folders/d7/15gpvl094v58xtpz_jnpc8dm0000gn/T/pytest-of-ddesai/pytest-62/test_a_read_after_the_restart_0')
+
+    def test_a_read_after_the_restart_leaves_the_cache_as_the_restart_left_it(tmp_path):
+        """Finding 16 with the observer: recovered_repair reads meta.blocks through index_info after the restart, and index_info builds
+        every missing cache file (and, under fsync off, wipes a cache whose stamp names the old start first). The first query after
+        the repair is timed as the cold start, so whatever that read made (a path or inode the cache didn't have) is removed again."""
+        root = tmp_path / "bitbm25_cache" / "x"
+        root.mkdir(parents=True)
+        (root / "16384.1").write_text("kept")  # survived the restart (fsync on)
+        (root / "16384.2").write_text("old")
+>       before = releasepaths._cache_inodes(str(tmp_path))
+                 ^^^^^^^^^^^^^^^^^^^^^^^^^^
+E       AttributeError: module 'bench.releasepaths' has no attribute '_cache_inodes'. Did you mean: '_cache_files'?
+
+tests/test_releasepaths.py:404: AttributeError
+=========================== short test summary info ============================
+FAILED tests/test_releasepaths.py::test_a_read_after_the_restart_leaves_the_cache_as_the_restart_left_it
+1 failed, 33 deselected in 0.09s

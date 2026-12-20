@@ -1,0 +1,57 @@
+.................FFF                                                     [100%]
+=================================== FAILURES ===================================
+________ test_a_merge_on_path_refuses_a_head_record_that_ran_merge_off _________
+
+tmp_path = PosixPath('/private/var/folders/d7/15gpvl094v58xtpz_jnpc8dm0000gn/T/pytest-of-ddesai/pytest-6/test_a_merge_on_path_refuses_a0')
+
+    def test_a_merge_on_path_refuses_a_head_record_that_ran_merge_off(tmp_path):
+        """I2 (finding 14): a merge-on path's HEAD record that ran with merge_on_insert off is refused, whatever its own contract says (a merge-off
+        reader run has no merge evidence to check, so its contract passes): HEAD ran HEAD's tuple without the switch, W0 the baseline's."""
+        off = dict(MERGED, merge_on=False, generation_delta=12, segments_delta=12, writers=[dict(w, merges=None, publish_wait_ms=None, structure_waits=None) for w in MERGED["writers"]])
+        write(tmp_path, reader_recs("rr_on_empty", "off,on,off,4", off))
+        for key, stat in (("rr_on_empty/query", "p50"), ("rr_on_empty/query", "p999"), ("rr_on_empty/writer_flush", "p99")):
+            x = line(run(tmp_path, "rr_on_empty"), key, stat)
+>           assert x.verdict == "refused" and "merge on" in x.note, x
+E           AssertionError: Line(path='rr_on_empty/query', stat='p50', n=5, m=0.99, U=0.99, Lo=0.99, verdict='pass', cost='no cost', noise=0.0, judged_as='n/c', note='')
+E           assert ('pass' == 'refused'
+E             
+E             - refused
+E             + pass)
+
+tests/test_pertask.py:315: AssertionError
+______________________ test_each_path_runs_its_own_tuple _______________________
+
+    def test_each_path_runs_its_own_tuple():
+        """I2: the tuple is the path's, never one default for every group: a merge-off group plans K0 on both sides, a merge-on group HEAD's
+        merge-on tuple (writepath.sh runs W0 as off,r,off,t)."""
+>       assert {p.tuple_ for p in pertask.PATHS if p.side == "t9"} == {"off,off,off,4"}
+                ^^^^^^^^
+E       AttributeError: 'Path' object has no attribute 'tuple_'
+
+tests/test_pertask.py:325: AttributeError
+__________________ test_a_record_of_another_tuple_is_refused ___________________
+
+tmp_path = PosixPath('/private/var/folders/d7/15gpvl094v58xtpz_jnpc8dm0000gn/T/pytest-of-ddesai/pytest-6/test_a_record_of_another_tuple0')
+
+    def test_a_record_of_another_tuple_is_refused(tmp_path):
+        """I2: a merge-off path's records ran K0 on both sides; a pair whose tuples agree on another tuple is refused all the same (the path's
+        tuple, not the pair's agreement, is the check), and so is an A/A run of another tuple."""
+        recs = campaign(tmp_path, 1.0, [0.99] * 5)
+        for r in recs:
+            if r["labels"]["set"] == "head":
+                r["tuple"] = "off,on,off,4"
+        write(tmp_path, recs)
+        x = line(run(tmp_path), "insert/tail", "p50")
+>       assert x.verdict == "refused" and "off,off,off,4" in x.note, x
+E       AssertionError: Line(path='insert/tail', stat='p50', n=5, m=0.99, U=0.99, Lo=0.99, verdict='pass', cost='no cost', noise=0.0, judged_as='n/c', note='')
+E       assert ('pass' == 'refused'
+E         
+E         - refused
+E         + pass)
+
+tests/test_pertask.py:342: AssertionError
+=========================== short test summary info ============================
+FAILED tests/test_pertask.py::test_a_merge_on_path_refuses_a_head_record_that_ran_merge_off
+FAILED tests/test_pertask.py::test_each_path_runs_its_own_tuple - AttributeEr...
+FAILED tests/test_pertask.py::test_a_record_of_another_tuple_is_refused - Ass...
+3 failed, 17 passed in 0.51s

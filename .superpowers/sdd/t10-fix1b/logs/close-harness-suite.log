@@ -1,0 +1,80 @@
+f85e450
+.ss.....................s............................................... [ 22%]
+........................................................................ [ 45%]
+FFF........sss..sssss...s....ss.....s........................ssss....... [ 67%]
+........................................................................ [ 90%]
+................................                                         [100%]
+=================================== FAILURES ===================================
+____________________ test_part_c_reported_pairs_name_files _____________________
+
+    def test_part_c_reported_pairs_name_files():
+>       files = scale.reported()
+                ^^^^^^^^^^^^^^^^
+
+tests/test_scale.py:10: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+bench/scale.py:194: in reported
+    ors = [" OR ".join(t) for t in _queries("or")]
+                                   ^^^^^^^^^^^^^^
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+kind = 'or'
+
+    def _queries(kind: str) -> list[list[str]]:
+>       qs = [json.loads(line) for line in open(corpus.DATA / "synthetic-500000" / "queries.jsonl")]
+                                           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+E       FileNotFoundError: [Errno 2] No such file or directory: 'data/synthetic-500000/queries.jsonl'
+
+bench/qs_det.py:97: FileNotFoundError
+____________________________ test_part_c_statements ____________________________
+
+    def test_part_c_statements():
+>       files = scale.reported()
+                ^^^^^^^^^^^^^^^^
+
+tests/test_scale.py:17: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+bench/scale.py:194: in reported
+    ors = [" OR ".join(t) for t in _queries("or")]
+                                   ^^^^^^^^^^^^^^
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+kind = 'or'
+
+    def _queries(kind: str) -> list[list[str]]:
+>       qs = [json.loads(line) for line in open(corpus.DATA / "synthetic-500000" / "queries.jsonl")]
+                                           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+E       FileNotFoundError: [Errno 2] No such file or directory: 'data/synthetic-500000/queries.jsonl'
+
+bench/qs_det.py:97: FileNotFoundError
+_____________________ test_global_files_set_the_mode_once ______________________
+
+tmp_path = PosixPath('/private/var/folders/d7/15gpvl094v58xtpz_jnpc8dm0000gn/T/pytest-of-ddesai/pytest-68/test_global_files_set_the_mode0')
+
+    def test_global_files_set_the_mode_once(tmp_path):
+>       scale.det_sql(str(tmp_path))
+
+tests/test_scale.py:27: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+bench/scale.py:223: in det_sql
+    for name, stmts in {**judged(), **reported()}.items():
+                          ^^^^^^^^
+bench/scale.py:178: in judged
+    texts = [join.join(t) for t in _queries(kind)]
+                                   ^^^^^^^^^^^^^^
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+kind = 'or'
+
+    def _queries(kind: str) -> list[list[str]]:
+>       qs = [json.loads(line) for line in open(corpus.DATA / "synthetic-500000" / "queries.jsonl")]
+                                           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+E       FileNotFoundError: [Errno 2] No such file or directory: 'data/synthetic-500000/queries.jsonl'
+
+bench/qs_det.py:97: FileNotFoundError
+=========================== short test summary info ============================
+FAILED tests/test_scale.py::test_part_c_reported_pairs_name_files - FileNotFo...
+FAILED tests/test_scale.py::test_part_c_statements - FileNotFoundError: [Errn...
+FAILED tests/test_scale.py::test_global_files_set_the_mode_once - FileNotFoun...
+3 failed, 298 passed, 19 skipped in 19.02s
+rc=1

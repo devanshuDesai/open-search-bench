@@ -1,0 +1,85 @@
+FFF                                                                      [100%]
+=================================== FAILURES ===================================
+__________ test_a_writes_run_emits_the_ceilings_counters_and_identity __________
+
+    def test_a_writes_run_emits_the_ceilings_counters_and_identity():
+        """Finding 13 (review M7): the publication ceiling reads each declared run's raw merge counters and its identity
+        (summary.ceiling_members), so the writes command emits both: merge_counters summed over its writers' own backend_merges
+        deltas (None where none was read), fsync read on its server, and run_id when the caller names a declared variant, the
+        repetition and the release build (--run-id); a record so written is a ceiling member as it stands."""
+        from bench import summary
+    
+        deltas = [{"attempts": 2, "merges": 1, "refused": 0, "publish_busy": 1, "no_run": 0}, None, {"attempts": 1, "merges": 0, "refused": 1, "publish_busy": 0}]
+>       assert writes.merge_counters(deltas) == {"attempts": 3, "merges": 1, "refused": 1, "publish_busy": 1}
+               ^^^^^^^^^^^^^^^^^^^^^
+E       AttributeError: module 'bench.writes' has no attribute 'merge_counters'
+
+tests/test_writes.py:1443: AttributeError
+_________ test_reader_release_emits_the_ceilings_counters_and_identity _________
+
+monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x10b694e00>
+tmp_path = PosixPath('/private/var/folders/d7/15gpvl094v58xtpz_jnpc8dm0000gn/T/pytest-of-ddesai/pytest-24/test_reader_release_emits_the_0')
+
+    def test_reader_release_emits_the_ceilings_counters_and_identity(monkeypatch, tmp_path):
+        """Finding 13 (review M7): reader_release's empty and pressure runs are declared ceiling runs (CEILING_RUNS), so a merge-on run
+        emits merge_counters summed over every writer's own backend_merges deltas and fsync read on its server; writepath names its
+        run_id from the caller's repetition and build labels, and an unlabelled or undeclared run has none (ceiling_members refuses it)."""
+        rec = run_reader(monkeypatch, "empty", Sim("head@T11"), binary="head@T11", tuple_="off,on,on,4")
+>       mc = rec["merge_counters"]
+             ^^^^^^^^^^^^^^^^^^^^^
+E       KeyError: 'merge_counters'
+
+tests/test_readerpaths.py:39: KeyError
+_______________________ test_writes_record_has_runs_keys _______________________
+
+    def test_writes_record_has_runs_keys():
+        """The test's writes record carries exactly the keys writes.run() writes (its out.update and
+        verdicts' return), read from their source: the shapes summarize reads are run()'s own."""
+        def dict_keys(fn, inside):
+            tree = ast.parse(inspect.getsource(fn))
+            keys = set()
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Call) and getattr(node.func, "attr", "") == inside and node.args and isinstance(node.args[0], ast.Dict):
+                    keys |= {k.value for k in node.args[0].keys if isinstance(k, ast.Constant)}
+                if inside == "return" and isinstance(node, ast.Return) and isinstance(node.value, ast.Dict):
+                    keys |= {k.value for k in node.value.keys if isinstance(k, ast.Constant)}
+            return keys
+    
+        run_keys = dict_keys(writes.run, "update") | dict_keys(writes.verdicts, "return")
+>       assert run_keys == set(writes_record()), run_keys ^ set(writes_record())
+                               ^^^^^^^^^^^^^^^
+
+tests/test_summary.py:86: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+binary = 'w0', tuple_text = 'off,off,off,4', positions = False, invalid = None
+readers = None, reference = None, samples = None, over = {}
+
+    def writes_record(binary="w0", *, tuple_text="off,off,off,4", positions=False, invalid=None, readers=None, reference=None, samples=None, **over):
+        """A writes.run record: verdicts() and _reader_rows() as run() calls them, and run()'s own keys."""
+        merges = binary not in summary.W0_KINDS and "backend_merges" in tuples.OBSERVERS[binary]
+        ticks = [writes.Tick(t=float(k), size=8192 * (100 + 10 * k)) for k in range(3)]
+        out = writes.verdicts(txns(merges=merges), plan=PLAN, end_s=0.2, query_qps=800.0, reference_qps=1000.0, ticks=ticks)
+        rs = readers if readers is not None else [reader("top10"), reader("count")]
+        out.update({
+            "command": "writes", "positions": positions, "samples": samples or {"total": 10, "invalid": 0, "fraction": 0.0, "reasons": {}, "skipped": 0},
+            "quiesced": {"capture": {"incarnation": -7, "generation": 3, "head": 2 << 16, "tail": 4 << 16 | 120}, "invalid": None, "pause_s": 1.0}, "binary": binary, "build": "measure" if "-m" in binary or binary == "w0m" else "release",
+            "tuple": tuple_text, "index": "CREATE INDEX ...", "settings": read_back(binary, tuple_text),
+            "build_s": 1.0, "end_s": 0.2, "completed": True, "invalid": invalid or {}, "wal": {}, "wal_per_row": 100.0, "all_wal_per_row": 300.0,
+            "debt": {"segments": 9, "pending_bytes": 10, "dead_tuples": 0}, "segments_after_build": 4, "size_after_vacuum": 8192 * 110,
+            "autovacuum": writes.autovacuum_summary([writes.AutovacuumRun("completed", 2.0, 1), writes.AutovacuumRun("cancelled", None, None)]),
+            "standby": {"lag_p99_s": 0.1, "query_p99_s": 0.01, "caught_up": True, "catchup_s": 0.5, "retries_40001": 1, "query_seconds": 100.0},
+            "reference": reference if reference is not None else {"peak": 100, "retained": 60, "complete": True}, "trace": None, "fsync": False,
+>           "merge_counters": writes.merge_counters([x.merges for x in txns(merges=merges)]),
+                              ^^^^^^^^^^^^^^^^^^^^^
+            "readers": writes._reader_rows(rs, 0.2), "ticks": [x._asdict() for x in ticks], "query_qps": 800.0, "reference_qps": 1000.0, "plan_time_mean_ms": 0.2,
+            "observers": sorted(tuples.OBSERVERS[binary]), "plan": PLAN, "mix": {},
+        })
+E       AttributeError: module 'bench.writes' has no attribute 'merge_counters'
+
+tests/test_summary.py:64: AttributeError
+=========================== short test summary info ============================
+FAILED tests/test_writes.py::test_a_writes_run_emits_the_ceilings_counters_and_identity
+FAILED tests/test_readerpaths.py::test_reader_release_emits_the_ceilings_counters_and_identity
+FAILED tests/test_summary.py::test_writes_record_has_runs_keys - AttributeErr...
+3 failed in 0.69s

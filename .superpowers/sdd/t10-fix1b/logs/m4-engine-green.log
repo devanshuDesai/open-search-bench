@@ -1,0 +1,10 @@
+   Compiling bitbm25 v0.1.0 (/Volumes/ExternalData/exp/bitbm25-w0m)
+    Finished `test` profile [optimized + debuginfo] target(s) in 8.30s
+     Running tests/scratch_observer.rs (target/debug/build/bitbm25/f8b5a503911ef2d9/out/scratch_observer-f8b5a503911ef2d9)
+
+running 1 test
+test scratch_observer_counts_threads ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.19s
+
+engine=0

@@ -1,0 +1,42 @@
+   Compiling memchr v2.8.3
+   Compiling regex-syntax v0.8.12
+   Compiling regex-lite v0.1.9
+   Compiling zmij v1.0.23
+   Compiling proc-macro2 v1.0.107
+   Compiling quote v1.0.47
+   Compiling unicode-ident v1.0.27
+   Compiling serde_json v1.0.154
+   Compiling serde_core v1.0.229
+   Compiling serde v1.0.229
+   Compiling aho-corasick v1.1.5
+   Compiling ucd-parse v0.1.14
+   Compiling itoa v1.0.19
+   Compiling tinyvec v1.13.3
+   Compiling libc v0.2.191
+   Compiling crc32fast v1.5.5
+   Compiling unicode-normalization v0.1.26
+   Compiling syn v3.0.10
+   Compiling lazy_static v1.5.1
+   Compiling regex-automata v0.4.19
+   Compiling cfg-if v1.0.5
+   Compiling memmap2 v0.9.12
+   Compiling unicode-segmentation v1.13.3
+   Compiling unicode-properties v0.1.5
+   Compiling regex v1.13.2
+   Compiling serde_derive v1.0.229
+   Compiling stop-words v0.10.1
+   Compiling precis-tools v0.1.10
+   Compiling precis-core v0.1.11
+   Compiling precis-profiles v0.1.13
+   Compiling tantivy-tokenizer-api v0.3.0
+   Compiling rust-stemmers v1.2.0
+   Compiling tantivy-stemmers v0.4.0
+   Compiling bitbm25 v0.1.0 (/Volumes/ExternalData/exp/bitbm25-w0m)
+error[E0432]: unresolved import `bitbm25::set_scratch_observer`
+  --> tests/scratch_observer.rs:12:23
+   |
+12 | use bitbm25::{oracle, set_scratch_observer, take_scratch_peak, Analyzer, BuildOptions, Builder, ColumnKind, ColumnSpec, FieldSpec, M...
+   |                       ^^^^^^^^^^^^^^^^^^^^ no `set_scratch_observer` in the root
+
+For more information about this error, try `rustc --explain E0432`.
+error: could not compile `bitbm25` (test "scratch_observer") due to 1 previous error
