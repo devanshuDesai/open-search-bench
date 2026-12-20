@@ -157,7 +157,17 @@ def snap(o: Observer, idx: str) -> dict:
     i = o.execute(INFO, [idx]).fetchone()[0]
     return {"generation": i["generation"], "segments": i["segments"]["count"], "seg_bytes": i["segments"]["bytes"], "excluded": i["segments"]["excluded"],
             "seg_rows": i["segments"]["rows"], "pending_rows": i["pending"]["rows"], "pending_bytes": i["pending"]["bytes"], "claims": i["metapage"]["claims"],
-            "capacity": i["metapage"]["capacity"], "cache_files": i["cache"]["files"]}
+            "capacity": i["metapage"]["capacity"], "cache_files": i["cache"]["files"], "meta_blocks": i["metapage"].get("blocks")}
+
+
+def gap_source(binary: str, s: dict) -> str:
+    """What recovered_repair judges its gap against: `meta` (the metapage's `blocks`, where index_info carries it: head, fix 1) or `file`
+    (the file's length before the truncation: t9, whose index_info has no blocks). A head build without the column is refused."""
+    if s["meta_blocks"] is not None:
+        return "meta"
+    if binary in writes.T9_KINDS:
+        return "file"
+    raise SystemExit(f"recovered_repair on {binary} judges the gap against index_info's metapage.blocks (fix 1), which this build's index_info lacks")
 
 
 def pool(n: int, words: int, seed: int) -> list[str]:
@@ -300,12 +310,21 @@ def _check_merge_on(rec: dict) -> list[str]:
 def _check_repair(rec: dict) -> list[str]:
     out = []
     for k, r in enumerate(rec["evidence"]["reps"]):
-        if r["gap_pages"] < r["min_gap"]:
-            out.append(f"repetition {k}: a gap of {r['gap_pages']} pages before timing, {r['min_gap']} needed")
-        if r["blocks_before"] * BLOCK > r["size_before_truncate"] - r["gap_pages"] * BLOCK:
-            out.append(f"repetition {k}: the file wasn't short when the server came back")
-        if r["blocks_after"] * BLOCK < r["size_before_truncate"]:
-            out.append(f"repetition {k}: the file is {r['blocks_after']} pages after the first allocation, not back to {r['size_before_truncate'] // BLOCK}: the gap wasn't closed")
+        if r.get("gap_source") == "meta":  # the repair's own target: meta.blocks (finding 16)
+            short = r["meta_blocks_before"] - r["blocks_before"]
+            if short < r["min_gap"]:
+                out.append(f"repetition {k}: the file was {short} pages short of meta.blocks {r['meta_blocks_before']} when the server came back, {r['min_gap']} needed")
+            if r["blocks_after"] < r["meta_blocks_before"]:
+                out.append(f"repetition {k}: the file is {r['blocks_after']} pages after the first allocation, not back to meta.blocks {r['meta_blocks_before']}: the gap wasn't closed")
+        elif r.get("gap_source") != "file":
+            out.append(f"repetition {k}: no gap source (meta.blocks on head, the file's length on t9)")
+        else:
+            if r["gap_pages"] < r["min_gap"]:
+                out.append(f"repetition {k}: a gap of {r['gap_pages']} pages before timing, {r['min_gap']} needed")
+            if r["blocks_before"] * BLOCK > r["size_before_truncate"] - r["gap_pages"] * BLOCK:
+                out.append(f"repetition {k}: the file wasn't short when the server came back")
+            if r["blocks_after"] * BLOCK < r["size_before_truncate"]:
+                out.append(f"repetition {k}: the file is {r['blocks_after']} pages after the first allocation, not back to {r['size_before_truncate'] // BLOCK}: the gap wasn't closed")
         if r["flushes"] != 1:
             out.append(f"repetition {k}: the first INSERT flushed {r['flushes']} times, not once (it must make the first allocation)")
     return out[:3]
@@ -778,10 +797,11 @@ def case_recovered_repair(ctx) -> dict:
     restored backup the file can be shorter than the metapage's `blocks`; the next allocation repairs it. Release builds have no
     test claim, so the gap is made here: per repetition a flush is cancelled once its claim extended the file (a claim no
     transaction will use: its writer is gone), the server is stopped cleanly (the disk is then current), the file is truncated
-    to two pages past its length before that statement (the pending append's page stays; everything the claim extended goes,
-    and `meta.blocks` is at least the file's length before the truncation), and the server restarts. The timed statement is the first INSERT after the restart: the pending list is still
-    over its threshold, so it flushes, and its claim repairs the gap. The gap is verified before timing (the file's length against
-    its length before the truncation, which `meta.blocks` is never below) and its closure after, on either binary; the first
+    to two pages past its length before that statement (the pending append's page stays; everything the claim extended goes), and
+    the server restarts. The timed statement is the first INSERT after the restart: the pending list is still over its threshold, so
+    it flushes, and its claim repairs the gap up to the metapage's `blocks`, which a cancelled pre-extension can leave below the file's
+    old length. The gap is verified before timing and its closure after: against meta.blocks where index_info carries it (head;
+    finding 16), against the file's length before the truncation on t9, whose index_info has no blocks; the first
     query of a new backend afterwards is timed apart (`first_query`: the cold start, not the repair)."""
     from . import writepath as wp
 
@@ -807,7 +827,10 @@ def case_recovered_repair(ctx) -> dict:
                 os.truncate(path, keep)
             _pg_ctl("start")
             ctx.observer().reset()  # the restart ended its session
-            if gap >= p["min_gap"]:
+            state = snap(ctx.observer(), idx)  # meta.blocks, the repair's target, read on the observer before the timed INSERT
+            source = gap_source(ctx.binary, state)
+            short = state["meta_blocks"] - os.path.getsize(path) // BLOCK if source == "meta" else gap
+            if gap >= p["min_gap"] and short >= p["min_gap"]:
                 break
         c = ctx.connect("rp-repair-insert")
         with c:
@@ -819,7 +842,7 @@ def case_recovered_repair(ctx) -> dict:
         with ctx.connect("rp-repair-query") as q:
             run.us["first_query"].append(run.timed(q, writes.TOP10.format(t=t), [qs[0]]))
         reps.append({"gap_pages": gap, "min_gap": p["min_gap"], "size_before_truncate": size, "blocks_before": before, "blocks_after": after, "flushes": (f1 or 0) - (f0 or 0),
-                     "attempts": attempt + 1})
+                     "attempts": attempt + 1, "meta_blocks_before": state["meta_blocks"], "gap_source": source})
     run.evidence = {"reps": reps}
     return run.record()
 

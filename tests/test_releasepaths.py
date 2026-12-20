@@ -4,6 +4,7 @@ observations) is invalid, never a pass (Task 10 Step 4; Codex findings 15 and 17
 
 import os
 import sys
+import types
 
 import pytest
 
@@ -194,7 +195,8 @@ def test_cold_race_removes_the_cache_after_reading_settings_and_needs_the_merge_
 
 
 def test_recovered_repair_contract_wants_a_verified_gap_and_its_closure():
-    ok = {"gap_pages": 45, "min_gap": 8, "size_before_truncate": 3_563_520, "blocks_before": 389, "blocks_after": 483, "flushes": 1}
+    ok = {"gap_pages": 45, "min_gap": 8, "size_before_truncate": 3_563_520, "blocks_before": 389, "blocks_after": 483, "flushes": 1, "gap_source": "file",
+          "meta_blocks_before": None}  # t9's form: its index_info has no blocks
     rec = {"case": "recovered_repair", "evidence": {"reps": [ok]}}
     assert releasepaths.check(rec) == []
     bad = lambda **kw: releasepaths.check({"case": "recovered_repair", "evidence": {"reps": [dict(ok, **kw)]}})
@@ -202,6 +204,44 @@ def test_recovered_repair_contract_wants_a_verified_gap_and_its_closure():
     assert any("wasn't short" in p for p in bad(blocks_before=435))  # the file came back at its old length: no gap
     assert any("wasn't closed" in p for p in bad(blocks_after=400))
     assert any("not once" in p for p in bad(flushes=0))  # the first INSERT didn't allocate: a restart after flushes proves nothing (finding 16)
+
+
+class Recorded:
+    """An observer answering index_info with a recorded result."""
+
+    def __init__(self, info):
+        self.info = info
+
+    def execute(self, sql, args=None):
+        return types.SimpleNamespace(fetchone=lambda: (self.info,))
+
+
+# head's index_info for a recovered index: inspect.rs:283's metapage with fix 1's `blocks` (meta.blocks) as its last key
+HEAD_INFO = {"generation": 7, "segments": {"count": 3, "rows": 2000, "excluded": 0, "bytes": 90_000}, "pending": {"rows": 900, "bytes": 1_000_000,
+             "max_mutable_segment_size": 1_048_576}, "metapage": {"claims": 0, "bytes": 140, "capacity": 8140, "blocks": 435}, "cache": {"files": 3, "bytes": 12_288}}
+
+
+def test_recovered_repair_judges_the_gap_against_meta_blocks(monkeypatch):
+    """Finding 16 (review M6): the first allocation repairs the file up to the metapage's `blocks`, which a cancelled pre-extension can
+    leave below the file's length before the truncation, so where index_info carries metapage.blocks (head, fix 1) the gap is meta.blocks
+    less the file's pages when the server came back, and its closure the file reaching meta.blocks. t9's index_info has no blocks: its gap
+    is the file's length before the truncation, as before, and a head build without the column is refused."""
+    obs = Recorded(HEAD_INFO)
+    monkeypatch.setattr(releasepaths, "Observer", Recorded)
+    assert releasepaths.snap(obs, "i")["meta_blocks"] == 435
+    assert releasepaths.gap_source("head@T11", releasepaths.snap(obs, "i")) == "meta"
+    no_blocks = Recorded({**HEAD_INFO, "metapage": {k: v for k, v in HEAD_INFO["metapage"].items() if k != "blocks"}})
+    assert releasepaths.snap(no_blocks, "i")["meta_blocks"] is None and releasepaths.gap_source("t9", releasepaths.snap(no_blocks, "i")) == "file"
+    with pytest.raises(SystemExit, match="metapage.blocks"):
+        releasepaths.gap_source("head@T11", releasepaths.snap(no_blocks, "i"))
+    ok = {"gap_pages": 45, "min_gap": 8, "size_before_truncate": 445 * 8192, "blocks_before": 390, "blocks_after": 435, "flushes": 1,
+          "meta_blocks_before": 435, "gap_source": "meta"}
+    rec = lambda **kw: {"case": "recovered_repair", "evidence": {"reps": [dict(ok, **kw)]}}
+    assert releasepaths.check(rec()) == []  # the file's last 10 pages past meta.blocks (a cancelled pre-extension) are no part of the gap
+    assert any("5 pages short of meta.blocks 395" in p for p in releasepaths.check(rec(meta_blocks_before=395)))  # 55 pages by file length
+    assert any("not back to meta.blocks 435" in p for p in releasepaths.check(rec(blocks_after=430)))
+    t9 = dict(ok, gap_source="file", meta_blocks_before=None, blocks_after=445)
+    assert releasepaths.check({"case": "recovered_repair", "evidence": {"reps": [t9]}}) == []
 
 
 def test_recovered_repair_needs_the_server_it_restarts(monkeypatch):
