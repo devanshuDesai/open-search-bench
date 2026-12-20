@@ -391,3 +391,19 @@ def test_the_fragmented_twin_reads_free_runs_where_the_timed_flushes_start_and_e
     assert any("at the end" in p for p in releasepaths.check_twin(dict(ok, evidence=dict(ok["evidence"], free_runs_end=40))))
     reads = [x for x in sim.events if "measure_manifest_state" in x[2]]
     assert reads and {x[0] for x in reads} == {"rp-observer"}
+
+
+def test_a_read_after_the_restart_leaves_the_cache_as_the_restart_left_it(tmp_path):
+    """Finding 16 with the observer: recovered_repair reads meta.blocks through index_info after the restart, and index_info builds
+    every missing cache file (and, under fsync off, wipes a cache whose stamp names the old start first). The first query after
+    the repair is timed as the cold start, so whatever that read made (a path or inode the cache didn't have) is removed again."""
+    root = tmp_path / "bitbm25_cache" / "x"
+    root.mkdir(parents=True)
+    (root / "16384.1").write_text("kept")  # survived the restart (fsync on)
+    (root / "16384.2").write_text("old")
+    before = releasepaths._cache_inodes(str(tmp_path))
+    (root / "16384.2").unlink()
+    (root / "16384.2").write_text("rebuilt")  # the same name, another file: the read rebuilt it
+    (root / "16384.3").write_text("built")  # missing at the restart, built by the read
+    assert releasepaths._unbuild(str(tmp_path), before) == 2
+    assert sorted(p.name for p in root.iterdir()) == ["16384.1"] and (root / "16384.1").read_text() == "kept"

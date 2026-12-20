@@ -716,6 +716,27 @@ def _cache_files(data: str) -> int:
     return sum(len(fs) for _, _, fs in os.walk(os.path.join(data, "bitbm25_cache")))
 
 
+def _cache_inodes(data: str) -> set[tuple[str, int]]:
+    out = set()
+    for root, _, fs in os.walk(os.path.join(data, "bitbm25_cache")):
+        for f in fs:
+            try:
+                out.add((os.path.join(root, f), os.stat(os.path.join(root, f)).st_ino))
+            except FileNotFoundError:
+                pass
+    return out
+
+
+def _unbuild(data: str, before: set[tuple[str, int]]) -> int:
+    """Removes every cache file (by path and inode) that wasn't there at `before`: what a read made since (index_info builds
+    missing files, and under fsync off first wipes a cache stamped by an earlier start), so the next backend finds the cache
+    as it was. Returns how many."""
+    made = _cache_inodes(data) - before
+    for path, _ in made:
+        os.remove(path)
+    return len(made)
+
+
 def _remove_cache(data: str) -> int:
     n = 0
     for root, _, fs in os.walk(os.path.join(data, "bitbm25_cache")):
@@ -880,7 +901,9 @@ def case_recovered_repair(ctx) -> dict:
     the server restarts. The timed statement is the first INSERT after the restart: the pending list is still over its threshold, so
     it flushes, and its claim repairs the gap up to the metapage's `blocks`, which a cancelled pre-extension can leave below the file's
     old length. The gap is verified before timing and its closure after: against meta.blocks where index_info carries it (head;
-    finding 16), against the file's length before the truncation on t9, whose index_info has no blocks; the first
+    finding 16), against the file's length before the truncation on t9, whose index_info has no blocks. That read (index_info on
+    the observer) builds missing cache files, and under fsync off the restart's new stamp has it wipe them first, so every cache
+    file it made is removed again (`_unbuild`) before the timed statements; the first
     query of a new backend afterwards is timed apart (`first_query`: the cold start, not the repair)."""
     from . import writepath as wp
 
@@ -906,7 +929,9 @@ def case_recovered_repair(ctx) -> dict:
                 os.truncate(path, keep)
             _pg_ctl("start")
             ctx.observer().reset()  # the restart ended its session
+            cached = _cache_inodes(data)
             state = snap(ctx.observer(), idx)  # meta.blocks, the repair's target, read on the observer before the timed INSERT
+            unbuilt = _unbuild(data, cached)  # what that read built goes again: the first query after the repair is the cold start
             source = gap_source(ctx.binary, state)
             short = state["meta_blocks"] - os.path.getsize(path) // BLOCK if source == "meta" else gap
             if gap >= p["min_gap"] and short >= p["min_gap"]:
@@ -921,7 +946,7 @@ def case_recovered_repair(ctx) -> dict:
         with ctx.connect("rp-repair-query") as q:
             run.us["first_query"].append(run.timed(q, writes.TOP10.format(t=t), [qs[0]]))
         reps.append({"gap_pages": gap, "min_gap": p["min_gap"], "size_before_truncate": size, "blocks_before": before, "blocks_after": after, "flushes": (f1 or 0) - (f0 or 0),
-                     "attempts": attempt + 1, "meta_blocks_before": state["meta_blocks"], "gap_source": source})
+                     "attempts": attempt + 1, "meta_blocks_before": state["meta_blocks"], "gap_source": source, "cache_files_unbuilt": unbuilt})
     run.evidence = {"reps": reps}
     return run.record()
 
