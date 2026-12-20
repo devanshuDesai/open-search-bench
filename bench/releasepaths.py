@@ -1084,8 +1084,7 @@ def case_cold_race(ctx) -> dict:
             barrier.wait()
             for th in ths:
                 th.join()
-        with ctx.connect("rp-cold-after") as a:
-            after = snap(ctx.observer(), idx)
+        after = snap(ctx.observer(), idx)
         va, vb, _ = out["v"]
         overlapped = sum(1 for k in range(p["readers"]) if out[f"r{k}"][0] < vb and out[f"r{k}"][1] > va)
         run.us["query"] += [out[f"r{k}"][2] for k in range(p["readers"])]
