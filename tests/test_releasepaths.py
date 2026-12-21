@@ -371,10 +371,13 @@ class ClaimServer:
     """A server for _cancel_claims alone: statement k of `cancel_at` claims (one claim left in the metapage, the file extended past the
     pending append's page) and is cancelled once the monitor asks (QueryCanceled, SQLSTATE 57014); every other completes, and the pending
     list holds no claim of its own (a fresh index with no free page). Statement k of `fail_at` fails after its claim with another error (a
-    full disk); of `timeout_at`, is cancelled by a statement timeout (57014, no monitor asked)."""
+    full disk); of `timeout_at`, is cancelled by a statement timeout (57014, no monitor asked). A cancelled statement of `pending_at` also
+    leaves the pending list a claim record of its own (its append took a free page: alloc.rs hold_for_pending). With `kinds`, index_info
+    counts the claims by owner kind (head since Task 10 fix 4): the pending list's records pending, the dead writers' ended."""
 
-    def __init__(self, cancel_at, threshold, published_at=(), fail_at=(), timeout_at=()):
+    def __init__(self, cancel_at, threshold, published_at=(), fail_at=(), timeout_at=(), pending_at=(), kinds=False):
         self.cancel_at, self.threshold, self.claims, self.n, self.events = set(cancel_at), threshold, 0, 0, []
+        self.pending_at, self.pending, self.kinds = set(pending_at), 0, kinds
         self.published_at, self.generation = set(published_at), 1  # statements whose cancel lands after their swap
         self.fail_at, self.timeout_at, self.blocks, self.asked = set(fail_at), set(timeout_at), 0, threading.Event()
 
@@ -393,7 +396,9 @@ class ClaimServer:
                 row = (0,)
                 if "index_info" in sql:
                     row = ({"generation": srv.generation, "segments": {"count": srv.generation - 1, "bytes": 0, "excluded": 0, "rows": 0}, "pending": {"rows": 10, "bytes": srv.threshold},
-                            "metapage": {"claims": srv.claims, "capacity": 8000}, "cache": {"files": 0}},)
+                            "metapage": {"claims": srv.claims + srv.pending, "capacity": 8000,
+                                         **({"claims_by_owner": {"pending": srv.pending, "released": 0, "live": 0, "ended": srv.claims}} if srv.kinds else {})},
+                            "cache": {"files": 0}},)
                 elif "pg_relation_size" in sql:
                     row = (srv.blocks * releasepaths.BLOCK,)
                 elif "pg_cancel_backend" in sql:
@@ -409,6 +414,7 @@ class ClaimServer:
                         raise psycopg.errors.QueryCanceled("canceling statement due to statement timeout")
                     if srv.n in srv.cancel_at:
                         srv.claims += 1
+                        srv.pending += srv.n in srv.pending_at
                         srv.blocks += releasepaths.EXTENDED + 1
                         srv.generation += srv.n in srv.published_at
                         assert srv.asked.wait(10), "no monitor asked for the cancel"
@@ -421,8 +427,8 @@ class ClaimServer:
         return Conn()
 
 
-def cancel_claims(srv, want_claims, want_cancelled, cap=20):
-    ctx = types.SimpleNamespace(connect=srv.connect, have=set(), p={"cap": 5_000_000})
+def cancel_claims(srv, want_claims, want_cancelled, cap=20, binary="t9"):
+    ctx = types.SimpleNamespace(connect=srv.connect, have=set(), p={"cap": 5_000_000}, binary=binary)
     obs = releasepaths.Observer(ctx)
     ctx.observer = lambda: obs
     run = types.SimpleNamespace(ctx=ctx, p=ctx.p)
@@ -465,6 +471,23 @@ def test_abandoned_claims_are_counted_directly_not_as_claims_less_one(monkeypatc
     assert got["cancelled"] == 3 and got["abandoned_before"] == 3 == srv.claims and got["claim_deltas"] == [1, 1, 1], got
     assert got["attempts"] == 3  # it stopped once three claims were shown: claims - 1 read two and ran on
     assert not [e for e in srv.events if e[0] == "rp-timed" and "index_info" in e[1]]
+
+
+def test_head_counts_abandoned_claims_by_owner_kind():
+    """Task 10 fix 4: on HEAD the abandoned claims vacuum_reclaim and aftermath seed are index_info's metapage.claims_by_owner ended
+    count, the claims whose owner's transaction ended (what VACUUM reclaims: manifest.rs ReclaimInFlight). Each cancelled statement's
+    own claim delta also counts a pending-list record its append made, so seven dead writers and that record read as eight and the
+    seeding stopped one writer short. t9, whose index_info has no kinds, keeps the deltas; a HEAD build without the key is refused."""
+    srv = ClaimServer(cancel_at=range(1, 12), threshold=1_000_000, pending_at={1}, kinds=True)
+    got = cancel_claims(srv, 8, 1, binary="head@T11")
+    assert (got["cancelled"], got["abandoned_before"], srv.claims) == (8, 8, 8), got  # eight dead writers, each counted once
+    assert got["abandoned_by"] == "owner_kind", got
+    assert sum(got["claim_deltas"]) == 9, got  # the deltas would read nine
+    srv = ClaimServer(cancel_at=range(1, 12), threshold=1_000_000, pending_at={1})
+    got = cancel_claims(srv, 8, 1, binary="t9")
+    assert (got["abandoned_by"], got["cancelled"], got["abandoned_before"]) == ("deltas", 7, 8), got  # t9: the deltas, as before
+    with pytest.raises(SystemExit, match=r"metapage\.claims_by_owner \(Task 10 fix 4\)"):
+        cancel_claims(ClaimServer(cancel_at={1}, threshold=1_000_000), 1, 1, binary="head@T11")
 
 
 def test_a_cancel_after_the_publication_leaves_no_truncation_base():
