@@ -39,6 +39,12 @@ def test_a_run_paging_in_fast_is_not_quiet():
     assert not machine.quiet({"other_cores": 0.3, "wall_s": 20.0}, 0.6, 800)  # a report without the counters proves nothing
 
 
+def test_a_run_compressing_fast_is_not_quiet():
+    rec = {"other_cores": 0.3, "wall_s": 20.0, "vm_pages": {"pageins": 2_000, "compressions": 30_000}}  # 1,500 a second
+    assert machine.quiet(rec, 0.6, 800) and not machine.quiet(rec, 0.6, 800, 1000) and machine.quiet(rec, 0.6, 800, 2000)
+    assert not machine.quiet({"other_cores": 0.3, "wall_s": 20.0, "vm_pages": {"pageins": 0}}, 0.6, 800, 1000)
+
+
 def test_vm_counters_change_and_the_state_at_each_end():
     vm0 = 'Mach Virtual Memory Statistics: (page size of 16384 bytes)\nPages free:   1280.\nPageins:   100.\nCompressions:    50.\n"Translation faults":  7.\n'
     vm1 = 'Mach Virtual Memory Statistics: (page size of 16384 bytes)\nPages free:   640.\nPageins:   160.\nCompressions:    80.\n"Translation faults":  9.\n'
