@@ -67,34 +67,35 @@ def test_reader_release_contract_negatives():
     assert readerpaths.check(rec(case="pressure", shared_buffers="16MB", expected_shared_buffers="16MB", io_delta=(5, 5))) == []
     assert any("no buffer pressure" in p for p in readerpaths.check(rec(case="pressure", shared_buffers="16MB", expected_shared_buffers="16MB", io_delta=(0, 9))))
     assert any("no free run was used" in p for p in readerpaths.check(rec(case="fragmented", growth_blocks=500)))
-    on = {"merge_on": True, "writers": [dict(w, merges=4, publish_wait_ms=1.5, structure_waits=2) for w in base["writers"]], "generation_delta": 30, "segments_delta": 8}
+    on = {"merge_on": True, "writers": [dict(w, merges=4, publish_wait_ms=1.5, structure_waits=2, publication_waits=2) for w in base["writers"]], "generation_delta": 30,
+          "segments_delta": 8}
     assert readerpaths.check(rec(**on)) == []
     assert any("merged nothing" in p for p in readerpaths.check(rec(**{**on, "writers": [dict(on["writers"][0], merges=0)] + on["writers"][1:]})))
     assert any("no merge swap beyond" in p for p in readerpaths.check(rec(**{**on, "generation_delta": 12})))  # a run with no merge can't pass (I16)
     assert any("never fell short" in p for p in readerpaths.check(rec(**{**on, "segments_delta": 12})))
-    assert any("no structure-lock wait" in p for p in readerpaths.check(rec(**{**on, "writers": [dict(w, publish_wait_ms=0, structure_waits=0) for w in on["writers"]]})))
+    assert any("no publication wait" in p for p in readerpaths.check(rec(**{**on, "writers": [dict(w, publication_waits=0) for w in on["writers"]]})))
+    assert any("Task 10 fix 4" in p for p in readerpaths.check(rec(**{**on, "writers": [dict(w, publication_waits=None) for w in on["writers"]]})))
 
 
 def test_each_measured_writer_shows_its_own_publication_wait():
     """Finding 18 (review M6): writer_flush times every flushing writer's statements, so each of those writers must show its own
-    wait (on a release build, any structure-lock wait: test_a_publication_wait_counts_only_after_a_conditional_miss); one waiting
-    writer doesn't stand in for the others."""
-    ws = [{"w": i, "flushes": 3, "pressure": False, "merges": 4, "publish_wait_ms": 1.5, "structure_waits": 2} for i in range(4)]
+    wait to publish (backend_merges' publication_waits delta: test_a_publication_wait_counts_only_after_a_conditional_miss); one
+    waiting writer doesn't stand in for the others."""
+    ws = [{"w": i, "flushes": 3, "pressure": False, "merges": 4, "publish_wait_ms": 1.5, "structure_waits": 2, "publication_waits": 2} for i in range(4)]
     ev = {"case": "empty", "merge_on": True, "shared_buffers": "1GB", "expected_shared_buffers": "1GB", "growth_blocks": 50, "generation_delta": 30,
           "segments_delta": 8, "io_delta": None, "writers": ws}
     assert readerpaths.check({"evidence": ev}) == []
-    one = [dict(w, publish_wait_ms=0, structure_waits=0) if w["w"] else w for w in ws]  # writer 0 waited, writers 1-3 never did
-    assert any("writers [1, 2, 3]" in p and "structure-lock wait" in p for p in readerpaths.check({"evidence": dict(ev, writers=one)}))
-    pressure = ws + [{"w": 100, "flushes": 9, "pressure": True, "merges": 2, "publish_wait_ms": 0, "structure_waits": 0}]  # not timed: no wait needed
+    one = [dict(w, publication_waits=0) if w["w"] else w for w in ws]  # writer 0 waited, writers 1-3 never did
+    assert any("writers [1, 2, 3]" in p and "publication wait" in p for p in readerpaths.check({"evidence": dict(ev, writers=one)}))
+    pressure = ws + [{"w": 100, "flushes": 9, "pressure": True, "merges": 2, "publish_wait_ms": 0, "structure_waits": 0, "publication_waits": 0}]  # not timed
     assert readerpaths.check({"evidence": dict(ev, writers=pressure)}) == []
 
 
 def test_a_publication_wait_counts_only_after_a_conditional_miss():
-    """Codex M3: a writer's flushing statements show publication under contention only if the writer itself waited to publish. A
-    first-try acquisition still adds its elapsed time to publish_wait_ms, and structure_waits counts every waiter kind (a threshold
-    flush, a new jsonb path) after a conditional miss. measure_waits' publication_waits counts publication's alone, after a first
-    miss (measure builds); a release build can show only that a writer missed the structure lock at all, which one that waited to
-    publish can't lack."""
+    """Codex M3, Task 10 fix 4: a writer's flushing statements show publication under contention only if the writer itself waited to
+    publish. A first-try acquisition still adds its elapsed time to publish_wait_ms, and structure_waits counts every waiter kind (a
+    threshold flush, a new jsonb path) after a conditional miss; backend_merges' publication_waits counts publication's alone, after a
+    first miss, in every build, so the release record reads it. A HEAD record without it (a build before fix 4) can't show the wait."""
     ws = [{"w": i, "flushes": 3, "pressure": False, "merges": 4, "publish_wait_ms": 1.5, "structure_waits": 2, "publication_waits": 2} for i in range(4)]
     ev = {"case": "empty", "merge_on": True, "shared_buffers": "1GB", "expected_shared_buffers": "1GB", "growth_blocks": 50, "generation_delta": 30,
           "segments_delta": 8, "io_delta": None, "writers": ws}
@@ -102,11 +103,24 @@ def test_a_publication_wait_counts_only_after_a_conditional_miss():
     # writer 2 spent time in the publication call and waited for a threshold flush, but never missed the lock to publish
     threshold_only = [dict(w, publish_wait_ms=0.8, structure_waits=1, publication_waits=0) if w["w"] == 2 else w for w in ws]
     assert any("writers [2]" in p and "publication" in p for p in readerpaths.check({"evidence": dict(ev, writers=threshold_only)}))
-    # a release record: publication_waits not read; writer 1 timed its first-try acquisitions and never missed the lock
-    release = [{k: v for k, v in w.items() if k != "publication_waits"} for w in ws]
-    assert readerpaths.check({"evidence": dict(ev, writers=release)}) == []
-    first_try = [dict(w, publish_wait_ms=0.4, structure_waits=0) if w["w"] == 1 else w for w in release]
+    # writer 1 timed its first-try acquisitions and never missed the lock
+    first_try = [dict(w, publish_wait_ms=0.4, structure_waits=0, publication_waits=0) if w["w"] == 1 else w for w in ws]
     assert any("writers [1]" in p for p in readerpaths.check({"evidence": dict(ev, writers=first_try)}))
+    # a HEAD build before fix 4: backend_merges has no publication_waits, so structure_waits alone can't stand for it
+    unread = [{k: v for k, v in w.items() if k != "publication_waits"} for w in ws]
+    assert any("writers [0, 1, 2, 3]" in p and "Task 10 fix 4" in p for p in readerpaths.check({"evidence": dict(ev, writers=unread)}))
+
+
+def test_reader_release_reads_each_writers_publication_waits_on_a_release_build(monkeypatch):
+    """Task 10 fix 4: on HEAD's release build each flushing writer's publication_waits is its own backend_merges delta, so the run
+    shows each waited to publish with no measure build; a HEAD build whose backend_merges lacks the column makes the run invalid."""
+    rec = run_reader(monkeypatch, "empty", Sim("head@T11", merge_every=1), binary="head@T11", tuple_="off,on,on,4")
+    ws = [w for w in rec["evidence"]["writers"] if not w["pressure"]]
+    assert rec["invalid"] is None, rec["problems"]
+    assert all(w["publication_waits"] == w["merges"] > 0 for w in ws), ws
+    monkeypatch.setattr(writes, "MERGE_COLUMNS", tuple(c for c in writes.MERGE_COLUMNS if c != "publication_waits"))
+    rec = run_reader(monkeypatch, "empty", Sim("head@T11", merge_every=1), binary="head@T11", tuple_="off,on,on,4")
+    assert rec["invalid"] and "Task 10 fix 4" in rec["invalid"], rec["problems"]
 
 
 # ---- extending_readers' windows ----
