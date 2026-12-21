@@ -13,11 +13,11 @@ compare merge off with merge off and pass). `plan` prints the writepath.sh calls
 head, base, ...), `judge` reads the records (`labels` set by `plan`'s calls), checks each run's
 evidence, forms each path's per-run statistic, calls `tuples.calibrate` on the A/A set and
 `tuples.decide` on HEAD's pairs, and prints the ledger table. A path whose evidence a release build can't read alone (`Path.twin`:
-the free list, `releasepaths.TWINS`; the reader writers' publication waits, rr_on_empty's writer_flush) also needs its measure twin,
-the same case and schedule run once on HEAD's measure build (`plan --stage twin`), whose record must pass its command's `check_twin`
-(the free runs agreeing with index_info's; each measured writer's own publication_waits positive): without it the path is missing
-(finding 17, Codex M3). HEAD's release record reads the free runs itself, from index_info's metapage.free_runs (fix 1), and its
-contract judges them.
+the free list, `releasepaths.TWINS`) also needs its measure twin, the same case and schedule run once on HEAD's measure build
+(`plan --stage twin`), whose record must pass `releasepaths.check_twin` (the free runs agreeing with index_info's): without it the
+path is missing (finding 17). HEAD's release record reads the free runs itself, from index_info's metapage.free_runs (fix 1), and its
+contract judges them. The reader writers' publication waits (rr_on_empty's writer_flush, Codex M3) need no twin: HEAD's release
+record reads each writer's own from backend_merges (the extension's Task 10 fix 4).
 
 Exit status: 0 every line passes with no cost; 1 any `fail`, `ineligible`, `cost`, `invalid`,
 `refused` or missing line; 10 only `needs n2` lines are outstanding (run the n2 stage and judge
@@ -80,11 +80,9 @@ class Path:
 
     @property
     def twin(self) -> bool:
-        """Whether the path needs a measure twin: its free list (releasepaths.TWINS), or its writers' publication waits, which a release
-        build counts only together with their other structure-lock waits (Codex M3)."""
-        if self.command == "release_paths":
-            return self.case in releasepaths.TWINS
-        return self.command == "reader_release" and self.split == "writer_flush"
+        """Whether the path needs a measure twin: its free list (releasepaths.TWINS), which a release build can't check against the
+        measure build's own reading."""
+        return self.command == "release_paths" and self.case in releasepaths.TWINS
 
 
 def _p(case, split, stat, evidence, side="t9", judged="n/c", core=False, command=None, matched=False, gname=""):
@@ -106,7 +104,7 @@ def _readers() -> tuple[Path, ...]:
         shown = "each writer merged (merges delta > 0), generation advanced past the flushes, the segment count rose by less than them"
         out.append(_p(case, "query", "p50", shown, side="base", command="reader_release", gname=f"rr_on_{case}"))
         out.append(_p(case, "query", "p999", shown, side="base", command="reader_release", gname=f"rr_on_{case}", judged="reader_release_p999_w0"))
-    out.append(_p("empty", "writer_flush", "p99", shown + "; each such writer waited to publish (measure_waits publication_waits on the measure twin)",
+    out.append(_p("empty", "writer_flush", "p99", shown + "; each such writer waited to publish (its backend_merges publication_waits delta)",
                   side="base", command="reader_release", gname="rr_on_empty"))
     return tuple(out)
 
@@ -367,7 +365,7 @@ def _twin_problem(path: Path, twin: list[dict], head: list[dict], head_binary: s
             return "twin: its schedule (params, seed, smoke) isn't HEAD's"
         if r.get("invalid"):
             return f"twin: run invalid: {r['invalid']}"
-        if bad := {"release_paths": releasepaths.check_twin, "reader_release": readerpaths.check_twin}[path.command](r):
+        if bad := releasepaths.check_twin(r):
             return f"twin: {bad[0]}"
     return None
 

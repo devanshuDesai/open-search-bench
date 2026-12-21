@@ -255,6 +255,8 @@ class SimConn:
             vals = {c: self.merges.get(c, 0) for c in writes.MERGE_COLUMNS}
             vals["attempts"] = sum(self.merges.values())
             vals["structure_waits"], vals["publish_wait_ms"] = self.waits["structure_waits"], self.waits["publish_wait_ms"]
+            if "publication_waits" in vals:  # Task 10 fix 4's column (a build before it has none: the test drops it from MERGE_COLUMNS)
+                vals["publication_waits"] = self.waits["publication_waits"]
             self.description = [types.SimpleNamespace(name=c) for c in vals]
             self.row = tuple(vals.values())
         elif "measure_waits" in sql:
