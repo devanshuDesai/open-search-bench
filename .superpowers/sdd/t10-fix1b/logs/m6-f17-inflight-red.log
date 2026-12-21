@@ -1,0 +1,24 @@
+F                                                                        [100%]
+=================================== FAILURES ===================================
+______ test_abandoned_claims_are_counted_directly_not_as_claims_less_one _______
+
+monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x10b555400>
+
+    def test_abandoned_claims_are_counted_directly_not_as_claims_less_one(monkeypatch):
+        """Finding 17 (review M6): each cancelled flush's own claim delta, read on the observer around its statement, counts the claims the
+        dead writers left; `claims - 1` assumed the pending list always holds one of its own, which a fresh index's doesn't."""
+        srv = ClaimServer(cancel_at={1, 2, 3}, threshold=1_000_000)
+        ctx = types.SimpleNamespace(connect=srv.connect, have=set(), p={"cap": 5_000_000})
+        obs = releasepaths.Observer(ctx)
+        ctx.observer = lambda: obs
+        run = types.SimpleNamespace(ctx=ctx, p=ctx.p)
+        feed = releasepaths.Feeder(ctx, "t", ["a b c"])
+        got = releasepaths._cancel_claims(ctx, srv.connect("rp-timed"), "t_idx", feed, run, srv.threshold, 3, 3, 20)
+>       assert got["cancelled"] == 3 and got["abandoned_before"] == 3 == srv.claims and got["claim_deltas"] == [1, 1, 1], got
+E       AssertionError: {'cancelled': 3, 'completed': 57, 'attempts': 60, 'abandoned_before': 2, ...}
+E       assert (3 == 3 and 2 == 3)
+
+tests/test_releasepaths.py:345: AssertionError
+=========================== short test summary info ============================
+FAILED tests/test_releasepaths.py::test_abandoned_claims_are_counted_directly_not_as_claims_less_one
+1 failed, 29 deselected in 0.13s

@@ -1,0 +1,4 @@
+tests/test_writes.py:620: Failed
+=========================== short test summary info ============================
+FAILED tests/test_writes.py::test_accounting_census_exact - Failed: DID NOT R...
+1 failed, 55 deselected in 0.14s

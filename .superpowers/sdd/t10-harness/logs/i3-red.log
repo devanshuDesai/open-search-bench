@@ -1,0 +1,8 @@
+# I3 RED at a79c42d + the test and pgsim's merge_every (producer and gate script unfixed)
+E       AssertionError: Line(path='rr_on_empty/writer_flush', stat='p99', n=None, m=None, U=None, Lo=None, verdict='invalid', cost='invalid', noise=None, judged_as='n/c', note='A/A: pair 1 head: undersized: 0 observations, p99 needs 5')
+E       assert (None, 'invalid', 'invalid') == (5, 'pass', 'no cost')
+E         
+E         At index 0 diff: None != 5
+E         Use -v to get more diff
+FAILED tests/test_pertask.py::test_the_writers_flush_p99_compares_real_w0_and_head_records
+1 failed, 23 deselected in 6.86s

@@ -1,0 +1,95 @@
+FF.FFF                                                                   [100%]
+=================================== FAILURES ===================================
+_____________________________ test_observer_matrix _____________________________
+
+    def test_observer_matrix():
+        every = set().union(*tuples.OBSERVERS.values())
+        assert tuples.OBSERVERS["w0"] == {"backend_flushes"} == tuples.OBSERVERS["head@T7"]
+        assert tuples.OBSERVERS["head@T11"] == {"backend_flushes", "backend_merges", "segment_count"}
+        t3 = {"measure_count_passes", "measure_count_corrections", "measure_pending_counters", "measure_heap_scope", "measure_pending_ids",
+              "measure_page_accounting", "measure_manifest_state", "measure_waits", "measure_hold_structure_lock", "measure_scratch_peak"}
+        t4 = {"measure_pending_peaks", "measure_single_reference"}
+        # both measure binaries have the server-wide scratch meter (I8; W0m since review M4); only head has
+        # extension windows (W0m 69b3852 defines no measure_extension_windows: review M7)
+        head_only = {"measure_anchor", "measure_claims", "measure_extension_windows"}
+>       assert tuples.OBSERVERS["w0m"] == {"backend_flushes"} | t3 | t4 | {"measure_mappings", "measure_scratch_server"}
+E       AssertionError: assert {'backend_flu...re_lock', ...} == {'backend_flu...t_state', ...}
+E         
+E         Extra items in the left set:
+E         'measure_extension_windows'
+E         Use -v to get more diff
+
+tests/test_writes.py:770: AssertionError
+________________ test_a_setting_is_needed_apart_from_observers _________________
+
+    def test_a_setting_is_needed_apart_from_observers():
+        """bitbm25.measure_publication_gate is a GUC head's publication schedules set (I16), not an observer: a row
+        needing it is absent on a binary that doesn't define it, present on head-m@T11, and W0m's side, timed from
+        statement start, needs no gate (review item 5)."""
+        for row in ("publish_busy_p99", "publish_busy_max", "outcomes_deterministic"):
+>           assert "bitbm25.measure_publication_gate" in summary.absent(row, "head-m@T7")
+                                                         ^^^^^^^^^^^^^^
+E           AttributeError: module 'bench.summary' has no attribute 'absent'
+
+tests/test_summary.py:145: AttributeError
+___________ test_disk_reads_the_server_wide_meter[w0m-off,on,off,4] ____________
+
+monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x10bc2a690>
+tmp_path = PosixPath('/private/var/folders/d7/15gpvl094v58xtpz_jnpc8dm0000gn/T/pytest-of-ddesai/pytest-13/test_disk_reads_the_server_wid0')
+binary = 'w0m', tuple_ = 'off,on,off,4'
+
+    @pytest.mark.parametrize("binary,tuple_", [("w0m", "off,on,off,4"), ("head-m@T11", "on,on,on,4")])
+    def test_disk_reads_the_server_wide_meter(monkeypatch, tmp_path, binary, tuple_):
+        """Both measure binaries have measure_scratch_server(reset) -> (live, peak) (I8; W0m since review M4): the disk
+        record's peak is the server's, reset on a meter session before any writer starts and read after every writer
+        and VACUUM stopped, so head's concurrent inserter merges are counted together and outside_peak is valid on both
+        sides; the per-process high-waters stay as a cross-check."""
+        srv = Server(binary, str(tmp_path), scratch={"writer": 300, "disk-vacuum": 200})
+        srv.meter["grows"] = 12_345
+        ctx = ctx_for(monkeypatch, srv, "disk", "--tuple", tuple_)
+        ctx.p.update(seconds=0.3, vacuum_every_s=0.1, cancelled=1, cycles=1)
+        monkeypatch.setattr(writes, "mappings", lambda c, have, t: {"slots": 1, "mapped_bytes": 4096, "unlinked": 0})
+        rec = writepath.cmd_disk(ctx)
+>       assert rec["scratch_peak"] == 12_345 and rec["scratch_server_wide"] is True and rec["scratch_live_after"] == 0
+E       assert (300 == 12345)
+
+tests/test_writepath_commands.py:206: AssertionError
+_________ test_disk_reads_the_server_wide_meter[head-m@T11-on,on,on,4] _________
+
+monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x10bb9ef90>
+tmp_path = PosixPath('/private/var/folders/d7/15gpvl094v58xtpz_jnpc8dm0000gn/T/pytest-of-ddesai/pytest-13/test_disk_reads_the_server_wid1')
+binary = 'head-m@T11', tuple_ = 'on,on,on,4'
+
+    @pytest.mark.parametrize("binary,tuple_", [("w0m", "off,on,off,4"), ("head-m@T11", "on,on,on,4")])
+    def test_disk_reads_the_server_wide_meter(monkeypatch, tmp_path, binary, tuple_):
+        """Both measure binaries have measure_scratch_server(reset) -> (live, peak) (I8; W0m since review M4): the disk
+        record's peak is the server's, reset on a meter session before any writer starts and read after every writer
+        and VACUUM stopped, so head's concurrent inserter merges are counted together and outside_peak is valid on both
+        sides; the per-process high-waters stay as a cross-check."""
+        srv = Server(binary, str(tmp_path), scratch={"writer": 300, "disk-vacuum": 200})
+        srv.meter["grows"] = 12_345
+        ctx = ctx_for(monkeypatch, srv, "disk", "--tuple", tuple_)
+        ctx.p.update(seconds=0.3, vacuum_every_s=0.1, cancelled=1, cycles=1)
+        monkeypatch.setattr(writes, "mappings", lambda c, have, t: {"slots": 1, "mapped_bytes": 4096, "unlinked": 0})
+        rec = writepath.cmd_disk(ctx)
+>       assert rec["scratch_peak"] == 12_345 and rec["scratch_server_wide"] is True and rec["scratch_live_after"] == 0
+E       assert (300 == 12345)
+
+tests/test_writepath_commands.py:206: AssertionError
+___________________ test_scratch_server_signature_is_checked ___________________
+
+    def test_scratch_server_signature_is_checked():
+        """measure_scratch_server's result is (live, peak): another shape is refused, not read by position."""
+        srv = Server("w0m")
+>       assert writepath.scratch_server(FakeConn(srv, "m"), True) == {"live": 0, "peak": 0}
+               ^^^^^^^^^^^^^^^^^^^^^^^^
+E       AttributeError: module 'bench.writepath' has no attribute 'scratch_server'
+
+tests/test_writepath_commands.py:219: AttributeError
+=========================== short test summary info ============================
+FAILED tests/test_writes.py::test_observer_matrix - AssertionError: assert {'...
+FAILED tests/test_summary.py::test_a_setting_is_needed_apart_from_observers
+FAILED tests/test_writepath_commands.py::test_disk_reads_the_server_wide_meter[w0m-off,on,off,4]
+FAILED tests/test_writepath_commands.py::test_disk_reads_the_server_wide_meter[head-m@T11-on,on,on,4]
+FAILED tests/test_writepath_commands.py::test_scratch_server_signature_is_checked
+5 failed, 1 passed, 11 deselected in 2.75s

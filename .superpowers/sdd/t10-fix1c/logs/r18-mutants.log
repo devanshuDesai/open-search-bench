@@ -1,0 +1,19 @@
+killed    the census check dropped: test_accounting_identity, test_accounting_census_exact
+killed    an abort after cleanup-end counted as committed (the strict checker): test_accounting_census_exact, test_a_measure_run_without_a_complete_trace_is_invalid
+killed    every tracked index not required: test_accounting_census_exact
+killed    no window: lines outside the anchors count: test_accounting_census_exact, test_accounting_positive_controls, test_accounting_refused_merge_replay, test_a_measure_run_without_a_complete_trace_is_invalid
+killed    samples outside the anchors skipped: test_accounting_negative_controls
+killed    lines searched, not matched whole: test_accounting_op_format, test_accounting_refused_merge_replay
+killed    one op id on two tables allowed: test_accounting_negative_controls
+killed    a refused swap's claimed change allowed: test_accounting_refused_merge_replay
+killed    incomplete accepted: test_accounting_negative_controls
+killed    the incarnation compared as printed (no u64 form): test_accounting_census_exact, test_accounting_positive_controls, test_a_measure_run_without_a_complete_trace_is_invalid
+killed    missing generations allowed: test_accounting_identity, test_accounting_negative_controls
+killed    track_counts not read: test_accounting_negative_controls
+killed    a VACUUM swap may lie outside its operation: test_accounting_negative_controls
+killed    duplicate-op allowed: test_accounting_op_format
+killed    the anchor reads the census without clearing the snapshot: test_anchor_is_taken_quiescent_then_reads_the_census
+killed    the failsafe warning ignored: test_accounting_census_exact
+killed    the failsafe read outside the anchors: test_accounting_census_exact
+killed    the anchor doesn't wait for VACUUM: test_anchor_is_taken_quiescent_then_reads_the_census
+restored bench/writes.py (sha256 086f0c3a1d4d); 18 of 18 killed

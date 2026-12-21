@@ -1,0 +1,21 @@
+F                                                                        [100%]
+=================================== FAILURES ===================================
+___________ test_recovered_repair_judges_the_gap_against_meta_blocks ___________
+
+monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x1090d4110>
+
+    def test_recovered_repair_judges_the_gap_against_meta_blocks(monkeypatch):
+        """Finding 16 (review M6): the first allocation repairs the file up to the metapage's `blocks`, which a cancelled pre-extension can
+        leave below the file's length before the truncation, so where index_info carries metapage.blocks (head, fix 1) the gap is meta.blocks
+        less the file's pages when the server came back, and its closure the file reaching meta.blocks. t9's index_info has no blocks: its gap
+        is the file's length before the truncation, as before, and a head build without the column is refused."""
+        obs = Recorded(HEAD_INFO)
+        monkeypatch.setattr(releasepaths, "Observer", Recorded)
+>       assert releasepaths.snap(obs, "i")["meta_blocks"] == 435
+               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+E       KeyError: 'meta_blocks'
+
+tests/test_releasepaths.py:231: KeyError
+=========================== short test summary info ============================
+FAILED tests/test_releasepaths.py::test_recovered_repair_judges_the_gap_against_meta_blocks
+1 failed, 28 deselected in 0.07s
