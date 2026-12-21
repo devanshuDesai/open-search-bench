@@ -92,7 +92,8 @@ class Sim:
         return {"generation": self.generation, "segments": {"count": self.segments, "rows": self.seg_rows, "excluded": self.excluded, "bytes": self.seg_bytes},
                 "pending": {"rows": self.pending_rows, "bytes": self.pending_bytes, "max_mutable_segment_size": self.threshold},
                 "metapage": {"claims": self.claims + self.other_owner + (1 if self.pending_pages else 0), "bytes": 100, "capacity": self.capacity,
-                             **({"free_runs": self.free} if self.binary.startswith("head") else {})},  # fix 1's key, head only; one page a run
+                             **({"free_runs": self.free, "claims_by_owner": {"pending": self.other_owner + (1 if self.pending_pages else 0), "released": 0, "live": 0,
+                                                                              "ended": self.claims}} if self.binary.startswith("head") else {})},  # fixes 1 and 4, head only
                 "cache": {"files": self.cache_files, "bytes": self.cache_files * 4096}}
 
     def flushes_with(self, n: int) -> bool:

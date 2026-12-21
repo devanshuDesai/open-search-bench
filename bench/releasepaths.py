@@ -163,14 +163,14 @@ class Observer:
 
 def snap(o: Observer, idx: str) -> dict:
     """The index's public state, read on the observer: generation, segments, pending list, claims, cache files, and where index_info
-    carries them (head, fix 1) the metapage's blocks and the free list's runs."""
+    carries them (head) the metapage's blocks and the free list's runs (fix 1) and its claims by owner kind (fix 4)."""
     if not isinstance(o, Observer):
         raise TypeError(f"snap reads index_info on the command's observer session (ctx.observer()), never on a {type(o).__name__}")
     i = o.execute(INFO, [idx]).fetchone()[0]
     return {"generation": i["generation"], "segments": i["segments"]["count"], "seg_bytes": i["segments"]["bytes"], "excluded": i["segments"]["excluded"],
             "seg_rows": i["segments"]["rows"], "pending_rows": i["pending"]["rows"], "pending_bytes": i["pending"]["bytes"], "claims": i["metapage"]["claims"],
             "capacity": i["metapage"]["capacity"], "cache_files": i["cache"]["files"], "meta_blocks": i["metapage"].get("blocks"),
-            "meta_free_runs": i["metapage"].get("free_runs")}
+            "meta_free_runs": i["metapage"].get("free_runs"), "owners": i["metapage"].get("claims_by_owner")}
 
 
 def gap_source(binary: str, s: dict) -> str:
@@ -191,6 +191,17 @@ def free_runs_source(binary: str, s: dict, case: str = "this case") -> str:
     if binary in writes.T9_KINDS:
         return "file"
     raise SystemExit(f"{case} on {binary} reads the free runs from index_info's metapage.free_runs (fix 1), which this build's index_info lacks")
+
+
+def abandoned_source(binary: str, s: dict) -> str:
+    """How the claim cases count the claims dead writers abandoned: `owner_kind` (index_info's metapage.claims_by_owner, its ended
+    count: the claims whose owner's transaction ended, which VACUUM reclaims; head, Task 10 fix 4) or `deltas` (t9, whose index_info
+    has no kinds: each cancelled statement's own claim delta, summed). A head build without the key is refused."""
+    if s["owners"] is not None:
+        return "owner_kind"
+    if binary in writes.T9_KINDS:
+        return "deltas"
+    raise SystemExit(f"the claim cases on {binary} count abandoned claims by index_info's metapage.claims_by_owner (Task 10 fix 4), which this build's index_info lacks")
 
 
 def pool(n: int, words: int, seed: int) -> list[str]:
@@ -824,8 +835,9 @@ def _cancel_claims(ctx, c, idx: str, feed: Feeder, run: Run, threshold: int, wan
     no free page, so the flush's claim extends the file. On a fresh index with no completed flush no free page exists, so the pending list holds no claim of its own
     and `claims` is the abandoned writers' alone; a flush that completes anyway (the monitor missed it, or free pages exist
     by then) can leave the pending list one claim record of its own, so the abandoned count the contract reads is no difference of
-    totals: it is each cancelled statement's own claim delta, read on the observer before and after it, summed (finding 17). A
-    statement counts as cancelled only when it failed with the cancel's SQLSTATE after the monitor's own request succeeded; any other
+    totals. On head it is index_info's ended claims (`abandoned_source`, Task 10 fix 4), which no pending-list record joins; on t9,
+    each cancelled statement's own claim delta, read on the observer before and after it, summed (finding 17), which counts a
+    pending-list record the statement's own append made. A statement counts as cancelled only when it failed with the cancel's SQLSTATE after the monitor's own request succeeded; any other
     error, a cancel the monitor didn't ask for (a statement timeout) and the monitor's own errors propagate (Codex M4). Runs until
     `want_cancelled` flushes were cancelled and `want_claims` claims stand, or `cap` cancellations (the plan's 200; more is invalid)."""
     import threading
@@ -833,10 +845,15 @@ def _cancel_claims(ctx, c, idx: str, feed: Feeder, run: Run, threshold: int, wan
     pid = int(c.execute("SELECT pg_backend_pid()").fetchone()[0])
     cancelled = completed = attempts = 0
     cancel_base, deltas = None, []  # each cancelled statement's own claim delta, read on the observer around it (finding 17)
+    by = abandoned_source(ctx.binary, snap(ctx.observer(), idx))
+
+    def abandoned(s: dict) -> int:
+        return s["owners"]["ended"] if by == "owner_kind" else sum(deltas)
+
     with ctx.connect("rp-claim-monitor") as m:
         while cancelled < cap and attempts < 3 * cap:
             cur = feed.fill(c, idx, threshold)
-            if cancelled >= want_cancelled and sum(deltas) >= want_claims:
+            if cancelled >= want_cancelled and abandoned(cur) >= want_claims:
                 break
             base, stop, asked = (cur["claims"] if by_claims else blocks(c, idx)), threading.Event(), []
 
@@ -876,7 +893,7 @@ def _cancel_claims(ctx, c, idx: str, feed: Feeder, run: Run, threshold: int, wan
                 deltas.append(after["claims"] - cur["claims"])  # the claim this dead writer left, if it got that far
             feed.next_id, feed.rows, attempts = feed.next_id + 1, feed.rows + 1, attempts + 1
     cur = snap(ctx.observer(), idx)
-    return {"cancelled": cancelled, "completed": completed, "attempts": attempts, "abandoned_before": sum(deltas), "claim_deltas": deltas, "claims_before": cur["claims"],
+    return {"cancelled": cancelled, "completed": completed, "attempts": attempts, "abandoned_before": abandoned(cur), "abandoned_by": by, "claim_deltas": deltas, "claims_before": cur["claims"],
             "want": want_claims, "want_cancelled": want_cancelled, "pending_rows": cur["pending_rows"], "segments": cur["segments"],
             "cancel_base_blocks": cancel_base}
 
@@ -891,7 +908,8 @@ def _queries(ctx, c, t: str, n: int, run: Run) -> None:
 def _claims_case(ctx, name: str) -> dict:
     """The VACUUM after cancelled flushes (`vacuum_reclaim`: 8 abandoned claims; `aftermath`: 100 cancelled flushes, then
     the flushing INSERTs and top-10 queries that follow): per repetition a fresh table of `rows` rows and an index at a
-    threshold whose flush takes long enough to cancel; the claims before the VACUUM must be abandoned ones, and 0 after."""
+    threshold whose flush takes long enough to cancel; the claims before the VACUUM must be abandoned ones (on head, index_info's
+    ended claims: `abandoned_source`), and 0 after."""
     p, run = ctx.p, Run(ctx, name)
     docs, t, reps = pool(p["pool"], p["words"], ctx.seed), f"rp_{name}", []
     reps_n = p["need"]["vacuum"]  # one VACUUM a repetition
