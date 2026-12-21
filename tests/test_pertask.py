@@ -361,11 +361,11 @@ def test_the_writers_flush_p99_compares_real_w0_and_head_records(tmp_path, monke
     without its switches (off,r,off,t), so the producer can't take the path's schedule from the effective tuple: every W0 run, the
     A/A set's included, must still collect the writers' flushing statements and wait for their minimum, while the merge evidence
     stays HEAD's. The records here are the producer's own, made from the plan's calls through the gate script's arguments, and the
-    pair judge reads every pair of them."""
+    pair judge reads every pair of them, with the measure twin the path's publication waits need (Codex M3)."""
     # every statement takes 100 us, so the A/A set calibrates and the verdict is the comparison's; the statements timed are the producer's
     monkeypatch.setattr(releasepaths.Run, "timed", staticmethod(lambda c, sql, args=None: (c.execute(sql, args), 100.0)[1]))
     recs = []
-    for stage in ("aa", "n1"):
+    for stage in ("aa", "n1", "twin"):
         for r in pertask.plan("rr_on_empty", stage, "c", smoke=True):
             recs.append(produce(monkeypatch, tmp_path, r, lambda b: Sim(b, merge_every=1)))
     capsys.readouterr()
@@ -375,6 +375,8 @@ def test_the_writers_flush_p99_compares_real_w0_and_head_records(tmp_path, monke
     w0, head = [r for r in recs if r["binary"] == "w0"], [r for r in recs if r["binary"] == "head@T11"]
     assert len(w0) == 15 and all(len(r["splits"]["writer_flush"]) >= 5 and r["evidence"]["merge_on"] is False and r["invalid"] is None for r in w0)
     assert len(head) == 5 and all(r["evidence"]["merge_on"] is True and r["invalid"] is None for r in head), [r["problems"] for r in head]
+    (twin,) = [r for r in recs if r["binary"] == "head-m@T11"]  # Codex M3: the measured writers' own publication waits
+    assert twin["invalid"] is None and all(w["publication_waits"] > 0 for w in twin["evidence"]["writers"]), twin["problems"]
 
 
 MERGED = {"case": "empty", "merge_on": True, "shared_buffers": "1GB", "expected_shared_buffers": "1GB", "growth_blocks": 50, "generation_delta": 30, "segments_delta": 2,
@@ -389,10 +391,44 @@ def test_a_merge_on_path_refuses_a_head_record_that_ran_merge_off(tmp_path):
     for key, stat in (("rr_on_empty/query", "p50"), ("rr_on_empty/query", "p999"), ("rr_on_empty/writer_flush", "p99")):
         x = line(run(tmp_path, "rr_on_empty"), key, stat)
         assert x.verdict == "refused" and "merge on" in x.note, x
-    # the positive control: the same records with HEAD's merge on (and its merges shown) pass
-    write(tmp_path, reader_recs("rr_on_empty", "off,on,on,4", MERGED))
+    # the positive control: the same records with HEAD's merge on (and its merges shown) pass, with the writers' twin (Codex M3)
+    write(tmp_path, reader_recs("rr_on_empty", "off,on,on,4", MERGED) + [reader_twin()])
     lines = run(tmp_path, "rr_on_empty")
     assert all((x.verdict, x.cost) == ("pass", "no cost") for x in lines), lines
+
+
+def reader_twin(writers=None, binary="head-m@T11"):
+    """rr_on_empty's measure twin: MERGED's evidence, each measured writer's own publication_waits read (measure_waits), on HEAD's measure build."""
+    ev = json.loads(json.dumps(MERGED))
+    ev["writers"] = writers or [dict(w, publication_waits=1) for w in ev["writers"]]
+    return {"command": "reader_release", "case": "reader_release", "binary": binary, "tuple": "off,on,on,4", "smoke": False, "started": 99.0, "invalid": None,
+            "splits": {"query": [100.0] * 10_000, "writer_flush": [50.0] * 1000}, "evidence": ev, "need": {"query": 10_000},
+            "labels": {"pt": "c", "group": "rr_on_empty", "set": "twin", "pair": "1", "role": "head"}, "commit": "h"}
+
+
+def test_the_writers_flush_path_needs_its_measured_writers_publication_waits(tmp_path):
+    """Codex M3: a release build counts a writer's publication waits only together with its other structure-lock waits, so
+    rr_on_empty's writer_flush path, like a free-list path, also needs its measure twin: the same case and schedule once on HEAD's
+    measure build, where each measured writer's own publication_waits must be positive. Without the twin the path is missing; with a
+    writer that never waited to publish there, or no publication_waits read, invalid. The group's query paths need no twin."""
+    recs = reader_recs("rr_on_empty", "off,on,on,4", MERGED)
+    write(tmp_path, recs)
+    lines = run(tmp_path, "rr_on_empty")
+    x = line(lines, "rr_on_empty/writer_flush", "p99")
+    assert (x.verdict, x.cost) == ("missing", "missing") and "measure twin" in x.note, x
+    assert all((y.verdict, y.cost) == ("pass", "no cost") for y in lines if y.path == "rr_on_empty/query"), lines
+    write(tmp_path, recs + [reader_twin()])
+    assert all((y.verdict, y.cost) == ("pass", "no cost") for y in run(tmp_path, "rr_on_empty")), run(tmp_path, "rr_on_empty")
+    idle = [dict(w, publication_waits=0 if w["w"] == 3 else 1) for w in MERGED["writers"]]  # writer 3 waited only for other kinds
+    write(tmp_path, recs + [reader_twin(idle)])
+    x = line(run(tmp_path, "rr_on_empty"), "rr_on_empty/writer_flush", "p99")
+    assert x.verdict == "invalid" and "twin" in x.note and "writers [3]" in x.note, x
+    write(tmp_path, recs + [reader_twin(MERGED["writers"])])  # no publication_waits read: not a measure build's record
+    x = line(run(tmp_path, "rr_on_empty"), "rr_on_empty/writer_flush", "p99")
+    assert x.verdict == "invalid" and "measure build" in x.note, x
+    (twin,) = pertask.plan("rr_on_empty", "twin", "c")
+    assert twin["command"] == "reader_release" and twin["args"][:2] == ["--build", "measure"] and twin["args"][twin["args"].index("--case") + 1] == "empty"
+    assert twin["args"][twin["args"].index("--tuple") + 1] == "off,on,on,4" and pertask.plan("rr_empty", "twin", "c") == []
 
 
 def test_each_path_runs_its_own_tuple():
@@ -467,7 +503,7 @@ def test_a_path_with_a_measure_twin_needs_its_record(tmp_path):
     plan = pertask.plan("vacuum_recycle", "twin", "c")
     assert len(plan) == 1 and plan[0]["side"] == "head" and plan[0]["args"][:2] == ["--build", "measure"] and "set=twin" in plan[0]["args"][-1]
     assert pertask.plan("insert", "twin", "c") == []  # no twin: nothing to run
-    assert {p.group for p in pertask.PATHS if p.case in releasepaths.TWINS} == {"flush_fragmented", "fragmented_in_flight", "vacuum_recycle"}
+    assert {p.group for p in pertask.PATHS if p.twin} == {"flush_fragmented", "fragmented_in_flight", "vacuum_recycle", "rr_on_empty"}
 
 
 def test_a_head_release_records_own_free_runs_reach_the_verdict(tmp_path):

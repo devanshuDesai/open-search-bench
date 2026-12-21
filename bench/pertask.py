@@ -12,11 +12,12 @@ record of any other tuple is refused (finding 14: HEAD's merge-off record on a m
 compare merge off with merge off and pass). `plan` prints the writepath.sh calls of one stage in R28's order (head, base, base, head,
 head, base, ...), `judge` reads the records (`labels` set by `plan`'s calls), checks each run's
 evidence, forms each path's per-run statistic, calls `tuples.calibrate` on the A/A set and
-`tuples.decide` on HEAD's pairs, and prints the ledger table. A path whose evidence is the free list
-(`releasepaths.TWINS`) also needs its measure twin, the same case and schedule run once on HEAD's measure build
-(`plan --stage twin`), whose record must pass `releasepaths.check_twin`, its free runs agreeing with index_info's: without
-it the path is missing (finding 17). HEAD's release record reads the free runs itself, from index_info's metapage.free_runs
-(fix 1), and its contract judges them.
+`tuples.decide` on HEAD's pairs, and prints the ledger table. A path whose evidence a release build can't read alone (`Path.twin`:
+the free list, `releasepaths.TWINS`; the reader writers' publication waits, rr_on_empty's writer_flush) also needs its measure twin,
+the same case and schedule run once on HEAD's measure build (`plan --stage twin`), whose record must pass its command's `check_twin`
+(the free runs agreeing with index_info's; each measured writer's own publication_waits positive): without it the path is missing
+(finding 17, Codex M3). HEAD's release record reads the free runs itself, from index_info's metapage.free_runs (fix 1), and its
+contract judges them.
 
 Exit status: 0 every line passes with no cost; 1 any `fail`, `ineligible`, `cost`, `invalid`,
 `refused` or missing line; 10 only `needs n2` lines are outstanding (run the n2 stage and judge
@@ -77,6 +78,14 @@ class Path:
     def cls(self) -> str:
         return {"p50": "F", "p99": "G", "p999": "G"}[self.stat]
 
+    @property
+    def twin(self) -> bool:
+        """Whether the path needs a measure twin: its free list (releasepaths.TWINS), or its writers' publication waits, which a release
+        build counts only together with their other structure-lock waits (Codex M3)."""
+        if self.command == "release_paths":
+            return self.case in releasepaths.TWINS
+        return self.command == "reader_release" and self.split == "writer_flush"
+
 
 def _p(case, split, stat, evidence, side="t9", judged="n/c", core=False, command=None, matched=False, gname=""):
     cmd = command or "release_paths"
@@ -97,7 +106,8 @@ def _readers() -> tuple[Path, ...]:
         shown = "each writer merged (merges delta > 0), generation advanced past the flushes, the segment count rose by less than them"
         out.append(_p(case, "query", "p50", shown, side="base", command="reader_release", gname=f"rr_on_{case}"))
         out.append(_p(case, "query", "p999", shown, side="base", command="reader_release", gname=f"rr_on_{case}", judged="reader_release_p999_w0"))
-    out.append(_p("empty", "writer_flush", "p99", shown + "; publication waits observed", side="base", command="reader_release", gname="rr_on_empty"))
+    out.append(_p("empty", "writer_flush", "p99", shown + "; each such writer waited to publish (measure_waits publication_waits on the measure twin)",
+                  side="base", command="reader_release", gname="rr_on_empty"))
     return tuple(out)
 
 
@@ -175,7 +185,7 @@ def plan(group: str, stage: str, campaign: str, smoke: bool = False, head_gate: 
     paths = [p for p in PATHS if p.group == group]
     tuple_ = paths[0].tuple_
     if stage == "twin":
-        if paths[0].case not in releasepaths.TWINS:
+        if not any(p.twin for p in paths):
             return []
         label = f"pt={campaign},group={group},set=twin,pair=1,role=head"
         args = ["--build", "measure", "--gate", head_gate, "--tuple", tuple_, "--case", paths[0].case] + (["--smoke"] if smoke else [])
@@ -357,14 +367,14 @@ def _twin_problem(path: Path, twin: list[dict], head: list[dict], head_binary: s
             return "twin: its schedule (params, seed, smoke) isn't HEAD's"
         if r.get("invalid"):
             return f"twin: run invalid: {r['invalid']}"
-        if bad := releasepaths.check_twin(r):
+        if bad := {"release_paths": releasepaths.check_twin, "reader_release": readerpaths.check_twin}[path.command](r):
             return f"twin: {bad[0]}"
     return None
 
 
 def judge_path(path: Path, aa: list[dict], head: list[dict], dry: bool = False, head_binary: str = HEAD_BINARY, twin: list[dict] | None = None) -> Line:
     line = _judge(path, aa, head, dry, head_binary)
-    if path.case in releasepaths.TWINS and line.verdict not in ("invalid", "refused") and (bad := _twin_problem(path, twin or [], head, head_binary)):
+    if path.twin and line.verdict not in ("invalid", "refused") and (bad := _twin_problem(path, twin or [], head, head_binary)):
         line.verdict = line.cost = "missing" if bad.startswith("no measure twin") else "invalid"
         line.note = "; ".join(x for x in (line.note, bad) if x)
     return line

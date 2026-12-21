@@ -9,8 +9,8 @@
 # `bench.pertask judge` exits 10 (needs n2), the n2 pairs run and the group is judged again. Exit status is the judge's:
 # 0 pass with no cost, 1 any fail, cost, invalid, refused or missing path, 10 never (n2 runs here).
 # --head-side t9 runs the baseline in HEAD's place (a dry run of the machinery before HEAD has the paths).
-# A group whose case has a measure twin (bench.releasepaths.TWINS: the free list release can't read) runs it once after n1: the
-# same case and schedule on HEAD's measure build; the judge holds the group missing without it (finding 17).
+# A group with a path that needs a measure twin (bench.pertask.Path.twin: the free list, or the reader writers' publication waits)
+# runs it once after n1: the same case and schedule on HEAD's measure build; the judge holds that path missing without it.
 # A run whose machine report (writepath.sh, bench.machine) says other processes used more than QUIET_CORES cores (default 0.6),
 # or pages came in from disk at over QUIET_PAGEINS a second (default 800), or the memory compressor took over
 # QUIET_COMPRESSIONS pages a second (default 1000), goes to logs.noindex/disturbed/ and runs again,

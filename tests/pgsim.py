@@ -105,7 +105,7 @@ class SimConn:
     def __init__(self, sim: Sim, name: str):
         self.s, self.name, self.row, self.rowcount, self.flushes = sim, name, (0,), 0, 0  # backend_flushes is per backend
         self.merges = {}
-        self.waits = {"structure_waits": 0, "publish_wait_ms": 0.0}  # a merge waits once for the structure lock to publish
+        self.waits = {"structure_waits": 0, "publish_wait_ms": 0.0, "publication_waits": 0}  # a merge waits once for the structure lock to publish
         self.description = [types.SimpleNamespace(name="x")]
 
     def __enter__(self):
@@ -141,6 +141,7 @@ class SimConn:
                 self.merges[o] = self.merges.get(o, 0) + 1
             if o == "merges":
                 self.waits["structure_waits"] += 1
+                self.waits["publication_waits"] += 1
                 self.waits["publish_wait_ms"] += 0.5
 
     def fetchone(self):
@@ -217,6 +218,10 @@ class SimConn:
             vals = {c: self.merges.get(c, 0) for c in writes.MERGE_COLUMNS}
             vals["attempts"] = sum(self.merges.values())
             vals["structure_waits"], vals["publish_wait_ms"] = self.waits["structure_waits"], self.waits["publish_wait_ms"]
+            self.description = [types.SimpleNamespace(name=c) for c in vals]
+            self.row = tuple(vals.values())
+        elif "measure_waits" in sql:
+            vals = {"waits": self.waits["structure_waits"], "wait_us": int(self.waits["publish_wait_ms"] * 1000), "publication_waits": self.waits["publication_waits"]}
             self.description = [types.SimpleNamespace(name=c) for c in vals]
             self.row = tuple(vals.values())
         elif "pg_relation_size" in sql:

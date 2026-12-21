@@ -12,7 +12,9 @@ No overlap filter exists on a release build (no extension windows): every reader
 p50 and p999 over all of them (10,000 queries at least for the p999). With merge on, a writer's flush attempts a merge: the run is
 valid only if every writer's own `backend_merges` merges delta is above zero, the generation advanced by more than the flushes
 (each merge is a swap) and the segment count rose by less than the flushes; the writers' flushing statements are the
-"publication under ordinary contention" path (their p99), which also needs observed publication waits.
+"publication under ordinary contention" path (their p99), which also needs each of those writers to have waited to publish:
+`measure_waits`' publication_waits on a measure build (the path's measure twin, `check_twin`), and on a release build, which counts
+every kind of structure-lock wait together, at least one wait of any kind.
 
 `extending_readers` runs on head's measure build (it reads `measure_extension_windows`, which W0m doesn't define): see `cmd_extending_readers`.
 """
@@ -74,6 +76,7 @@ def cmd_reader_release(ctx) -> dict:
                 with ctx.connect(f"rp-writer{w}") as wc:
                     st = {"w": w, "flushes": 0, "merges": None, "rows": 0, "pause": pause}
                     m0 = writes.observe_txn(wc, ctx.have).get("merges") if "backend_merges" in ctx.have else None
+                    pub0 = publication_waits(wc, ctx.have)
                     f_prev, k = wp.flushes(wc, ctx.have), 0
                     while not stop.is_set():
                         k += 1
@@ -90,6 +93,7 @@ def cmd_reader_release(ctx) -> dict:
                     if m0 is not None:
                         m1 = writes.observe_txn(wc, ctx.have)["merges"]
                         st["merges"] = {x: m1[x] - m0.get(x, 0) for x in m1}
+                    st["publication_waits"] = None if pub0 is None else publication_waits(wc, ctx.have) - pub0
                     writers.append(st)
             except Exception as e:  # noqa: BLE001 - raised below
                 errors.append(f"writer {w}: {e!r}")
@@ -127,7 +131,7 @@ def cmd_reader_release(ctx) -> dict:
     run.evidence = {"case": case, "merge_on": merge_on, "shared_buffers": sb, "expected_shared_buffers": p["shared_buffers"] or "1GB",
                     "writers": [{"w": s["w"], "flushes": s["flushes"], "rows": s["rows"], "merges": (s["merges"] or {}).get("merges"),
                                  "publish_wait_ms": (s["merges"] or {}).get("publish_wait_ms"), "structure_waits": (s["merges"] or {}).get("structure_waits"),
-                                 "pressure": s["pause"]} for s in sorted(writers, key=lambda s: s["w"])],
+                                 "publication_waits": s["publication_waits"], "pressure": s["pause"]} for s in sorted(writers, key=lambda s: s["w"])],
                     "generation_delta": after["generation"] - before["generation"], "segments_delta": after["segments"] - before["segments"],
                     "growth_blocks": blocks1 - blocks0, "io_delta": None if io0 is None else [b - a for a, b in zip(io0, io1)], "fragment": frag,
                     "queries": len(run.us["query"])}
@@ -163,10 +167,33 @@ def check(rec: dict) -> list[str]:
             out.append(f"generation +{e['generation_delta']} for {total} flushes: no merge swap beyond them")
         if e["segments_delta"] >= total:
             out.append(f"segments +{e['segments_delta']} for {total} flushes: the count never fell short of the flushes")
-        idle = [x["w"] for x in flushing if not (x["publish_wait_ms"] or x["structure_waits"])]
-        if idle:  # each timed writer's own: one writer's waits don't show another's statements contended (finding 18)
-            out.append(f"no publication wait observed for writers {idle} (publish_wait_ms and structure_waits both 0): their flushing statements' contention isn't shown")
+        # each timed writer's own: one writer's waits don't show another's statements contended (finding 18). A wait counts only after a
+        # first conditional miss (publish_wait_ms also times a lock taken at once), and only publication's (Codex M3): measure_waits'
+        # publication_waits where read; a release build's structure_waits counts every kind, so there it is necessary, not enough
+        idle = [x["w"] for x in flushing if x.get("publication_waits") == 0]
+        if idle:
+            out.append(f"no publication wait for writers {idle} (measure_waits publication_waits 0): their flushing statements' contention isn't shown")
+        missed = [x["w"] for x in flushing if x.get("publication_waits") is None and not x["structure_waits"]]
+        if missed:
+            out.append(f"no structure-lock wait of any kind for writers {missed} (structure_waits 0): none of their flushing statements waited to publish")
     return out
+
+
+def check_twin(rec: dict) -> list[str]:
+    """rr_on_empty's measure twin (pertask; Codex M3): the same case and schedule on HEAD's measure build, where each measured writer's
+    own publication_waits is read and, by `check`, positive."""
+    unread = [x["w"] for x in rec["evidence"]["writers"] if not x["pressure"] and x.get("publication_waits") is None]
+    if unread:
+        return [f"no publication_waits read for writers {unread}: a twin runs on a measure build"]
+    return check(rec)
+
+
+def publication_waits(c, have: set[str]) -> int | None:
+    """This backend's waits to publish an inserter's merge, each after a first conditional miss (cumulative; measure builds)."""
+    if "measure_waits" not in have:
+        return None
+    got = writes._cols(c.execute("SELECT * FROM bitbm25.measure_waits()")).get("publication_waits")
+    return None if got is None else int(got)
 
 
 # ---- extending_readers (measure builds) ----
