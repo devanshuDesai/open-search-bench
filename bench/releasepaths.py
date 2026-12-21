@@ -852,8 +852,10 @@ def _cancel_claims(ctx, c, idx: str, feed: Feeder, run: Run, threshold: int, wan
                 completed += 1
             except Exception:  # noqa: BLE001 - the cancellation is the point
                 cancelled += 1
-                cancel_base = base
-                deltas.append(snap(ctx.observer(), idx)["claims"] - cur["claims"])  # the claim this dead writer left, if it got that far
+                after = snap(ctx.observer(), idx)
+                # a cancel that landed after the flush's swap left its segment in the pages its claim extended: no base to truncate to
+                cancel_base = base if after["generation"] == cur["generation"] else None
+                deltas.append(after["claims"] - cur["claims"])  # the claim this dead writer left, if it got that far
             finally:
                 stop.set()
                 th.join()

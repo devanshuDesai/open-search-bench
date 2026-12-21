@@ -369,8 +369,9 @@ class ClaimServer:
     """A server for _cancel_claims alone: statement k of `cancel_at` is cancelled after its claim (it leaves one in the metapage), every
     other completes, and the pending list holds no claim of its own (a fresh index with no free page)."""
 
-    def __init__(self, cancel_at, threshold):
+    def __init__(self, cancel_at, threshold, published_at=()):
         self.cancel_at, self.threshold, self.claims, self.n, self.events = set(cancel_at), threshold, 0, 0, []
+        self.published_at, self.generation = set(published_at), 1  # statements whose cancel lands after their swap
 
     def connect(self, name):
         srv = self
@@ -386,12 +387,13 @@ class ClaimServer:
                 srv.events.append((name, sql.split()[0]))
                 row = (0,)
                 if "index_info" in sql:
-                    row = ({"generation": 1, "segments": {"count": 0, "bytes": 0, "excluded": 0, "rows": 0}, "pending": {"rows": 10, "bytes": srv.threshold},
+                    row = ({"generation": srv.generation, "segments": {"count": srv.generation - 1, "bytes": 0, "excluded": 0, "rows": 0}, "pending": {"rows": 10, "bytes": srv.threshold},
                             "metapage": {"claims": srv.claims, "capacity": 8000}, "cache": {"files": 0}},)
                 elif sql.startswith("INSERT INTO") and "VALUES" in sql:
                     srv.n += 1
                     if srv.n in srv.cancel_at:
                         srv.claims += 1
+                        srv.generation += srv.n in srv.published_at
                         raise RuntimeError("canceling statement due to user request")
                 elif "pg_backend_pid" in sql:
                     row = (1,)
@@ -413,6 +415,28 @@ def test_abandoned_claims_are_counted_directly_not_as_claims_less_one(monkeypatc
     assert got["cancelled"] == 3 and got["abandoned_before"] == 3 == srv.claims and got["claim_deltas"] == [1, 1, 1], got
     assert got["attempts"] == 3  # it stopped once three claims were shown: claims - 1 read two and ran on
     assert not [e for e in srv.events if e[0] == "rp-timed" and "index_info" in e[1]]
+
+
+def test_a_cancel_after_the_publication_leaves_no_truncation_base():
+    """Task 10 U9 (smoke u9smk2): recovered_repair truncates the file to two pages past its length before the cancelled flush, so
+    that what the flush's claim extended goes. A cancel that lands after the flush's swap leaves its segment in those pages (the
+    swap stays when the statement aborts): the truncation then cut a published page, and index_info failed on both sides ('could
+    not read blocks 1188..1188', the file read 0 bytes there). A cancelled statement whose generation moved gives no base, so the
+    case truncates nothing and tries again."""
+
+    def cancel(published_at):
+        srv = ClaimServer(cancel_at={1}, threshold=1_000_000, published_at=published_at)
+        ctx = types.SimpleNamespace(connect=srv.connect, have=set(), p={"cap": 5_000_000})
+        obs = releasepaths.Observer(ctx)
+        ctx.observer = lambda: obs
+        run = types.SimpleNamespace(ctx=ctx, p=ctx.p)
+        feed = releasepaths.Feeder(ctx, "t", ["a b c"])
+        return releasepaths._cancel_claims(ctx, srv.connect("rp-timed"), "t_idx", feed, run, srv.threshold, 0, 1, 20)
+
+    got = cancel(published_at={1})
+    assert got["cancelled"] == 1 and got["cancel_base_blocks"] is None, got
+    got = cancel(published_at=())
+    assert got["cancelled"] == 1 and got["cancel_base_blocks"] == 0, got
 
 
 def test_cold_race_needs_vacuum_and_a_query_building_one_file_at_once(monkeypatch, tmp_path):
