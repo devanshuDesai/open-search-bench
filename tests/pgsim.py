@@ -14,8 +14,9 @@ BLOCK = 8192
 
 
 class Sim:
-    def __init__(self, binary="t9", data_dir="/nonexistent", ratio=0.4, capacity=8100, merge_at=4, delay=0.0, cold_builds=False):
+    def __init__(self, binary="t9", data_dir="/nonexistent", ratio=0.4, capacity=8100, merge_at=4, delay=0.0, cold_builds=False, merge_every=2):
         self.merge_at, self.delay = merge_at, delay  # delay: seconds a VACUUM or a query takes
+        self.merge_every = merge_every  # merge_on_insert: every merge_every-th flush merges two segments
         self.cold_builds = cold_builds  # a VACUUM or a query builds one cache file to a temporary name of its own while it runs (cache.rs)
         self.binary, self.data_dir, self.ratio, self.capacity = binary, data_dir, ratio, capacity
         self.threshold, self.blocks, self.free, self.retired = 64 << 20, 2, 0, 0
@@ -61,7 +62,7 @@ class Sim:
         self.cache_files = min(self.segments, 64)
 
     def insert(self, texts):
-        """The outcomes of the flushes the rows caused: "no_run" or "merges" (merge_on_insert: every second flush merges two segments)."""
+        """The outcomes of the flushes the rows caused: "no_run" or "merges" (merge_on_insert: every merge_every-th flush merges two segments)."""
         out = []
         with self.lock:
             for t in texts:
@@ -69,7 +70,7 @@ class Sim:
                 if self.pending_bytes >= self.threshold or self.pending_rows >= 16_384:
                     self.flush()
                     if self.reloptions.get("merge_on_insert") == "true":
-                        if self.flushes % 2 == 0:
+                        if self.flushes % self.merge_every == 0:
                             self.segments -= 1
                             self.generation += 1
                             out.append("merges")
@@ -104,6 +105,7 @@ class SimConn:
     def __init__(self, sim: Sim, name: str):
         self.s, self.name, self.row, self.rowcount, self.flushes = sim, name, (0,), 0, 0  # backend_flushes is per backend
         self.merges = {}
+        self.waits = {"structure_waits": 0, "publish_wait_ms": 0.0}  # a merge waits once for the structure lock to publish
         self.description = [types.SimpleNamespace(name="x")]
 
     def __enter__(self):
@@ -137,6 +139,9 @@ class SimConn:
         for o in outcomes:
             if o:
                 self.merges[o] = self.merges.get(o, 0) + 1
+            if o == "merges":
+                self.waits["structure_waits"] += 1
+                self.waits["publish_wait_ms"] += 0.5
 
     def fetchone(self):
         return self.row
@@ -177,7 +182,7 @@ class SimConn:
                 s.cache_files = 1
         elif sql.startswith(("DROP TABLE", "CREATE TABLE")):
             if sql.startswith("DROP"):
-                t = Sim(s.binary, s.data_dir, s.ratio, s.capacity, s.merge_at, s.delay, s.cold_builds)
+                t = Sim(s.binary, s.data_dir, s.ratio, s.capacity, s.merge_at, s.delay, s.cold_builds, s.merge_every)
                 t.lock, t.shared_buffers, t.events = s.lock, s.shared_buffers, s.events  # a server's statement log outlives its tables
                 s.__dict__.update(t.__dict__)
         elif sql.startswith("INSERT INTO") and "unnest" in sql:
@@ -211,6 +216,7 @@ class SimConn:
 
             vals = {c: self.merges.get(c, 0) for c in writes.MERGE_COLUMNS}
             vals["attempts"] = sum(self.merges.values())
+            vals["structure_waits"], vals["publish_wait_ms"] = self.waits["structure_waits"], self.waits["publish_wait_ms"]
             self.description = [types.SimpleNamespace(name=c) for c in vals]
             self.row = tuple(vals.values())
         elif "pg_relation_size" in sql:

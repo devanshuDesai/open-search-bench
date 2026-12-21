@@ -309,8 +309,9 @@ def test_script_argument_construction_for_every_side():
     assert " t9 " in t9 and "--binary t9 --tuple on,on,off,4 --case tail --smoke" in t9 and t9.startswith("/Volumes/ExternalData/exp/gate-wp/pg-t9 ")
     base = _sh("insert", "n", "base", "--tuple", "on,on,off,4")
     assert "--binary w0 --tuple off,on,off,4" in base and base.startswith("/Volumes/ExternalData/exp/gate-wp/pg-base ")
+    assert "--tuple off,on,off,4 --schedule on,on,off,4 " in base and "--schedule" not in t9  # W0 runs the head's workload (Codex I3)
     head = _sh("insert", "n", "head", "--gate", "T11", "--tuple", "on,on,off,4")
-    assert "--binary head@T11 --tuple on,on,off,4" in head and "/pg-head " in head
+    assert "--binary head@T11 --tuple on,on,off,4" in head and "/pg-head " in head and "--schedule" not in head
     measure = _sh("insert", "n", "head", "--gate", "T11", "--build", "measure")
     assert "--binary head-m@T11" in measure and "/pg-head-m " in measure
     assert "--binary t9" in _sh("release_paths", "n", "t9", "--gate", "T11", "--tuple", "off,off,off,4")  # --gate is ignored on t9

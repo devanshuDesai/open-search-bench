@@ -26,7 +26,7 @@ def test_reader_release_empty_counts_every_query_and_each_writers_flushes(monkey
     rec = run_reader(monkeypatch, "empty")
     e = rec["evidence"]
     assert rec["invalid"] is None, rec["problems"]
-    assert len(rec["splits"]["query"]) >= 60 and "writer_flush" not in rec["splits"]  # merge off: no contention path
+    assert len(rec["splits"]["query"]) >= 60 and "writer_flush" not in rec["splits"]  # a merge-off schedule: no contention path
     assert len(e["writers"]) == 4 and all(w["flushes"] >= 1 for w in e["writers"]) and e["growth_blocks"] > 0
     assert e["shared_buffers"] == "1GB"
 

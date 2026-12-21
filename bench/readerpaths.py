@@ -44,9 +44,10 @@ def cmd_reader_release(ctx) -> dict:
     p, case = ctx.p, ctx.a.case
     run = rp.Run.__new__(rp.Run)
     run.ctx, run.name, run.p, run.evidence, run.problems = ctx, "reader_release", p, {}, []
-    merge_on = bool(ctx.tuple_ and ctx.tuple_.merge)
-    # the writers' flushing statements are a judged path only with merge on and four writers (publication under ordinary contention)
-    run.splits = {"query": "p999", **({"writer_flush": "p99"} if merge_on and case == "empty" else {})}
+    merge_on = bool(ctx.tuple_ and ctx.tuple_.merge)  # the merge evidence: this server's own merges (HEAD's)
+    # the writers' flushing statements are a judged path only on a merge-on schedule with four writers (publication under ordinary
+    # contention), collected on both sides: W0 runs the schedule with merge off (Codex I3)
+    run.splits = {"query": "p999", **({"writer_flush": "p99"} if ctx.schedule and ctx.schedule.merge and case == "empty" else {})}
     run.us = {k: [] for k in run.splits}
     need_flush = p["need"]["writer_flush"] if "writer_flush" in run.splits else 0
     docs, t = rp.pool(p["pool"], p["words"], ctx.seed), "rp_readers"

@@ -16,7 +16,8 @@
 #   --tuple names the head's tuple; base (W0, neither switch) runs it as off,r,off,t, its reuse r
 #   the tuple's unless BASE_REUSE=on|off names the other W0 baseline (summary.members refuses a
 #   base whose read-back settings don't stand for the baseline). neighbours takes the default as
-#   given on both sides (it maps each neighbour for W0 itself).
+#   given on both sides (it maps each neighbour for W0 itself). A mapped base names the head's
+#   tuple as its --schedule: the workload it runs is the head's (reader_release's writers' flushes)
 set -e
 G=/Volumes/ExternalData/exp/gate-wp OSB=/Volumes/ExternalData/exp/osb-wp
 LOGS=$G/logs.noindex  # outside Spotlight, as each run's cluster (Task 10 U9)
@@ -24,7 +25,7 @@ L=/Volumes/ExternalData/bench.lock
 PORT=29706
 COMMANDS="insert update upsert firstuse sparse copy build static policy vacuum widevacuum waits outcomes neighbours concurrent disk extending_readers reader_release cold_race release_paths"
 log() { echo "[$(date +%H:%M:%S)] $*"; }
-usage() { sed -n '4,19p' "$0"; exit 2; }
+usage() { sed -n '4,20p' "$0"; exit 2; }
 [ $# -ge 3 ] || usage
 cmd=$1 name=$2 side=$3; shift 3
 case " $COMMANDS " in *" $cmd "*) ;; *) usage ;; esac
@@ -55,7 +56,9 @@ case $side:$BUILD in
   head:measure) BINARY=head-m@$GATE ;;
 esac
 case ${BASE_REUSE:-} in ''|on|off) ;; *) usage ;; esac
+SCHEDULE=
 if [ $side = base ] && [ -n "$TUPLE" ] && [ $cmd != neighbours ]; then
+  SCHEDULE=$TUPLE
   TUPLE=$(echo "$TUPLE" | awk -F, -v r="${BASE_REUSE:-}" '{ print "off," (r != "" ? r : $2) ",off," $4 }')
 fi
 # the cluster's folder is named *.noindex: Spotlight indexes the drive, and its importers took up to 190% CPU on each run's
@@ -63,6 +66,7 @@ fi
 B=$P/bin D=$G/data-writepath-$name.noindex OUT=$LOGS/writepath-$cmd-$name
 args="$cmd --dsn postgresql://localhost:$PORT/postgres --out $OUT.json --binary $BINARY"
 [ -n "$TUPLE" ] && args="$args --tuple $TUPLE"
+[ -n "$SCHEDULE" ] && args="$args --schedule $SCHEDULE"
 [ -n "$CASE" ] && args="$args --case $CASE"
 [ -n "$SMOKE" ] && args="$args --smoke"
 COMMIT=$(cat $P/wp.commit 2>/dev/null) || true

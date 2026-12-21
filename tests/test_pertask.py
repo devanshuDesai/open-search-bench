@@ -3,10 +3,17 @@ per-run statistics, the A/A calibration, the evidence checks, the pair order, mi
 codes. The records are shaped as writepath.sh's `release_paths` and `static` produce them."""
 
 import json
+import os
+import subprocess
+import sys
 
 import pytest
 
-from bench import pertask, releasepaths
+sys.path.insert(0, os.path.dirname(__file__))
+
+from pgsim import Sim, SimConn
+
+from bench import pertask, releasepaths, writepath, writes
 
 N = 1000
 TUPLE = "off,off,off,4"
@@ -330,6 +337,44 @@ def reader_recs(group, head_tuple, evidence, base_tuple="off,on,off,4", base_bin
                              "evidence": json.loads(json.dumps(evidence)), "need": {"query": 10_000},
                              "labels": {"pt": "c", "group": group, "set": set_, "pair": str(k), "role": role}, "commit": "h" if head else "b"})
     return recs
+
+
+SCRIPT = os.path.join(os.path.dirname(__file__), "..", "gates", "gate-wp", "writepath.sh")
+
+
+def produce(monkeypatch, out_dir, run, sim_for):
+    """One planned run as the gate makes it: writepath.sh's own arguments for its side (WRITEPATH_DRY), then bench.writepath on the
+    stand-in server with them, the plan's label and smoke sizes small enough for a test. Returns the record it wrote."""
+    dry = subprocess.run(["sh", SCRIPT, run["command"], run["name"], run["side"], *run["args"][:run["args"].index("--")]], capture_output=True, text=True,
+                         env={**os.environ, "WRITEPATH_DRY": "1"}, check=True).stdout.split()
+    args = dry[dry.index(run["command"]):next(i for i, x in enumerate(dry) if x.startswith("autovacuum="))]
+    out = out_dir / f"writepath-{run['command']}-{run['name']}.json"
+    args[args.index("--out") + 1] = str(out)
+    sim = sim_for(args[args.index("--binary") + 1])
+    monkeypatch.setattr(writes, "_connect_as", lambda dsn, name, tuple_: SimConn(sim, name))
+    writepath.main(args + run["args"][run["args"].index("--") + 1:] + ["--param", "need=" + json.dumps({"query": 60, "writer_flush": 5}), "--param", "seconds=20", "--param", "threshold=16384"])
+    return json.loads(out.read_text())
+
+
+def test_the_writers_flush_p99_compares_real_w0_and_head_records(tmp_path, monkeypatch, capsys):
+    """Codex I3: rr_on_empty's writer_flush p99 compares W0's flushing statements with HEAD's. writepath.sh runs W0 on HEAD's tuple
+    without its switches (off,r,off,t), so the producer can't take the path's schedule from the effective tuple: every W0 run, the
+    A/A set's included, must still collect the writers' flushing statements and wait for their minimum, while the merge evidence
+    stays HEAD's. The records here are the producer's own, made from the plan's calls through the gate script's arguments, and the
+    pair judge reads every pair of them."""
+    # every statement takes 100 us, so the A/A set calibrates and the verdict is the comparison's; the statements timed are the producer's
+    monkeypatch.setattr(releasepaths.Run, "timed", staticmethod(lambda c, sql, args=None: (c.execute(sql, args), 100.0)[1]))
+    recs = []
+    for stage in ("aa", "n1"):
+        for r in pertask.plan("rr_on_empty", stage, "c", smoke=True):
+            recs.append(produce(monkeypatch, tmp_path, r, lambda b: Sim(b, merge_every=1)))
+    capsys.readouterr()
+    lines = pertask.judge(str(tmp_path), "c", [p for p in pertask.PATHS if p.group == "rr_on_empty"], dry=True)
+    x = line(lines, "rr_on_empty/writer_flush", "p99")
+    assert (x.n, x.verdict, x.cost) == (5, "pass", "no cost"), x
+    w0, head = [r for r in recs if r["binary"] == "w0"], [r for r in recs if r["binary"] == "head@T11"]
+    assert len(w0) == 15 and all(len(r["splits"]["writer_flush"]) >= 5 and r["evidence"]["merge_on"] is False and r["invalid"] is None for r in w0)
+    assert len(head) == 5 and all(r["evidence"]["merge_on"] is True and r["invalid"] is None for r in head), [r["problems"] for r in head]
 
 
 MERGED = {"case": "empty", "merge_on": True, "shared_buffers": "1GB", "expected_shared_buffers": "1GB", "growth_blocks": 50, "generation_delta": 30, "segments_delta": 2,

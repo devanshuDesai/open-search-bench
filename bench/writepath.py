@@ -94,6 +94,8 @@ def parse(argv: list[str]) -> argparse.Namespace:
     ap.add_argument("--smoke", action="store_true")
     ap.add_argument("--binary", default="w0", choices=sorted(tuples.OBSERVERS))
     ap.add_argument("--tuple", help="a,r,m,t: the tuple's settings, explicit (default: the binary's defaults, optionless)")
+    ap.add_argument("--schedule", help="a,r,m,t: the tuple whose workload this run reproduces (default --tuple; writepath.sh names the head's for W0, "
+                    "which runs it without its switches)")
     ap.add_argument("--options", default="", choices=sorted(tuples.NEIGHBOUR_OPTIONS), help="a neighbour's index option")
     ap.add_argument("--analyzer", action="append", default=[], help="only these analyzers (names in analyzers.SHIPPED)")
     ap.add_argument("--fts", action="store_true", help="insert/update/upsert: the FTS reference (tsvector GENERATED column, GIN)")
@@ -116,6 +118,7 @@ class Ctx:
         self.a, self.dsn, self.smoke, self.seed = a, a.dsn, a.smoke, a.seed
         self.binary, self.have = a.binary, tuples.OBSERVERS[a.binary]
         self.tuple_ = writes.parse_tuple(a.tuple) if a.tuple else None
+        self.schedule = writes.parse_tuple(a.schedule) if a.schedule else self.tuple_
         self.options = a.options
         if a.command == "cold_race":
             a.case = "cold_race"  # the command runs release_paths' case of that name (plus the measure build's unlinked-bytes reading)
@@ -1148,7 +1151,7 @@ def main(argv: list[str] | None = None) -> int:
     labels = dict(kv.partition("=")[::2] for kv in a.label.split(",") if kv)
     if (rid := ceiling_identity(a.command, rec, labels, a.seed)) is not None:
         rec = {**rec, "run_id": rid}
-    rec = {"command": a.command, "binary": a.binary, "tuple": a.tuple, "options": a.options, "smoke": a.smoke, "params": ctx.p, "seed": a.seed,
+    rec = {"command": a.command, "binary": a.binary, "tuple": a.tuple, "schedule": a.schedule or a.tuple, "options": a.options, "smoke": a.smoke, "params": ctx.p, "seed": a.seed,
            "settings": ctx.settings, "labels": labels, "commit": a.commit, "started": started, "ended": time.time(), **rec}
     text = json.dumps(rec, indent=2, default=str)
     with open(a.out, "w") as f:
