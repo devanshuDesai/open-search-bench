@@ -484,6 +484,8 @@ def _check_fragmented(rec: dict) -> list[str]:
         out.append(f"the live segments must stay apart: {e['merged_away']} merged away, {e['segments_after_vacuum']} left of {e['min_segments']} needed")
     if e.get("claims_before") is not None and e["claims_before"] < e["want_claims"]:
         out.append(f"{e['claims_before']} abandoned claims before timing, {e['want_claims']} wanted")
+    if "want_claims" in e and ((f := e.get("untimed_flush")) is None or f["generation_delta"] < 1 or f["segments_delta"] != 1 or f["pending_rows"] != 0):
+        out.append(f"the untimed flush didn't publish the pending list ({e.get('untimed_flush')}): the claims before timing can't be told from other owners'")
     lo, hi = e["pages_range"]
     flushes = e.get("flushes", [])
     bad = [f for f in flushes if f["segments_delta"] != 1 or f["pages"] < lo or (hi is not None and f["pages"] > hi)]
@@ -810,6 +812,7 @@ def case_bulk_cold(ctx) -> dict:
 
 
 EXTENDED = 4  # blocks: the pending append takes at most one; a flush's claim takes tens
+QUERY_CANCELED = "57014"  # the SQLSTATE of a statement pg_cancel_backend cancelled (and of a statement timeout's)
 CLAIMS = "SELECT (bitbm25.index_info(%s::regclass)->'metapage'->>'claims')::int"
 
 
@@ -821,9 +824,10 @@ def _cancel_claims(ctx, c, idx: str, feed: Feeder, run: Run, threshold: int, wan
     no free page, so the flush's claim extends the file. On a fresh index with no completed flush no free page exists, so the pending list holds no claim of its own
     and `claims` is the abandoned writers' alone; a flush that completes anyway (the monitor missed it, or free pages exist
     by then) can leave the pending list one claim record of its own, so the abandoned count the contract reads is no difference of
-    totals: it is each cancelled statement's own claim delta, read on the observer before and after it, summed (finding 17). Runs
-    until `want_cancelled` flushes were cancelled and `want_claims` claims stand, or `cap` cancellations (the plan's 200; more is
-    invalid)."""
+    totals: it is each cancelled statement's own claim delta, read on the observer before and after it, summed (finding 17). A
+    statement counts as cancelled only when it failed with the cancel's SQLSTATE after the monitor's own request succeeded; any other
+    error, a cancel the monitor didn't ask for (a statement timeout) and the monitor's own errors propagate (Codex M4). Runs until
+    `want_cancelled` flushes were cancelled and `want_claims` claims stand, or `cap` cancellations (the plan's 200; more is invalid)."""
     import threading
 
     pid = int(c.execute("SELECT pg_backend_pid()").fetchone()[0])
@@ -834,31 +838,42 @@ def _cancel_claims(ctx, c, idx: str, feed: Feeder, run: Run, threshold: int, wan
             cur = feed.fill(c, idx, threshold)
             if cancelled >= want_cancelled and sum(deltas) >= want_claims:
                 break
-            base, stop = (cur["claims"] if by_claims else blocks(c, idx)), threading.Event()
+            base, stop, asked = (cur["claims"] if by_claims else blocks(c, idx)), threading.Event(), []
 
-            def watch(base=base, stop=stop):
+            def watch(base=base, stop=stop, asked=asked):
                 # by_claims (a fragmented index, where a claim reuses free pages and the file doesn't grow): index_info's claim count,
                 # slower and so likelier to miss a short flush
-                while not stop.is_set():
-                    if (int(m.execute(CLAIMS, [idx]).fetchone()[0]) > base) if by_claims else (blocks(m, idx) > base + EXTENDED):
-                        m.execute("SELECT pg_cancel_backend(%s)", [pid])
-                        return
-                    time.sleep(0.0005)
+                try:
+                    while not stop.is_set():
+                        if (int(m.execute(CLAIMS, [idx]).fetchone()[0]) > base) if by_claims else (blocks(m, idx) > base + EXTENDED):
+                            asked.append(bool(m.execute("SELECT pg_cancel_backend(%s)", [pid]).fetchone()[0]))
+                            return
+                        time.sleep(0.0005)
+                except Exception as e:  # noqa: BLE001 - raised by the caller after the join
+                    asked.append(e)
 
             th = threading.Thread(target=watch)
             th.start()
+            failed = None
             try:
                 c.execute(INSERT.format(t=feed.t), [feed.next_id, feed.docs[feed.next_id % len(feed.docs)]])
+            except Exception as e:  # noqa: BLE001 - only the monitor's own cancel is kept below
+                failed = e
+            finally:
+                stop.set()
+                th.join()
+            if failed is not None and (getattr(failed, "sqlstate", None) != QUERY_CANCELED or asked != [True]):
+                raise failed
+            if asked and isinstance(asked[0], Exception):
+                raise asked[0]
+            if failed is None:
                 completed += 1
-            except Exception:  # noqa: BLE001 - the cancellation is the point
+            else:
                 cancelled += 1
                 after = snap(ctx.observer(), idx)
                 # a cancel that landed after the flush's swap left its segment in the pages its claim extended: no base to truncate to
                 cancel_base = base if after["generation"] == cur["generation"] else None
                 deltas.append(after["claims"] - cur["claims"])  # the claim this dead writer left, if it got that far
-            finally:
-                stop.set()
-                th.join()
             feed.next_id, feed.rows, attempts = feed.next_id + 1, feed.rows + 1, attempts + 1
     cur = snap(ctx.observer(), idx)
     return {"cancelled": cancelled, "completed": completed, "attempts": attempts, "abandoned_before": sum(deltas), "claim_deltas": deltas, "claims_before": cur["claims"],
@@ -1283,8 +1298,11 @@ def case_flush_fragmented(ctx) -> dict:
 
 @case("fragmented_in_flight")
 def case_fragmented_in_flight(ctx) -> dict:
-    """The fragmented index plus abandoned claims left by cancelled flushes (`metapage.claims` of 8 or more beyond the pending
-    list's, seeded with at most 200 cancellations), then flushing INSERTs and top-10 queries timed."""
+    """The fragmented index plus abandoned claims left by cancelled flushes (8 or more, seeded with at most 200 cancellations), then
+    flushing INSERTs and top-10 queries timed. The claims counted are those standing where timing starts, after the untimed flush of
+    the pending list the cancelled statements left: that flush's swap frees the pending list's claim record and any released one
+    (manifest.rs swap_then), and no other writer runs, so each record left is a dead writer's (Codex M4); `untimed_flush` shows the swap
+    happened."""
     p, run = ctx.p, Run(ctx, "fragmented_in_flight")
     docs, t = pool(p["pool"], p["words"], ctx.seed), "rp_inflight"
     c, idx = _setup(ctx, run, t, p["frag_threshold"], rows=p["rows"], extra=NO_MERGE)
@@ -1296,14 +1314,17 @@ def case_fragmented_in_flight(ctx) -> dict:
         c.execute(f"ALTER INDEX {idx} SET (max_mutable_segment_size = {p['threshold']})")  # a flush long enough to cancel
         seed = _cancel_claims(ctx, c, idx, feed, run, p["threshold"], p["want_claims"], p["cancel"], p["cancel_cap"], by_claims=True)
         c.execute(f"ALTER INDEX {idx} SET (max_mutable_segment_size = {p['frag_threshold']})")
+        before = snap(ctx.observer(), idx)
         feed.one(c, run)  # the big pending list flushes: not an observation
         run.us["flush"].clear()
+        start = snap(ctx.observer(), idx)
         got = _flush_loop(c, idx, feed, run, p["need"]["flush"], p["frag_threshold"])
         _free_runs_end(ctx, idx, frag)
         _queries(ctx, c, t, p["need"]["query"], run)
     got.pop("took_us")
-    run.evidence = {**frag, **got, "claims_before": seed["abandoned_before"], "want_claims": p["want_claims"], "cancelled": seed["cancelled"], "attempts": seed["attempts"],
-                    "pages_range": list(p["pages"]), "threshold": p["frag_threshold"], "free_runs_source": source}
+    untimed = {"generation_delta": start["generation"] - before["generation"], "segments_delta": start["segments"] - before["segments"], "pending_rows": start["pending_rows"]}
+    run.evidence = {**frag, **got, "claims_before": start["claims"], "untimed_flush": untimed, "seeded_claims": seed["abandoned_before"], "want_claims": p["want_claims"],
+                    "cancelled": seed["cancelled"], "attempts": seed["attempts"], "pages_range": list(p["pages"]), "threshold": p["frag_threshold"], "free_runs_source": source}
     return run.record()
 
 

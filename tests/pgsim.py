@@ -14,9 +14,16 @@ BLOCK = 8192
 
 
 class Sim:
-    def __init__(self, binary="t9", data_dir="/nonexistent", ratio=0.4, capacity=8100, merge_at=4, delay=0.0, cold_builds=False, merge_every=2):
+    def __init__(self, binary="t9", data_dir="/nonexistent", ratio=0.4, capacity=8100, merge_at=4, delay=0.0, cold_builds=False, merge_every=2,
+                 cancel_flushes=0, other_owner_at_cancel=False):
         self.merge_at, self.delay = merge_at, delay  # delay: seconds a VACUUM or a query takes
         self.merge_every = merge_every  # merge_on_insert: every merge_every-th flush merges two segments
+        # the next cancel_flushes flushing single-row INSERTs while a claim monitor's session is open are cancelled after their claim,
+        # when its pg_cancel_backend comes;
+        # with other_owner_at_cancel the first also leaves an owner record that isn't a dead writer's (the pending list's, made by its
+        # append: alloc.rs hold_for_pending), which the next flush's swap frees
+        self.cancel_flushes, self.other_owner_at_cancel, self.other_owner = cancel_flushes, other_owner_at_cancel, 0
+        self.cancel_asked, self.monitors = threading.Event(), 0
         self.cold_builds = cold_builds  # a VACUUM or a query builds one cache file to a temporary name of its own while it runs (cache.rs)
         self.binary, self.data_dir, self.ratio, self.capacity = binary, data_dir, ratio, capacity
         self.threshold, self.blocks, self.free, self.retired = 64 << 20, 2, 0, 0
@@ -57,6 +64,7 @@ class Sim:
         self.retired += self.pending_pages  # a VACUUM past the horizon makes them free
         self.generation += 1
         self.flushes += 1
+        self.other_owner = 0
         self.pending_rows = self.pending_bytes = self.pending_pages = 0
         self.last_fill = PAGE
         self.cache_files = min(self.segments, 64)
@@ -83,9 +91,12 @@ class Sim:
     def info(self):
         return {"generation": self.generation, "segments": {"count": self.segments, "rows": self.seg_rows, "excluded": self.excluded, "bytes": self.seg_bytes},
                 "pending": {"rows": self.pending_rows, "bytes": self.pending_bytes, "max_mutable_segment_size": self.threshold},
-                "metapage": {"claims": self.claims + (1 if self.pending_pages else 0), "bytes": 100, "capacity": self.capacity,
+                "metapage": {"claims": self.claims + self.other_owner + (1 if self.pending_pages else 0), "bytes": 100, "capacity": self.capacity,
                              **({"free_runs": self.free} if self.binary.startswith("head") else {})},  # fix 1's key, head only; one page a run
                 "cache": {"files": self.cache_files, "bytes": self.cache_files * 4096}}
+
+    def flushes_with(self, n: int) -> bool:
+        return self.pending_bytes + n + 30 >= self.threshold or self.pending_rows + 1 >= 16_384
 
     def vacuum(self):
         if self.pending_rows:
@@ -109,9 +120,11 @@ class SimConn:
         self.description = [types.SimpleNamespace(name="x")]
 
     def __enter__(self):
+        self.s.monitors += self.name == "rp-claim-monitor"
         return self
 
     def __exit__(self, *exc):
+        self.s.monitors -= self.name == "rp-claim-monitor"
         return False
 
     def close(self):
@@ -143,6 +156,24 @@ class SimConn:
                 self.waits["structure_waits"] += 1
                 self.waits["publication_waits"] += 1
                 self.waits["publish_wait_ms"] += 0.5
+
+    def _cancelled(self, n: int):
+        """A flush cancelled after its claim: its row stays in the pending list (the heap row aborts), its claim in the metapage (the
+        dead writer's), and what the claim extended in the file. It raises the cancel once the monitor asks for it."""
+        import psycopg
+
+        s = self.s
+        with s.lock:
+            s.add_row(n)
+            s.claims += 1
+            s.blocks += 6
+            if s.other_owner_at_cancel:
+                s.other_owner, s.other_owner_at_cancel = 1, False
+        if not s.cancel_asked.wait(10):
+            raise AssertionError("no monitor asked to cancel the flush")
+        s.cancel_asked.clear()
+        s.cancel_flushes -= 1
+        raise psycopg.errors.QueryCanceled("canceling statement due to user request")
 
     def fetchone(self):
         return self.row
@@ -185,19 +216,25 @@ class SimConn:
             if sql.startswith("DROP"):
                 t = Sim(s.binary, s.data_dir, s.ratio, s.capacity, s.merge_at, s.delay, s.cold_builds, s.merge_every)
                 t.lock, t.shared_buffers, t.events = s.lock, s.shared_buffers, s.events  # a server's statement log outlives its tables
+                t.cancel_flushes, t.other_owner_at_cancel, t.cancel_asked, t.monitors = s.cancel_flushes, s.other_owner_at_cancel, s.cancel_asked, s.monitors
                 s.__dict__.update(t.__dict__)
         elif sql.startswith("INSERT INTO") and "unnest" in sql:
             self._count(s.insert(params[1]))
             s.rows.update(params[0])
             self.rowcount = len(params[0])
         elif sql.startswith("INSERT INTO"):
+            if s.cancel_flushes and s.monitors and s.flushes_with(len(params[1])):
+                self._cancelled(len(params[1]))
             self._count(s.insert([params[1]]))
             self.rowcount = 1
         elif sql.startswith("ALTER INDEX"):
             m = re.search(r"max_mutable_segment_size = (\d+)", sql)
             s.threshold = int(m.group(1))
-        elif sql.startswith("SET statement_timeout") or "pg_cancel_backend" in sql:
+        elif sql.startswith("SET statement_timeout"):
             pass
+        elif "pg_cancel_backend" in sql:
+            s.cancel_asked.set()
+            self.row = (True,)
         elif sql.startswith("DELETE FROM"):
             lo, hi = params
             n = len([i for i in s.rows if lo <= i < hi])
@@ -226,6 +263,8 @@ class SimConn:
             self.row = tuple(vals.values())
         elif "pg_relation_size" in sql:
             self.row = (s.blocks * BLOCK,)
+        elif "index_info" in sql and "->>'claims'" in sql:
+            self.row = (s.info()["metapage"]["claims"],)
         elif "index_info" in sql:
             self.row = (s.info(),)
         elif "measure_manifest_state" in sql and "free_runs" in sql:

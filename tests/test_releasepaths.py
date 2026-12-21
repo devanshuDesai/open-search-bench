@@ -4,8 +4,10 @@ observations) is invalid, never a pass (Task 10 Step 4; Codex findings 15 and 17
 
 import os
 import sys
+import threading
 import types
 
+import psycopg
 import pytest
 
 sys.path.insert(0, os.path.dirname(__file__))
@@ -236,7 +238,7 @@ def test_claim_contracts_read_abandoned_claims_not_cancellations():
     assert any("not 0" in p for p in releasepaths.check({"case": "aftermath", "evidence": {"reps": [dict(ok, claims_after=2)]}}))
     assert any("cancelled flushes" in p for p in releasepaths.check({"case": "aftermath", "evidence": {"reps": [dict(ok, cancelled=40)]}}))
     frag = {"merged_away": 0, "segments_after_vacuum": 2800, "min_segments": 2800, "free_runs": None, "min_free_runs": 1400, "claims_before": 3, "want_claims": 8,
-            "pages_range": [1, 8], "flushes": []}
+            "pages_range": [1, 8], "flushes": [], "untimed_flush": {"generation_delta": 1, "segments_delta": 1, "pending_rows": 0}}
     assert any("abandoned claims before timing" in p for p in releasepaths.check({"case": "fragmented_in_flight", "evidence": frag}))
     assert releasepaths.check({"case": "fragmented_in_flight", "evidence": dict(frag, claims_before=9)}) == []
 
@@ -366,12 +368,15 @@ def test_index_info_is_read_apart_from_every_timed_session(monkeypatch, tmp_path
 
 
 class ClaimServer:
-    """A server for _cancel_claims alone: statement k of `cancel_at` is cancelled after its claim (it leaves one in the metapage), every
-    other completes, and the pending list holds no claim of its own (a fresh index with no free page)."""
+    """A server for _cancel_claims alone: statement k of `cancel_at` claims (one claim left in the metapage, the file extended past the
+    pending append's page) and is cancelled once the monitor asks (QueryCanceled, SQLSTATE 57014); every other completes, and the pending
+    list holds no claim of its own (a fresh index with no free page). Statement k of `fail_at` fails after its claim with another error (a
+    full disk); of `timeout_at`, is cancelled by a statement timeout (57014, no monitor asked)."""
 
-    def __init__(self, cancel_at, threshold, published_at=()):
+    def __init__(self, cancel_at, threshold, published_at=(), fail_at=(), timeout_at=()):
         self.cancel_at, self.threshold, self.claims, self.n, self.events = set(cancel_at), threshold, 0, 0, []
         self.published_at, self.generation = set(published_at), 1  # statements whose cancel lands after their swap
+        self.fail_at, self.timeout_at, self.blocks, self.asked = set(fail_at), set(timeout_at), 0, threading.Event()
 
     def connect(self, name):
         srv = self
@@ -389,12 +394,26 @@ class ClaimServer:
                 if "index_info" in sql:
                     row = ({"generation": srv.generation, "segments": {"count": srv.generation - 1, "bytes": 0, "excluded": 0, "rows": 0}, "pending": {"rows": 10, "bytes": srv.threshold},
                             "metapage": {"claims": srv.claims, "capacity": 8000}, "cache": {"files": 0}},)
+                elif "pg_relation_size" in sql:
+                    row = (srv.blocks * releasepaths.BLOCK,)
+                elif "pg_cancel_backend" in sql:
+                    srv.asked.set()
+                    row = (True,)
                 elif sql.startswith("INSERT INTO") and "VALUES" in sql:
                     srv.n += 1
+                    if srv.n in srv.fail_at:
+                        srv.claims += 1
+                        raise psycopg.errors.DiskFull("could not extend file")
+                    if srv.n in srv.timeout_at:
+                        srv.claims += 1
+                        raise psycopg.errors.QueryCanceled("canceling statement due to statement timeout")
                     if srv.n in srv.cancel_at:
                         srv.claims += 1
+                        srv.blocks += releasepaths.EXTENDED + 1
                         srv.generation += srv.n in srv.published_at
-                        raise RuntimeError("canceling statement due to user request")
+                        assert srv.asked.wait(10), "no monitor asked for the cancel"
+                        srv.asked.clear()
+                        raise psycopg.errors.QueryCanceled("canceling statement due to user request")
                 elif "pg_backend_pid" in sql:
                     row = (1,)
                 return types.SimpleNamespace(fetchone=lambda: row, fetchall=lambda: [row])
@@ -402,16 +421,47 @@ class ClaimServer:
         return Conn()
 
 
-def test_abandoned_claims_are_counted_directly_not_as_claims_less_one(monkeypatch):
-    """Finding 17 (review M6): each cancelled flush's own claim delta, read on the observer around its statement, counts the claims the
-    dead writers left; `claims - 1` assumed the pending list always holds one of its own, which a fresh index's doesn't."""
-    srv = ClaimServer(cancel_at={1, 2, 3}, threshold=1_000_000)
+def cancel_claims(srv, want_claims, want_cancelled, cap=20):
     ctx = types.SimpleNamespace(connect=srv.connect, have=set(), p={"cap": 5_000_000})
     obs = releasepaths.Observer(ctx)
     ctx.observer = lambda: obs
     run = types.SimpleNamespace(ctx=ctx, p=ctx.p)
     feed = releasepaths.Feeder(ctx, "t", ["a b c"])
-    got = releasepaths._cancel_claims(ctx, srv.connect("rp-timed"), "t_idx", feed, run, srv.threshold, 3, 3, 20)
+    return releasepaths._cancel_claims(ctx, srv.connect("rp-timed"), "t_idx", feed, run, srv.threshold, want_claims, want_cancelled, cap)
+
+
+def test_only_the_monitors_own_cancel_counts(monkeypatch):
+    """Codex M4: a cancellation counts only when the statement failed with the cancel's SQLSTATE (57014) after the monitor's own
+    request succeeded. Any other error after a claim (a full disk), or a cancel the monitor never asked for (a statement timeout),
+    is no seeded abandoned claim: it propagates and the run fails, never filling the cancellation quota."""
+    with pytest.raises(psycopg.errors.DiskFull):
+        cancel_claims(ClaimServer(cancel_at={1, 3}, fail_at={2}, threshold=1_000_000), 2, 2)
+    with pytest.raises(psycopg.errors.QueryCanceled, match="statement timeout"):
+        cancel_claims(ClaimServer(cancel_at={1, 3}, timeout_at={2}, threshold=1_000_000), 2, 2)
+    got = cancel_claims(ClaimServer(cancel_at={1, 2}, threshold=1_000_000), 2, 2)
+    assert (got["cancelled"], got["abandoned_before"]) == (2, 2), got
+
+
+def test_fragmented_in_flight_counts_the_dead_writers_claims_where_timing_starts(monkeypatch):
+    """Codex M4: fragmented_in_flight's claims before timing are the owner records standing where timing starts, after the untimed flush:
+    that flush's swap freed the pending list's record and any released one (manifest.rs swap), so each record left is a dead writer's.
+    The cancelled statements' summed claim deltas also count another owner's record one of them made, which that flush frees: eight
+    dead writers and the pending list's record read as nine."""
+    sim = Sim("t9", cancel_flushes=8, other_owner_at_cancel=True)
+    _, _, rec = run(monkeypatch, "fragmented_in_flight", sim)
+    e = rec["evidence"]
+    assert e["cancelled"] == 8 and sim.claims == 8
+    assert e["claims_before"] == 8, e
+    assert rec["invalid"] is None, rec["problems"]
+    unflushed = dict(e, untimed_flush=dict(e["untimed_flush"], generation_delta=0, pending_rows=40))  # no swap: other owners may stand
+    assert any("untimed flush" in p for p in releasepaths.check(dict(rec, evidence=unflushed)))
+
+
+def test_abandoned_claims_are_counted_directly_not_as_claims_less_one(monkeypatch):
+    """Finding 17 (review M6): each cancelled flush's own claim delta, read on the observer around its statement, counts the claims the
+    dead writers left; `claims - 1` assumed the pending list always holds one of its own, which a fresh index's doesn't."""
+    srv = ClaimServer(cancel_at={1, 2, 3}, threshold=1_000_000)
+    got = cancel_claims(srv, 3, 3)
     assert got["cancelled"] == 3 and got["abandoned_before"] == 3 == srv.claims and got["claim_deltas"] == [1, 1, 1], got
     assert got["attempts"] == 3  # it stopped once three claims were shown: claims - 1 read two and ran on
     assert not [e for e in srv.events if e[0] == "rp-timed" and "index_info" in e[1]]
@@ -425,13 +475,7 @@ def test_a_cancel_after_the_publication_leaves_no_truncation_base():
     case truncates nothing and tries again."""
 
     def cancel(published_at):
-        srv = ClaimServer(cancel_at={1}, threshold=1_000_000, published_at=published_at)
-        ctx = types.SimpleNamespace(connect=srv.connect, have=set(), p={"cap": 5_000_000})
-        obs = releasepaths.Observer(ctx)
-        ctx.observer = lambda: obs
-        run = types.SimpleNamespace(ctx=ctx, p=ctx.p)
-        feed = releasepaths.Feeder(ctx, "t", ["a b c"])
-        return releasepaths._cancel_claims(ctx, srv.connect("rp-timed"), "t_idx", feed, run, srv.threshold, 0, 1, 20)
+        return cancel_claims(ClaimServer(cancel_at={1}, threshold=1_000_000, published_at=published_at), 0, 1)
 
     got = cancel(published_at={1})
     assert got["cancelled"] == 1 and got["cancel_base_blocks"] is None, got
@@ -539,7 +583,8 @@ def test_a_head_release_record_judges_its_own_free_runs(monkeypatch):
     assert any("metapage.free_runs 3 at the start" in p for p in bad(meta_free_runs=3))
     assert any("metapage.free_runs None at the end" in p for p in bad(meta_free_runs_end=None))  # a head record that lost a reading
     frag = {"merged_away": 0, "segments_after_vacuum": 2800, "min_segments": 2800, "free_runs": None, "min_free_runs": 1400, "claims_before": 9, "want_claims": 8,
-            "pages_range": [1, 8], "flushes": [], "free_runs_source": "meta", "meta_free_runs": 1500, "meta_free_runs_end": 1450}
+            "pages_range": [1, 8], "flushes": [], "free_runs_source": "meta", "meta_free_runs": 1500, "meta_free_runs_end": 1450,
+            "untimed_flush": {"generation_delta": 1, "segments_delta": 1, "pending_rows": 0}}
     assert releasepaths.check({"case": "fragmented_in_flight", "evidence": frag}) == []
     assert any("metapage.free_runs 40 at the end" in p for p in releasepaths.check({"case": "fragmented_in_flight", "evidence": dict(frag, meta_free_runs_end=40)}))
     _, _, rec = run(monkeypatch, "vacuum_recycle", binary="head@T11")
