@@ -14526,8 +14526,12 @@ in the statement.) By one vector over the same index, 1,500 approximate searches
 int16 copy. Four runs on sets alone (18 minutes): 8,906 checks, of which 4,330 exact, with no wrong exact row. The short results left are approximate:
 no LIMIT in reach (K1), a list not searched (K4), and a depth set by hand (K5, new, documented).
 
-**The gate** on the build with these fixes (541ec195 on 18, 5dd19d65 on 17) is still running. Its result goes here when it ends, and the fixes
-are pushed to pg_proven only then.
+**The gate**, on pg_proven `517c772` (libraries 541ec195 on 18, 5dd19d65 on 17) with proven `68cedbb`.
+- once.py, 166 test functions a version, one process each in three lanes: 307 of 307 checks passed on 18.7 and 301 of 301 on
+  17.12 (P3, P4 and X68 skipped there). The kept logs hold 6 PANICs and 8 killed processes; each is a fault the test injects.
+  X82 (j) came after that run; it passed alone on both versions.
+- check.sql to its end on both: exit 0, no false line, 9 ERROR lines on each, all expected by the script.
+- The fuzzer, 15 minutes on 18: 7,387 checks, no wrong exact row, no unexpected error; K1 3, K4 4, K5 5, A2 22, A4 26 comparisons.
 
 **What stays open.**
 - *Real ColBERT vectors.* Our corpus is made from word vectors, and its 10th and 11th documents differ by 0.085 on
