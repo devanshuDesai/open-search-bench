@@ -14449,3 +14449,91 @@ moved from `54c43ec` to `4da265f` and from `c2bc9ce` to `d788202`, so the merged
 changed. The benchmark servers now run the merged library (4be5a6da). Three indexes built before the option (Cohere 1M
 without read checks, Cohere 1M in TOAST and GloVe 1M halfvec with the default options) gave the distances of a
 sequential scan in 15 of 15 queries, with no REINDEX.
+
+## P148. Red team round 39: MaxSim, the int16 copy, mixed builds, and our own claims (2026-12-22)
+
+**Why.** Three things were new since round 38: MaxSim (P143), the basis locked in memory (P144) and the int16 copy
+of the basis (P145 to P147). Four sub-agents attacked them and our texts on `d788202` (library 4be5a6da). Their
+reports are in `research/vec/critics/22-round39.md`. We checked each high and medium finding ourselves. We found one more
+fault on the way (E1), and the fuzzer, once it made sets, found another (F1).
+
+**Faults in the code. Each is fixed, and each has a test that fails on the build before, unless the table says
+otherwise.**
+
+| | What went wrong | Who could meet it | Now | Test |
+|---|---|---|---|---|
+| B1, high | An exact search returned **no rows and no error**. With the int16 copy, the rotation's sums passed the float range | an index `WITH (int16_basis = true)` (off by default), rows near zero (1e-6) and a query near the end of the float range (1e34), L2 or inner product | such a query uses the f32 basis (proven `68cedbb`) | kernel test; V16: 120 searches, 0 differ (before: 6) |
+| E1, high | An approximate search **by one vector** over an index of sets failed with `index returned tuples in wrong order` | `embedding <=> $1` over `vector[]` with `proven.probes` set | such a search measures each row's own distance before it hands the row out | X83: 2,376 searches, 0 errors (before: 167) |
+| A4, medium | A MaxSim search, or `<=>` from a set, **ended every session** where memory ran out: a failed allocation aborted the backend | strict overcommit or an address-space limit | an ERROR (53200) for that query only | X82 (e); the build before crashes in it |
+| A3, medium | A scan of 200 query vectors took 1.2 GB: the budget counted only the rows met | many query vectors | the budget counts what the streams hold (217 MB with 200 query vectors); past it, one pass over the table gives the same rows with 16 bytes a row | X82 (c), (d) |
+| A2, medium | The planner priced 32 streams as one search, and took the index where a sequential scan is 2 to 50 times faster | every exact MaxSim query | both plans are priced by the number of query vectors (see below) | X82 (b) |
+| A1, medium | A query set of only zero vectors gave no rows by the index under cosine, and so did `<=>` from a set to a zero vector | rare | every row, at 1/2, as the operator says | X82 (a) |
+| A5, medium | `proven.maxsim_depth` gave 3 of 20 rows | sessions that set it (off by default) | a scan goes deeper before it hands out a row past what it has proved; the README says when rows can still be left out | X82 (f) |
+| F1, medium | Approximate MaxSim gave too few rows where the LIMIT was larger than the rows that a filter on a column outside the index keeps: 47 of 55 in the fuzzer, and in the worst cell of a probe 8 of 20 | `proven.probes` with such a filter | the streams prepare for the rows that the plan wants | X82 (j); the probe: 0 of 108 cells short (before: 47) |
+| late rows, medium | Approximate MaxSim dropped every row that a later search found nearer than the rows handed out | data where the nearest lists do not hold the near rows | such a row is scored and kept until its turn | X82 (i) |
+| A6, A7, low | An expression index made a MaxSim query fail; with no cache, each stream read the table | | the planner leaves such an index out; one pass | X82 (d), (g) |
+| C2, C3, C5, low | At 1,536 dimensions the copy was stored and never used; nothing showed whether an index had it; a damaged copy was logged without a name and stayed | the option | the copy alone is locked where only it is read; `cache_layout` in `proven_index_info`, and a NOTICE; the file is named and made again | V12, V13 |
+| C6, low | A damaged header gave an ERROR, not the table's answer | damage in one or two pages of the file | treated as any other damage | V15 |
+
+"High" is our bar from round 29: a wrong or missing row, or an error, in plain use. So P143's search, merged into
+the session branches, had one (E1) for four days. No release has it, and main does not.
+
+**How late rows hurt.** On 3,000 generated documents of 128-d vectors about 40 topics, `probes = 1` found 0.25 of the
+true ten; on 20,000 documents of 32-d vectors, 0.075. Both find 1.0 now. On the benchmark's corpus the recall was and
+is 0.98, so P143's table did not show it.
+
+**Exact MaxSim: the sequential scan is the faster plan from about 4 query vectors.** P143 gave 2.0 s for the exact
+search by the index, beside Qdrant's 296 ms, and nobody had timed the plan without the index. Library 541ec195,
+the corpus of P143, LIMIT 10, medians in ms:
+
+| query vectors | 1 | 2 | 4 | 8 | 16 | 32 |
+|---|---|---|---|---|---|---|
+| 25,000 documents, index | 104 | 388 | 392 | 1,084 | 1,827 | 2,746 |
+| sequential scan | 496 | 385 | 430 | 532 | 756 | 1,440 |
+| sequential scan, 3 workers | 122 | 125 | 132 | 167 | 247 | 371 |
+| the planner takes (no workers) | index | index | index | seq | seq | seq |
+| 3,000 documents, index | 25 | 49 | 87 | 184 | 355 | 514 |
+| sequential scan | 52 | 56 | 64 | 80 | 116 | 168 |
+| the planner takes | index | index | seq | seq | seq | seq |
+
+- These are 4 queries a cell (6 with workers), so differences under about 20% mean nothing.
+- Postgres plans no parallel scan by itself here: the sets are out of line, so the table has only 160 pages. The user
+  must set `parallel_workers`. The README says so.
+- Qdrant's exact search (296 ms) is still faster than the best of these at 32 query vectors (371 ms).
+- *A scan that has cost as much as one pass over the table takes that pass.* No plan can tell how deep the
+  streams must go. Where the user forces the index, an exact search can so take up to about twice as long as the better
+  plan (32 query vectors: 2.7 to 3.2 s, and 2.0 to 2.4 on the build before, 3 queries).
+
+**We measured no loss of speed in approximate MaxSim.** The two libraries in turn, twice, 60 queries, 32 query vectors: probes 1,
+24.4 and 24.5 ms before, 22.4 and 24.2 now (recall 0.982 both); probes 4, 28.0 and 34.2 before, 31.6 and 31.6 now
+(1.000); probes 16, 45.9 and 48.2 before, 41.5 and 49.8 now. Two more runs of the new library alone gave 23.9 and 21.2, 35.9
+and 36.2, 52.2 and 45.2. So a loss of up to about a tenth at probes 4 is not ruled out. (P143's 13.3 ms is of binary parameters; here the query is text
+in the statement.) By one vector over the same index, 1,500 approximate searches gave no error and no short result.
+
+**What we had claimed, and was wrong.** Each place now carries a dated correction.
+- *"A standby on an earlier build answers from a sequential scan" (P146, P147, the README, two pull requests, and our
+  word to the user).* True only for a standby that does not have the index's cache file. `pg_basebackup` copies it, so
+  most have it, and each search of an index with the int16 option stops with an ERROR there. Our test had
+  deleted the file from its standby. V14 now tests both, and the README gives the steps.
+- *"199 µs against 251 before" (P144, REPORT, README).* About 12 of the 52 µs came from the change; the rest is the host.
+- *"One client waits less with proven under every filter" (P144, REPORT).* Not under 1 in 1,000: the ranges overlap.
+- *MaxSim "at 1.000: 20.9 ms against Qdrant's 296" (P143, REPORT).* That set an approximate search beside an exact one.
+  The report also left out that Qdrant uses 2.4 times less CPU near 0.98, and VectorChord's two fastest settings.
+- *"The plan cache keeps the plans for the values" (REPORT, three places).* P147 had corrected only the README.
+- Smaller ones: which operator each class orders by, what X81's 240 queries are, what V14 asserts, a path.
+
+**The fuzzer** now makes tables of sets (one case in five; MaxSim and one-vector queries) and builds some indexes with the
+int16 copy. Four runs on sets alone (18 minutes): 8,906 checks, of which 4,330 exact, with no wrong exact row. The short results left are approximate:
+no LIMIT in reach (K1), a list not searched (K4), and a depth set by hand (K5, new, documented).
+
+**The gate** on the build with these fixes (541ec195 on 18, 5dd19d65 on 17) is still running. Its result goes here when it ends, and the fixes
+are pushed to pg_proven only then.
+
+**What stays open.**
+- *Real ColBERT vectors.* Our corpus is made from word vectors, and its 10th and 11th documents differ by 0.085 on
+  average, an easy cut. Real data can need more lists. Hugging Face is not reachable from this machine.
+- *The int16 option on ARM* and on an x86 machine with AVX2 only: not run on such hardware.
+- *A prepared statement on a large table* since P140's prices (task 238).
+- *Qdrant's margins* in P144 rest on two blocks a cell.
+- A rollback to a library without `proven_sets_support` stops each MaxSim query of an install made with this SQL. The
+  README says so.
