@@ -15988,3 +15988,23 @@ levels=128,128,256,256	clip=4	k=10	probe=316/316	recall=1.0000	identical=20/20	m
 2026-12-20T01:26:41	int16_reindex	cohere-1m	index=cohere_1m_proven_nc	reindex_s=49.2	after=PROVEN08:784536984	build=9e0845da
 2026-12-20T01:26:41	int16_reindex	cohere-1m	index=cohere_1m_s_proven	reindex_s=47.2	after=PROVEN09:793301448	build=9e0845da
 2026-12-20T01:26:41	int16_reindex	glove-1m	index=glove_1m_h_proven	reindex_s=34.0	after=PROVEN09:415864008	build=9e0845da
+2026-12-22T03:00:00	int16_pairs	cohere-1m	cell=1/1000	mode=ab	turn=200	stat=sum	pairs=16	queries=12800	first_us=457.3	second_us=490.1	ratio=0.9375	ci_lo=0.8968	ci_hi=0.9801	pairs_from=0.786	to=1.077	same_ids=12800/12800	build=bda63fc1
+2026-12-22T03:00:00	int16_pairs	cohere-1m	cell=1/10000	mode=ab	turn=200	stat=sum	pairs=16	queries=12800	first_us=284.9	second_us=323.9	ratio=0.8530	ci_lo=0.7815	ci_hi=0.9310	pairs_from=0.660	to=1.133	same_ids=12800/12800	build=bda63fc1
+2026-12-22T03:00:00	int16_pairs	cohere-1m	cell=1/1000	mode=aa	turn=200	stat=sum	pairs=16	queries=12800	first_us=488.6	second_us=505.5	ratio=1.0126	ci_lo=0.9516	ci_hi=1.0774	pairs_from=0.836	to=1.267	same_ids=12800/12800	build=bda63fc1
+2026-12-22T03:00:00	int16_pairs	cohere-1m	cell=1/10000	mode=aa	turn=200	stat=sum	pairs=16	queries=12800	first_us=301.8	second_us=296.6	ratio=1.0111	ci_lo=0.9855	ci_hi=1.0375	pairs_from=0.928	to=1.112	same_ids=12800/12800	build=bda63fc1
+2026-12-22T03:00:00	int16_pairs	cohere-1m	cell=1/1000	mode=ab	turn=1	stat=sum	pairs=16	queries=12800	first_us=466.2	second_us=491.2	ratio=0.9453	ci_lo=0.9282	ci_hi=0.9628	pairs_from=0.882	to=0.998	same_ids=12800/12800	build=bda63fc1
+2026-12-22T03:00:00	int16_pairs	cohere-1m	cell=1/10000	mode=ab	turn=1	stat=sum	pairs=16	queries=12800	first_us=325.0	second_us=343.9	ratio=0.9178	ci_lo=0.8925	ci_hi=0.9439	pairs_from=0.836	to=0.989	same_ids=12800/12800	build=bda63fc1
+2026-12-22T03:00:00	int16_pairs	cohere-1m	cell=1/1000	mode=aa	turn=1	stat=sum	pairs=16	queries=12800	first_us=510.6	second_us=504.5	ratio=1.0071	ci_lo=0.9783	ci_hi=1.0367	pairs_from=0.858	to=1.124	same_ids=12800/12800	build=bda63fc1
+2026-12-22T03:00:00	int16_pairs	cohere-1m	cell=1/10000	mode=aa	turn=1	stat=sum	pairs=16	queries=12800	first_us=357.8	second_us=379.0	ratio=1.0066	ci_lo=0.9645	ci_hi=1.0505	pairs_from=0.811	to=1.138	same_ids=12800/12800	build=bda63fc1
+2026-12-22T03:00:00	int16_pairs	cohere-1m	cell=all	mode=ab	turn=1	stat=median	pairs=16	queries=960	first_us=21351.0	second_us=21306.9	ratio=1.0052	ci_lo=0.9866	ci_hi=1.0242	pairs_from=0.966	to=1.142	same_ids=1120/1120	build=bda63fc1
+2026-12-22T03:00:00	int16_pairs	cohere-1m	cell=half-all	mode=ab	turn=1	stat=median	pairs=16	queries=960	first_us=20420.9	second_us=20505.9	ratio=1.0016	ci_lo=0.9996	ci_hi=1.0037	pairs_from=0.996	to=1.013	same_ids=1120/1120	build=bda63fc1
+2026-12-22T03:00:00	int16_pairs	cohere-1m	cell=all	mode=aa	turn=1	stat=median	pairs=16	queries=960	first_us=21500.9	second_us=21900.9	ratio=0.9962	ci_lo=0.9846	ci_hi=1.0080	pairs_from=0.921	to=1.023	same_ids=1120/1120	build=bda63fc1
+2026-12-22T03:00:00	int16_pairs	cohere-1m	cell=half-all	mode=aa	turn=1	stat=median	pairs=16	queries=960	first_us=20489.5	second_us=20677.9	ratio=0.9977	ci_lo=0.9911	ci_hi=1.0043	pairs_from=0.965	to=1.009	same_ids=1120/1120	build=bda63fc1
+2026-12-22T03:00:00	int16_blocks_default_options	cohere-1m	cell=several	run=session-1	1/10000_us=211.3	1/1000_us=591.5	r0.99_us=1522.0	all_us=20221.5
+2026-12-22T03:00:00	int16_blocks_default_options	cohere-1m	cell=several	run=candidate-1	1/10000_us=295.6	1/1000_us=475.9	r0.99_us=1225.7	all_us=21126.7
+2026-12-22T03:00:00	int16_blocks_default_options	cohere-1m	cell=several	run=session-2	1/10000_us=382.6	1/1000_us=457.1	r0.99_us=1208.2	all_us=21732.7
+2026-12-22T03:00:00	int16_blocks_default_options	cohere-1m	cell=several	run=candidate-2	1/10000_us=353.4	1/1000_us=600.6	r0.99_us=1441.3	all_us=22410.1
+2026-12-22T03:00:00	int16_twin	cohere-200k	cell=1/2000	pairs=16	A_us=238.7	B_us=213.2	ratio=0.9611	ci_lo=0.8949	ci_hi=1.0322	A=9e0845da	B=4be5a6da	same=11520/11520
+2026-12-22T03:00:00	int16_twin	cohere-200k	cell=1/200	pairs=16	A_us=368.4	B_us=367.6	ratio=0.9765	ci_lo=0.937	ci_hi=1.0178	A=9e0845da	B=4be5a6da	same=11520/11520
+2026-12-22T03:00:00	int16_twin	cohere-200k	cell=r0.99	pairs=16	A_us=768.6	B_us=752.3	ratio=0.9868	ci_lo=0.9233	ci_hi=1.0546	A=9e0845da	B=4be5a6da	same=11520/11520
+2026-12-22T03:00:00	int16_twin	cohere-200k	cell=all	pairs=16	A_us=4089.9	B_us=4198.6	ratio=0.9986	ci_lo=0.9604	ci_hi=1.0384	A=9e0845da	B=4be5a6da	same=11520/11520

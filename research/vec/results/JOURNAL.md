@@ -14158,12 +14158,14 @@ version that stores the copy in the index's cache file at build time.
 **The format.** A new kernel format, PROVEN10, is PROVEN09 byte for byte plus one section after the check
 sections: the proved bound on the copy's error (8 bytes), one f32 scale for each basis row, and the int16
 codes (0.8 MB at 768 dimensions; the Cohere cache file grows by 788,544 bytes, 0.1%). An unused small check
-slot (11) holds the section's CRC, so the check layout does not change. A build, a fold, a REINDEX and a cache
-made again from the table write the section. A fold copies a sound section and makes a damaged one again from
-the f32 basis. The kernel's model of a segment knows the section, so its reencoder writes the same bytes. Only
+slot (11) holds the section's CRC, so the check layout does not change. A build and a REINDEX write the
+section. (Corrected 2026-12-22, P147: this entry first said that a fold and a cache made again from the table
+write it too. They only keep what the last build chose: a PROVEN09 index stays PROVEN09 until a REINDEX.)
+A fold copies a sound section and makes a damaged one again from the f32 basis. The kernel's model of a segment knows the section, so its reencoder writes the same bytes. Only
 format 5 indexes with read checks get the section; PROVEN08 (no read checks) and format 4 do not change.
 Builds without this branch refuse PROVEN10 ("not a proven segment, or one from another format version"), so
-to go back from the branch, REINDEX each such index under the earlier build.
+to go back from the branch, REINDEX each such index under the earlier build. (A standby on an earlier build
+does not refuse the index: it answers from a sequential scan. See P147.)
 
 **Trust.** A backend reads the copy only after it locks the section's pages in memory (mlock, counted with
 the basis under pg_proven's 32 MB cap and RLIMIT_MEMLOCK) and checks the section's CRC and that its scales
@@ -14185,7 +14187,8 @@ trailer checksum) reports the damage. No backend makes a copy or proves a bound.
   nearest exact distances, because wider bounds may hand back one row more.
 - pg_proven (`2c693d0`, library 2ae386ae, Postgres 18.7): whole once.py, 298 of 301 passed. V7, V9 and V10
   failed only because they expected the name PROVEN09 for a cache with read checks; their searches matched and
-  the damage was found. With the expected name made PROVEN10 for format 5, the three passed. The kept server
+  the damage was found. With the expected name made PROVEN10 for format 5, the three passed. (So this was two
+  runs, not one clean run of 301. P147 has one clean run.) The kept server
   logs hold the same 3 injected PANICs and 1 test kill as at P145. check.sql: the same
   result as the last gate (the five expected ERROR lines; no false lines). The fuzzer, 15 minutes: only the
   known classes (A4 32, K4 5, A2 4, K1 1 comparisons), no unexpected errors.
