@@ -13741,21 +13741,23 @@ query vectors, which ColBERT and ColPali need (round 25, A7). Qdrant and VectorC
 - `doc <<=>> query` (cosine) and `doc <<->> query` (L2) take a set of vectors on each side (`vector[]` or
   `halfvec[]`). They give the sum, over the query's vectors, of each one's distance to its nearest member of
   `doc`. For vectors of unit length, `<<=>>` is the number of query vectors less ColBERT's MaxSim score.
-  `proven_maxsim(doc, query)` gives the score itself. The four operator families of sets take both operators as
-  strategy 3; the 0.2.0 to 0.3.0 update script adds them to indexes made before.
+  `proven_maxsim(doc, query)` gives the score itself. The four operator families of sets take an operator as
+  strategy 3 (Corrected 2026-12-22, P148: not both: a cosine class orders by `<<=>>`, an L2 class by `<<->>`); the 0.2.0 to 0.3.0 update script adds them to indexes made before.
 - The scan runs one ordered scan of the same index for each query vector (a stream) and scores each row it
   meets from the table, as the operator does (Fagin's threshold algorithm). It hands out a scored row once no
   row it has not scored can be nearer. With every list searched, the rows come out in the operator's exact
   order. `proven.probes` makes each stream search that many lists. `proven.maxsim_depth` caps each stream's
   rows; a scan that runs out of rows met before its LIMIT reads each stream twice as deep, so a capped scan
-  still returns as many rows as the LIMIT asks. At most 1,024 query vectors; an expression index cannot order
+  still returns as many rows as the LIMIT asks (Corrected 2026-12-22, P148: it could return far fewer, 3 of 20 in one
+  test). At most 1,024 query vectors; an expression index cannot order
   by a set; the scan needs an MVCC snapshot.
 - `proven.recall` has no effect: an index of sets has no recall table, so the streams search every list. A
   user must pick `proven.probes`.
 
 **Correctness.** `tests/once.py` X81 passes on Postgres 18.7 and 17.12 with the final library: 240 queries
 (both operators, vector and halfvec, filters, `<<=>> < bound`, rescans in a LATERAL join, rows written by
-this and other transactions) in the sequential scan's order with 0 differences; one query vector gives the
+this and other transactions) in the sequential scan's order with 0 differences (Corrected 2026-12-22, P148: the 240 are 40
+query sets by 2 operators and 3 LIMITs; the filters, bounds, rescans and writes are other, smaller checks); one query vector gives the
 same order as `<=>`; `proven_maxsim` agrees with a Python computation to 1.3e-15; a depth of 5 still gives 20
 rows in order; errors for 1,025 query vectors and for a wrong dimension; an empty query set gives no rows; a
 SERIALIZABLE scan returns its 20 rows.
@@ -13821,7 +13823,10 @@ a 223 MB cache file), 28.9 s at its default 12,577 lists. VectorChord 28.6 s, 30
   0.984 at 13.3 ms and 218 q/s.
 - *Recall 0.99 and above:* pg_proven at probes 2 gives 0.996 at 16.5 ms and 180 q/s. Qdrant gives 0.993 at
   19.1 ms and 195 q/s (hnsw_ef 256), and 0.997 at 33.6 ms and 114 q/s (hnsw_ef 512).
-- *Recall 1.000:* pg_proven at probes 4 takes 20.9 ms. Qdrant's exact search takes 296 ms.
+- *Recall 1.000:* pg_proven at probes 4 takes 20.9 ms. Qdrant's exact search takes 296 ms. (Corrected 2026-12-22, P148: this sets
+  an approximate search beside an exact one. Exact against exact it is 2,025 ms against 296.)
+- *Server CPU a query, 4 clients* (left out here at first, Corrected 2026-12-22, P148; in log.tsv from the start): pg_proven
+  17.6, 21.4 and 30.0 ms at probes 1, 2 and 4; Qdrant 7.3, 11.6, 18.4 and 32.7 ms at hnsw_ef 64 to 512.
 - *Against VectorChord,* the other Postgres extension: its best setting gave 0.916 at 616 ms. pg_proven gives
   0.996 at 16.5 ms. With `maxsim_refine` 0 (its default) VectorChord returned rows in no score order: recall
   0.000 at probes 10, 20 and 40, 44 to 165 ms. For one query, the ids were 0, 2, 7, 15, 32, 65, 131, 260, 522,
@@ -13835,7 +13840,9 @@ a 223 MB cache file), 28.9 s at its default 12,577 lists. VectorChord 28.6 s, 30
   the streams is not the cause. Doubling instead of four times made it worse (q29: 601 ms, 23,900 lists; the
   median did not change) and was not kept. This is open.
 - *Exact search:* with every list, each of the 32 streams reads all 3,000 lists (about 99,000 lists a query),
-  2.0 s a query, against 296 ms for Qdrant's exact scan. Use `proven.probes` for MaxSim.
+  2.0 s a query, against 296 ms for Qdrant's exact scan. Use `proven.probes` for MaxSim. (Corrected 2026-12-22, P148: a
+  sequential scan is faster than this, 1.2 to 1.4 s, and nobody had timed it. The planner priced 32 streams as one
+  search, and so took the slower plan.)
 
 **What the tuning found** (20 queries each unless stated):
 - *Rows a stream's first search prepares* (`STREAM_ROWS`): from 10 (the default for a scan with no LIMIT), each
@@ -13914,7 +13921,9 @@ of each library alternated; server CPU a query from `/proc` schedstat; medians, 
 | 1 in 100, 3,072 lists | 808 (802, 808, 851) | 791 (692, 791, 832) | 748 | 673 |
 
 Under 1 in 10,000, the checked index now costs what the unchecked one does (199 against 203 µs), about 50 µs
-(20%) less than before. Under 1 in 1,000 and 1 in 100 the host's noise (the unchecked control moved 30 to 75
+(20%) less than before. (Corrected 2026-12-22, P148: most of that is the host. The unchecked index, which the change does not touch,
+fell from 243 to 203 µs between the same blocks. Checked less unchecked went from +8 to -4 µs, so the change took
+about 12 µs, 5%. The raw rows were not in log.tsv; they are now, as `ab232`.) Under 1 in 1,000 and 1 in 100 the host's noise (the unchecked control moved 30 to 75
 µs between blocks) hides most of the change. A profile of the new library under 1 in 1,000 has no
 `check::folded` in its top 30 symbols. What checks remain there: the rows read one at a time past the second
 level (`check::unit::go`, 4.7%) and the sums that the scan kernels add as they load (`next_level_vnni` 4.2%
@@ -13974,7 +13983,8 @@ So, on this host, with the vectors in TOAST:
   0.58 ms against 0.9748 at 0.57 to 0.68); near 0.989 the ranges overlap; above 0.993 proven costs less
   (13% at the midpoints) and finds more (0.9946 at 0.74 to 0.78 against 0.9932 at 0.81 to 0.92).
 - One client waits less with proven under every filter, and 8 clients get more queries a second (under 1 in
-  1,000, 6,363 to 6,964 against 4,164 to 6,547), as before: Qdrant's Python client used 0.23 to 0.41 ms of
+  1,000, 6,363 to 6,964 against 4,164 to 6,547), as before (Corrected 2026-12-22, P148: not under 1 in 1,000, where both
+  ranges overlap: one client waited 0.37 to 0.58 ms against 0.48 to 0.84): Qdrant's Python client used 0.23 to 0.41 ms of
   CPU a query on the same 4 cores, psycopg 0.07 to 0.13.
 
 **Where proven's CPU goes now under 1 in 1,000** (`perf`, one backend, library 9e0845da, 0.467 ms a query in
@@ -14166,7 +14176,8 @@ A fold copies a sound section and makes a damaged one again from the f32 basis. 
 format 5 indexes with read checks get the section; PROVEN08 (no read checks) and format 4 do not change.
 Builds without this branch refuse PROVEN10 ("not a proven segment, or one from another format version"), so
 to go back from the branch, REINDEX each such index under the earlier build. (A standby on an earlier build
-does not refuse the index: it answers from a sequential scan. See P147.)
+does not refuse the index: it answers from a sequential scan. See P147. Corrected 2026-12-22, P148: only a standby without the
+index's cache file does. One with the file, as an ordinary base backup has, stops each search with this error.)
 
 **Trust.** A backend reads the copy only after it locks the section's pages in memory (mlock, counted with
 the basis under pg_proven's 32 MB cap and RLIMIT_MEMLOCK) and checks the section's CRC and that its scales
@@ -14327,11 +14338,14 @@ streaming standby of this build and then as the primary after a rollback; Postgr
 
 | | default options | `int16_basis = true` |
 |---|---|---|
-| standby on the earlier build | exact, by the index | exact, but by a sequential scan |
+| standby on the earlier build | exact, by the index | exact, but by a sequential scan (**Corrected 2026-12-22, P148: only if it has no cache file of the index; see below**) |
 | primary back on the earlier build | exact, by the index; inserts and folds work | each search by the index, and each insert into its table, gives an ERROR |
 | REINDEX under the earlier build | not needed | PROVEN09; exact again, by the index |
 | back on this build | exact | exact; a REINDEX writes PROVEN10 again |
 
+- **Corrected 2026-12-22, P148: the next point is wrong for most standbys.** V14 deleted the cache files from its base backup.
+  `pg_basebackup` copies them. A standby that has the file stops each search of that index with an ERROR, for as
+  long as the file stays, and nobody can REINDEX on a standby. V14 now tests both.
 - P146 said, from the code alone, that builds without the branch refuse the index. For a standby that is not what
   a user sees: the standby cannot make the cache from the model it replicates ("a model's kind of read checks is
   unknown"), so its planner leaves the index out, and the table answers. Its worker logs the failure and tries
@@ -14426,7 +14440,8 @@ old check passed only while autovacuum had not analyzed the table.
 
 **What is left as a cost, with the option on.** 0.8 MB more in the cache and the same more locked memory in each
 backend that uses it; 0.2 to 0.7 more rows rechecked a query (P146); a standby on an earlier build falls back to
-sequential scans, and a rollback needs a RESET and a REINDEX. With the option off: none found. Only 200 and 768
+sequential scans (Corrected 2026-12-22, P148: or gives an ERROR at each search, if it has the cache file), and a rollback needs a RESET and
+a REINDEX. With the option off: none found. Only 200 and 768
 dimensions were measured, and only on this x86 machine.
 
 **State.** Merged on 2026-12-22, on the user's word, by fast-forward: the session branches of proven and pg_proven

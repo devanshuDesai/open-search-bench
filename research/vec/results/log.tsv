@@ -16087,3 +16087,75 @@ levels=128,128,256,256	clip=4	k=10	probe=316/316	recall=1.0000	identical=20/20	m
 2026-12-22T05:20:00	merged_smoke	cohere_1m	index=cohere_1m_proven_nc	queries=5	equal_to_seqscan=5	build=4be5a6da	commit=d788202
 2026-12-22T05:20:00	merged_smoke	cohere_1m_s	index=cohere_1m_s_proven	queries=5	equal_to_seqscan=5	build=4be5a6da	commit=d788202
 2026-12-22T05:20:00	merged_smoke	glove_1m_h	index=glove_1m_h_proven	queries=5	equal_to_seqscan=5	build=4be5a6da	commit=d788202
+2026-12-19T00:45:00	ab232	cohere_1m	index=cohere_1m_proven	keep=10000	probes=0	cpu_us=199.2	wall_us=251.9	locked_kB=1540	build=2e130afb	block=1
+2026-12-19T00:45:00	ab232	cohere_1m	index=cohere_1m_proven_nc	keep=10000	probes=0	cpu_us=196.8	wall_us=245.3	locked_kB=0	build=2e130afb	block=1
+2026-12-19T00:45:00	ab232	cohere_1m	index=cohere_1m_proven	keep=1000	probes=0	cpu_us=443.9	wall_us=513.3	locked_kB=1540	build=2e130afb	block=1
+2026-12-19T00:45:00	ab232	cohere_1m	index=cohere_1m_proven_nc	keep=1000	probes=0	cpu_us=315.7	wall_us=381.8	locked_kB=0	build=2e130afb	block=1
+2026-12-19T00:45:00	ab232	cohere_1m	index=cohere_1m_proven	keep=100	probes=3072	cpu_us=691.6	wall_us=786.6	locked_kB=1540	build=2e130afb	block=1
+2026-12-19T00:45:00	ab232	cohere_1m	index=cohere_1m_proven_nc	keep=100	probes=3072	cpu_us=585.1	wall_us=659.2	locked_kB=0	build=2e130afb	block=1
+2026-12-19T00:45:00	ab232	cohere_1m	index=cohere_1m_proven	keep=10000	probes=0	cpu_us=241.6	wall_us=300.0	locked_kB=0	build=7e38d750	block=2
+2026-12-19T00:45:00	ab232	cohere_1m	index=cohere_1m_proven_nc	keep=10000	probes=0	cpu_us=243.0	wall_us=308.2	locked_kB=0	build=7e38d750	block=2
+2026-12-19T00:45:00	ab232	cohere_1m	index=cohere_1m_proven	keep=1000	probes=0	cpu_us=397.1	wall_us=465.6	locked_kB=0	build=7e38d750	block=2
+2026-12-19T00:45:00	ab232	cohere_1m	index=cohere_1m_proven_nc	keep=1000	probes=0	cpu_us=376.2	wall_us=436.1	locked_kB=0	build=7e38d750	block=2
+2026-12-19T00:45:00	ab232	cohere_1m	index=cohere_1m_proven	keep=100	probes=3072	cpu_us=802.3	wall_us=872.3	locked_kB=0	build=7e38d750	block=2
+2026-12-19T00:45:00	ab232	cohere_1m	index=cohere_1m_proven_nc	keep=100	probes=3072	cpu_us=747.8	wall_us=825.4	locked_kB=0	build=7e38d750	block=2
+2026-12-19T00:45:00	ab232	cohere_1m	index=cohere_1m_proven	keep=10000	probes=0	cpu_us=250.9	wall_us=309.4	locked_kB=0	build=7e38d750	block=3
+2026-12-19T00:45:00	ab232	cohere_1m	index=cohere_1m_proven_nc	keep=10000	probes=0	cpu_us=255.3	wall_us=312.4	locked_kB=0	build=7e38d750	block=3
+2026-12-19T00:45:00	ab232	cohere_1m	index=cohere_1m_proven	keep=1000	probes=0	cpu_us=454.2	wall_us=527.1	locked_kB=0	build=7e38d750	block=3
+2026-12-19T00:45:00	ab232	cohere_1m	index=cohere_1m_proven_nc	keep=1000	probes=0	cpu_us=368.7	wall_us=430.5	locked_kB=0	build=7e38d750	block=3
+2026-12-19T00:45:00	ab232	cohere_1m	index=cohere_1m_proven	keep=100	probes=3072	cpu_us=808.3	wall_us=884.0	locked_kB=0	build=7e38d750	block=3
+2026-12-19T00:45:00	ab232	cohere_1m	index=cohere_1m_proven_nc	keep=100	probes=3072	cpu_us=701.3	wall_us=768.3	locked_kB=0	build=7e38d750	block=3
+2026-12-19T00:45:00	ab232	cohere_1m	index=cohere_1m_proven	keep=10000	probes=0	cpu_us=203.3	wall_us=257.7	locked_kB=1540	build=2e130afb	block=4
+2026-12-19T00:45:00	ab232	cohere_1m	index=cohere_1m_proven_nc	keep=10000	probes=0	cpu_us=244.2	wall_us=302.4	locked_kB=0	build=2e130afb	block=4
+2026-12-19T00:45:00	ab232	cohere_1m	index=cohere_1m_proven	keep=1000	probes=0	cpu_us=439.4	wall_us=500.1	locked_kB=1540	build=2e130afb	block=4
+2026-12-19T00:45:00	ab232	cohere_1m	index=cohere_1m_proven_nc	keep=1000	probes=0	cpu_us=433.6	wall_us=508.7	locked_kB=0	build=2e130afb	block=4
+2026-12-19T00:45:00	ab232	cohere_1m	index=cohere_1m_proven	keep=100	probes=3072	cpu_us=831.9	wall_us=914.9	locked_kB=1540	build=2e130afb	block=4
+2026-12-19T00:45:00	ab232	cohere_1m	index=cohere_1m_proven_nc	keep=100	probes=3072	cpu_us=835.8	wall_us=920.6	locked_kB=0	build=2e130afb	block=4
+2026-12-19T00:45:00	ab232	cohere_1m	index=cohere_1m_proven	keep=10000	probes=0	cpu_us=199.1	wall_us=250.7	locked_kB=1540	build=2e130afb	block=5
+2026-12-19T00:45:00	ab232	cohere_1m	index=cohere_1m_proven_nc	keep=10000	probes=0	cpu_us=203.2	wall_us=257.6	locked_kB=0	build=2e130afb	block=5
+2026-12-19T00:45:00	ab232	cohere_1m	index=cohere_1m_proven	keep=1000	probes=0	cpu_us=342.2	wall_us=408.2	locked_kB=1540	build=2e130afb	block=5
+2026-12-19T00:45:00	ab232	cohere_1m	index=cohere_1m_proven_nc	keep=1000	probes=0	cpu_us=347.3	wall_us=416.6	locked_kB=0	build=2e130afb	block=5
+2026-12-19T00:45:00	ab232	cohere_1m	index=cohere_1m_proven	keep=100	probes=3072	cpu_us=790.7	wall_us=882.9	locked_kB=1540	build=2e130afb	block=5
+2026-12-19T00:45:00	ab232	cohere_1m	index=cohere_1m_proven_nc	keep=100	probes=3072	cpu_us=672.6	wall_us=753.8	locked_kB=0	build=2e130afb	block=5
+2026-12-19T00:45:00	ab232	cohere_1m	index=cohere_1m_proven	keep=10000	probes=0	cpu_us=329.6	wall_us=399.7	locked_kB=0	build=7e38d750	block=6
+2026-12-19T00:45:00	ab232	cohere_1m	index=cohere_1m_proven_nc	keep=10000	probes=0	cpu_us=204.9	wall_us=254.0	locked_kB=0	build=7e38d750	block=6
+2026-12-19T00:45:00	ab232	cohere_1m	index=cohere_1m_proven	keep=1000	probes=0	cpu_us=544.2	wall_us=620.5	locked_kB=0	build=7e38d750	block=6
+2026-12-19T00:45:00	ab232	cohere_1m	index=cohere_1m_proven_nc	keep=1000	probes=0	cpu_us=420.7	wall_us=505.7	locked_kB=0	build=7e38d750	block=6
+2026-12-19T00:45:00	ab232	cohere_1m	index=cohere_1m_proven	keep=100	probes=3072	cpu_us=850.9	wall_us=943.9	locked_kB=0	build=7e38d750	block=6
+2026-12-19T00:45:00	ab232	cohere_1m	index=cohere_1m_proven_nc	keep=100	probes=3072	cpu_us=847.6	wall_us=954.6	locked_kB=0	build=7e38d750	block=6
+2026-12-22T10:37:07	maxsim_plan	maxsim-25k	engine=proven	library=4be5a6da	docs=3000	query_vectors=1	k=10	index_ms=25.1	index_cost=1	seq_ms=46.7	seq_cost=122	parallel_ms=42.1	default_ms=20.9	default_plan=Index Scan
+2026-12-22T10:37:07	maxsim_plan	maxsim-25k	engine=proven	library=4be5a6da	docs=3000	query_vectors=2	k=10	index_ms=42.6	index_cost=1	seq_ms=64.0	seq_cost=122	parallel_ms=64.6	default_ms=61.8	default_plan=Index Scan
+2026-12-22T10:37:07	maxsim_plan	maxsim-25k	engine=proven	library=4be5a6da	docs=3000	query_vectors=4	k=10	index_ms=104.3	index_cost=1	seq_ms=62.3	seq_cost=122	parallel_ms=56.5	default_ms=68.6	default_plan=Index Scan
+2026-12-22T10:37:07	maxsim_plan	maxsim-25k	engine=proven	library=4be5a6da	docs=3000	query_vectors=8	k=10	index_ms=191.5	index_cost=1	seq_ms=95.1	seq_cost=122	parallel_ms=96.3	default_ms=203.2	default_plan=Index Scan
+2026-12-22T10:37:07	maxsim_plan	maxsim-25k	engine=proven	library=4be5a6da	docs=3000	query_vectors=16	k=10	index_ms=364.1	index_cost=1	seq_ms=143.7	seq_cost=122	parallel_ms=132.7	default_ms=277.9	default_plan=Index Scan
+2026-12-22T10:37:07	maxsim_plan	maxsim-25k	engine=proven	library=4be5a6da	docs=3000	query_vectors=32	k=10	index_ms=597.8	index_cost=1	seq_ms=160.8	seq_cost=122	parallel_ms=149.6	default_ms=613.1	default_plan=Index Scan
+2026-12-22T10:37:07	maxsim_plan	maxsim-25k	engine=proven	library=4be5a6da	docs=25000	query_vectors=1	k=10	index_ms=80.4	index_cost=2	seq_ms=536.7	seq_cost=1013	parallel_ms=545.4	default_ms=107.5	default_plan=Index Scan
+2026-12-22T10:37:07	maxsim_plan	maxsim-25k	engine=proven	library=4be5a6da	docs=25000	query_vectors=2	k=10	index_ms=334.3	index_cost=2	seq_ms=401.1	seq_cost=1013	parallel_ms=388.8	default_ms=343.1	default_plan=Index Scan
+2026-12-22T10:37:07	maxsim_plan	maxsim-25k	engine=proven	library=4be5a6da	docs=25000	query_vectors=4	k=10	index_ms=402.7	index_cost=2	seq_ms=435.7	seq_cost=1013	parallel_ms=440.3	default_ms=472.3	default_plan=Index Scan
+2026-12-22T10:37:07	maxsim_plan	maxsim-25k	engine=proven	library=4be5a6da	docs=25000	query_vectors=8	k=10	index_ms=1189.4	index_cost=2	seq_ms=656.4	seq_cost=1013	parallel_ms=530.6	default_ms=796.2	default_plan=Index Scan
+2026-12-22T10:37:07	maxsim_plan	maxsim-25k	engine=proven	library=4be5a6da	docs=25000	query_vectors=16	k=10	index_ms=1517.5	index_cost=2	seq_ms=804.9	seq_cost=1013	parallel_ms=685.1	default_ms=1325.2	default_plan=Index Scan
+2026-12-22T10:37:07	maxsim_plan	maxsim-25k	engine=proven	library=4be5a6da	docs=25000	query_vectors=32	k=10	index_ms=2293.1	index_cost=2	seq_ms=1239.3	seq_cost=1013	parallel_ms=1407.7	default_ms=2242.2	default_plan=Index Scan
+2026-12-22T11:52:33	maxsim_plan	maxsim-25k	engine=proven	library=541ec195	docs=3000	query_vectors=1	k=10	index_ms=25.1	index_cost=20189	seq_ms=51.5	seq_cost=43260	parallel_ms=50.8	default_ms=24.4	default_plan=Index Scan
+2026-12-22T11:52:33	maxsim_plan	maxsim-25k	engine=proven	library=541ec195	docs=3000	query_vectors=2	k=10	index_ms=49.0	index_cost=39065	seq_ms=56.1	seq_cost=45857	parallel_ms=57.0	default_ms=54.4	default_plan=Index Scan
+2026-12-22T11:52:33	maxsim_plan	maxsim-25k	engine=proven	library=541ec195	docs=3000	query_vectors=4	k=10	index_ms=86.8	index_cost=76819	seq_ms=63.9	seq_cost=51049	parallel_ms=64.3	default_ms=63.9	default_plan=Seq Scan
+2026-12-22T11:52:33	maxsim_plan	maxsim-25k	engine=proven	library=541ec195	docs=3000	query_vectors=8	k=10	index_ms=183.8	index_cost=152326	seq_ms=80.3	seq_cost=61435	parallel_ms=79.7	default_ms=78.3	default_plan=Seq Scan
+2026-12-22T11:52:33	maxsim_plan	maxsim-25k	engine=proven	library=541ec195	docs=3000	query_vectors=16	k=10	index_ms=354.7	index_cost=303341	seq_ms=115.8	seq_cost=82205	parallel_ms=114.5	default_ms=114.5	default_plan=Seq Scan
+2026-12-22T11:52:33	maxsim_plan	maxsim-25k	engine=proven	library=541ec195	docs=3000	query_vectors=32	k=10	index_ms=513.6	index_cost=605370	seq_ms=168.1	seq_cost=123747	parallel_ms=208.4	default_ms=216.6	default_plan=Seq Scan
+2026-12-22T11:52:33	maxsim_plan	maxsim-25k	engine=proven	library=541ec195	docs=25000	query_vectors=1	k=10	index_ms=103.9	index_cost=74823	seq_ms=495.6	seq_cost=345958	parallel_ms=489.5	default_ms=67.6	default_plan=Index Scan
+2026-12-22T11:52:33	maxsim_plan	maxsim-25k	engine=proven	library=541ec195	docs=25000	query_vectors=2	k=10	index_ms=387.5	index_cost=148390	seq_ms=385.4	seq_cost=367362	parallel_ms=394.8	default_ms=351.4	default_plan=Index Scan
+2026-12-22T11:52:33	maxsim_plan	maxsim-25k	engine=proven	library=541ec195	docs=25000	query_vectors=4	k=10	index_ms=391.7	index_cost=295522	seq_ms=430.3	seq_cost=410170	parallel_ms=398.3	default_ms=526.0	default_plan=Index Scan
+2026-12-22T11:52:33	maxsim_plan	maxsim-25k	engine=proven	library=541ec195	docs=25000	query_vectors=8	k=10	index_ms=1084.1	index_cost=589786	seq_ms=531.9	seq_cost=495786	parallel_ms=514.6	default_ms=565.4	default_plan=Seq Scan
+2026-12-22T11:52:33	maxsim_plan	maxsim-25k	engine=proven	library=541ec195	docs=25000	query_vectors=16	k=10	index_ms=1826.7	index_cost=1178315	seq_ms=756.1	seq_cost=667019	parallel_ms=808.8	default_ms=753.7	default_plan=Seq Scan
+2026-12-22T11:52:33	maxsim_plan	maxsim-25k	engine=proven	library=541ec195	docs=25000	query_vectors=32	k=10	index_ms=2746.4	index_cost=2355373	seq_ms=1440.0	seq_cost=1009484	parallel_ms=1490.3	default_ms=1493.2	default_plan=Seq Scan
+2026-12-22T11:54:57	maxsim_parallel	maxsim-25k	engine=proven	library=541ec195	docs=25000	query_vectors=1	k=10	seq_ms=435	seq_3_workers_ms=122	planner=Index
+2026-12-22T11:54:57	maxsim_parallel	maxsim-25k	engine=proven	library=541ec195	docs=25000	query_vectors=2	k=10	seq_ms=468	seq_3_workers_ms=125	planner=Parallel Seq
+2026-12-22T11:54:57	maxsim_parallel	maxsim-25k	engine=proven	library=541ec195	docs=25000	query_vectors=4	k=10	seq_ms=534	seq_3_workers_ms=132	planner=Parallel Seq
+2026-12-22T11:54:57	maxsim_parallel	maxsim-25k	engine=proven	library=541ec195	docs=25000	query_vectors=8	k=10	seq_ms=592	seq_3_workers_ms=167	planner=Parallel Seq
+2026-12-22T11:54:57	maxsim_parallel	maxsim-25k	engine=proven	library=541ec195	docs=25000	query_vectors=16	k=10	seq_ms=711	seq_3_workers_ms=247	planner=Parallel Seq
+2026-12-22T11:54:57	maxsim_parallel	maxsim-25k	engine=proven	library=541ec195	docs=25000	query_vectors=32	k=10	seq_ms=1517	seq_3_workers_ms=371	planner=Parallel Seq
+2026-12-22T11:48:31	maxsim_ab	maxsim-25k	engine=proven	library=541ec195	run=alone1	k=10	forced=index	nq=60 (exact: 12, 6, 3)	p1_1v_ms=4.9	p1_8v_ms=15.9	p1_32v_ms=23.9	p1_32v_recall=0.982	p4_1v_ms=1.7	p4_8v_ms=23.1	p4_32v_ms=35.9	p4_32v_recall=1.000	p16_1v_ms=1.9	p16_8v_ms=33.4	p16_32v_ms=52.2	p16_32v_recall=1.000	exact_1v_ms=91.8	exact_4v_ms=591.6	exact_32v_ms=3380.4
+2026-12-22T11:48:31	maxsim_ab	maxsim-25k	engine=proven	library=541ec195	run=alone2	k=10	forced=index	nq=60 (exact: 12, 6, 3)	p1_1v_ms=1.5	p1_8v_ms=10.1	p1_32v_ms=21.2	p1_32v_recall=0.982	p4_1v_ms=1.7	p4_8v_ms=20.7	p4_32v_ms=36.2	p4_32v_recall=1.000	p16_1v_ms=1.9	p16_8v_ms=28.5	p16_32v_ms=45.2	p16_32v_recall=1.000	exact_1v_ms=78.0	exact_4v_ms=526.5	exact_32v_ms=2364.3
+2026-12-22T11:50:34	maxsim_ab	maxsim-25k	engine=proven	library=4be5a6da	run=in turn1	k=10	forced=index	nq=60 (exact: 12, 6, 3)	p1_1v_ms=1.7	p1_8v_ms=11.9	p1_32v_ms=24.4	p1_32v_recall=0.982	p4_1v_ms=1.7	p4_8v_ms=21.7	p4_32v_ms=28.0	p4_32v_recall=1.000	p16_1v_ms=1.9	p16_8v_ms=30.1	p16_32v_ms=45.9	p16_32v_recall=1.000	exact_1v_ms=86.8	exact_4v_ms=522.6	exact_32v_ms=2388.4
+2026-12-22T11:50:34	maxsim_ab	maxsim-25k	engine=proven	library=541ec195	run=in turn2	k=10	forced=index	nq=60 (exact: 12, 6, 3)	p1_1v_ms=1.7	p1_8v_ms=10.7	p1_32v_ms=22.4	p1_32v_recall=0.982	p4_1v_ms=1.7	p4_8v_ms=22.2	p4_32v_ms=31.6	p4_32v_recall=1.000	p16_1v_ms=1.9	p16_8v_ms=29.0	p16_32v_ms=41.5	p16_32v_recall=1.000	exact_1v_ms=74.4	exact_4v_ms=431.4	exact_32v_ms=2668.8
+2026-12-22T11:50:34	maxsim_ab	maxsim-25k	engine=proven	library=4be5a6da	run=in turn3	k=10	forced=index	nq=60 (exact: 12, 6, 3)	p1_1v_ms=1.4	p1_8v_ms=12.3	p1_32v_ms=24.5	p1_32v_recall=0.982	p4_1v_ms=1.3	p4_8v_ms=19.9	p4_32v_ms=34.2	p4_32v_recall=1.000	p16_1v_ms=1.8	p16_8v_ms=31.8	p16_32v_ms=48.2	p16_32v_recall=1.000	exact_1v_ms=62.1	exact_4v_ms=409.8	exact_32v_ms=1994.9
+2026-12-22T11:50:34	maxsim_ab	maxsim-25k	engine=proven	library=541ec195	run=in turn4	k=10	forced=index	nq=60 (exact: 12, 6, 3)	p1_1v_ms=1.4	p1_8v_ms=10.3	p1_32v_ms=24.2	p1_32v_recall=0.982	p4_1v_ms=1.6	p4_8v_ms=16.8	p4_32v_ms=31.6	p4_32v_recall=1.000	p16_1v_ms=2.0	p16_8v_ms=31.2	p16_32v_ms=49.8	p16_32v_recall=1.000	exact_1v_ms=91.9	exact_4v_ms=403.4	exact_32v_ms=3237.7
