@@ -63,27 +63,29 @@ with psycopg.connect(DSN, autocommit=True) as c:
             for label, settings in ENGINES[e][1]:
                 if (label != only) if only else (label not in SETTINGS[e]):
                     continue
-                for s in settings:
-                    c.execute(s.replace("SET ", "SET LOCAL ", 1))
-                query = f"SELECT id FROM {t} ORDER BY embedding <=> %s LIMIT 10"
-                half = nq // 2
-                if recall_only:
-                    for qi in range(nq):  # once untimed, so the pages are in memory; recall does not depend on it
-                        cur.execute(query, (ds.queries[qi],), prepare=True).fetchall()
-                    found = [[r[0] for r in cur.execute(query, (ds.queries[qi],), prepare=True).fetchall()] for qi in range(nq)]
-                    log("pg_recall", ds.name, engine=e, setting=label, recall=f"{recall(found, ds.gt[:nq]):.4f}",
-                        recall_test=f"{recall(found[half:], ds.gt[half:nq]):.4f}", nq=nq)
-                    continue
-                found, counts, skipped = [], {k: 0 for k in "ihtx"}, 0
-                for qi in range(nq):
-                    skipped += c.execute("SELECT buffers_skipped FROM pg_buffercache_evict_all()").fetchone()[0]
-                    found.append([r[0] for r in cur.execute(query, (ds.queries[qi],), prepare=True).fetchall()])
-                    pages = c.execute("SELECT relfilenode::oid, relblocknumber FROM pg_buffercache WHERE reldatabase = %s AND relforknumber = 0 "
-                                      "AND relfilenode::oid = ANY(%s)", (db, list(rels))).fetchall()
-                    for f, _ in pages:
-                        counts[rels[f]] += 1
-                    out.write(f"{e} {label} {qi} " + " ".join(f"{rels[f]}{b}" for f, b in pages) + "\n")
-                log("pg_pages", ds.name, engine=e, setting=label, recall=f"{recall(found, ds.gt[:nq]):.4f}",
-                    recall_test=f"{recall(found[half:], ds.gt[half:nq]):.4f}", nq=nq, skipped=skipped,
-                    **{f"{name}_pages": f"{counts[k] / nq:.1f}" for k, name in zip("ihtx", ("index", "table", "toast", "toast_index"))})
-                out.flush()
+                # a savepoint: this label's SET LOCALs end with it, so none carries into the next label
+                with c.transaction(force_rollback=True):
+                    for s in settings:
+                        c.execute(s.replace("SET ", "SET LOCAL ", 1))
+                    query = f"SELECT id FROM {t} ORDER BY embedding <=> %s LIMIT 10"
+                    half = nq // 2
+                    if recall_only:
+                        for qi in range(nq):  # once untimed, so the pages are in memory; recall does not depend on it
+                            cur.execute(query, (ds.queries[qi],), prepare=True).fetchall()
+                        found = [[r[0] for r in cur.execute(query, (ds.queries[qi],), prepare=True).fetchall()] for qi in range(nq)]
+                        log("pg_recall", ds.name, engine=e, setting=label, recall=f"{recall(found, ds.gt[:nq]):.4f}",
+                            recall_test=f"{recall(found[half:], ds.gt[half:nq]):.4f}", nq=nq)
+                        continue
+                    found, counts, skipped = [], {k: 0 for k in "ihtx"}, 0
+                    for qi in range(nq):
+                        skipped += c.execute("SELECT buffers_skipped FROM pg_buffercache_evict_all()").fetchone()[0]
+                        found.append([r[0] for r in cur.execute(query, (ds.queries[qi],), prepare=True).fetchall()])
+                        pages = c.execute("SELECT relfilenode::oid, relblocknumber FROM pg_buffercache WHERE reldatabase = %s AND relforknumber = 0 "
+                                          "AND relfilenode::oid = ANY(%s)", (db, list(rels))).fetchall()
+                        for f, _ in pages:
+                            counts[rels[f]] += 1
+                        out.write(f"{e} {label} {qi} " + " ".join(f"{rels[f]}{b}" for f, b in pages) + "\n")
+                    log("pg_pages", ds.name, engine=e, setting=label, recall=f"{recall(found, ds.gt[:nq]):.4f}",
+                        recall_test=f"{recall(found[half:], ds.gt[half:nq]):.4f}", nq=nq, skipped=skipped,
+                        **{f"{name}_pages": f"{counts[k] / nq:.1f}" for k, name in zip("ihtx", ("index", "table", "toast", "toast_index"))})
+                    out.flush()
