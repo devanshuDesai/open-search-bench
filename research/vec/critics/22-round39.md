@@ -407,6 +407,7 @@ I only read. I ran no server, build or test. "CONFIRMED" means the text, the tes
 ### B. Objections no document answers, ranked
 
 **B1. "Your own test crash-restarted the server on 18 December and you do not know why."**
+- *Answered 2026-12-22 (JOURNAL P149): a fault of ours, found and fixed in pg_proven `a6102ba`.*
 - Why: a crash restart ends every session.
 - Evidence: P143 (13769) says W2 crashed the server while fold workers were being terminated, and the log was lost. P144 says it is "still open". P143 promised ten more runs "in the next entry"; P144 does not report them. REPORT and README say nothing.
 - Test: loop W2 part (a) at least 200 times on smaller tables, on an assertions build, keeping logs and cores. Put the open fault in REPORT now.

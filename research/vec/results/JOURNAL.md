@@ -14534,6 +14534,7 @@ no LIMIT in reach (K1), a list not searched (K4), and a depth set by hand (K5, n
 - The fuzzer, 15 minutes on 18: 7,387 checks, no wrong exact row, no unexpected error; K1 3, K4 4, K5 5, A2 22, A4 26 comparisons.
 
 **What stays open.**
+- *The crash restart of 18 December* (added 2026-12-22): found and fixed, P149.
 - *Real ColBERT vectors.* Our corpus is made from word vectors, and its 10th and 11th documents differ by 0.085 on
   average, an easy cut. Real data can need more lists. Hugging Face is not reachable from this machine.
 - *The int16 option on ARM* and on an x86 machine with AVX2 only: not run on such hardware.
@@ -14541,3 +14542,88 @@ no LIMIT in reach (K1), a list not searched (K4), and a depth set by hand (K5, n
 - *Qdrant's margins* in P144 rest on two blocks a cell.
 - A rollback to a library without `proven_sets_support` stops each MaxSim query of an install made with this SQL. The
   README says so.
+
+## P149. The crash restart of 18 December: a fault of ours, found and fixed (2026-12-22)
+
+P148 left one thing without an answer. On 18 December one run of once.py W2 on Postgres 18 ended in a crash restart of the
+server while the test ended fold workers at random points. Red team round 39 ranked it first (B1): a crash restart ends every
+session. It was a fault in our code. It is fixed in proven `5a92a96` and pg_proven `a6102ba`.
+
+**First, a build with Postgres's internal checks** (18.7, `--enable-cassert`, pg_proven `517c772`). Ten once.py tests, 15 checks
+(W2, V12 to V16, X62, X81 to X83), passed, and check.sql ran to its end. No assertion failed. So the fault was not one these
+checks can see.
+
+**Then more terminations.** After a fold worker is terminated, an index waits 60 s before it starts the next one, so W2 ends few
+workers. A test-only copy of the library waits 0 s. `killstorm.py` (scratch) runs two tables, four writers and a killer, 100
+workers a round, each ended 0 to 100 ms after it is seen, and compares answers each round. The server crashed after about 15
+workers. The log:
+
+    thread '<unnamed>' panicked at src/fold.rs:129:14: postgres FFI may not be called from multiple threads
+    fatal runtime error: failed to initiate panic, error 5, aborting
+    background worker "proven fold" (PID 4736) was terminated by signal 6: Aborted
+    terminating any other active server processes
+
+**The cause.** The core file shows it.
+1. The last step of a fold computes the read checks of the new segment, on several threads. It ran on the global pool of the
+   Rust library rayon, which starts its threads at the first use.
+2. All our other threads start with signals blocked. Those did not.
+3. The kernel gives a signal sent to a process to any thread that does not block it. While glibc starts a thread, it blocks
+   signals in the parent, so a SIGTERM that comes then goes to the new thread.
+4. That thread ran our SIGTERM handler. The handler called Postgres's `die` through a pgrx wrapper that checks the thread and
+   panics on any but the first.
+5. A panic in a signal handler aborts the process, and the postmaster then restarts every session.
+
+`pg_terminate_backend` on a fold worker could do this, and so could a fast shutdown. A configuration reload could do it to the
+rebuild and reindex workers by the same path (from the code, not seen). No committed row was at risk: Postgres recovers from its
+WAL. The log of 18 December was not kept, so we cannot prove that it was the same crash. The test, the worker, the moment and
+the result match.
+
+**Which builds.** The handler came on 7 December (`7a7eedf`), the parallel checks on 10 December (proven `e0599f9`). So
+pg_proven `798c198` to `517c772` have the fault. `main` does not: it has no fold worker.
+
+**A second effect.** A session that built or folded an index kept the pool's threads (one for each processor) until it ended,
+and they were not counted under the limits on build threads.
+
+**The fix.**
+- *Kernel.* `Fold::write_on` hands the parallel last step to its caller.
+- *Extension.* That step, and the same step of a build, run in a pool made for them, with signals blocked, that ends with the
+  step. Where the system gives no thread, the calling thread does the work alone.
+- *Handlers.* The workers' SIGTERM and SIGHUP handlers and the reindex worker's deadlock timer are now Postgres's own functions,
+  with no wrapper. If a signal reached another thread all the same, it would set a flag, and no more.
+
+**The proof.** The same storm, on copies that wait 0 s:
+
+| library | runs | workers ended | crashes | wrong answers |
+|---|---|---|---|---|
+| 517c772 | 7 | 372 | 7 of 7 runs, after 7, 9, 15, 18, 41, 88 and 194 | - |
+| the fix | 2 | 5,004 | 0 | 0 |
+
+Two of the seven seeds ran twice: their first runs stopped without a crash because the core files of the others had filled the
+disk.
+
+once.py X84 (new) reads every thread of every process of a server in `/proc` while folds, builds and a rebuild run. On 517c772,
+20 of 49 threads would take signals, and a session keeps 5 threads after its first build. Now 0 of 83, and 1. It also gives a
+session a limit of no new threads: two folds work and the answers are exact.
+
+**The tests.** All on the fixed build.
+- once.py: 310 checks passed on 18 and 304 on 17 (P3, P4 and X68 are skipped there). The tests ran three at a time. X12 on 17 and
+  P5 on 18 failed that way, because together the tests filled the disk ("No space left on device"). Each passed alone after.
+- check.sql ran to its end on both, exit 0, with no false line.
+- The fuzzer ran 15 minutes on 18: 9,328 checks, no wrong exact row. The 16 differences are the documented classes (K1, K4, K5).
+- The kept server logs show no crash but the ones the tests make themselves and the full disk's.
+- On Postgres with its internal checks, the fixed build passed 13 once.py tests, 21 checks (the ten above, X84, W1 and X63), and
+  check.sql to its end. No assertion failed.
+
+**All threads, seen from outside.** A sampler read the signal mask of every thread of every server while these tests ran. At
+first it reported 39 of 17,231 threads that would take signals. 36 of them came in tests that load an older library on purpose
+(V14, P3, P4): run again by themselves, those showed 20 of 64, and the tests that ran beside them none of 395. The other three were
+a fault of the sampler: Linux shows an empty mask for a thread that has just ended (`Threads: 0` in its status). With ended threads
+left out, a second run of check.sql on both versions, X84 six times and the tests of the three sightings gave 9,360 threads, none
+of which takes a signal. X84 read the masks the same way and is corrected too. It still fails on 517c772.
+
+**The cost.** Folds by hand of 300 rows into 100,000 (768 d), six runs of 23 folds a library in turn: medians 220 to 254 ms before,
+231 to 294 ms now. Five of the six pairs lie between 2% faster and 6% slower; one is 16% slower. The likely reason is that each fold
+now starts its threads. A fold in a worker always did. Builds: 5.7 to 7.7 s before, 5.9 to 7.4 s now.
+
+**What we had said, and was wrong.** On 22 December we told the user that four test loops had ended "thousands" of workers. They
+had ended 43.
