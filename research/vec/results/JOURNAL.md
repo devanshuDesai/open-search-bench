@@ -13668,6 +13668,7 @@ items, all about memory and the order of work. We confirmed each in the code and
   unchanged, and role b did not become a superuser. X79 (e) now counts the predicate's calls in the
   transaction; it passed on 17 and 18 (20,000 calls, `search_path` unchanged).
 - `sql/check.sql` ran to its end on 18 (with and without the preload library) and on 17, with no false line.
+  **Corrected 2026-12-22 (P147): wrong. It stopped at line 830 of 2,668 on each, at a check that met this entry's new limit on a `vquery`'s length; the rest did not run.**
 - The fuzzer ran 15 minutes on 115 tables: 11,125 comparisons, 6,393 of them judged by the exact rule. It
   saved 5 failures: 4 of the known class K4 (an approximate scan under a LIMIT returns fewer rows than qualify),
   and 1 "wrong rows" case at `proven.recall` 0.9, judged by the exact rule because its plan used only proven
@@ -13770,7 +13771,7 @@ SERIALIZABLE scan returns its 20 rows.
   Four more runs with the logs kept passed, and ten more are running (see the next entry). MaxSim code
   runs in none of W2's steps.
 - check.sql on 18 with and without the preload library, and on 17: no false lines (the five ERROR lines are
-  the script's expected ones).
+  the script's expected ones). **Corrected 2026-12-22 (P147): the fifth was not expected. It stopped the script at line 830 of 2,668.**
 - The fuzzer, 15 minutes on 18: only known classes (A2, A4, K1, K4; 43 comparisons), no unexpected errors.
 
 **Data.** Hugging Face is not reachable from this machine, so the corpus is synthetic
@@ -13936,7 +13937,7 @@ locked, basis 1,523,712); an index without read checks locks nothing; a backend 
 18.7, d238d0a1 on 17.12): once.py 301 of 301 on 18 and 295 passed, 2 skipped on 17 (P3 and P4 need an 0.2.0
 binary for 18; X68 is 18 only), with every node's log kept: the PANICs in them are all injected faults
 (`fold_before_flush`, `append_crash_before_metapage` twice), and one SIGKILL is the test's own. check.sql on
-18 (preloaded and not) and 17: no false lines. The fuzzer, 15 minutes on 18: only the known classes K1 (2),
+18 (preloaded and not) and 17: no false lines. **Corrected 2026-12-22 (P147): each run stopped at line 830 of 2,668.** The fuzzer, 15 minutes on 18: only the known classes K1 (2),
 K4 (2), A2 (6) and A4 (31). W2 passed on both versions (task 233, the crash restart seen once in W2, is still
 open).
 
@@ -14107,7 +14108,7 @@ the first test, for both settings):
   is refused); and in tests/exact.rs, a search of every list with the copy on gives the true 10 at three shapes,
   with bounds that hold and are wider than without.
 - pg_proven (library e85fb93b, Postgres 18.7): whole once.py, 300 of 301 passed. check.sql gave the same result
-  as the last release gate (it stops at the same expected error; 0 false lines). The kept server logs hold the
+  as the last release gate (it stops at the same expected error; 0 false lines). **Corrected 2026-12-22 (P147): that error was not expected; lines 831 to 2,668 did not run.** The kept server logs hold the
   same 3 injected PANICs and 1 test kill as before. The fuzzer, 15 minutes: only the known classes K4 (5
   comparisons) and K1 (1), approximate searches that return fewer rows than qualify; no exact search failed.
 - The failure, V12: a backend that cannot lock the basis (RLIMIT_MEMLOCK 0) checks the basis at each search, so
@@ -14188,9 +14189,9 @@ trailer checksum) reports the damage. No backend makes a copy or proves a bound.
 - pg_proven (`2c693d0`, library 2ae386ae, Postgres 18.7): whole once.py, 298 of 301 passed. V7, V9 and V10
   failed only because they expected the name PROVEN09 for a cache with read checks; their searches matched and
   the damage was found. With the expected name made PROVEN10 for format 5, the three passed. (So this was two
-  runs, not one clean run of 301. P147 has one clean run.) The kept server
+  runs, not one clean run of 301. In P147 the whole suite passed on both versions.) The kept server
   logs hold the same 3 injected PANICs and 1 test kill as at P145. check.sql: the same
-  result as the last gate (the five expected ERROR lines; no false lines). The fuzzer, 15 minutes: only the
+  result as the last gate (the five expected ERROR lines; no false lines). **Corrected 2026-12-22 (P147): so it too stopped at line 830 of 2,668.** The fuzzer, 15 minutes: only the
   known classes (A4 32, K4 5, A2 4, K1 1 comparisons), no unexpected errors.
 - V12, rewritten (its test index has a basis of 1.5 MB): a backend that searches a PROVEN10 index locks
   2,297,856 bytes (the basis, 1,523,712, and the copy, 763,904), with `proven.int16_basis` on or off; on the index without read checks (PROVEN08) it locks
@@ -14252,6 +14253,10 @@ the copy), so its cells are not P145's setup.
   queries) the blocks with the copy took 23.7 and 25.1 ms against 20.4 and 21.6 ms without. The halfvec index
   shows the opposite (0.96), and P145 gave 1.02. This is not settled; the wider bounds keep a few more rows
   at each level of such a search, which can cost more than the half-size basis saves.
+  **Corrected 2026-12-22 (P147).** Every ratio in this table comes from one pair of connections, and one pair can
+  be 10% or more off, so the quartiles are too narrow to trust. With 16 pairs a cell the copy gives 0.85 at 1 in
+  10,000 and 0.94 at 1 in 1,000, not 0.80 and 0.88, and 1.005 (0.987 to 1.024) on exact searches of all rows,
+  which settles that question. The other cells were not measured again.
 - Many clients (pgbench, prepared, 30 s a run, a random tenant of 1,000 a query; off, on, on, off; 2 repeats;
   mean of 4 runs):
 
@@ -14275,7 +14280,7 @@ keeps the read checks its REINDEX gave it: 793,301,448 bytes), and the fourth is
 
 **What it costs, in short.**
 - Every row's bound is a little wider: 0.2 to 0.7 more rows rechecked from the table a query on Cohere.
-- Exact searches of every list may be up to a few percent slower (above; not settled).
+- Exact searches of every list may be up to a few percent slower (above; P147 found no cost).
 - 0.8 MB more in each cache file at 768 dimensions (0.1%), and the same more locked memory in each backend
   for each such index. A backend locks only up to RLIMIT_MEMLOCK (8 MB by default on this host) and pg_proven's
   32 MB cap; with the copy, a backend locks the basis and the copy of about 3 Cohere-size indexes, not the
@@ -14287,7 +14292,7 @@ keeps the read checks its REINDEX gave it: 793,301,448 bytes), and the fourth is
 - A new format: going back from the branch needs a REINDEX of each index with read checks.
 - x86 with AVX2 only; elsewhere the f32 basis is used.
 
-**Verdict.** The cache-file version keeps P145's gain under tenant filters (0.80 at 1 in 10,000 and 0.88 at
+**Verdict** (as written on 2026-12-20; P147 corrects the gains and settles the exact searches). The cache-file version keeps P145's gain under tenant filters (0.80 at 1 in 10,000 and 0.88 at
 1 in 1,000 of a backend's CPU), gives the same exact answers and the same recall, and removes the first-search
 cost, the private memory and the shared file. At 32 and 64 clients it gives 5.5% and 8.8% more queries a
 second, and the copy won all 8 of those pairs. It costs a new format (REINDEX to go back), 0.8 MB more locked
@@ -14300,3 +14305,130 @@ unchanged. Scripts in the session's scratch space: abi16p.py (paired), abi16c.py
 search), abi16.py (blocks and answers), pf146.sh (REINDEX and runs), rs146.sh (going back). Rows in log.tsv:
 `int16_block`, `int16_check`, `int16_paired`, `int16_clients3`, `int16_first` and `int16_reindex` with
 `build=2ae386ae-cache`.
+
+## P147. The int16 copy prepared for merging: an index option, off by default (2026-12-22)
+
+**Why.** P146 left the copy on for every index with read checks. Before a merge, the user asked to make it off by
+default and to run the tests that were missing. This entry also corrects P146 (what a fold writes,
+what a standby does, how much the copy saves), our check.sql gates since P142, and a README claim on the plan cache.
+
+**What changed** (proven `4da265f`, pg_proven `d788202`, library 4be5a6da on Postgres 18 and faf3ac95 on 17).
+- `WITH (int16_basis = true)` is a new index option, off by default. Only a build with it (CREATE INDEX, REINDEX,
+  the first segment of an index created empty) writes the copy (PROVEN10). It needs format 5, read checks and an
+  x86 machine with AVX2; elsewhere a build writes PROVEN09 or PROVEN08 as before.
+- A fold, and a cache made again from the table, keep what the last build wrote. P146 said that they write the
+  copy; that was wrong. So `ALTER INDEX ... SET (int16_basis = true)` changes nothing until a REINDEX.
+- A backend locks the copy's pages the first time a search may use it, not when it maps the file. With
+  `proven.int16_basis = off`, or on a machine that cannot use the copy, it locks none.
+- The kernel has one new public function, `rotates_short()`, which says whether this machine can use the copy.
+
+**An earlier build beside this one, or after it** (new test V14: the build before the option, c2bc9ce, as a
+streaming standby of this build and then as the primary after a rollback; Postgres 18 and 17):
+
+| | default options | `int16_basis = true` |
+|---|---|---|
+| standby on the earlier build | exact, by the index | exact, but by a sequential scan |
+| primary back on the earlier build | exact, by the index; inserts and folds work | each search by the index, and each insert into its table, gives an ERROR |
+| REINDEX under the earlier build | not needed | PROVEN09; exact again, by the index |
+| back on this build | exact | exact; a REINDEX writes PROVEN10 again |
+
+- P146 said, from the code alone, that builds without the branch refuse the index. For a standby that is not what
+  a user sees: the standby cannot make the cache from the model it replicates ("a model's kind of read checks is
+  unknown"), so its planner leaves the index out, and the table answers. Its worker logs the failure and tries
+  again after pauses that double (64 s before the 7th try, 128 s before the 8th). A session there with `proven.rebuild_wait` above 0 waits that long at each
+  search: the first form of the test set it to 600 s, and its search hung for that time.
+- Under the earlier build, `ALTER INDEX ... SET` of any other option of such an index fails with `unrecognized
+  parameter "int16_basis"` until `RESET (int16_basis)`.
+- The failed insert is new here: P146 tested only searches after a rollback. An application that writes to such a
+  table stops until the REINDEX, so the README says to RESET the option and REINDEX **before** a rollback.
+
+**What the copy saves, measured again.** P146 took each cell from one pair of connections. An off-against-off control
+showed why that is not enough: two connections with the same settings differed by 2.3% on exact halfvec searches,
+with an interval over the queries of 1.7% to 3.0%, which leaves out the true answer, 0. Under the tenant filters,
+single pairs of the same setting differed by up to 27%. So `lab/vec/int16pairs.py` opens 16 fresh pairs for each cell, and takes the 95%
+interval over the pairs (Cohere 1M, pg-fold, 768 dimensions, both indexes built with the option; ratio of a
+backend's CPU a query, copy on / off):
+
+| cell | turns | copy on / off | control, off / off | P146 (one pair) |
+|---|---|---|---|---|
+| 1 in 10,000, exact | 200 queries | 0.85 (0.78 to 0.93) | 1.01 (0.99 to 1.04) | 0.80 |
+| the same | 1 query | 0.92 (0.89 to 0.94) | 1.01 (0.96 to 1.05) | |
+| 1 in 1,000, exact | 200 queries | 0.94 (0.90 to 0.98) | 1.01 (0.95 to 1.08) | 0.88 |
+| the same | 1 query | 0.95 (0.93 to 0.96) | 1.01 (0.98 to 1.04) | |
+| all rows, exact | 1 query | 1.005 (0.987 to 1.024) | 0.996 (0.985 to 1.008) | 1.03 |
+| all rows, exact, halfvec | 1 query | 1.002 (1.000 to 1.004) | 0.998 (0.991 to 1.004) | 0.96 |
+
+- The gain under tenant filters is real but smaller than P145 and P146 said: 6% at 1 in 1,000 and 15% at 1 in
+  10,000 with long turns, 5% and 8% when two backends alternate query by query. (Why they
+  differ was not tested. Backends that alternate may push each other's basis out of the processor's cache.)
+- The open question of P146 is settled: exact searches of all rows cost the same with the copy, within 2.5%.
+- Every answer was the same with and without the copy: 51,200 of 51,200 under the filters, 2,240 of 2,240 over all
+  rows.
+- P146's many-client gains (+5.5% at 32 clients, +8.8% at 64) rest on 4 pairs of runs each and were not repeated.
+
+**With the default options, this build against the session build** (`lab/vec/twinlibs.py`: one cluster of 200,000
+Cohere rows, copied; two servers, one on each library, asked in turn; the libraries swapped halfway; 16 pairs).
+CPU a query, this build / session build:
+
+| cell | ratio |
+|---|---|
+| 1 in 2,000, exact | 0.96 (0.89 to 1.03) |
+| 1 in 200, exact | 0.98 (0.94 to 1.02) |
+| all rows, recall 0.99 | 0.99 (0.92 to 1.05) |
+| all rows, exact | 1.00 (0.96 to 1.04) |
+
+No cell shows a difference, and 11,520 of 11,520 answers were the same. The first try, the two libraries in turn on
+pg-fold in blocks (A-B-A-B), could show nothing: the same library gave 211 and 383 µs in the same cell.
+
+The pairs of the first table ran on library bda63fc1. The final library, 4be5a6da, differs from it only in the text
+of the option's description (which had quoted P146's gain).
+
+**Tests.**
+- Kernel (`4da265f`): `cargo test --release`, 121 passed, 1 ignored.
+- `tests/once.py`, whole, on the final libraries: 303 of 303 checks on Postgres 18, 297 of 297 on 17 with 2 skips
+  (P3 and P4 as one, and X68). It ran as one process a test, three at once, each in its own network namespace. The
+  container restarted 22 minutes into the run: the 15 tests that had passed were kept, and the rest ran after it, in
+  43 minutes. Before the restart two tests failed on 18. X63 measures the cores a build uses, and got 1.85 beside the
+  other two tests; alone it got 3.76 and passed. X32 (d) read the server's log just before the view worker wrote its
+  line (the log shows the line, once); it now waits up to 2 s for it, and passed on both versions.
+- V13 (new) tests the option; V14 (new) is the table above. V12 now also checks that a backend with
+  `proven.int16_basis = off` locks the f32 basis alone (1,527,808 bytes, and 2,297,856 once it uses the copy).
+- The kept server logs of both versions hold 6 PANICs, all injected, and 2 kills by a test.
+- The fuzzer, 15 minutes on 18: only the known classes (A4 23, A2 4, K4 3, K1 1 comparisons), no unexpected errors.
+- `sql/check.sql` ran to its end on 18 and 17 (exit 0), with no false line, after the repairs below.
+
+**check.sql had not run to its end since P142: a fault in our gates.** P142 (2026-12-18) gave `vquery` limits: 65,536
+bytes, and 4,096 words and signs. An older check of the nesting limit sends 200,002 bytes, so it met the new limit
+first, and psql stopped at line 830 of 2,668 (exit 3). Every gate from P142 to P146 stopped there. We read "no false
+lines", took the ERROR for one that the script expects, and did not act on the exit code. P142 wrote that the script
+"ran to its end"; it did not. So lines 831 to 2,668 did not run on `8f37395`, `f859e69`, `c2bc9ce` (the session build),
+`7ad3cbb` or `2c693d0`. once.py and the fuzzer did run on them, as their entries say.
+- Run to its end now, the script found no wrong answer. Seven checks no longer matched what the code does on
+  purpose. Five meet P142's rules: the nesting limit; `proven_calibrate` on a `halfvec` index with `vector` queries
+  (twice), and its message for a relation that is not a proven index; and `proven_verify` by a role that is not the
+  owner, on an index with an expression in a filter column. One is `proven_verify` of an index of sets, which MaxSim
+  (P143) made possible. One is the plan cache's choice (next). Each now tests the current rule.
+- The runner now passes only when psql ends with exit 0.
+- These runs used this build. The session build has the same code apart from this option, but it did not run them.
+
+**A README claim that no longer held: the plan cache keeps the plans made for the values.** For a filter that the
+index does not hold, the README said that a prepared statement's generic plan costs more than the plans made for its
+values, so that Postgres keeps those. P140 then priced the plans for the values with the rows their filter drops, and
+not the generic one. On an analyzed table of 8,000 rows, with `id < $2` at 5%, a plan for the values now costs 4,915
+and the generic plan 2,147, so after five runs Postgres keeps the generic one. The session build does the same. The
+old check passed only while autovacuum had not analyzed the table.
+- The answers hold. Over 60 queries in each of 12 cells (`proven.recall` 0.9, 0.95 and 0.99; filters that keep 1%,
+  5%, 25% and all rows), statements in auto mode found 0.975 or more at 0.9 and 0.95, and 0.993 or more at 0.99, on
+  both builds. Postgres kept the generic plan at 1% and 5%; there it found 0.998 to 1.000, in 1.0 to 1.3 times the
+  time of the plans for the values.
+- The README now says this, and check.sql tests the share found. We did not measure it again on a large table, and we
+  did not change the price.
+
+**What is left as a cost, with the option on.** 0.8 MB more in the cache and the same more locked memory in each
+backend that uses it; 0.2 to 0.7 more rows rechecked a query (P146); a standby on an earlier build falls back to
+sequential scans, and a rollback needs a RESET and a REINDEX. With the option off: none found. Only 200 and 768
+dimensions were measured, and only on this x86 machine.
+
+**State.** Both experiment branches are ready to merge by fast-forward (their bases are the session tips, proven
+`54c43ec` and pg_proven `c2bc9ce`). They are not merged: that is the user's decision. pg-fold is back on the
+session library, with its indexes as before.
