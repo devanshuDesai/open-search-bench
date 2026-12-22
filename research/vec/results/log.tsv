@@ -16084,3 +16084,6 @@ levels=128,128,256,256	clip=4	k=10	probe=316/316	recall=1.0000	identical=20/20	m
 2026-12-22T05:00:00	gate	pg17	suite=once.py	passed=297	failed=0	skipped=2	build=faf3ac95	commit=d788202
 2026-12-22T05:00:00	gate	pg18	suite=check.sql	exit=0	false_lines=0	s=415	build=4be5a6da	commit=d788202
 2026-12-22T05:00:00	gate	pg17	suite=check.sql	exit=0	false_lines=0	s=424	build=faf3ac95	commit=d788202
+2026-12-22T05:20:00	merged_smoke	cohere_1m	index=cohere_1m_proven_nc	queries=5	equal_to_seqscan=5	build=4be5a6da	commit=d788202
+2026-12-22T05:20:00	merged_smoke	cohere_1m_s	index=cohere_1m_s_proven	queries=5	equal_to_seqscan=5	build=4be5a6da	commit=d788202
+2026-12-22T05:20:00	merged_smoke	glove_1m_h	index=glove_1m_h_proven	queries=5	equal_to_seqscan=5	build=4be5a6da	commit=d788202

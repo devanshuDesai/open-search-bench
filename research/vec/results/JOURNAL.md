@@ -14429,6 +14429,8 @@ backend that uses it; 0.2 to 0.7 more rows rechecked a query (P146); a standby o
 sequential scans, and a rollback needs a RESET and a REINDEX. With the option off: none found. Only 200 and 768
 dimensions were measured, and only on this x86 machine.
 
-**State.** Both experiment branches are ready to merge by fast-forward (their bases are the session tips, proven
-`54c43ec` and pg_proven `c2bc9ce`). They are not merged: that is the user's decision. pg-fold is back on the
-session library, with its indexes as before.
+**State.** Merged on 2026-12-22, on the user's word, by fast-forward: the session branches of proven and pg_proven
+moved from `54c43ec` to `4da265f` and from `c2bc9ce` to `d788202`, so the merged code is the tested code. main is not
+changed. The benchmark servers now run the merged library (4be5a6da). Three indexes built before the option (Cohere 1M
+without read checks, Cohere 1M in TOAST and GloVe 1M halfvec with the default options) gave the distances of a
+sequential scan in 15 of 15 queries, with no REINDEX.
