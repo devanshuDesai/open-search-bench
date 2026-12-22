@@ -14627,3 +14627,19 @@ now starts its threads. A fold in a worker always did. Builds: 5.7 to 7.7 s befo
 
 **What we had said, and was wrong.** On 22 December we told the user that four test loops had ended "thousands" of workers. They
 had ended 43.
+
+## P150. 0.3.0 is in main (2026-12-22)
+
+The user approved the merge and a release. Both pull requests went in with merge commits, so the commits this journal names
+stay in the history: proven 0.1.0 at `2edf58f` (#2) and pg_proven 0.3.0 at `c4f1ff6` (#2). `main` had not moved since the
+branches left it, so each merge holds the branch's tree. pg_proven's differs from the tested `a6102ba` in its README only.
+
+**The install, as a user does it.** Before the merge: a clone from GitHub, an empty cargo home, and the README's steps on a Postgres
+18.7 with no pg_proven. It took 5 minutes on 4 cores. On that install check.sql ran to its end (407 s, no false line) and 7
+once.py tests passed, 16 checks: the upgrade from 0.2.0 (P3, P4), pg_upgrade (B3), W1, X38, X81, X83 and X84.
+
+**README corrections.** It said both that 0.1.0 can be updated to 0.3.0 and that this fails. It fails: drop the extension
+and create it again. It named a test run of 16 December for Postgres 17, and now names this one.
+
+**Not done.** The tags `v0.1.0` and `v0.3.0` and their release pages: this session may not make them, so the user has the
+notes. The benchmark repository is private and its pull request (#3) is open. This release has not run on ARM.
