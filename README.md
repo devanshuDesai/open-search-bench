@@ -85,3 +85,8 @@ another machine.
 - Development runs happen on a laptop with Postgres in a Docker VM. Numbers worth publishing should
   come from a dedicated Linux machine with engines pinned to the same cores and memory.
 - The oracle is plain Python/NumPy and holds postings in memory, which is fine up to a few million docs.
+
+## License
+
+MIT OR Apache-2.0, for the code and texts of this repository. The data sets that the scripts download keep
+their own licenses.
