@@ -14659,3 +14659,148 @@ requests' texts for keys, tokens and passwords. We found only `bench:bench`, for
 known patterns, not a reading of every line.
 
 **A correction.** The REPORT's row on upgrades said that `ALTER EXTENSION ... UPDATE` takes 0.1.0 to 0.3.0. It fails there, as P150 says.
+
+## P152. Moving to proven from the stores people use now (2026-12-23)
+
+The question: what does a team need in order to leave its present store, and which of its features would it lose? We wrote a guide
+(`docs/switch.md` in pg_proven) and a tool (`tools/proven_migrate.py`), and ran both.
+
+**A gap in the product.** Once a proven index exists beside an HNSW index, Postgres prices it lower and takes it for every query.
+On Cohere 1M that held with and without a filter, at the defaults, at `proven.recall` 0.99 and at `ef_search` 200. So an application would go
+from approximate searches to exact ones (17 ms) at the moment `CREATE INDEX` ends. It could not try the index first, and could not go
+back without dropping it. `proven.hide_indexes` (new) names indexes, of any kind, that the planner leaves out. Both stay
+up to date meanwhile. once.py X85: an index built hidden changed no plan of a new session, an old session or a prepared
+statement; a reload moved all three, and back; an index written to while hidden answered exactly once shown.
+
+**From HNSW, in place.** once.py X86 runs the tool against an application of two readers and a writer on 30,000 rows. Postgres's
+own counts of index scans say which index served it: HNSW until the switch, proven after it, HNSW again after going back.
+About 11,000 searches and 2,500 rounds of writes ran, and none failed. The slowest search took 7 to 21 ms over the runs.
+
+The tool's comparison on Cohere 1M (`halfvec(768)`, 300 of the set's own queries, LIMIT 10, one client, all in memory):
+
+| HNSW (m 16, ef_construction 200) | proven |
+|---|---|
+| `ef_search` 40, its default: 0.950 in 1.46 ms (p95 1.92) | `proven.recall` 0.95: 0.976 in 0.76 ms (p95 1.06) |
+| `ef_search` 200: 0.990 in 4.88 ms (p95 6.08) | 0.99: 0.995 in 1.00 ms (p95 1.41) |
+| `ef_search` 400: 0.994 in 8.26 ms (p95 10.2) | 0.99: 0.995 in 0.94 ms (p95 1.37) |
+| | exact: 17 ms (p95 27) |
+
+**From another store.** `tests/migrate.py` in pg_proven starts the real server, fills it, and runs the tool while an application
+writes to both stores: new records, changed ones and deletions. A copy is stopped at a third and run again. Then it compares every
+record with its row by itself. These pass: Qdrant 1.20.3 (three named vectors, one of them a set for each record), Weaviate 1.41.3
+(tenants), Chroma 1.5.9, Milvus Lite 3.2.2, Milvus 3.0.8 (the full server, with text keys and with FLOAT16 and BFLOAT16 vectors, which arrive to
+the last bit), OpenSearch 3.10.1 and Elasticsearch 9.6.0. For Pinecone it ran against a stand-in that we wrote from Pinecone's Python
+client: the emulator's download host is closed to this machine. So that path is not proven against Pinecone. 100,000 records from Qdrant took 7 s for the
+first third, 15 s for the rest beside the application, and 12 s for three indexes: about 4,500 records a second.
+
+These tests found four faults in the first version of the tool, each of which would have lost or kept records wrongly:
+- A record deleted while the copy held its batch came back (3 to 9 in 12,000 to 20,000). `prune` removes such rows.
+- Weaviate lists its tenants in another order at each call. A resumed copy, which had kept the tenant's place in the list,
+  skipped 4,342 of 12,003 records. `check` reported it. The copy now goes on from the tenant's name.
+- Chroma pages by offset, so deletions moved the pages and 26 records were skipped. A sweep of the ids reads them now.
+- Weaviate and Chroma scale a cosine's vectors to length 1, so rows that the application wrote differ in their last bits.
+  `check` counts them apart.
+
+**Two reviews of the tool.** Two sub-agents read it in turn, each with fresh eyes, and tried to lose data or leave the application with
+no index. Each found about 15 faults. The worst:
+- With no step that only makes the table, the guide's order (write to both stores, then copy) could not be followed. `create` is new.
+- A copy with `--overwrite` that was stopped went on, days later, from the old place, and left older records in the table.
+- Two tables can have indexes of one name in two schemas, and two databases of one server can. Hiding one hid the other. Names can now
+  give the schema and the database.
+- `switch` reported success when Postgres had not taken the setting: a bad line elsewhere in the configuration makes a reload apply
+  nothing, and `pg_reload_conf()` still returns true. The tool now asks the server for the value after each change.
+- `finish` cut off half-way, then `back`: the old index was marked invalid, and `back` hid the new one, so searches read the table.
+- A standby does not get `ALTER SYSTEM` from its primary. It kept the old plan, and lost its index at `finish`.
+- On a partitioned table, the lock that joins the partitions' indexes waited behind any open transaction, and every write waited
+  behind the lock. It now gives up after 2 seconds and tries again.
+- `check` passed with no index, and `prune` deleted rows of another source.
+
+Each has a check in once.py X88 or tests/migrate.py. X88: a standby moves with its primary; a partitioned table of three partitions moves
+under writes, with a build cut off in the middle; and the slowest insert beside a transaction left open takes 2.0 s.
+
+**Features as SQL.** `tests/switch.py` runs each SQL block of the guide from the file: filters (lists, ranges, OR, NOT, one element of
+a list of objects, tags, words, a prefix, distance on the map), hybrid search, two vectors, thresholds, own scores, groups, variety
+(MMR), recommendation, many queries at once, pages, scroll, facets, partial updates, conditional writes, expiry and row-level
+security. On 20,000 rows, each of the 19 searches gave the rows of a scan of the table, through the index, on 12 queries.
+
+**A price that was wrong.** This found that a threshold on the distance (`WHERE embedding <=> q < t ... LIMIT 100`, Supabase's
+`match_documents`) took a sequential scan: 85 ms against 7 through the index. Postgres takes the threshold to keep a third of the rows, and
+we priced the scan as handing out three rows for each one needed. Rows come nearest first, so none is dropped before the threshold. The
+price and the size of the first search now leave such a filter out (once.py X87, which fails on 0.3.0).
+
+**A managed Postgres.** RDS, Aurora, Cloud SQL, Azure and Supabase cannot load the extension, but they can send a table's changes to
+another Postgres by logical replication. once.py X89 runs that: a Postgres 17 that never had pg_proven, with an HNSW index,
+publishes three columns of a table to a Postgres 18 with a proven index, through a role that has only `LOGIN` and
+`REPLICATION`. 20,000 rows were copied in 0.5 s. Two sessions wrote about 2,300 rounds of 4 changes, and each server was restarted
+under them. After that, both held the same rows, and 0 of 40 searches differed from a sequential scan of the source. A new row was found
+on the search server 2 to 3 ms after its commit (median) and 16 ms at most. Both servers ran on one machine, and no
+managed service was used. The guide has the SQL and the risks: a stopped subscription keeps WAL on the database, and changes of the schema
+are not sent.
+
+**Packages.** A workflow in pg_proven builds a Debian package and a tar file for Postgres 17 and 18, on x86-64 and ARM, installs each in
+a new container of Debian 12 and of 13, and searches with it: 8 of 8 passed on pg_proven #5. This is also the first run of 0.3.1
+on ARM, but only of that small check. Publishing a release attaches the packages to it.
+
+**pgvector 1.0.0.** It is the current release, and `CREATE INDEX` warned about it. The whole of once.py passed on it (325 checks on
+18.7, among them those that compare each distance with pgvector's), so it is now in the list of tested versions.
+
+**Speed against OpenSearch and Milvus.** `lab/vec/storesbench.py`, on the first 250,000 rows of Cohere 1M: the disk had no room for the
+store's copies of the full set. 768 dimensions, float32, LIMIT 10, 500 queries, a machine of 4 cores that also runs the
+clients. Each store has HNSW with m 16 and ef_construction 200 in one segment, and an index on the filter's field. Three rounds, each
+store in turn with proven, after a warm-up of 5,000 queries. The ranges are over the rounds.
+
+| No filter | recall@10 | ms, one client | queries a second, 8 clients | server CPU, ms a query |
+|---|---|---|---|---|
+| proven, `proven.recall` 0.95 | 0.951 | 0.47 to 0.56 | 6,704 to 8,409 | 0.41 to 0.50 |
+| proven, 0.98 and 0.99 (the same lists here) | 0.993 | 0.57 to 0.72 | 5,121 to 6,639 | 0.53 to 0.69 |
+| proven, exact | 1 | 3.0 to 4.7 | 998 to 1,136 | 3.4 to 3.8 |
+| OpenSearch 3.10.1 (Faiss HNSW), its default, `ef_search` 100 | 0.969 | 1.16 to 1.40 | 3,046 to 3,406 | 0.97 to 1.09 |
+| OpenSearch, 400 | 0.987 | 2.5 to 3.0 | 1,388 to 1,660 | 2.2 to 2.6 |
+| OpenSearch, 800 | 0.993 | 4.4 to 4.7 | 837 to 981 | 3.8 to 4.5 |
+| Milvus 3.0.8 (HNSW), `ef` 80 | 0.956 | 2.1 to 2.3 | 1,734 to 1,859 | 1.6 to 1.7 |
+| Milvus, 320 | 0.987 | 3.3 to 3.6 | 1,089 to 1,105 | 2.9 |
+| Milvus, 640 | 0.993 | 4.9 to 5.4 | 687 to 737 | 4.5 to 4.8 |
+| Milvus, IVF_RABITQ with full vectors kept, `nprobe` 128 (two rounds) | 0.983 | 4.2 to 4.4 | 830 to 910 | 3.6 to 3.9 |
+| Milvus, IVF_RABITQ, `nprobe` 256 (two rounds) | 0.996 | 6.2 to 6.5 | 605 to 633 | 5.3 to 5.6 |
+
+| A filter that keeps 1 row in 100 | recall@10 | ms, one client | queries a second, 8 clients | server CPU, ms a query |
+|---|---|---|---|---|
+| proven, exact | 1 | 0.47 to 0.56 | 8,043 to 9,232 | 0.36 to 0.42 |
+| OpenSearch, every setting (it scans the rows that pass) | 1 | 0.83 to 1.13 | 3,831 to 4,275 | 0.74 to 0.82 |
+| Milvus HNSW, every setting | 1 | 2.4 to 2.9 | 1,401 to 1,505 | 2.1 to 2.2 |
+
+Near 0.993, proven gave 6.1 to 7.9 times OpenSearch's queries a second, and 6.9 to 9.7 times Milvus's. With the filter, both sides exact, 1.9 to 2.4
+times and 5.7 to 6.6 times. Each ratio takes proven's runs from the same rounds. Load and index until ready: proven 16 s, Milvus 239 s, OpenSearch 446 s, each with its default settings and one session
+that sends rows. On disk: proven 1.2 GB with its table, OpenSearch 1.5 GB.
+
+Limits of this test. It is a quarter of the size of our other sets, and one shard on one machine: OpenSearch and Milvus are made to spread
+over many, and this measures none of that. An HTTP body and a gRPC message cost more than a Postgres message, and that is in the
+times; Milvus's Python client also uses 0.33 ms of CPU a query, against 0.07 for Postgres's. The server's CPU is the fairer
+column. Neither store ran with compressed vectors in memory, except Milvus's IVF_RABITQ, nor on a GPU. We turned Milvus's automatic compaction off
+during the load, because its copies filled our disk, and merged once at the end.
+
+**pgvector 1.0.0's HNSW.** Its notes name faster distances for `halfvec`. We put its library (the official image's) in the place of 0.8.7's (built for this machine) under the
+same index of Cohere 1M, twice in turn, with the 300 queries above:
+
+| `ef_search` | recall | 0.8.7 | 1.0.0 | proven at 0.99 beside them (0.995) |
+|---|---|---|---|---|
+| 40 | 0.950 | 1.42, 1.55 ms | 1.52, 1.69 ms | 0.99 to 1.20 ms |
+| 200 | 0.990 | 4.90, 5.28 ms | 5.36, 5.52 ms | 1.02 to 1.19 ms |
+| 400 | 0.994 | 9.11, 10.1 ms | 10.3, 10.2 ms | 1.09 to 1.16 ms |
+
+So the comparisons with 0.8.7 hold for 1.0.0 without a filter. With a filter they were not run again: 1.0.0 turns iterative scans on by default,
+which our filter runs of 0.8.7 had on already.
+
+**The gate.** pg_proven `2b3ef21` (0.3.1). once.py: 325 checks on Postgres 18.7 with pgvector 1.0.0, on this code. Before the version number
+and pgvector's list changed: 323 on 18.7 and 317 on 17.12 with pgvector 0.8.7. X89 is newer than these runs. It passed by itself on all three
+servers, with X48, X53 and X85 to X88 beside it. Three tests failed once beside others, and each passed
+alone: X63 counts processor cores; P5 met a full disk; and in X48 the plain session that it compares with was ended by a recovery conflict
+between two messages of one query, which happens to any session on a standby (the test now sends one message). check.sql: no false line on 18.7 or
+17.12. An earlier run on 17.12 had one: three indexes passed 10,000 rows in one insert, two fold workers were busy, and the third index waits
+for a later insert, as the README says. The check makes no later insert. It now runs with four fold workers. The fuzzer, 15 minutes:
+only the classes that the README allows, and 2 short results of approximate searches (K4), as in earlier runs.
+
+**What stays open.** Postgres here has no BM25 ranking, no sharding over machines by itself, no index on object storage, no service that makes embeddings,
+and no REST API. Chroma, Pinecone, Elasticsearch and turbopuffer were not measured for speed, and the tool does not read turbopuffer.
+OpenSearch and Milvus were measured at 250,000 rows only. The
+largest index we ran holds 10 million vectors. No team outside this project has moved with the tool.
