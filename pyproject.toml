@@ -1,6 +1,8 @@
 [project]
 name = "open-search-bench"
 version = "0.1.0"
+license = "MIT OR Apache-2.0"
+license-files = ["LICENSE-MIT", "LICENSE-APACHE"]
 description = "Vendor-neutral, reproducible benchmark for full-text search engines"
 readme = "README.md"
 requires-python = ">=3.12,<3.13"
