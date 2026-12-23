@@ -14643,3 +14643,19 @@ and create it again. It named a test run of 16 December for Postgres 17, and now
 
 **Not done.** The tags `v0.1.0` and `v0.3.0` and their release pages: this session may not make them, so the user has the
 notes. The benchmark repository is private and its pull request (#3) is open. This release has not run on ARM.
+
+## P151. The releases are out, and this repository is public (2026-12-23)
+
+This closes what P150 left open. The user published both releases: proven `v0.1.0` at `2edf58f` and pg_proven `v0.3.0` at
+`c4f1ff6`. Each tag points at the merge commit that P150 names. The user also made this repository public. It now has a license,
+MIT or Apache-2.0, as the other two do (#6).
+
+**The install from the tag.** A clone of `v0.3.0` from GitHub, an empty cargo home and the README's steps, on Postgres 18.7. It took
+3 min 39 s on 4 cores. The library is the same file, byte for byte, as the one that P150 tested (md5 60394f79...). The 7 once.py tests of
+P150 passed again, 16 checks. check.sql was not run again, as the library is the same.
+
+**Before the repository went public** we searched every version of every file on every branch, the commit messages and the pull
+requests' texts for keys, tokens and passwords. We found only `bench:bench`, for local test databases. This was a search for
+known patterns, not a reading of every line.
+
+**A correction.** The REPORT's row on upgrades said that `ALTER EXTENSION ... UPDATE` takes 0.1.0 to 0.3.0. It fails there, as P150 says.
