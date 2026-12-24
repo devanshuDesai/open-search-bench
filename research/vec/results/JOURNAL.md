@@ -6835,6 +6835,8 @@ index under it.
 
 ## P87. Against Qdrant 1.20.3 on Cohere 1M (2026-12-10)
 
+**Note (2026-12-24):** the Qdrant server of this entry ran in its development mode, by our mistake. P158 measured what the mode costs: no more than the noise. The figures stand for the processor they ran on.
+
 **The question.** Until now every comparison was with other Postgres indexes, and the report
 listed "any benchmark against a dedicated vector database" as not done. A team that runs a
 vector database will ask how proven compares with theirs. We chose Qdrant: it is written in
@@ -6986,6 +6988,8 @@ merged 5 s later, and kept the first error in the collection's status (red). Rea
 every point indexed and no optimization running for 60 s (ceca2d7).
 
 ## P88. Under sparse filters: kept rows read, not lists; Qdrant again after a restart (2026-12-10 to 2026-12-11)
+
+**Note (2026-12-24):** the Qdrant server of this entry ran in its development mode, by our mistake. P158 measured what the mode costs: no more than the noise. The figures stand for the processor they ran on.
 
 **The question.** P87 found one place where Qdrant 1.20.3 beat proven: under a filter that keeps one row in
 100, Qdrant's best setting (int8, one segment) used 0.75 ms of server CPU a query at recall 0.9926, and
@@ -7316,6 +7320,8 @@ Qdrant uses 13% and 5% to 15% less.
 
 ## P90. Vectors kept in the row: no TOAST read for each row returned; Qdrant again, in turn (2026-12-11)
 
+**Note (2026-12-24):** the Qdrant server of this entry ran in its development mode, by our mistake. P158 measured what the mode costs: no more than the noise. The figures stand for the processor they ran on.
+
 **The question.** After P89, a flat profile of one backend under 1 in 100 at 2,048 lists put 64% of
 the CPU in pg_proven and the kernel, and 24% in Postgres. EXPLAIN showed that the index hands
 exactly 10 rows to the executor (median, p90 and maximum), with 122 buffers a query (median; p90
@@ -7485,6 +7491,8 @@ files were in `base/pgsql_tmp`. On aa67f3d it passes: the first file is in
   between two products needs each load measured, not one load's numbers reused.
 
 ## P91. One read of each returned row's vector; dead rows kept out of a fold when VACUUM skips the indexes (2026-12-11)
+
+**Note (2026-12-24):** the Qdrant server of this entry ran in its development mode, by our mistake. P158 measured what the mode costs: no more than the noise. The figures stand for the processor they ran on.
 
 **The question.** P90 found that with the vectors in TOAST, proven read each returned row's vector
 twice. The executor reads it once, to compute the distance and put the rows in order, because proven
@@ -8735,6 +8743,8 @@ takes under 1 ms.
 
 ## P99. Against Qdrant set up for multitenancy (2026-12-13)
 
+**Note (2026-12-24):** the Qdrant server of this entry ran in its development mode, by our mistake. P158 measured what the mode costs: no more than the noise. The figures stand for the processor they ran on.
+
 **The question.** A review (round 12, objection 7) held that P87 to P91 ran Qdrant with a payload
 index on the tenant field but not as Qdrant's multitenancy guide says, and that the guide's setup
 might close proven's lead under selective filters. The guide: a keyword payload index on the
@@ -9710,6 +9720,8 @@ What remains:
 
 ## P106. Round 15: Qdrant with a larger graph, in turn with proven (2026-12-13)
 
+**Note (2026-12-24):** the Qdrant server of this entry ran in its development mode, by our mistake. P158 measured what the mode costs: no more than the noise. The figures stand for the processor they ran on.
+
 The objection: "You beat Qdrant at its defaults (m 16, `ef_construct` 100). Teams that run Qdrant
 in production raise both." So we built Qdrant's graph at m 32 and `ef_construct` 256, and ran it in
 turn with proven on the same machine, rows and queries.
@@ -10443,6 +10455,8 @@ The rerun finds the file under `pg_proven/<database>/`.
 
 ## P118. Round 17: server against server with compiled clients, and four shards queried at once (P107 objections 1 and 8) (2026-12-14)
 
+**Note (2026-12-24):** the Qdrant server of this entry ran in its development mode, by our mistake. P158 measured what the mode costs: no more than the noise. The figures stand for the processor they ran on.
+
 **Server only** (`lab/vec/srvonly.sh`, library bdf461ec on pg-fold, Qdrant 1.20.3). The objection:
 "take out your Python client and Qdrant ties you". Both servers ran on cores 0 to 2 (`taskset`),
 and the clients on core 3: a C client with libpq and pgvector's binary form, and a Rust client with
@@ -10897,6 +10911,8 @@ for disk behind the runs on whitened Cohere 500k (`lab/vec/flat.sh`, not yet wri
 Commits: proven 30cea3e, pg_proven edd9374.
 
 ## P123. Round 16: memory per vector, proven against Qdrant with its vectors on disk and binary quantization (P107 objection 2) (2026-12-14)
+
+**Note (2026-12-24):** the Qdrant server of this entry ran in its development mode, by our mistake. P158 measured what the mode costs: no more than the noise. The figures stand for the processor they ran on.
 
 P107's second objection: "Your index wants about 0.9 GB of RAM per million vectors; Qdrant with
 binary quantization keeps a tenth." Every earlier Qdrant run kept its storage in memory.
@@ -11779,6 +11795,8 @@ Commits: pg_proven `c8038b8`.
 
 ## P131. Memory budgets on one host: Qdrant with int8 and 1-bit codes, and proven (round 18, objection 4) (2026-12-15)
 
+**Note (2026-12-24):** the Qdrant server of this entry ran in its development mode, by our mistake. P158 measured what the mode costs: no more than the noise. The figures stand for the processor they ran on.
+
 Round 18's objection 4: "Qdrant with int8 codes in RAM and the originals on disk was not run." P123
 ran Qdrant's 1-bit and 2-bit codes only, and on the host before the 00:42 restart, which was up to
 1.8 times slower. This entry runs both kinds of Qdrant collection and proven on the present host,
@@ -11974,6 +11992,8 @@ the 8 kB value is in TOAST was also wrong and now uses `pg_column_toast_chunk_id
 Commits: pg_proven `110d995`, `ed7f504`, `ea3dca4`, `ef885dc`; open-search-bench `5d48e33`, `272edc6`, `c693016` and the log rows.
 
 ## P133. Round 21 continued: many clients under a memory limit, open scans' memory, the price of rows that only collide, and a Postgres bug (2026-12-15)
+
+**Note (2026-12-24):** the Qdrant server of this entry ran in its development mode, by our mistake. P158 measured what the mode costs: no more than the noise. The figures stand for the processor they ran on.
 
 **Objection 3: memory-budget results with 4 and 8 clients (`lab/vec/qmem.py`, CLIENTS).** Each server in a memory
 cgroup with the page cache dropped, as in P131; pg_proven `2b821a03` against Qdrant 1.20.3 with 1-bit quantization
@@ -13735,6 +13755,8 @@ What it shows:
 
 ## P143. MaxSim (multi-vector, as ColBERT scores) in pg_proven, against VectorChord and Qdrant (2026-12-18)
 
+**Note (2026-12-24):** the Qdrant server of this entry ran in its development mode, by our mistake. P158 measured what the mode costs: no more than the noise. The figures stand for the processor they ran on.
+
 **Why.** The REPORT's objections table said pg_proven had no MaxSim (late interaction) score over several
 query vectors, which ColBERT and ColPali need (round 25, A7). Qdrant and VectorChord have one. Task 231 adds it.
 
@@ -13869,6 +13891,8 @@ correctness under writes only).
 **Commits.** pg_proven `f859e69`; open-search-bench `0e255b0` (the corpus and scripts), `5e719d1` (log rows) and this entry.
 
 ## P144. Server CPU under filters: the basis checked once while locked in memory; Qdrant's tenant mode rerun on this host (2026-12-19)
+
+**Note (2026-12-24):** the Qdrant server of this entry ran in its development mode, by our mistake. P158 measured what the mode costs: no more than the noise. The figures stand for the processor they ran on.
 
 **Why.** The REPORT said that Qdrant, set up for multitenancy (P99), costs less server CPU than proven under
 1 in 1,000 (about 30% less) and under 1 in 100 up to about 0.99. The user asked to close that gap (task 232).
@@ -14912,6 +14936,8 @@ by stand-ins; 4,000 records each), on 18.7 and on 17.12. The 17.12 runs used the
 not run for real again.
 
 ## P156. Two questions of limits: Qdrant's lead under narrow filters, and one table over several machines (2026-12-24)
+
+**Note (2026-12-24):** the lead of Qdrant that this entry explains is larger on an older processor (P158: 36% at 1 in 1,000, about 40% at 1 in 100 near 0.98).
 
 **Is there a mathematical reason that Qdrant uses less CPU under a narrow filter?** No. Under a filter that keeps m rows, a search must at least compare the query with those rows. `lab/vec/floor.c` does only that:
 int8 dot products of 768 dimensions over m rows at random places of 1M, one core of this machine. Beside it, the server CPU of a whole query (P144, medians, recall 1.0):
