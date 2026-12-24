@@ -5390,6 +5390,7 @@ would, and ran nothing. It found these overclaims, now corrected:
 - Row 79 ("crash safe") had an empty cell too: Postgres's checksums do not cover the cache file.
 - Rows 84 and 85 set HNSW on full vectors (19.5 GB, read from disk) against proven on `halfvec`.
   On `halfvec` HNSW would be about 10 GB (our estimate; not built).
+  (Corrected on 2026-12-24: wrong. `pg10m.py` built it on `halfvec`, and 4 rows to a page of 8 KB give the 19.5 GB.)
 - P70 said "The REPORT says all of this" of the facts that pg_proven is days old, unreleased,
   reviewed only by our own agents, with no production user. The REPORT did not say it. Its
   "Not done" list now does, with managed services (the control file says `superuser = true`),
@@ -6834,6 +6835,8 @@ index under it.
 
 ## P87. Against Qdrant 1.20.3 on Cohere 1M (2026-12-10)
 
+**Note (2026-12-24):** the Qdrant server of this entry ran in its development mode, by our mistake. P158 measured the mode: it did not make Qdrant slower. The figures stand for the host they ran on.
+
 **The question.** Until now every comparison was with other Postgres indexes, and the report
 listed "any benchmark against a dedicated vector database" as not done. A team that runs a
 vector database will ask how proven compares with theirs. We chose Qdrant: it is written in
@@ -6985,6 +6988,8 @@ merged 5 s later, and kept the first error in the collection's status (red). Rea
 every point indexed and no optimization running for 60 s (ceca2d7).
 
 ## P88. Under sparse filters: kept rows read, not lists; Qdrant again after a restart (2026-12-10 to 2026-12-11)
+
+**Note (2026-12-24):** the Qdrant server of this entry ran in its development mode, by our mistake. P158 measured the mode: it did not make Qdrant slower. The figures stand for the host they ran on.
 
 **The question.** P87 found one place where Qdrant 1.20.3 beat proven: under a filter that keeps one row in
 100, Qdrant's best setting (int8, one segment) used 0.75 ms of server CPU a query at recall 0.9926, and
@@ -7315,6 +7320,8 @@ Qdrant uses 13% and 5% to 15% less.
 
 ## P90. Vectors kept in the row: no TOAST read for each row returned; Qdrant again, in turn (2026-12-11)
 
+**Note (2026-12-24):** the Qdrant server of this entry ran in its development mode, by our mistake. P158 measured the mode: it did not make Qdrant slower. The figures stand for the host they ran on.
+
 **The question.** After P89, a flat profile of one backend under 1 in 100 at 2,048 lists put 64% of
 the CPU in pg_proven and the kernel, and 24% in Postgres. EXPLAIN showed that the index hands
 exactly 10 rows to the executor (median, p90 and maximum), with 122 buffers a query (median; p90
@@ -7484,6 +7491,8 @@ files were in `base/pgsql_tmp`. On aa67f3d it passes: the first file is in
   between two products needs each load measured, not one load's numbers reused.
 
 ## P91. One read of each returned row's vector; dead rows kept out of a fold when VACUUM skips the indexes (2026-12-11)
+
+**Note (2026-12-24):** the Qdrant server of this entry ran in its development mode, by our mistake. P158 measured the mode: it did not make Qdrant slower. The figures stand for the host they ran on.
 
 **The question.** P90 found that with the vectors in TOAST, proven read each returned row's vector
 twice. The executor reads it once, to compute the distance and put the rows in order, because proven
@@ -8734,6 +8743,8 @@ takes under 1 ms.
 
 ## P99. Against Qdrant set up for multitenancy (2026-12-13)
 
+**Note (2026-12-24):** the Qdrant server of this entry ran in its development mode, by our mistake. P158 measured the mode: it did not make Qdrant slower. The figures stand for the host they ran on.
+
 **The question.** A review (round 12, objection 7) held that P87 to P91 ran Qdrant with a payload
 index on the tenant field but not as Qdrant's multitenancy guide says, and that the guide's setup
 might close proven's lead under selective filters. The guide: a keyword payload index on the
@@ -9709,6 +9720,8 @@ What remains:
 
 ## P106. Round 15: Qdrant with a larger graph, in turn with proven (2026-12-13)
 
+**Note (2026-12-24):** the Qdrant server of this entry ran in its development mode, by our mistake. P158 measured the mode: it did not make Qdrant slower. The figures stand for the host they ran on.
+
 The objection: "You beat Qdrant at its defaults (m 16, `ef_construct` 100). Teams that run Qdrant
 in production raise both." So we built Qdrant's graph at m 32 and `ef_construct` 256, and ran it in
 turn with proven on the same machine, rows and queries.
@@ -10442,6 +10455,8 @@ The rerun finds the file under `pg_proven/<database>/`.
 
 ## P118. Round 17: server against server with compiled clients, and four shards queried at once (P107 objections 1 and 8) (2026-12-14)
 
+**Note (2026-12-24):** the Qdrant server of this entry ran in its development mode, by our mistake. P158 measured the mode: it did not make Qdrant slower. The figures stand for the host they ran on.
+
 **Server only** (`lab/vec/srvonly.sh`, library bdf461ec on pg-fold, Qdrant 1.20.3). The objection:
 "take out your Python client and Qdrant ties you". Both servers ran on cores 0 to 2 (`taskset`),
 and the clients on core 3: a C client with libpq and pgvector's binary form, and a Rust client with
@@ -10896,6 +10911,8 @@ for disk behind the runs on whitened Cohere 500k (`lab/vec/flat.sh`, not yet wri
 Commits: proven 30cea3e, pg_proven edd9374.
 
 ## P123. Round 16: memory per vector, proven against Qdrant with its vectors on disk and binary quantization (P107 objection 2) (2026-12-14)
+
+**Note (2026-12-24):** the Qdrant server of this entry ran in its development mode, by our mistake. P158 measured the mode: it did not make Qdrant slower. The figures stand for the host they ran on.
 
 P107's second objection: "Your index wants about 0.9 GB of RAM per million vectors; Qdrant with
 binary quantization keeps a tenth." Every earlier Qdrant run kept its storage in memory.
@@ -11778,6 +11795,8 @@ Commits: pg_proven `c8038b8`.
 
 ## P131. Memory budgets on one host: Qdrant with int8 and 1-bit codes, and proven (round 18, objection 4) (2026-12-15)
 
+**Note (2026-12-24):** the Qdrant server of this entry ran in its development mode, by our mistake. P158 measured the mode: it did not make Qdrant slower. The figures stand for the host they ran on.
+
 Round 18's objection 4: "Qdrant with int8 codes in RAM and the originals on disk was not run." P123
 ran Qdrant's 1-bit and 2-bit codes only, and on the host before the 00:42 restart, which was up to
 1.8 times slower. This entry runs both kinds of Qdrant collection and proven on the present host,
@@ -11973,6 +11992,8 @@ the 8 kB value is in TOAST was also wrong and now uses `pg_column_toast_chunk_id
 Commits: pg_proven `110d995`, `ed7f504`, `ea3dca4`, `ef885dc`; open-search-bench `5d48e33`, `272edc6`, `c693016` and the log rows.
 
 ## P133. Round 21 continued: many clients under a memory limit, open scans' memory, the price of rows that only collide, and a Postgres bug (2026-12-15)
+
+**Note (2026-12-24):** the Qdrant server of this entry ran in its development mode, by our mistake. P158 measured the mode: it did not make Qdrant slower. The figures stand for the host they ran on.
 
 **Objection 3: memory-budget results with 4 and 8 clients (`lab/vec/qmem.py`, CLIENTS).** Each server in a memory
 cgroup with the page cache dropped, as in P131; pg_proven `2b821a03` against Qdrant 1.20.3 with 1-bit quantization
@@ -13734,6 +13755,8 @@ What it shows:
 
 ## P143. MaxSim (multi-vector, as ColBERT scores) in pg_proven, against VectorChord and Qdrant (2026-12-18)
 
+**Note (2026-12-24):** the Qdrant server of this entry ran in its development mode, by our mistake. P158 measured the mode: it did not make Qdrant slower. The figures stand for the host they ran on.
+
 **Why.** The REPORT's objections table said pg_proven had no MaxSim (late interaction) score over several
 query vectors, which ColBERT and ColPali need (round 25, A7). Qdrant and VectorChord have one. Task 231 adds it.
 
@@ -13868,6 +13891,8 @@ correctness under writes only).
 **Commits.** pg_proven `f859e69`; open-search-bench `0e255b0` (the corpus and scripts), `5e719d1` (log rows) and this entry.
 
 ## P144. Server CPU under filters: the basis checked once while locked in memory; Qdrant's tenant mode rerun on this host (2026-12-19)
+
+**Note (2026-12-24):** the Qdrant server of this entry ran in its development mode, by our mistake. P158 measured the mode: it did not make Qdrant slower. The figures stand for the host they ran on.
 
 **Why.** The REPORT said that Qdrant, set up for multitenancy (P99), costs less server CPU than proven under
 1 in 1,000 (about 30% less) and under 1 in 100 up to about 0.99. The user asked to close that gap (task 232).
@@ -14804,3 +14829,272 @@ only the classes that the README allows, and 2 short results of approximate sear
 and no REST API. Chroma, Pinecone, Elasticsearch and turbopuffer were not measured for speed, and the tool does not read turbopuffer.
 OpenSearch and Milvus were measured at 250,000 rows only. The
 largest index we ran holds 10 million vectors. No team outside this project has moved with the tool.
+
+## P153. Release 0.3.1, checked as a user gets it (2026-12-23)
+
+pg_proven 0.3.1 is out, with packages for Postgres 17 and 18 on x86-64 and Arm: four archives, four `.deb` files, the migration
+tool and their SHA-256 sums. The workflow built, installed and tested each package on its own machine type (13 of 13 jobs passed).
+We then took the published files, not our own builds. The sums agreed, and 23 checks of once.py passed on them. A drill then took one
+database from 0.3.0 to 0.3.1 (first the library, then `ALTER EXTENSION`) and back to 0.3.0's library, with rows added at each step: 0 of 40 exact
+searches differed from a scan of the table at any of them. The kernel `proven` is pinned at 5a92a96.
+
+## P154. Recall targets: a repair, and a fault under inner product (2026-12-24)
+
+The question: P104 and P112 left targets that do not hold past 1M rows (at 2M, 0.99 found 0.977). Can `proven.recall` hold what it is asked?
+
+**Why it fell short.** A build measures its table with rows of the index as queries: for each count of lists 1, 2, 4, ... the share
+of the true 10 nearest found. It stored the plain mean over 200 rows. A simulation (`proven` alone, no Postgres) asked rows in the index, rows
+left out of it and real queries, on 1M rows of Cohere and of GloVe and 500,000 of SIFT. Rows in the index find more than real queries
+at small counts (Cohere, 1 list: 0.480 against 0.432) and the same near the top (1,024 lists: 0.9952 and 0.9947). So near the targets people set, the
+queries were not the cause. The cause was the sample: the mean over 200 rows has an error of its own, and the rule takes the first count that
+passes, so it gains from every lucky draw. Over repeated draws the old rule held some targets in only 34 to 68% of the draws, and missed by up to 0.05.
+
+**The repair.** The build now asks 500 rows and stores less than the mean: two standard errors, more where the shares are skewed to the low side,
+and never above Wilson's bound (what `proven_calibrate` has done since P68). In the same simulation every target held in 100% of the draws, but for
+two edges: 98% at 0.995 on Cohere (the misses under 0.001), and one of 0.003. The price is lists: 1.0 to 1.6 times as many, and 3.7 times for 0.995
+on SIFT.
+
+**The fault.** An independent review asked how the table is measured under inner product. An index for `<#>` lifts each vector by one coordinate, which makes the
+nearest by distance the largest by inner product. A query has 0 there. A row of the index does not, and the build asked with the row's own.
+Each row then looked for its like, which lie in its own list. On 200,000 Cohere rows with lengths spread by 30%:
+
+| target | found, 0.3.1 | found, repaired |
+|---|---|---|
+| 0.95 | 0.29 | 1.000 |
+| 0.99 | 0.37 | 1.000 |
+
+This is in both releases, 0.3.0 and 0.3.1, wherever `proven.recall` is below 1, the class is `vector_ip_ops` (or its `halfvec` and `sparsevec` forms)
+and the rows' lengths differ. Rows of one length are safe (every target held before and after), and so are exact searches, cosine and L2, and an
+index that `proven_calibrate` measured with real queries. The build now asks with 0 in that coordinate.
+once.py X90 holds the case: on 100,000 rows, 0.3.1 finds 0.683 where 0.99 is asked, and the repaired build 1.000.
+
+What is left: the repaired table is right, and it shows that this case is hard for the index. A search has to read nearly every list
+(1,024 of 3,125 lists find 0.41, 2,048 find 0.92), so a target there costs almost what an exact search costs. Long rows lie in lists whose centers are
+short, and the lists are ranked by their centers. A better ranking is open.
+
+**On real rows.** `recalltarget.py` on the first 2M rows of Cohere 10M, with the default count of lists, and
+1,000 real queries, library f552b506:
+
+| target | lists | found, all 1,000 | found, the first 200 | 0.3.1 on those 200 (P104) |
+|---|---|---|---|---|
+| 0.85 | 256 | 0.908 | 0.884 | 0.8015 |
+| 0.9 | 256 | 0.908 | 0.884 | 0.884 |
+| 0.95 | 1,024 | 0.981 | 0.977 | 0.9405 |
+| 0.97 | 1,024 | 0.981 | 0.977 | |
+| 0.99 | 2,048 | 0.994 | 0.994 | 0.977 |
+| 0.995 | 4,096 | 0.999 | 0.999 | |
+
+Every target holds for the mean. The first 200 are the hardest of the five blocks of 200, and find 0.884 at 0.9: a target is not a promise for each set
+of queries. The price here is one doubling of the lists at 0.85, 0.95 and 0.99. On Cohere 1M there was none: a new index and the old one gave the same
+count of lists at every target from 0.8 to 0.99, so the same recall (0.95 found 0.970, 0.99 found 0.995) and the same time (medians of 1,000 queries
+0.86 to 2.0 ms against 0.85 to 2.2, on a machine that other jobs shared).
+
+**A second edge.** A query whose squared length passes 1e36 overflows single precision inside the index. Such a search now reads the table.
+
+## P155. Round 40: a reader from another vendor (2026-12-24)
+
+The question: what does a reviewer find that did not help to build this? We gave the code, the tests and our reports to a language model of another
+vendor, offline and with no server (`critics/23-round40.md`). It gave two reports. Two more parts, on durability and on numerics, ended
+in that vendor's own safety filter with no report; we did not ask again in other words.
+
+Its verdict on the claims: "I would approve a pilot. I would not approve an enterprise-wide replacement of pgvector HNSW on this evidence."
+On the migration tool: not yet, until its findings are repaired. We checked each finding against the code. Those on our measurements:
+
+- **The truth of a data set** (06). `prepare.py` chose its candidates by float32 distances before it ordered them in float64, so a true neighbor could be
+  lost among rows that nearly tie. The reviewer's example does fail. It now computes everything in float64. The saved answers of SIFT 500k, GloVe 1M and
+  Cohere 1M, measured again: 0 of 300,000 rows differ, so no figure moves. OpenAI 500k was not measured again (its rows are no longer on this disk).
+- **HNSW at 10M** (02). The report said its index was on full vectors. It was on the same `halfvec` column as proven's. The larger caveat stands: one graph,
+  `ef_construction` 64, bigger than the memory. We do not know what a graph in memory does at 10M.
+- **"HNSW cannot"** (03). Two limits we gave were the ends of our own sweep. Both sentences now say so.
+- **The b-tree beside a filtered search** (04) got 20 queries and one cold pass where the indexes got 100 queries and three. The scripts now give each the same.
+- **Recall under skewed tenants** (05) was measured with equal shares for each tenant. The README says so, and `serial.py` now draws them by weight.
+- **The exactness check at 10M** (07) did not look at the plan, so a sequential scan could have passed for the index. It now checks both plans, in one snapshot.
+- **"Exact" for OpenSearch and Milvus** (08) was a recall of 1.000 on our sample, and now says that.
+- **Qdrant's build time** (09) holds the sending of the rows; ours does not. Now said beside the figures.
+- **97.5% confidence** for a calibrated target (15) was too strong. A sample cannot show a kind of query it does not hold: where one query in 100 finds nothing,
+  a sample of 100 misses that kind once in three. The README now calls it a margin, not a guarantee.
+- **A UNION ALL we recommend for OR filters** (14) returned a row twice when both sides held, in 8 of 12 queries of our test. The guide now gives `UNION` over
+  the key, or a second side that leaves out the first's rows where there is no key: 0 of 12 differ from a scan. We did not time the new form.
+- **No paired run of the release against HNSW near 0.99** (01). True, and open: it needs a quiet machine. The plan for rented machines
+  (`lab/cloud`) starts with it, on pgvector 0.8.7 and 1.0.0.
+
+**The migration tool, the installer and the guide: 22 findings, none wrong** (P4 was wider than the fault: only sessions that had loaded the library lost their
+index on a standby). Most were seen first with the 0.3.1 tool or guide, then repaired for 0.3.2, each with a test. The worst five of 0.3.1:
+
+- `prune` deleted rows of another table that had the same name (M1). The tool now notes the server, the database and the table's oid, and stops when they differ.
+- `copy` and `check` ended with success and no vectors (M3). They now refuse.
+- An OpenSearch alias over several indexes, or one `_id` under two routings, gave one document of two (M4). Both are now refused.
+- `finish` dropped indexes the operator had not named (P1), and a partition could be left with no usable index (P2).
+- The tool reported HNSW's recall as 1.0 where it was 0.69, as a `proven.*` setting reached its exact answer (V1).
+
+What stays open, and the guide says so: two stores have no common transaction. The printed statements now lock each record, but a write that fails between the
+stores, or that skips the lock, leaves them different until that record is written again. The guide gives a last pass with writes stopped. The tool cannot
+see the value that another session set for itself.
+
+Tests: `once.py` T1-T11 and X85-X89 37 of 37, `switch.py` 29 of 29, `migrate.py` 59 of 59 (Qdrant 1.20.3 and Weaviate for real; Pinecone and OpenSearch
+by stand-ins; 4,000 records each), on 18.7 and on 17.12. The 17.12 runs used the 0.3.1 library with the SQL of 0.3.2. Chroma, Milvus, OpenSearch and Elasticsearch were
+not run for real again.
+
+## P156. Two questions of limits: Qdrant's lead under narrow filters, and one table over several machines (2026-12-24)
+
+**Note (2026-12-24):** the lead of Qdrant that this entry explains is larger than it says. Side by side with compiled clients (P158), Qdrant costs 53% less at 1 in 1,000 and 60% less at 1 in 100 near 0.98.
+
+**Is there a mathematical reason that Qdrant uses less CPU under a narrow filter?** No. Under a filter that keeps m rows, a search must at least compare the query with those rows. `lab/vec/floor.c` does only that:
+int8 dot products of 768 dimensions over m rows at random places of 1M, one core of this machine. Beside it, the server CPU of a whole query (P144, medians, recall 1.0):
+
+| rows kept of 1M | the comparisons alone | Qdrant (tenant setup) | proven |
+|---|---|---|---|
+| 100 | 0.013 ms | 0.274 ms | about 0.275 ms |
+| 1,000 | 0.114 ms | 0.305 ms | 0.420 ms |
+
+So most of both figures is not search. For proven at 1,000 rows, the profile of P144 gives 0.08 ms to the exact distances that Postgres computes again from TOAST, 0.06 to the
+rotation of the query, and 0.04 to sending the answer. Two settings that a user has today cut it:
+
+- **The vectors in the row** (`STORAGE PLAIN`): 18 to 23% less CPU at 1 in 1,000 and 26 to 29% less at 1 in 10,000 (P90, an older build).
+- **An index for each tenant.** Qdrant's tenant setup makes a graph for each tenant; our side of the table was one index with the tenant as a filter column. The like for proven is a partial index
+  (or a partition) for the tenant. `lab/vec/tenantix.py`, library f552b506, 500 queries, one client, the two in turn four times, the same rows from both:
+
+| rows of the tenant | one index, tenant as a filter | an index of the tenant | |
+|---|---|---|---|
+| 1,000 | 0.479 to 0.586 ms CPU, 0.58 to 0.64 ms a query | 0.353 to 0.379 ms, 0.45 to 0.48 | about 27% less CPU |
+| 100 | 0.290 to 0.351 ms CPU, 0.39 to 0.52 ms a query | 0.173 to 0.252 ms, 0.26 to 0.42 | about 40% less CPU |
+
+If the same shares hold on P144's runs, proven is even with Qdrant at 1,000 rows (0.31 against 0.305 ms) and well below it at 100 (0.16 against 0.274). That is a sum, not a run: Qdrant was not
+beside it here, and other jobs shared the machine. An index for each tenant fits tens to hundreds of large tenants; the planner looks at each of them for each query, so it does not fit a hundred
+thousand small ones. What is left is work to cut, not a limit.
+
+**One table over several machines.** pg_proven's `docs/shards.md` is a guide with the SQL: shards by tenant, or by id with a coordinator that asks every shard at once through `dblink`. once.py X91 runs the
+guide's SQL on two shards and a coordinator, 40,000 rows: 0 of 30 searches differ from one table's. With a shard down the search ends with an error, and it answers again when
+the shard is back. A canceled search leaves no connection with an answer on its way. All on one machine: the plan for rented machines measures it on four.
+
+## P157. Keyword and vector search from two extensions in one table (2026-12-24)
+
+pg_bitbm25 (exact BM25) and pg_proven stay two extensions; pg_proven's `docs/hybrid.md` is the guide for the two on one table. `lab/vec/both.py`, 200,000 rows of Cohere
+vectors with made-up text, Postgres 18.7, pg_bitbm25 0.1.1 beside pg_proven at library f552b506, one client, a load of 5 to 6 from other jobs:
+
+| medians, ms | |
+|---|---|
+| keyword, top 20 | 0.26 |
+| vector, top 20, `proven.recall` 0.99 | 1.07 |
+| the two fused by rank in one statement | 1.54 |
+
+**The 10 nearest among the rows with a word, exact.** The plain query makes Postgres sort every matching row by distance. If the vector index covers `id`, the matching ids can be its filter, with no new code:
+`WHERE id = ANY (ARRAY(SELECT id ... WHERE body ==> $1))`. The same rows from both, in 50 searches of each size:
+
+| matching rows | sorted | ids as the filter | the keyword search alone |
+|---|---|---|---|
+| 20 | 0.24 | 0.45 | 0.16 |
+| 200 | 0.58 | 0.63 | 0.27 |
+| 2,000 | 6.1 | 2.5 | 1.0 |
+| 19,809 (two runs) | 48, 49 | 17, 20 | 13, 22 |
+
+At 20,000 rows most of the time is the keyword search's: it hands each id to Postgres, one row at a time. That is where a shared row set between the two would save time, not in the vector index. In the second
+run the keyword search alone took longer than the whole query that holds it: noise of the shared machine, so take that row as "about a third of the sort", no closer.
+
+once.py X92 runs the guide's SQL on 20,000 rows. 0 of 20 fused searches differ from a fusion that the test makes from the two exact lists, and 0 of 20 searches among a word's rows from a scan. After a SIGKILL of the
+server under two writers, 0 of 10,429 acknowledged rows were lost, and 0 of 60 searches differ from the table. The same holds on a standby, after a `REINDEX CONCURRENTLY` of each index.
+
+## P158. Qdrant in its normal mode, side by side with proven (2026-12-24)
+
+**The fault.** `lab/vec/qdrant.sh` did not set `RUN_MODE`. Qdrant then takes `development` and reads `config/development.yaml`, which our source tree has: debug logs, a line in an audit file for each
+request, every feature flag, 4 search threads. Qdrant's Docker image sets `RUN_MODE=production`. So every Qdrant run before today had settings that nobody serves with. The script now sets `production`.
+
+**The first try was not valid.** `lab/vec/qmode.sh` stopped Qdrant as soon as the collection was green. The unindexed segments from which Qdrant had built the index were still on disk, came back at the restart, and each
+query scanned them: 500 ms of CPU, recall 1.0 at every setting. `qdrantbench.py settle` now waits until the files hold only the segments that the server has (1 to 4 s), and `same` stops the run if a restart brings back
+others. The 11 rows of that try are marked invalid in log.tsv. No run before today restarted Qdrant between the load and the measurement.
+
+**The second try compared the hour, not the systems.** `qmode.sh` ran Qdrant and proven in blocks of several minutes, one after the other. Then the same library on the same table cost 1.70 ms of CPU a query at 512 lists,
+and 1.27 ms eight minutes later (`builds.sh`). This is a shared cloud machine, and its speed changes. The rows stay in log.tsv (`build=qmode-…`); we draw no comparison between the systems from them. We first read them as
+the effect of an older processor, pushed that to the REPORT, and took it back the same day.
+
+**The mode and the build, in turn within each minute** (`lab/vec/qbinaries.sh`): Qdrant's image and our own build of its release tag, each in both modes, on the same files (Qdrant's tenant setup, 1 row in 100, 3 settings of
+`hnsw_ef`, 6 rounds, a restart for each). Server CPU a query with 8 clients:
+- our own build against the image: 0.99 times in production mode, 1.00 in development mode;
+- development against production mode: 0.90 times with the image, 0.91 with our build, and at or below 1.00 in each of the 12 pairs.
+
+So the mode did not hurt Qdrant. On this collection it made Qdrant about 10% cheaper; we did not look for which of its settings does it. In the blocks of `qmode.sh` the ratio was 0.98 over 65 settings. The older figures were not
+unfair to Qdrant for this reason. Not run again in production mode: the vectors in the row (P90), the memory limits (P123, P131, P133) and MaxSim (P143).
+
+**Side by side** (`lab/vec/paired.py`, started by `paired.sh`). Both servers are up, on cores 0 to 2, with compiled clients on core 3. Each round runs every setting of both once, in an order that turns. 12 rounds, Cohere 1M,
+500 queries, LIMIT 10. Qdrant 1.20.3 is its image's binary in production mode, int8 with rescoring; proven is library f552b506 with the vectors in TOAST. Each cell is the median of the rounds and, in brackets, their range,
+proven's first and then Qdrant's. The ratio is proven's CPU over Qdrant's in the same round, with the middle half of the rounds.
+
+| Qdrant's setup, filter | recall | server CPU ms a query, 8 clients | ratio | one client's median, ms | queries a second, 8 clients |
+|---|---|---|---|---|---|
+| m 32, none | 0.986 / 0.979 | 1.19 (1.03 to 1.37) / 1.16 (0.96 to 1.22) | 1.01 (0.99 to 1.12) | 1.15 (1.05 to 1.22) / 1.61 (1.28 to 2.06) | 2,460 (2,164 to 2,801) / 2,238 (2,149 to 2,733) |
+| m 32, none | 0.995 / 0.990 | 1.43 (1.32 to 1.78) / 1.92 (1.80 to 2.06) | 0.74 (0.72 to 0.84) | 1.61 (1.35 to 1.81) / 2.54 (2.10 to 2.82) | 2,062 (1,647 to 2,217) / 1,371 (1,261 to 1,488) |
+| m 32, none | 0.995 / 0.993 | 1.43 (1.32 to 1.78) / 3.52 (3.17 to 3.81) | 0.42 (0.39 to 0.44) | 1.61 (1.35 to 1.81) / 4.15 (3.84 to 4.54) | 2,062 (1,647 to 2,217) / 754 (703 to 837) |
+| m 32, 1 in 100 | 0.995 / 0.990 | 1.29 (1.20 to 1.78) / 0.85 (0.74 to 0.95) | 1.58 (1.52 to 1.76) | 1.36 (1.18 to 1.65) / 1.37 (1.18 to 1.68) | 2,283 (1,627 to 2,465) / 3,107 (2,727 to 3,611) |
+| m 32, 1 in 100 | 1.000 / 0.994 | 1.57 (1.32 to 2.16) / 1.31 (1.19 to 1.66) | 1.20 (1.13 to 1.33) | 1.29 (1.15 to 1.57) / 2.09 (1.75 to 2.28) | 1,864 (1,379 to 2,199) / 2,018 (1,540 to 2,183) |
+| tenants, 1 in 100 | 0.975 / 0.982 | 1.24 (1.04 to 1.42) / 0.48 (0.45 to 0.54) | 2.52 (2.33 to 2.72) | 1.09 (1.03 to 1.20) / 0.97 (0.87 to 1.08) | 2,398 (2,078 to 2,827) / 5,566 (4,956 to 6,057) |
+| tenants, 1 in 100 | 0.989 / 0.989 | 1.45 (1.26 to 1.66) / 0.69 (0.63 to 0.85) | 2.05 (1.97 to 2.25) | 1.23 (1.17 to 1.45) / 1.17 (1.02 to 1.43) | 2,036 (1,773 to 2,353) / 3,808 (3,008 to 4,231) |
+| tenants, 1 in 100 | 0.995 / 0.993 | 1.48 (1.30 to 1.74) / 0.99 (0.94 to 1.12) | 1.42 (1.36 to 1.63) | 1.35 (1.25 to 1.64) / 1.75 (1.51 to 1.98) | 2,016 (1,685 to 2,262) / 2,610 (2,317 to 2,810) |
+| tenants, 1 in 1,000 | 1.000 / 1.000 | 0.57 (0.48 to 0.72) / 0.27 (0.25 to 0.33) | 2.14 (1.97 to 2.22) | 0.60 (0.57 to 0.67) / 0.65 (0.48 to 0.91) | 5,154 (4,031 to 6,095) / 10,329 (8,286 to 11,100) |
+| tenants, 1 in 10,000 | 1.000 / 1.000 | 0.42 (0.38 to 0.45) / 0.25 (0.21 to 0.28) | 1.67 (1.57 to 1.80) | 0.41 (0.38 to 0.49) / 0.73 (0.62 to 0.79) | 6,930 (6,536 to 7,421) / 11,172 (9,988 to 12,438) |
+
+**What this changes.**
+- *No filter:* the two cost the same near 0.98; proven costs 26% less near 0.99 and 2.4 times less against Qdrant's 0.993. One client waits 30% to 62% less with proven. In P118, on another host, proven cost the same as here,
+  but Qdrant 1.5 times as much, so proven's lead was larger there. The host is the difference we know of; we cannot run on the old one again.
+- *Under a filter Qdrant costs less, and by more than we reported.* Set up for tenants, it costs 53% less under 1 in 1,000 (P144: 27%), 40% less under 1 in 10,000 (P144: even), and under 1 in 100 60% less near 0.98, 51% near
+  0.989 and 30% near 0.993. With the larger graph, 37% less near 0.99.
+- *Queries a second under a filter:* Qdrant gives 1.2 to 2.3 times as many when it is set up for tenants, and 1.1 to 1.4 times with the larger graph. The older runs said that proven gives more (P99, P90). That came from Qdrant's
+  Python client, which used the servers' cores.
+- *One client's wait under a filter:* proven is faster under 1 in 10,000 (0.41 against 0.73 ms) and under 1 in 100 from 0.993 up; the two are within 10% elsewhere. P99's lead under every filter was the Python client too.
+- *The server's CPU does depend on the load the clients give.* Qdrant costs 0.57 ms a query under 1 in 1,000 with one client and 0.27 with eight; proven 0.54 and 0.57. A Python client that sends slowly keeps Qdrant near its
+  one-client cost. That is why tenant runs with compiled clients show a larger gap than P99 and P144.
+
+**The build is not slower** (`lab/vec/builds.sh`). The library of P118 (pg_proven 83ba0cd, built again) and 0.3.2 (525e1d68), in the order old, new, new, old: 0.3.2 costs 0.94 times as much (geometric mean of 9 settings).
+
+**`int16_basis` gave no answer.** Float, int16, int16, float: the option cost 1.10 times as much, but the last block with the float basis ran while the machine was fast (1.27 ms against 1.70 in the first). It stays off by default.
+
+**Against HNSW and VectorChord on this host** (`conns.py`, `cohere_1m_s` as halfvec, 15 s each, all engines there and back), queries a second:
+
+| near | proven | rival | 1 client | 8 clients |
+|---|---|---|---|---|
+| 0.99 | 0.995: 591 and 679; 2,470 and 2,910 | HNSW, 0.991: 119 and 130; 426 and 451 | 5.0 to 5.2 times | 5.8 to 6.5 times |
+| 0.99 | as above | VectorChord, 0.981: 147 and 157; 534 and 475 | 4.0 to 4.3 times | 4.6 to 6.1 times |
+| 0.97 | 0.971: 996 and 1,163; 3,498 and 5,065 | HNSW, 0.967: 378 and 433; 1,108 and 1,677 | 2.6 to 2.7 times | 3.0 to 3.2 times |
+| 0.95 | as above | VectorChord, 0.933: 370 and 415; 1,301 and 1,582 | 2.7 to 2.8 times | 2.7 to 3.2 times |
+
+These ran in blocks too, but the leads are far larger than the machine's changes (up to 51% between the two passes).
+
+## P159. The kernel's unsafe code under Miri and AddressSanitizer (2026-12-24)
+
+The kernel reads bytes through raw pointers and SIMD instructions, so a fault there can crash a Postgres server or read past a buffer. Miri runs a program step by step and stops at the first read or
+write that a pointer may not make. It is slow, so it runs a small suite: `tests/miri.rs` (19 tests that search small segments of every kind) and 26 of the 58 unit tests. The other 32 build thousands of rows, or
+have no unsafe code to check; they ran in the normal tests and under AddressSanitizer.
+
+**Two faults, both repaired** (proven PR #5, merged as e8a3985; pg_proven 0.3.1 and 0.3.2 pin the kernel before it, 5a92a96):
+- `sketch_sweep_avx512` made a pointer 32 bytes past the end of its tables when the number of sketch bytes was odd. The load there is masked off, so it read nothing, and a segment with such a width is refused.
+- `build` returned an error when the allocator gave it memory that is not aligned to 8 bytes. glibc's allocator always aligns.
+
+**Results at commit 549f888, on GitHub's machines:**
+
+| check | result |
+|---|---|
+| the whole test suite, x86-64 with AVX-512 | 147 pass, 1 ignored |
+| the whole test suite, ARM | 147 pass, 1 ignored |
+| AddressSanitizer, x86-64 | the same 147 pass |
+| Miri, plain x86-64 | 45 of 45 pass |
+| Miri, AVX2 | 45 of 45 pass |
+| Miri, AVX-512 | 45 of 45 pass |
+| Miri, plain ARM | 45 of 45 pass |
+| Miri, ARM with `dotprod` | 45 of 45 pass |
+
+These jobs now run on each change to the kernel.
+
+**What this does not show.** Miri's run has rayon and faer replaced by stand-ins on one thread, so it looks for no data race. Five instructions that Miri does not know are emulated. The aliasing rules are Tree Borrows; the
+stricter Stacked Borrows ran only for AVX-512, and not in one run on the final code. pg_proven's own unsafe code, which calls Postgres, cannot run under Miri: its cover is the assertion build, the fuzzer and the crash
+tests.
+
+## P160. The whole test suite on pg_proven 0.3.2 (2026-12-24)
+
+pg_proven c098915, library 525e1d68 on Postgres 18.7 and ea1e7e82 on 17.12, pgvector 0.8.7:
+- `tests/once.py`: 356 checks pass on 18.7 and 350 on 17.12. Two tests ran at once, and 5 results failed that way. Each passed when run alone. X63 (twice) needs two free cores. A11 (once) compares a rebuild with a 6 s timeout.
+  V1 (twice) looked for a cache file before the server had made it again; the test now waits.
+- `sql/check.sql`: no false line on either version.
+- `tests/fuzz.py`: 15 minutes, and only the known classes that the README names.
+- `tests/migrate.py` 59 of 59, `tests/switch.py` 29 of 29.
+- The build does not search slower than 0.3.0 (P158).
+
+Not run: the whole suite with pgvector 1.0.0. The last whole run with it was on 0.3.1.

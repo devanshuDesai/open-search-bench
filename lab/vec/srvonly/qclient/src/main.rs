@@ -4,7 +4,8 @@
 //!   qclient URL COLLECTION QUERIES_F32 DIM NQ CLIENTS EF OVERSAMPLING KEEP OUT_IDS
 //!
 //! EF 0: Qdrant's default; EF -1: exact search. OVERSAMPLING 0: no rescoring. KEEP 0: no filter; else the
-//! filter `m<KEEP> = 7` (an integer payload match, as qdrantbench.py sends; one point in KEEP passes).
+//! filter `m<KEEP> = 7` (an integer payload match, as qdrantbench.py sends; one point in KEEP passes). KEEP k1000:
+//! the same with the text value "7", for a collection set up for tenants (a keyword index with `is_tenant`).
 //! Each thread runs 10 queries untimed, then all start together and each runs the NQ queries once. Prints
 //!   queries=... wall_s=... qps=... cli_cpu_ms=... ms_median=... ms_p95=...
 //! OUT_IDS ("-" for none) gets the ids of thread 0, one query a line. With SRV_PID set (Qdrant's pid), also
@@ -56,7 +57,9 @@ fn main() {
     }
     let (url, coll) = (a[1].clone(), a[2].clone());
     let (dim, nq, clients): (usize, usize, usize) = (a[4].parse().unwrap(), a[5].parse().unwrap(), a[6].parse().unwrap());
-    let (ef, os, keep): (i64, f64, u64) = (a[7].parse().unwrap(), a[8].parse().unwrap(), a[9].parse().unwrap());
+    let (ef, os): (i64, f64) = (a[7].parse().unwrap(), a[8].parse().unwrap());
+    let keyword = a[9].starts_with('k');
+    let keep: u64 = a[9].trim_start_matches('k').parse().unwrap();
     let out_ids = (a[10] != "-").then(|| a[10].clone());
     let raw = std::fs::read(&a[3]).expect("queries file");
     assert!(raw.len() >= nq * dim * 4, "short queries file");
@@ -88,7 +91,8 @@ fn main() {
                         }
                         let mut b = QueryPointsBuilder::new(coll.clone()).query(Query::new_nearest(v.clone())).limit(10).params(p).with_payload(false);
                         if keep > 0 {
-                            b = b.filter(Filter::must([Condition::matches(format!("m{keep}"), 7i64)]));
+                            let field = format!("m{keep}");
+                            b = b.filter(Filter::must([if keyword { Condition::matches(field, "7".to_string()) } else { Condition::matches(field, 7i64) }]));
                         }
                         b.build()
                     })

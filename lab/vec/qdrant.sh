@@ -4,6 +4,10 @@
 # directory holding config/config.yaml (the source tree's defaults: the binary reads them from the
 # directory it starts in). Settings not named here are Qdrant's defaults.
 #
+# RUN_MODE is production, as in Qdrant's own Docker image. Until 2026-12-24 this script did not set it, and the
+# server then takes config/development.yaml too, if it is there: debug logs, an audit line for each request, every
+# feature flag, 4 search threads (JOURNAL P158). QDRANT_MODE=development gives that again, for the comparison.
+#
 #   QDRANT_BIN=... QDRANT_CONF=... QDRANT_STORAGE=... sh lab/vec/qdrant.sh start|stop|status
 set -e
 : "${QDRANT_BIN:?set QDRANT_BIN}" "${QDRANT_CONF:?set QDRANT_CONF}" "${QDRANT_STORAGE:?set QDRANT_STORAGE}"
@@ -12,7 +16,7 @@ case "$1" in
   start)
     mkdir -p "$QDRANT_STORAGE"
     cd "$QDRANT_CONF"
-    QDRANT__SERVICE__HOST=127.0.0.1 QDRANT__SERVICE__HTTP_PORT=6333 QDRANT__SERVICE__GRPC_PORT=6334 \
+    RUN_MODE="${QDRANT_MODE:-production}" QDRANT__SERVICE__HOST=127.0.0.1 QDRANT__SERVICE__HTTP_PORT=6333 QDRANT__SERVICE__GRPC_PORT=6334 \
     QDRANT__STORAGE__STORAGE_PATH="$QDRANT_STORAGE" QDRANT__STORAGE__SNAPSHOTS_PATH="$QDRANT_STORAGE/snapshots" \
     QDRANT__TELEMETRY_DISABLED=true QDRANT__CLUSTER__ENABLED=false \
       nohup "$QDRANT_BIN" --disable-telemetry > "$LOGF" 2>&1 &

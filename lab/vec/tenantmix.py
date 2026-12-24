@@ -17,7 +17,9 @@ values of one column, which Postgres 18 makes `= ANY`), so the executor checks t
 
   or_same   tenant = 1500 OR tenant = 1600
   or_cols   tenant = 1500 OR tags @> ARRAY[450] (tag 450 is on about 0.1% of rows)
-  union     or_cols as a UNION ALL of one ordered search a term, LIMIT 10 each, and an outer ORDER BY ... LIMIT 10
+  union     or_cols as a UNION ALL of one ordered search a term, LIMIT 10 each, and an outer ORDER BY ... LIMIT 10. The second
+            term leaves out the rows of the first (`(tenant = 1500) IS NOT TRUE`): without that a row that meets both terms
+            comes twice and pushes a true neighbour out (as it did until 2026-12-24)
   or_tree   or_cols through the b-tree and the GIN index on tags (a BitmapOr) and a sort, the proven index hidden
 
 The proven index is (embedding halfvec_cosine_ops, tenant, tags). Every other vector index on the table is marked
@@ -77,7 +79,7 @@ def sql_of(where):
     """The query of a form, its parameters the filter's then the query vector (three times for the UNION ALL)."""
     if where == UNION:
         one = f"(SELECT id, embedding <=> %(q)s::halfvec(768) AS d FROM {T} WHERE {{}} ORDER BY embedding <=> %(q)s::halfvec(768) LIMIT 10)"
-        return (f"SELECT id FROM ({one.format('tenant = %(a)s')} UNION ALL {one.format('tags @> ARRAY[%(b)s]::int4[]')}) u "
+        return (f"SELECT id FROM ({one.format('tenant = %(a)s')} UNION ALL {one.format('tags @> ARRAY[%(b)s]::int4[] AND (tenant = %(a)s) IS NOT TRUE')}) u "
                 f"ORDER BY d LIMIT 10")
     return f"SELECT id FROM {T} WHERE {where} ORDER BY embedding <=> %s::halfvec(768) LIMIT 10"
 

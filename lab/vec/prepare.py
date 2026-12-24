@@ -45,22 +45,25 @@ def read_raw(name, n):
 
 
 def exact_gt(base, queries, k=GT_K):
-    """Exact k nearest by squared L2: float32 shortlist of 4k, rescored in float64, ties to the lower id."""
-    nq, short = len(queries), 4 * k
-    cand = np.empty((nq, 0), dtype=np.int64)
-    cand_d = np.empty((nq, 0), dtype=np.float32)
-    qn = (queries.astype(np.float64) ** 2).sum(1).astype(np.float32)[:, None]
-    for s in range(0, len(base), 100_000):
-        b = base[s : s + 100_000]
-        d = qn + (b.astype(np.float64) ** 2).sum(1).astype(np.float32)[None, :] - 2.0 * (queries @ b.T)
-        ids = np.argpartition(d, min(short, d.shape[1] - 1), axis=1)[:, :short]
+    """Exact k nearest by squared L2, ties to the lower id: every distance in float64, as |q|^2 + |x|^2 - 2 q.x, a
+    shortlist of 2k by it, and those measured again as the sum of squared differences. (Until 2026-12-24 the
+    shortlist, of 4k, came from float32 distances: rows nearer to each other than float32 tells apart could push a true
+    neighbour out of it. `python -I lab/vec/prepare.py --verify DS ...` measures saved truth again.)"""
+    nq, short = len(queries), 2 * k
+    q64 = queries.astype(np.float64)
+    qn = (q64 ** 2).sum(1)[:, None]
+    cand, cand_d = np.empty((nq, 0), dtype=np.int64), np.empty((nq, 0))
+    for s in range(0, len(base), 20_000):
+        b = np.asarray(base[s : s + 20_000], dtype=np.float64)
+        d = qn + (b ** 2).sum(1)[None, :] - 2.0 * (q64 @ b.T)
+        ids = np.argpartition(d, min(short, d.shape[1]) - 1, axis=1)[:, :short]
         cand = np.concatenate([cand, ids + s], axis=1)
         cand_d = np.concatenate([cand_d, np.take_along_axis(d, ids, 1)], axis=1)
-        keep = np.argpartition(cand_d, short - 1, axis=1)[:, :short]
-        cand, cand_d = np.take_along_axis(cand, keep, 1), np.take_along_axis(cand_d, keep, 1)
+        if cand.shape[1] > short:
+            keep = np.argpartition(cand_d, short - 1, axis=1)[:, :short]
+            cand, cand_d = np.take_along_axis(cand, keep, 1), np.take_along_axis(cand_d, keep, 1)
     gt = np.empty((nq, k), dtype=np.int32)
     gd = np.empty((nq, k), dtype=np.float64)
-    q64 = queries.astype(np.float64)
     for i in range(nq):
         ids = np.sort(cand[i])
         d = ((base[ids].astype(np.float64) - q64[i]) ** 2).sum(1)
@@ -69,7 +72,24 @@ def exact_gt(base, queries, k=GT_K):
     return gt, gd
 
 
+def verify(names):
+    """Measures the saved truth of prepared sets again with `exact_gt`, and prints how it differs."""
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from common import Dataset
+    for name in names:
+        ds = Dataset(name)
+        gt, gd = exact_gt(ds.base, np.asarray(ds.queries))
+        old = np.asarray(ds.gt)[:, : gt.shape[1]]
+        d_old = np.array([((ds.base[np.sort(o)].astype(np.float64) - q.astype(np.float64)) ** 2).sum(1) for o, q in zip(old, np.asarray(ds.queries))])
+        for k in (10, gt.shape[1]):
+            rows = sum(len(set(g[:k].tolist()) - set(o[:k].tolist())) for g, o in zip(gt, old))
+            print(f"{name}: true {k} of {len(gt)} queries, {rows} rows of {k * len(gt)} differ; "
+                  f"largest true distance missed by {max(0.0, float((np.sort(d_old, 1)[:, k - 1] - gd[:, k - 1]).max())):.3g}", flush=True)
+
+
 def main():
+    if sys.argv[1:2] == ["--verify"]:
+        return verify(sys.argv[2:])
     ap = argparse.ArgumentParser()
     ap.add_argument("raw")
     ap.add_argument("--n", type=int, default=10**9)

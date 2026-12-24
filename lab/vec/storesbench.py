@@ -91,7 +91,10 @@ class OpenSearch:
 
     def ask(self, r):
         self.c.request("POST", "/bench/_search", r, {"Content-Type": "application/json"})
-        return self.c.getresponse().read()
+        a = self.c.getresponse()
+        raw = a.read()
+        assert a.status == 200, (a.status, raw[:300])  # (an error must not count as a search)
+        return raw
 
     def ids(self, raw):
         return [h["fields"]["rid"][0] for h in json.loads(raw)["hits"]["hits"]]
@@ -172,7 +175,9 @@ class Milvus:
                                                   expr=f"m{keep} == {pgbench.residue(keep)}" if keep else None, output_fields=[]) for q in Q]
 
     def ask(self, r):
-        return self.h._stub.Search(r)
+        a = self.h._stub.Search(r)
+        assert a.status.code == 0, a.status  # (an error must not count as a search)
+        return a
 
     def ids(self, r):
         assert r.status.code == 0, r.status
@@ -259,8 +264,10 @@ def client(store, n, index, Q, keep, setting, k, ready, go, out, bye):
     own = s.cpu() if store == "proven" else 0
     c0, start, done, i = time.process_time(), time.perf_counter(), 0, k
     while time.perf_counter() - start < SECONDS:
-        s.ask(reqs[i % len(reqs)])
+        a = s.ask(reqs[i % len(reqs)])
         done, i = done + 1, i + 1
+        if done % 100 == 0:  # (one answer in 100 is opened: every row asked for is there)
+            assert len(s.ids(a)) == 10, "a search gave fewer than 10 rows"
     out.put((done, time.perf_counter() - start, time.process_time() - c0, s.cpu() - own if store == "proven" else 0))
     bye.wait()
 

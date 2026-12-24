@@ -25,6 +25,9 @@ max_segment_size 5,000,000 KB, the setting its documentation gives for throughpu
 graph over all points (`m` 0). Searches under that field then match its value as a keyword; searches without a filter
 are not run on such a collection.
 
+settle, same (with QDRANT_STORAGE set): for a server that restarts between the load and the runs. settle waits until its
+files hold only the segments it has; same stops with an error if a restart brought back others.
+
 run: for each setting, the query set once untimed and three timed passes; the row logged is the
 middle pass, as pgbench.py logs. Settings: hnsw_ef 16 to 1024; with quantization, rescoring at
 oversampling 1 and 2; and exact (Qdrant's scan of every vector: 20 queries, one pass, as
@@ -131,6 +134,45 @@ def optimizing(name):
                     if e.get("status") == "optimizing":
                         return True
     return False
+
+
+def segments(name):
+    """The collection's segments that hold points, from Qdrant's own telemetry endpoint: {id: (type, points)}."""
+    import urllib.request, json
+    with urllib.request.urlopen(f"http://{HOST}:6333/telemetry?details_level=6", timeout=30) as r:
+        t = json.load(r)["result"]
+    return {g["info"]["uuid"]: (g["info"]["segment_type"], g["info"]["num_points"])
+            for c in t["collections"]["collections"] if c.get("id") == name
+            for sh in c.get("shards", []) for g in (sh.get("local") or {}).get("segments", []) if g["info"]["num_points"]}
+
+
+def settle(name, storage):
+    """After a load and before the server stops: wait until the files hold only the segments the server has, and note
+    them. A server stopped before that loads the replaced segments again when it starts, each point twice, and then
+    scans the ones with no graph (JOURNAL P158: the first run of qmode.sh, every query about 500 ms of CPU)."""
+    import json, pathlib
+    root, start = pathlib.Path(storage) / "collections" / name / "0" / "segments", time.perf_counter()
+    while True:
+        have = segments(name)
+        disk = {p.name for p in root.iterdir() if p.is_dir() and (p / "segment.json").exists()}
+        extra = disk - set(have)
+        if set(have) <= disk and len(extra) <= 1:  # (one empty segment for new points)
+            break
+        if time.perf_counter() - start > 600:
+            sys.exit(f"settle: after 10 minutes the files hold {sorted(disk)}, the server {have}")
+        time.sleep(1)
+    pathlib.Path(storage + ".segments").write_text(json.dumps(have, sort_keys=True))
+    print(f"settle: {time.perf_counter() - start:.0f} s, segments {have}", flush=True)
+
+
+def same(name, storage):
+    """After a restart: the segments must be those settle() noted, and the collection's status green."""
+    import json, pathlib
+    want = json.loads(pathlib.Path(storage + ".segments").read_text())
+    have, status = {k: list(v) for k, v in segments(name).items()}, str(connect().get_collection(name).status.value)
+    if have != want or status != "green":
+        sys.exit(f"same: the server started with other segments than the load left ({status}): {have}, not {want}")
+    print(f"same: {len(have)} segment(s), {status}", flush=True)
 
 
 FIELDS = ("m10000", "m1000", "m100", "m10")  # the payload: id % 10000 and so on, each indexed
@@ -245,7 +287,7 @@ def run(ds, name, nq, clients, keep):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("what", choices=["load", "run"])
+    ap.add_argument("what", choices=["load", "run", "settle", "same"])
     ap.add_argument("dataset")
     ap.add_argument("--collection")
     ap.add_argument("--quant", choices=["int8"])
@@ -270,6 +312,8 @@ def main():
         if a.tenant and (not fields or len(fields) != 1):
             sys.exit("--tenant takes one field (--fields m100)")
         load(ds, name, a.quant, a.segments, fields, a.tenant, a.bulk, a.m, a.ef_construct)
+    elif a.what in ("settle", "same"):
+        (settle if a.what == "settle" else same)(name, os.environ["QDRANT_STORAGE"])
     else:
         run(ds, name, a.nq, a.clients, a.keep)
 
