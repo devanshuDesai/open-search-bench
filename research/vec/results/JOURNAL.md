@@ -14921,3 +14921,30 @@ thousand small ones. What is left is work to cut, not a limit.
 **One table over several machines.** pg_proven's `docs/shards.md` is a guide with the SQL: shards by tenant, or by id with a coordinator that asks every shard at once through `dblink`. once.py X91 runs the
 guide's SQL on two shards and a coordinator, 40,000 rows: 0 of 30 searches differ from one table's. With a shard down the search ends with an error, and it answers again when
 the shard is back. A canceled search leaves no connection with an answer on its way. All on one machine: the plan for rented machines measures it on four.
+
+## P157. Keyword and vector search from two extensions in one table (2026-12-24)
+
+pg_bitbm25 (exact BM25) and pg_proven stay two extensions; pg_proven's `docs/hybrid.md` is the guide for the two on one table. `lab/vec/both.py`, 200,000 rows of Cohere
+vectors with made-up text, Postgres 18.7, pg_bitbm25 0.1.1 beside pg_proven at library f552b506, one client, a load of 5 to 6 from other jobs:
+
+| medians, ms | |
+|---|---|
+| keyword, top 20 | 0.26 |
+| vector, top 20, `proven.recall` 0.99 | 1.07 |
+| the two fused by rank in one statement | 1.54 |
+
+**The 10 nearest among the rows with a word, exact.** The plain query makes Postgres sort every matching row by distance. If the vector index covers `id`, the matching ids can be its filter, with no new code:
+`WHERE id = ANY (ARRAY(SELECT id ... WHERE body ==> $1))`. The same rows from both, in 50 searches of each size:
+
+| matching rows | sorted | ids as the filter | the keyword search alone |
+|---|---|---|---|
+| 20 | 0.24 | 0.45 | 0.16 |
+| 200 | 0.58 | 0.63 | 0.27 |
+| 2,000 | 6.1 | 2.5 | 1.0 |
+| 19,809 (two runs) | 48, 49 | 17, 20 | 13, 22 |
+
+At 20,000 rows most of the time is the keyword search's: it hands each id to Postgres, one row at a time. That is where a shared row set between the two would save time, not in the vector index. In the second
+run the keyword search alone took longer than the whole query that holds it: noise of the shared machine, so take that row as "about a third of the sort", no closer.
+
+once.py X92 runs the guide's SQL on 20,000 rows. 0 of 20 fused searches differ from a fusion that the test makes from the two exact lists, and 0 of 20 searches among a word's rows from a scan. After a SIGKILL of the
+server under two writers, 0 of 10,429 acknowledged rows were lost, and 0 of 60 searches differ from the table. The same holds on a standby, after a `REINDEX CONCURRENTLY` of each index.
