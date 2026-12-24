@@ -371,7 +371,7 @@ def run(ds, engines, nq, keep=0, k=10, clients=1):
                         if indexed:
                             planned(c, sql, Q[0], index_name(ds, e, keep))
                         cur = c.cursor(binary=True)
-                        slow = e in ("seqscan", "btree")
+                        slow = e == "seqscan"  # (btree too until 2026-12-24: 20 queries, one pass, none untimed)
                         n = min(nq, 20) if slow else nq
                         passes = []
                         for timed in ([True] if slow else [False, True, True, True]):

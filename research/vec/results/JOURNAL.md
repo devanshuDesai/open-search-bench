@@ -14804,3 +14804,120 @@ only the classes that the README allows, and 2 short results of approximate sear
 and no REST API. Chroma, Pinecone, Elasticsearch and turbopuffer were not measured for speed, and the tool does not read turbopuffer.
 OpenSearch and Milvus were measured at 250,000 rows only. The
 largest index we ran holds 10 million vectors. No team outside this project has moved with the tool.
+
+## P153. Release 0.3.1, checked as a user gets it (2026-12-23)
+
+pg_proven 0.3.1 is out, with packages for Postgres 17 and 18 on x86-64 and Arm: four archives, four `.deb` files, the migration
+tool and their SHA-256 sums. The workflow built, installed and tested each package on its own machine type (13 of 13 jobs passed).
+We then took the published files, not our own builds. The sums agreed, and 23 checks of once.py passed on them. A drill then took one
+database from 0.3.0 to 0.3.1 (first the library, then `ALTER EXTENSION`) and back to 0.3.0's library, with rows added at each step: 0 of 40 exact
+searches differed from a scan of the table at any of them. The kernel `proven` is pinned at 5a92a96.
+
+## P154. Recall targets: a repair, and a fault under inner product (2026-12-24)
+
+The question: P104 and P112 left targets that do not hold past 1M rows (at 2M, 0.99 found 0.977). Can `proven.recall` hold what it is asked?
+
+**Why it fell short.** A build measures its table with rows of the index as queries: for each count of lists 1, 2, 4, ... the share
+of the true 10 nearest found. It stored the plain mean over 200 rows. A simulation (`proven` alone, no Postgres) asked rows in the index, rows
+left out of it and real queries, on 1M rows of Cohere and of GloVe and 500,000 of SIFT. Rows in the index find more than real queries
+at small counts (Cohere, 1 list: 0.480 against 0.432) and the same near the top (1,024 lists: 0.9952 and 0.9947). So near the targets people set, the
+queries were not the cause. The cause was the sample: the mean over 200 rows has an error of its own, and the rule takes the first count that
+passes, so it gains from every lucky draw. Over repeated draws the old rule held some targets in only 34 to 68% of the draws, and missed by up to 0.05.
+
+**The repair.** The build now asks 500 rows and stores less than the mean: two standard errors, more where the shares are skewed to the low side,
+and never above Wilson's bound (what `proven_calibrate` has done since P68). In the same simulation every target held in 100% of the draws, but for
+two edges: 98% at 0.995 on Cohere (the misses under 0.001), and one of 0.003. The price is lists: 1.0 to 1.6 times as many, and 3.7 times for 0.995
+on SIFT.
+
+**The fault.** An independent review asked how the table is measured under inner product. An index for `<#>` lifts each vector by one coordinate, which makes the
+nearest by distance the largest by inner product. A query has 0 there. A row of the index does not, and the build asked with the row's own.
+Each row then looked for its like, which lie in its own list. On 200,000 Cohere rows with lengths spread by 30%:
+
+| target | found, 0.3.1 | found, repaired |
+|---|---|---|
+| 0.95 | 0.29 | 1.000 |
+| 0.99 | 0.37 | 1.000 |
+
+This is in both releases, 0.3.0 and 0.3.1, wherever `proven.recall` is below 1, the class is `vector_ip_ops` (or its `halfvec` and `sparsevec` forms)
+and the rows' lengths differ. Rows of one length are safe (every target held before and after), and so are exact searches, cosine and L2, and an
+index that `proven_calibrate` measured with real queries. The build now asks with 0 in that coordinate.
+once.py X90 holds the case: on 100,000 rows, 0.3.1 finds 0.683 where 0.99 is asked, and the repaired build 1.000.
+
+What is left: the repaired table is right, and it shows that this case is hard for the index. A search has to read nearly every list
+(1,024 of 3,125 lists find 0.41, 2,048 find 0.92), so a target there costs almost what an exact search costs. Long rows lie in lists whose centers are
+short, and the lists are ranked by their centers. A better ranking is open.
+
+**On real rows.** `recalltarget.py` on the first 2M rows of Cohere 10M, with the default count of lists, and
+1,000 real queries, library f552b506:
+
+| target | lists | found, all 1,000 | found, the first 200 | 0.3.1 on those 200 (P104) |
+|---|---|---|---|---|
+| 0.85 | 256 | 0.908 | 0.884 | 0.8015 |
+| 0.9 | 256 | 0.908 | 0.884 | 0.884 |
+| 0.95 | 1,024 | 0.981 | 0.977 | 0.9405 |
+| 0.97 | 1,024 | 0.981 | 0.977 | |
+| 0.99 | 2,048 | 0.994 | 0.994 | 0.977 |
+| 0.995 | 4,096 | 0.999 | 0.999 | |
+
+Every target holds for the mean. The first 200 are the hardest of the five blocks of 200, and find 0.884 at 0.9: a target is not a promise for each set
+of queries. The price here is one doubling of the lists at 0.85, 0.95 and 0.99. On Cohere 1M there was none: a new index and the old one gave the same
+count of lists at every target from 0.8 to 0.99, so the same recall (0.95 found 0.970, 0.99 found 0.995) and the same time (medians of 1,000 queries
+0.86 to 2.0 ms against 0.85 to 2.2, on a machine that other jobs shared).
+
+**A second edge.** A query whose squared length passes 1e36 overflows single precision inside the index. Such a search now reads the table.
+
+## P155. Round 40: a reader from another vendor (2026-12-24)
+
+The question: what does a reviewer find that did not help to build this? We gave the code, the tests and our reports to a language model of another
+vendor, offline and with no server (`critics/23-round40.md`). It gave two reports. Two more parts, on durability and on numerics, ended
+in that vendor's own safety filter with no report; we did not ask again in other words.
+
+Its verdict on the claims: "I would approve a pilot. I would not approve an enterprise-wide replacement of pgvector HNSW on this evidence."
+On the migration tool: not yet, until its findings are repaired. We checked each finding against the code. Those on our measurements:
+
+- **The truth of a data set** (06). `prepare.py` chose its candidates by float32 distances before it ordered them in float64, so a true neighbor could be
+  lost among rows that nearly tie. The reviewer's example does fail. It now computes everything in float64. The saved answers of SIFT 500k, GloVe 1M and
+  Cohere 1M, measured again: 0 of 300,000 rows differ, so no figure moves. OpenAI 500k was not measured again (its rows are no longer on this disk).
+- **HNSW at 10M** (02). The report said its index was on full vectors. It was on the same `halfvec` column as proven's. The larger caveat stands: one graph,
+  `ef_construction` 64, bigger than the memory. We do not know what a graph in memory does at 10M.
+- **"HNSW cannot"** (03). Two limits we gave were the ends of our own sweep. Both sentences now say so.
+- **The b-tree beside a filtered search** (04) got 20 queries and one cold pass where the indexes got 100 queries and three. The scripts now give each the same.
+- **Recall under skewed tenants** (05) was measured with equal shares for each tenant. The README says so, and `serial.py` now draws them by weight.
+- **The exactness check at 10M** (07) did not look at the plan, so a sequential scan could have passed for the index. It now checks both plans, in one snapshot.
+- **"Exact" for OpenSearch and Milvus** (08) was a recall of 1.000 on our sample, and now says that.
+- **Qdrant's build time** (09) holds the sending of the rows; ours does not. Now said beside the figures.
+- **97.5% confidence** for a calibrated target (15) was too strong. A sample cannot show a kind of query it does not hold: where one query in 100 finds nothing,
+  a sample of 100 misses that kind once in three. The README now calls it a margin, not a guarantee.
+- **A UNION ALL we recommend for OR filters** (14) returned a row twice when both sides held. Its second side now leaves out the first's rows.
+- **No paired run of the release against HNSW near 0.99** (01). True, and open: it needs a quiet machine. The plan for rented machines
+  (`lab/cloud`) starts with it, on pgvector 0.8.7 and 1.0.0.
+
+## P156. Two questions of limits: Qdrant's lead under narrow filters, and one table over several machines (2026-12-24)
+
+**Is there a mathematical reason that Qdrant uses less CPU under a narrow filter?** No. Under a filter that keeps m rows, a search must at least compare the query with those rows. `lab/vec/floor.c` does only that:
+int8 dot products of 768 dimensions over m rows at random places of 1M, one core of this machine. Beside it, the server CPU of a whole query (P144, medians, recall 1.0):
+
+| rows kept of 1M | the comparisons alone | Qdrant (tenant setup) | proven |
+|---|---|---|---|
+| 100 | 0.013 ms | 0.274 ms | about 0.275 ms |
+| 1,000 | 0.114 ms | 0.305 ms | 0.420 ms |
+
+So most of both figures is not search. For proven at 1,000 rows, the profile of P144 gives 0.08 ms to the exact distances that Postgres computes again from TOAST, 0.06 to the
+rotation of the query, and 0.04 to sending the answer. Two settings that a user has today cut it:
+
+- **The vectors in the row** (`STORAGE PLAIN`): 18 to 23% less CPU at 1 in 1,000 and 26 to 29% less at 1 in 10,000 (P90, an older build).
+- **An index for each tenant.** Qdrant's tenant setup makes a graph for each tenant; our side of the table was one index with the tenant as a filter column. The like for proven is a partial index
+  (or a partition) for the tenant. `lab/vec/tenantix.py`, library f552b506, 500 queries, one client, the two in turn four times, the same rows from both:
+
+| rows of the tenant | one index, tenant as a filter | an index of the tenant | |
+|---|---|---|---|
+| 1,000 | 0.479 to 0.586 ms CPU, 0.58 to 0.64 ms a query | 0.353 to 0.379 ms, 0.45 to 0.48 | about 27% less CPU |
+| 100 | 0.290 to 0.351 ms CPU, 0.39 to 0.52 ms a query | 0.173 to 0.252 ms, 0.26 to 0.42 | about 40% less CPU |
+
+If the same shares hold on P144's runs, proven is even with Qdrant at 1,000 rows (0.31 against 0.305 ms) and well below it at 100 (0.16 against 0.274). That is a sum, not a run: Qdrant was not
+beside it here, and other jobs shared the machine. An index for each tenant fits tens to hundreds of large tenants; the planner looks at each of them for each query, so it does not fit a hundred
+thousand small ones. What is left is work to cut, not a limit.
+
+**One table over several machines.** pg_proven's `docs/shards.md` is a guide with the SQL: shards by tenant, or by id with a coordinator that asks every shard at once through `dblink`. once.py X91 runs the
+guide's SQL on two shards and a coordinator, 40,000 rows: 0 of 30 searches differ from one table's. With a shard down the search ends with an error, and it answers again when
+the shard is back. A canceled search leaves no connection with an answer on its way. All on one machine: the plan for rented machines measures it on four.

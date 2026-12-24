@@ -205,10 +205,11 @@ def run(ds, engines, nq, only):
                             if not any(n in plan for n in READS[e]):
                                 raise SystemExit(f"{e} under {w}: the plan reads none of {READS[e]}:\n{plan}")
                             cur = c.cursor(binary=True)
-                            slow = e == "prefilter"
-                            n = min(nq, 20) if slow else nq
+                            # (every engine gets the same queries and passes; until 2026-12-24 prefilter got 20 queries,
+                            # one pass and no untimed one. A pass past 30 s still ends the setting, below.)
+                            n = nq
                             passes_, timeouts = [], 0
-                            for timed in ([True] if slow else [False, True, True, True]):
+                            for timed in (False, True, True, True):
                                 ids, ms = [], np.empty(n)
                                 for i in range(n):
                                     # (each query in a savepoint, so that a timeout ends only it; the

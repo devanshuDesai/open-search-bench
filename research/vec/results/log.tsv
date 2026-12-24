@@ -16377,3 +16377,12 @@ levels=128,128,256,256	clip=4	k=10	probe=316/316	recall=1.0000	identical=20/20	m
 2026-12-23T14:00:13	stores_run	cohere-1m	store=milvus	rows=250000	version=3.0.8	index=IVF_RABITQ	segments=250000	setting=nprobe=64,refine_k=5	keep_one_in=100	recall=0.7660	ms_median=2.172	ms_p95=2.465	clients=8	qps=1830	srv_cpu_ms=1.606	cli_cpu_ms=0.346	busy_cores=3.54	round=rabitq-2	nq=500
 2026-12-23T14:00:28	stores_run	cohere-1m	store=milvus	rows=250000	version=3.0.8	index=IVF_RABITQ	segments=250000	setting=nprobe=128,refine_k=5	keep_one_in=100	recall=0.8786	ms_median=2.281	ms_p95=2.594	clients=8	qps=1685	srv_cpu_ms=1.759	cli_cpu_ms=0.371	busy_cores=3.57	round=rabitq-2	nq=500
 2026-12-23T14:00:44	stores_run	cohere-1m	store=milvus	rows=250000	version=3.0.8	index=IVF_RABITQ	segments=250000	setting=nprobe=256,refine_k=10	keep_one_in=100	recall=0.9550	ms_median=2.523	ms_p95=2.791	clients=8	qps=1438	srv_cpu_ms=2.116	cli_cpu_ms=0.367	busy_cores=3.53	round=rabitq-2	nq=500
+2026-12-24T09:50:31	scale10m_build	cohere-10m[:2000000]/halfvec	engine=proven	rows=2000000	lists=default	seconds=1035.6	index_mb=38	cache_mb=1801	machine_mb_above_idle_peak=11699	build=f552b506
+2026-12-24T09:51:59	recalltarget	cohere-10m[:2000000]/halfvec	rows=2000000	target=0.8	lists=128	recall=0.8388	first200=0.8015	lowest_block=0.8015	held=1	build=f552b506
+2026-12-24T09:52:01	recalltarget	cohere-10m[:2000000]/halfvec	rows=2000000	target=0.85	lists=256	recall=0.9083	first200=0.8840	lowest_block=0.8840	held=1	build=f552b506
+2026-12-24T09:52:01	recalltarget	cohere-10m[:2000000]/halfvec	rows=2000000	target=0.9	lists=256	recall=0.9083	first200=0.8840	lowest_block=0.8840	held=1	build=f552b506
+2026-12-24T09:52:05	recalltarget	cohere-10m[:2000000]/halfvec	rows=2000000	target=0.95	lists=1024	recall=0.9805	first200=0.9770	lowest_block=0.9735	held=1	build=f552b506
+2026-12-24T09:52:05	recalltarget	cohere-10m[:2000000]/halfvec	rows=2000000	target=0.97	lists=1024	recall=0.9805	first200=0.9770	lowest_block=0.9735	held=1	build=f552b506
+2026-12-24T09:52:09	recalltarget	cohere-10m[:2000000]/halfvec	rows=2000000	target=0.98	lists=2048	recall=0.9943	first200=0.9940	lowest_block=0.9925	held=1	build=f552b506
+2026-12-24T09:52:09	recalltarget	cohere-10m[:2000000]/halfvec	rows=2000000	target=0.99	lists=2048	recall=0.9943	first200=0.9940	lowest_block=0.9925	held=1	build=f552b506
+2026-12-24T09:52:15	recalltarget	cohere-10m[:2000000]/halfvec	rows=2000000	target=0.995	lists=4096	recall=0.9989	first200=0.9990	lowest_block=0.9975	held=1	build=f552b506

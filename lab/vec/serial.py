@@ -377,17 +377,20 @@ def settings(c, engine):
 
 
 def recall(engine):
-    """The search's recall of the 10 nearest rows, against a sequential scan of the table now."""
+    """The search's recall of the 10 nearest rows, against a sequential scan of the table now: over tenants drawn as the
+    transactions draw them (by weight where they are skewed; until 2026-12-24 every tenant had the same share here)."""
+    draw = random.Random(20261224)
+    who = [draw.choices(range(TENANTS), cum_weights=CUM)[0] if TENANTS and SKEW else i for i in range(RECALL_Q)]
     qs = [HalfVector(ds.base[ds.n - 1 - i * (QUERIES // RECALL_Q)]) for i in range(RECALL_Q)]
     with connect() as c:
         settings(c, engine)
-        got = [{r[0] for r in c.execute(SQL, args(q, i)).fetchall()} for i, q in enumerate(qs)]
+        got = [{r[0] for r in c.execute(SQL, args(q, i)).fetchall()} for i, q in zip(who, qs)]
         c.execute("SET enable_indexscan = off")
         c.execute("SET enable_bitmapscan = off")
         plan = "\n".join(r[0] for r in c.execute("EXPLAIN " + SQL, args(qs[0], 0)).fetchall())
         assert "Index" not in plan, plan
-        true = [{r[0] for r in c.execute(SQL, args(q, i)).fetchall()} for i, q in enumerate(qs)]
-    return float(np.mean([len(g & t) / 10 for g, t in zip(got, true)]))
+        true = [{r[0] for r in c.execute(SQL, args(q, i)).fetchall()} for i, q in zip(who, qs)]
+    return float(np.mean([len(g & t) / max(1, len(t)) for g, t in zip(got, true)]))
 
 
 def locks(engine):

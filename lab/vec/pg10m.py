@@ -288,24 +288,41 @@ def sweep(c, engine, nq, clients, only, Q, gt, build=""):
 
 
 def check(nq):
-    """proven's default (exact) search against a sequential scan: same distances at every rank."""
+    """proven's exact search against a scan of every row: for each query, both in one snapshot, both plans checked (the
+    first reads a proven index and no other scan, the second no index), the same distances at every rank, and the same
+    rows but where distances tie at the last rank. Three workers help the scan of every row (logged)."""
     start()
     Q, _ = queries()
     sql = "SELECT id, embedding <=> %s FROM items ORDER BY embedding <=> %s LIMIT 10"
     bad, seq_ms = 0, []
     with connect() as c:
+        proven = {r[0] for r in c.execute("SELECT x.indexrelid::regclass::text FROM pg_index x JOIN pg_class i ON i.oid = x.indexrelid JOIN pg_am a ON a.oid = i.relam "
+                                          "WHERE x.indrelid = 'items'::regclass AND x.indisvalid AND a.amname = 'proven'").fetchall()}
+        plan = lambda q: "\n".join(r[0] for r in c.execute("EXPLAIN (COSTS OFF) " + sql, (q, q), prepare=False).fetchall())
         for i in range(nq):
             q = HalfVector(Q[i])
-            c.execute("SET proven.probes = 0")
-            got = c.execute(sql, (q, q)).fetchall()
             with c.transaction():
+                c.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+                c.execute("SET LOCAL proven.probes = 0")
+                c.execute("SET LOCAL proven.recall = 1")
+                c.execute("SET LOCAL enable_seqscan = off")
+                p = plan(q)
+                if not any(f"Index Scan using {x} on items" in p for x in proven):
+                    sys.exit(f"the search does not read a proven index:\n{p}")
+                got = c.execute(sql, (q, q)).fetchall()
+                c.execute("SET LOCAL enable_seqscan = on")
                 c.execute("SET LOCAL enable_indexscan = off")
+                c.execute("SET LOCAL enable_bitmapscan = off")
                 c.execute("SET LOCAL max_parallel_workers_per_gather = 3")
+                p = plan(q)
+                if "Seq Scan on items" not in p or "Index" in p:
+                    sys.exit(f"the reference is not a scan of every row:\n{p}")
                 t = time.perf_counter()
                 want = c.execute(sql, (q, q)).fetchall()
                 seq_ms.append((time.perf_counter() - t) * 1e3)
-            bad += not np.allclose([r[1] for r in got], [r[1] for r in want], rtol=0, atol=1e-6)
-    log("pg10m_check", LABEL, engine="proven", setting="exact", queries=nq, mismatched=bad, seqscan_ms_median=f"{np.median(seq_ms):.0f}")
+            last = want[-1][1]
+            bad += [r[1] for r in got] != [r[1] for r in want] or {r[0] for r in got if r[1] < last} != {r[0] for r in want if r[1] < last}
+    log("pg10m_check", LABEL, engine="proven", setting="exact", queries=nq, mismatched=bad, seqscan_workers=3, seqscan_ms_median=f"{np.median(seq_ms):.0f}")
 
 
 def drop(engine):
