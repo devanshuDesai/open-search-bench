@@ -14993,3 +14993,32 @@ run the keyword search alone took longer than the whole query that holds it: noi
 
 once.py X92 runs the guide's SQL on 20,000 rows. 0 of 20 fused searches differ from a fusion that the test makes from the two exact lists, and 0 of 20 searches among a word's rows from a scan. After a SIGKILL of the
 server under two writers, 0 of 10,429 acknowledged rows were lost, and 0 of 60 searches differ from the table. The same holds on a standby, after a `REINDEX CONCURRENTLY` of each index.
+
+## P159. The kernel's unsafe code under Miri and AddressSanitizer (2026-12-24)
+
+The kernel reads bytes through raw pointers and SIMD instructions, so a fault there can crash a Postgres server or read past a buffer. Miri runs a program step by step and stops at the first read or
+write that a pointer may not make. It is slow, so it runs a small suite: `tests/miri.rs` (19 tests that search small segments of every kind) and 26 of the 58 unit tests. The other 32 build thousands of rows, or
+have no unsafe code to check; they ran in the normal tests and under AddressSanitizer.
+
+**Two faults, both repaired** (proven PR #5, merged as e8a3985; pg_proven 0.3.1 and 0.3.2 pin the kernel before it, 5a92a96):
+- `sketch_sweep_avx512` made a pointer 32 bytes past the end of its tables when the number of sketch bytes was odd. The load there is masked off, so it read nothing, and a segment with such a width is refused.
+- `build` returned an error when the allocator gave it memory that is not aligned to 8 bytes. glibc's allocator always aligns.
+
+**Results at commit 549f888, on GitHub's machines:**
+
+| check | result |
+|---|---|
+| the whole test suite, x86-64 with AVX-512 | 147 pass, 1 ignored |
+| the whole test suite, ARM | 147 pass, 1 ignored |
+| AddressSanitizer, x86-64 | the same 147 pass |
+| Miri, plain x86-64 | 45 of 45 pass |
+| Miri, AVX2 | 45 of 45 pass |
+| Miri, AVX-512 | 45 of 45 pass |
+| Miri, plain ARM | 45 of 45 pass |
+| Miri, ARM with `dotprod` | 45 of 45 pass |
+
+These jobs now run on each change to the kernel.
+
+**What this does not show.** Miri's run has rayon and faer replaced by stand-ins on one thread, so it looks for no data race. Five instructions that Miri does not know are emulated. The aliasing rules are Tree Borrows; the
+stricter Stacked Borrows ran only for AVX-512, and not in one run on the final code. pg_proven's own unsafe code, which calls Postgres, cannot run under Miri: its cover is the assertion build, the fuzzer and the crash
+tests.
