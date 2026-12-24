@@ -15086,3 +15086,15 @@ These jobs now run on each change to the kernel.
 **What this does not show.** Miri's run has rayon and faer replaced by stand-ins on one thread, so it looks for no data race. Five instructions that Miri does not know are emulated. The aliasing rules are Tree Borrows; the
 stricter Stacked Borrows ran only for AVX-512, and not in one run on the final code. pg_proven's own unsafe code, which calls Postgres, cannot run under Miri: its cover is the assertion build, the fuzzer and the crash
 tests.
+
+## P160. The whole test suite on pg_proven 0.3.2 (2026-12-24)
+
+pg_proven c098915, library 525e1d68 on Postgres 18.7 and ea1e7e82 on 17.12, pgvector 0.8.7:
+- `tests/once.py`: 356 checks pass on 18.7 and 350 on 17.12. Two tests ran at once, and 5 results failed that way. Each passed when run alone. X63 (twice) needs two free cores. A11 (once) compares a rebuild with a 6 s timeout.
+  V1 (twice) looked for a cache file before the server had made it again; the test now waits.
+- `sql/check.sql`: no false line on either version.
+- `tests/fuzz.py`: 15 minutes, and only the known classes that the README names.
+- `tests/migrate.py` 59 of 59, `tests/switch.py` 29 of 29.
+- The build does not search slower than 0.3.0 (P158).
+
+Not run: the whole suite with pgvector 1.0.0. The last whole run with it was on 0.3.1.
