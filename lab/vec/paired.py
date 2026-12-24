@@ -7,6 +7,7 @@ the same round. Servers on cores 0 to 2, compiled clients on core 3 (srvonly.py)
 time that the host took away (steal, /proc/stat) and the speed of a memory copy.
 
     python -I lab/vec/paired.py run served|t1000|t10000|t100 POSTMASTER_PID QDRANT_PID       (paired.sh starts the servers)
+    python -I lab/vec/paired.py qdrant PART LABEL ROUND QDRANT_PID     one round of one Qdrant server (qbinaries.sh)
     python -I lab/vec/paired.py table [LOG]              the ratios, from log.tsv's rows of the last run of each part
 """
 import os, sys, time
@@ -101,6 +102,20 @@ def run(part, pg_pid, qd_pid):
             c.execute(flip, (True, others))
 
 
+def qdrant_round(part, label, rnd, pid):
+    """One round of a part's Qdrant settings: qbinaries.sh starts another binary or mode of Qdrant for each."""
+    coll, kw, _, qs, _ = PARTS[part]
+    ds = Dataset("cohere-1m")
+    for keep, ef, os_ in qs:
+        def go(clients, ids="-"):
+            return taskset([QCLIENT, QD_URL, coll, DIR / "q.f32", ds.d, NQ, clients, ef, os_, f"{kw}{keep}" if keep else 0, ids], pid)
+        ids = DIR / "ids-paired.txt"
+        go(1, ids)  # (untimed: the pages it reads in memory)
+        one, many = go(1), go(8)
+        log("paired_qdrant", ds.name, part=part, round=rnd, server=label, setting=f"hnsw_ef={ef},oversampling={os_}", keep_one_in=keep or 1,
+            recall=f"{recall(ids, truth(ds, keep)):.4f}", ms_median=one["ms_median"], srv_cpu_ms_1=one["srv_cpu_ms"], clients=8, qps=many["qps"], srv_cpu_ms=many["srv_cpu_ms"], nq=NQ)
+
+
 def table(path):
     rows = {}
     for line in open(path):
@@ -126,4 +141,7 @@ def table(path):
 
 
 if __name__ == "__main__":
+    if sys.argv[1] == "qdrant":
+        qdrant_round(sys.argv[2], sys.argv[3], int(sys.argv[4]), int(sys.argv[5]))
+        sys.exit()
     table(sys.argv[2] if len(sys.argv) > 2 else LOG) if sys.argv[1] == "table" else run(sys.argv[2], int(sys.argv[3]), int(sys.argv[4]))
