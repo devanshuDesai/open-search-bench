@@ -1,0 +1,45 @@
+{
+  "note": "Fixed before the run. Every result line carries this file's checksum; report.py fails a run whose lines carry another one.",
+  "tuning": {
+    "margin_se": 3,
+    "rule": "The cheapest setting whose recall on the tuning half, less margin_se standard errors, reaches the target. The report uses the other half only."
+  },
+  "a": {
+    "judged": "The best proven build (proven, proven_sqrt) against the best HNSW build (all four), each the one with the most queries a second at that target; medians of the rounds.",
+    "targets": [0.95, 0.99, 0.995],
+    "min_qps_ratio": 1.5,
+    "latency_no_worse": ["p95_ms", "p99_ms"],
+    "latency_at": ["one", "open 0.5", "open 0.7", "open 0.9"],
+    "truth_max_mismatch": 0,
+    "max_client_cores_share": 0.5
+  },
+  "b": {
+    "max_lost_commits": 0,
+    "max_wrong_answers": 0,
+    "min_exact_checks": 1000,
+    "max_gap_unplanned_s": 30,
+    "max_gap_planned_s": 5,
+    "planned": ["switchover", "reindex", "update", "back"],
+    "unplanned": ["kill9", "lose", "cut", "diskfull"],
+    "events_twice": ["switchover", "kill9", "lose", "cut", "reindex", "diskfull", "pitr", "update", "back"],
+    "p99_within": 1.5,
+    "p99_within_s": 600,
+    "memory_growth": 0.10,
+    "memory_hours": [4, 24],
+    "min_soak_hours": 24
+  },
+  "c": {
+    "targets": [0.95, 0.99],
+    "p95_ms_at_095": 50,
+    "p95_at": ["one", "open 0.7"],
+    "min_shard_ratio": 3.0,
+    "truth_max_mismatch": 0
+  },
+  "d": {
+    "max_lag_p95_s": 1.0,
+    "max_rows_differ": 0,
+    "max_wrong_answers": 0,
+    "off_minutes": 30,
+    "max_catch_up_minutes": 15
+  }
+}
