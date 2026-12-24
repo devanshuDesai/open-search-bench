@@ -3,7 +3,8 @@
 # client (servers on cores 0-2, client on core 3), in the order given. For JOURNAL P158: is a build slower, or the host?
 # A throwaway cluster: the table (Cohere 1M, vectors in TOAST) in /dev/shm, the index, its cache, temporary files and the
 # WAL on disk (about 5 GB free there), Postgres copied from pg-fold.
-# usage: builds.sh NAME=DIR [NAME=DIR ...]     DIR holds pg_proven.so and its share files somewhere below it
+# usage: builds.sh NAME=DIR[@OPTIONS] ...     DIR holds pg_proven.so and its share files somewhere below it; OPTIONS
+# are the index's, such as int16_basis=true
 cd "$(dirname "$0")/../.." || exit 1
 PY=".venv/bin/python -I -B"
 AB=/dev/shm/ab DISK=/root/vecbench/ab-disk
@@ -35,14 +36,15 @@ say "loaded; free: $(df -B1M --output=avail /root | tail -1) MB on disk, $(free 
 $PY lab/vec/srvonly.py prep >> "$L" 2>&1 || { say "prep failed"; exit 1; }
 lab/vec/pg.sh stop >> "$L" 2>&1
 for b in "$@"; do
-  name=${b%%=*} dir=${b#*=}
+  name=${b%%=*} dir=${b#*=} with=""
+  case $dir in *@*) with="WITH (${dir#*@})" dir=${dir%%@*} ;; esac
   so=$(find "$dir" -name pg_proven.so | head -1); share=$(dirname "$(find "$dir" -name pg_proven.control | head -1)")
   rm -f -- $AB/18.7/lib/postgresql/pg_proven.so $AB/18.7/share/postgresql/extension/pg_proven*
   install -m 755 "$so" $AB/18.7/lib/postgresql/pg_proven.so && install -m 644 "$share"/pg_proven* $AB/18.7/share/postgresql/extension/ || { say "$name: install failed"; exit 1; }
   md5=$(md5sum < "$so" | cut -c1-8)
   $NOPX lab/vec/pg.sh start >> "$L" 2>&1 9>&- || { say "$name: start failed"; exit 1; }
   t=$SECONDS
-  sql "DROP EXTENSION IF EXISTS pg_proven CASCADE" && sql "CREATE EXTENSION pg_proven" && sql "CREATE INDEX cohere_1m_proven ON cohere_1m USING proven (embedding vector_cosine_ops, ((id % 10000)), ((id % 1000)), ((id % 100)), ((id % 10))) TABLESPACE disk" || { say "$name: index failed"; exit 1; }
+  sql "DROP EXTENSION IF EXISTS pg_proven CASCADE" && sql "CREATE EXTENSION pg_proven" && sql "CREATE INDEX cohere_1m_proven ON cohere_1m USING proven (embedding vector_cosine_ops, ((id % 10000)), ((id % 1000)), ((id % 100)), ((id % 10))) $with TABLESPACE disk" || { say "$name: index failed"; exit 1; }
   say "$name ($md5): index built in $((SECONDS - t)) s"
   sql "VACUUM ANALYZE cohere_1m"; lab/vec/pg.sh stop >> "$L" 2>&1
   $NOPX taskset -c 0-2 lab/vec/pg.sh start >> "$L" 2>&1 9>&- || { say "$name: start failed"; exit 1; }
