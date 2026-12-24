@@ -224,6 +224,8 @@ All of this ran on 2026-12-24 on one shared 4-core x86 machine that other jobs k
 | `report.py` | The real lines of stage a, and 22 made-up sets | Each made-up failure gives a `FAIL` and exit 1; a missing event gives exit 2 |
 | `smoke.sh` | Parts b, c and d | c and d passed. b ran to the end but did not pass: the local disk had no room for a new table, so it reused one that was loaded with another number of tenants, and the row check reported that difference. Part a has not run |
 
+The unpacking of Qdrant's image ran here for both architectures; its x86 binary starts on Ubuntu 24.04.
+
 **Never run anywhere:** `node.sh setup` as a whole (apt.postgresql.org, drives, kernel settings), the systemd services and their memory
 limit, etcd and Patroni as services on three machines, any Arm machine, the IAM policy, a real forced stop, the packet filter of `cut`, the
 full-disk event, the update events, a real RDS, and any run at full size. Expect the smoke stage to find errors in these parts.
@@ -239,6 +241,7 @@ full-disk event, the update events, a real RDS, and any run at full size. Expect
 | `node.sh` | What runs on a machine: drives, Postgres, extensions, engines, Patroni, services, counters |
 | `lab.py` | Shared: data with checksums, exact truth, loading, tuning, result lines |
 | `loadgen.c` | The load generator |
+| `image.py` | Qdrant's Docker image as files, without Docker |
 | `stage_a.py` to `stage_d.py`, `smoke.sh` | The stages |
 | `report.py` | Judges the results |
 | `dryrun.sh` | Tries `aws.sh` and `run.sh` on a mock of AWS |

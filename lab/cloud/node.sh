@@ -111,9 +111,13 @@ competitors() {
   apt-get install -y -q meson ninja-build >/dev/null
   checkout https://github.com/timescale/pg_vectorsearch.git "$PRISM_COMMIT" /lab/src/prism
   (cd /lab/src/prism; export PATH=/usr/lib/postgresql/$PGMAJOR/bin:$PATH; [ -d b ] || meson setup b --buildtype=release -Dnative=true >/dev/null; meson install -C b >/dev/null)
-  local q=qdrant-x86_64-unknown-linux-gnu.tar.gz; [ $ARCH = arm64 ] && q=qdrant-aarch64-unknown-linux-musl.tar.gz
-  get "https://github.com/qdrant/qdrant/releases/download/v$QDRANT_VERSION/$q" "$(sha_of QDRANT_SHA256)" "/lab/dl/$q"
-  mkdir -p /lab/qdrant; tar -xzf "/lab/dl/$q" -C /lab/qdrant
+  # Qdrant's Docker image, without Docker: its binary with the image's own C library. (The x86 file of its GitHub release needs glibc 2.43)
+  if ! [ -x /lab/qdrant/run ]; then
+    rm -rf /lab/qdrant; mkdir -p /lab/qdrant; python3 -I "$HERE/image.py" "qdrant/qdrant@$QDRANT_IMAGE" "$ARCH" /lab/qdrant/root
+    local ld=ld-linux-x86-64.so.2 l=x86_64-linux-gnu; [ $ARCH = arm64 ] && ld=ld-linux-aarch64.so.1 l=aarch64-linux-gnu
+    printf '#!/bin/sh\nexec /lab/qdrant/root/usr/lib/%s/%s --library-path /lab/qdrant/root/usr/lib/%s /lab/qdrant/root/qdrant/qdrant "$@"\n' $l $ld $l > /lab/qdrant/run
+    chmod 755 /lab/qdrant/run; /lab/qdrant/run --version | grep -qF "$QDRANT_VERSION"
+  fi
 }
 
 ha() {  # etcd and Patroni
@@ -217,7 +221,7 @@ serve() {
     local env=(RUN_MODE=production QDRANT__SERVICE__HOST="${LISTEN:-0.0.0.0}" QDRANT__SERVICE__HTTP_PORT=6333 QDRANT__SERVICE__GRPC_PORT="${QDRANT_GRPC:-6334}" QDRANT__STORAGE__STORAGE_PATH="$NV/qdrant" QDRANT__STORAGE__SNAPSHOTS_PATH="$NV/qdrant/snapshots" QDRANT__TELEMETRY_DISABLED=true)
     mkdir -p "$NV/qdrant"
     if [ -n "$LOCAL" ]; then (cd "$NV"; env "${env[@]}" QDRANT__SERVICE__HTTP_PORT="${QDRANT_HTTP:-6333}" setsid nohup "$QDRANT_BIN" --disable-telemetry > "$NV/qdrant.log" 2>&1 9>&- & echo $! > "$NV/qdrant.pid")
-    else systemd-run -q --unit=lab-qdrant --collect "${lim[@]}" --working-directory=/lab/qdrant $(printf -- '--setenv=%s ' "${env[@]}") /lab/qdrant/qdrant --disable-telemetry; fi
+    else systemd-run -q --unit=lab-qdrant --collect "${lim[@]}" --working-directory=/lab/qdrant/root/qdrant $(printf -- '--setenv=%s ' "${env[@]}") /lab/qdrant/run --disable-telemetry; fi
     for _ in $(seq 600); do curl -sf "http://${LISTEN:-127.0.0.1}:${QDRANT_HTTP:-6333}/readyz" >/dev/null && return 0; sleep 1; done
     echo "qdrant did not start" >&2; return 1
   fi
