@@ -35,8 +35,8 @@ QCLIENT = DIR / "qclient"
 QD_URL = os.environ.get("QD_URL", "http://127.0.0.1:6334")
 QD_COLLECTION = os.environ.get("QD_COLLECTION", "cohere_1m_int8_m32")
 LABEL = os.environ.get("RUN_LABEL", "")
-KEEPS = [0, 100]
-PG_SETTINGS = {0: [256, 512, 1024, 2048], 100: [2048, 4096, 6144, 8192]}  # proven.probes
+KEEPS = [int(x) for x in os.environ.get("SRVONLY_KEEPS", "0,100").split(",")]
+PG_SETTINGS = {0: [256, 512, 1024, 2048], 100: [2048, 4096, 6144, 8192], 1000: [0]}  # proven.probes (0: exact)
 # (hnsw_ef, oversampling): taken on until Qdrant's recall reaches proven's highest (0.999 at keep 0, 1.000 at keep 100)
 QD_SETTINGS = {0: [(16, 0), (64, 2.0), (128, 2.0), (256, 2.0), (512, 2.0), (512, 3.0)], 100: [(16, 0), (64, 2.0), (128, 2.0), (256, 2.0), (512, 2.0)]}
 

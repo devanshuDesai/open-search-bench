@@ -9,7 +9,7 @@ PY=".venv/bin/python -I -B"
 AB=/dev/shm/ab DISK=/root/vecbench/ab-disk
 L=${BUILDS_LOG:-/root/vecbench/builds.log}
 NOPX="env -u https_proxy -u HTTPS_PROXY -u http_proxy -u HTTP_PROXY"
-export VECBENCH_PG=$AB
+export VECBENCH_PG=$AB SRVONLY_KEEPS=0,100,1000
 say() { echo "$(date +%H:%M:%S) $*" | tee -a "$L"; }
 pgrep -f "18.7/bin/[p]ostgres|[q]drant --disable-telemetry" >/dev/null && { say "a server runs: stop"; exit 1; }
 { [ -e $AB ] || [ -e $DISK ]; } && { say "$AB or $DISK exists: stop"; exit 1; }
@@ -32,6 +32,7 @@ sql "CREATE TABLESPACE disk LOCATION '$DISK/ts'" && sql "ALTER SYSTEM SET temp_t
 $NOPX $PY lab/vec/pgbench.py load cohere-1m >> "$L" 2>&1 || { say "load failed"; exit 1; }
 sql "ALTER TABLE cohere_1m SET (parallel_workers = 7)"
 say "loaded; free: $(df -B1M --output=avail /root | tail -1) MB on disk, $(free -m | awk '/Mem/{print $7}') MB of memory"
+$PY lab/vec/srvonly.py prep >> "$L" 2>&1 || { say "prep failed"; exit 1; }
 lab/vec/pg.sh stop >> "$L" 2>&1
 for b in "$@"; do
   name=${b%%=*} dir=${b#*=}
