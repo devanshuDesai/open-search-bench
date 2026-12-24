@@ -14888,9 +14888,27 @@ On the migration tool: not yet, until its findings are repaired. We checked each
 - **Qdrant's build time** (09) holds the sending of the rows; ours does not. Now said beside the figures.
 - **97.5% confidence** for a calibrated target (15) was too strong. A sample cannot show a kind of query it does not hold: where one query in 100 finds nothing,
   a sample of 100 misses that kind once in three. The README now calls it a margin, not a guarantee.
-- **A UNION ALL we recommend for OR filters** (14) returned a row twice when both sides held. Its second side now leaves out the first's rows.
+- **A UNION ALL we recommend for OR filters** (14) returned a row twice when both sides held, in 8 of 12 queries of our test. The guide now gives `UNION` over
+  the key, or a second side that leaves out the first's rows where there is no key: 0 of 12 differ from a scan. We did not time the new form.
 - **No paired run of the release against HNSW near 0.99** (01). True, and open: it needs a quiet machine. The plan for rented machines
   (`lab/cloud`) starts with it, on pgvector 0.8.7 and 1.0.0.
+
+**The migration tool, the installer and the guide: 22 findings, none wrong** (P4 was wider than the fault: only sessions that had loaded the library lost their
+index on a standby). Most were seen first with the 0.3.1 tool or guide, then repaired for 0.3.2, each with a test. The worst five of 0.3.1:
+
+- `prune` deleted rows of another table that had the same name (M1). The tool now notes the server, the database and the table's oid, and stops when they differ.
+- `copy` and `check` ended with success and no vectors (M3). They now refuse.
+- An OpenSearch alias over several indexes, or one `_id` under two routings, gave one document of two (M4). Both are now refused.
+- `finish` dropped indexes the operator had not named (P1), and a partition could be left with no usable index (P2).
+- The tool reported HNSW's recall as 1.0 where it was 0.69, as a `proven.*` setting reached its exact answer (V1).
+
+What stays open, and the guide says so: two stores have no common transaction. The printed statements now lock each record, but a write that fails between the
+stores, or that skips the lock, leaves them different until that record is written again. The guide gives a last pass with writes stopped. The tool cannot
+see the value that another session set for itself.
+
+Tests: `once.py` T1-T11 and X85-X89 37 of 37, `switch.py` 29 of 29, `migrate.py` 59 of 59 (Qdrant 1.20.3 and Weaviate for real; Pinecone and OpenSearch
+by stand-ins; 4,000 records each), on 18.7 and on 17.12. The 17.12 runs used the 0.3.1 library with the SQL of 0.3.2. Chroma, Milvus, OpenSearch and Elasticsearch were
+not run for real again.
 
 ## P156. Two questions of limits: Qdrant's lead under narrow filters, and one table over several machines (2026-12-24)
 
