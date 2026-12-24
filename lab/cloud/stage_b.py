@@ -638,7 +638,9 @@ EVENTS = {"switchover": (switchover, True), "kill9": (kill9, True), "diskfull": 
 
 
 def own_events():
-    e = os.environ.get("B_EVENTS", "switchover kill9 diskfull reindex pitr update back").split()
+    e = CFG["B_EVENTS"].split()
+    if not LOCAL and "spare" not in (LAB / "hosts").read_text():
+        e = [x for x in e if x != "pitr"]  # (the restore needs the spare machine)
     return [x for x in e if x in EVENTS and (x not in ("update", "back") or CFG["NEXT_VERSION"])]
 
 

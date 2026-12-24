@@ -264,10 +264,11 @@ class Bench:
 
 def run(host, runs, names):
     for spec in runs:
-        ds, mode, rounds = spec.split(":")
+        ds, mode, rounds, *own = spec.split(":")
+        mine = [n for n in names if not own or n in own[0].split("+")]
         b = Bench(host, ds)
-        b.ensure(names)
-        built = [n for n in names if R.done("build", engine=n, **b.key)]
+        b.ensure(mine)
+        built = [n for n in mine if R.done("build", engine=n, **b.key)]
         targets = [float(x) for x in CFG["A_TARGETS"].split()]
         for rnd in range(1, int(rounds) + 1):
             for name in built if rnd % 2 else built[::-1]:

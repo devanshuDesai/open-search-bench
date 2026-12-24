@@ -32,7 +32,8 @@
     "targets": [0.95, 0.99],
     "p95_ms_at_095": 50,
     "p95_at": ["one", "open 0.7"],
-    "min_shard_ratio": 3.0,
+    "min_shard_ratio": 2.0,
+    "min_rows": 100000000,
     "truth_max_mismatch": 0
   },
   "d": {

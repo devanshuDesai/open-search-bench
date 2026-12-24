@@ -5390,6 +5390,7 @@ would, and ran nothing. It found these overclaims, now corrected:
 - Row 79 ("crash safe") had an empty cell too: Postgres's checksums do not cover the cache file.
 - Rows 84 and 85 set HNSW on full vectors (19.5 GB, read from disk) against proven on `halfvec`.
   On `halfvec` HNSW would be about 10 GB (our estimate; not built).
+  (Corrected on 2026-12-24: wrong. `pg10m.py` built it on `halfvec`, and 4 rows to a page of 8 KB give the 19.5 GB.)
 - P70 said "The REPORT says all of this" of the facts that pg_proven is days old, unreleased,
   reviewed only by our own agents, with no production user. The REPORT did not say it. Its
   "Not done" list now does, with managed services (the control file says `superuser = true`),

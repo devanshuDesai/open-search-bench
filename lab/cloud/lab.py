@@ -44,7 +44,7 @@ class Results:
         self.rows = [json.loads(l) for l in self.path.read_text().splitlines() if l.strip()] if self.path.exists() else []
 
     def emit(self, kind, **f):
-        row = {"run": RUN, "stage": self.stage, "kind": kind, "at": round(time.time(), 3), "criteria": CRITERIA_SHA, **f}
+        row = {"run": RUN, "stage": self.stage, "kind": kind, "at": round(time.time(), 3), "criteria": CRITERIA_SHA, "size": CFG.get("LAB_SIZE") or "full", **f}
         with self.mu:
             self.rows.append(row)
             with open(self.path, "a") as o:
@@ -129,6 +129,8 @@ DATASETS = {  # files of assets.zilliz.com/benchmark/; `rows`: the rows used; `h
     "cohere10m": dict(files=[f"cohere_large_10m/shuffle_train-{i:02d}-of-10.parquet" for i in range(10)], test="cohere_large_10m/test.parquet",
                       dim=768, metric="cosine", rows=10_000_000, hold=10_000),
     "cohere1m": dict(files=["cohere_large_10m/shuffle_train-00-of-10.parquet"], test="cohere_large_10m/test.parquet", dim=768, metric="cosine", rows=1_000_000, hold=10_000),
+    "cohere2m": dict(files=[f"cohere_large_10m/shuffle_train-{i:02d}-of-10.parquet" for i in range(2)], test="cohere_large_10m/test.parquet", dim=768, metric="cosine", rows=2_000_000, hold=10_000),
+    "cohere5m": dict(files=[f"cohere_large_10m/shuffle_train-{i:02d}-of-10.parquet" for i in range(5)], test="cohere_large_10m/test.parquet", dim=768, metric="cosine", rows=5_000_000, hold=10_000),
     "openai1m": dict(files=[f"openai_large_5m/shuffle_train-{i:02d}-of-10.parquet" for i in range(2)], test="openai_large_5m/test.parquet",
                      dim=1536, metric="cosine", rows=1_000_000, hold=10_000),
     "cohere100k": dict(files=["cohere_small_100k/shuffle_train.parquet"], test="cohere_small_100k/test.parquet", dim=768, metric="cosine", rows=100_000, hold=2_000),
@@ -197,30 +199,33 @@ def unit(x):
 
 def exact_truth(base, ids, Q, metric, k=K):
     """The k nearest rows of each query, exactly: a float32 pass keeps k + 28 candidates, whose distances are then computed in
-    float64 from the values stored (ties to the lower id)."""
+    float64 from the values stored (ties to the lower id). 1,000 queries against 50,000 rows at a time: under 1 GB of memory."""
     n, nq, keep = len(base), len(Q), k + 28
     q32 = unit(Q) if metric == "cosine" else Q
-    best_d, best_i = np.full((nq, 0), np.inf, np.float32), np.zeros((nq, 0), np.int64)
-    step = 50_000
+    parts, step = [q32[a:a + 1000] for a in range(0, nq, 1000)], 50_000
+    D, I = [np.full((len(p), 0), np.inf, np.float32) for p in parts], [np.zeros((len(p), 0), np.int64) for p in parts]
     for s in range(0, n, step):
         x = np.asarray(base[s:s + step]).astype(np.float32)
-        d = -(q32 @ unit(x).T) if metric == "cosine" else (x * x).sum(1) - 2 * (q32 @ x.T)
-        # (after the first block few rows of a block beat a query's worst candidate: pad each query's with infinity and merge)
-        if best_d.shape[1] < keep:
-            m = min(keep, d.shape[1])
-            i = np.argpartition(d, m - 1, axis=1)[:, :m]
-            cd, ci = np.take_along_axis(d, i, 1), i + s
-        else:
-            r, c = np.nonzero(d < best_d.max(1)[:, None])
-            cnt = np.bincount(r, minlength=nq)
-            w = max(1, int(cnt.max()))
-            cd, ci = np.full((nq, w), np.inf, np.float32), np.zeros((nq, w), np.int64)
-            pos = np.arange(len(r)) - np.repeat(np.cumsum(cnt) - cnt, cnt)
-            cd[r, pos], ci[r, pos] = d[r, c], c + s
-        best_d, best_i = np.concatenate([best_d, cd], 1), np.concatenate([best_i, ci], 1)
-        if best_d.shape[1] > keep:
-            i = np.argpartition(best_d, keep - 1, axis=1)[:, :keep]
-            best_d, best_i = np.take_along_axis(best_d, i, 1), np.take_along_axis(best_i, i, 1)
+        x, xx = (unit(x), None) if metric == "cosine" else (x, (x * x).sum(1))
+        for j, p in enumerate(parts):
+            d = -(p @ x.T) if metric == "cosine" else xx - 2 * (p @ x.T)
+            # (after the first block few rows of a block beat a query's worst candidate: pad each query's with infinity and merge)
+            if D[j].shape[1] < keep:
+                m = min(keep, d.shape[1])
+                i = np.argpartition(d, m - 1, axis=1)[:, :m]
+                cd, ci = np.take_along_axis(d, i, 1), i + s
+            else:
+                r, c = np.nonzero(d < D[j].max(1)[:, None])
+                cnt = np.bincount(r, minlength=len(p))
+                w = max(1, int(cnt.max()))
+                cd, ci = np.full((len(p), w), np.inf, np.float32), np.zeros((len(p), w), np.int64)
+                pos = np.arange(len(r)) - np.repeat(np.cumsum(cnt) - cnt, cnt)
+                cd[r, pos], ci[r, pos] = d[r, c], c + s
+            D[j], I[j] = np.concatenate([D[j], cd], 1), np.concatenate([I[j], ci], 1)
+            if D[j].shape[1] > keep:
+                i = np.argpartition(D[j], keep - 1, axis=1)[:, :keep]
+                D[j], I[j] = np.take_along_axis(D[j], i, 1), np.take_along_axis(I[j], i, 1)
+    best_i = np.concatenate(I)
     out = np.empty((nq, k), np.int32)
     for j in range(nq):
         o = np.sort(best_i[j])

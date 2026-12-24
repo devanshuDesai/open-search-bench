@@ -7,6 +7,8 @@
 Each machine fetches its own files from the source and loads them, so no row passes the load generator. The truth is the data set's
 own neighbors.parquet, checked against sequential scans. Of its 1,000 queries one half tunes and the other half is reported.
 
+With C_FILES under 100 (vm.env) only the first files are used, and their truth is computed here.
+
 "four" asks every shard for its 10 nearest and merges by distance: each query is work for each machine. A list index does less than a
 quarter of the work on a quarter of the rows only if it scans a quarter of the vectors; with lists in step with the square root of the
 rows it scans about half. The lines therefore also hold one shard alone and the queries a second for each vCPU.
@@ -23,7 +25,7 @@ from lab import CFG, CRITERIA, DATA, HERE, K, LOCAL, Host, Peak, Results, connec
 R = Results("c")
 D = DATA / "laion100m"
 DIM = lab.DATASETS["laion100m"]["dim"]
-FILES, PER_FILE = int(os.environ.get("C_FILES", 100)), int(os.environ.get("C_PER_FILE", 1_000_000))  # (smaller in the smoke stage)
+FILES, PER_FILE = int(CFG["C_FILES"]), int(os.environ.get("C_PER_FILE", 1_000_000))  # (smaller in the smoke stage)
 TARGETS = [float(x) for x in CFG["C_TARGETS"].split()]
 OP = "<->"
 VCPUS = {}
@@ -49,6 +51,15 @@ def queries():
     near = dict(zip(t.column("id").to_pylist(), t.column("neighbors_id").to_pylist()))
     T = np.array([near[int(i)][:K] for i in qi], np.int32)
     assert T.shape == (len(Q), K), f"neighbors: {T.shape}"
+    if FILES < len(lab.DATASETS["laion100m"]["files"]):  # (that truth is of all 100 files: compute the truth of these)
+        x, ids = np.memmap(D / "base.f16", np.float16, "w+", shape=(FILES * PER_FILE, DIM)), np.empty(FILES * PER_FILE, np.int64)
+        at = 0
+        for f in lab.DATASETS["laion100m"]["files"][:FILES]:
+            for i, v in lab.parquet_rows(lab.fetch_one(f, DATA / "raw"), DIM):
+                x[at:at + len(i)], ids[at:at + len(i)] = v.astype(np.float16), i
+                at += len(i)
+        assert at == len(ids), f"{at} rows"
+        T = lab.exact_truth(x, ids, Q, "l2")
     p = np.random.default_rng(20261224).permutation(len(Q))
     for name, idx in (("tune", p[:len(Q) // 2]), ("report", p[len(Q) // 2:])):
         Q[idx].tofile(D / f"{name}.f32"), T[idx].tofile(D / f"{name}.truth")

@@ -2,3 +2,6 @@
 results/
 loadgen
 __pycache__/
+.state-vm/
+vm.env.old
+vm.env.new

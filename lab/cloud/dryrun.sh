@@ -5,7 +5,7 @@
 set -uo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd); T=$(mktemp -d); PORT=${MOTO_PORT:-28755}; bad=0
 mkdir -p "$T/bin" "$T/cloud"; cp -p "$HERE"/*.* "$T/cloud/"
-for c in ssh rsync; do printf '#!/bin/bash\necho "%s $*" >> "%s/calls"\ncase "$*" in *"stage_b.py begin"*) echo pg1 ;; esac\n' $c "$T" > "$T/bin/$c"; chmod +x "$T/bin/$c"; done
+for c in ssh rsync; do printf '#!/bin/bash\necho "%s $*" >> "%s/calls"\ncase "$*" in *"stage_b.py begin"*) echo pg1 ;; *run/soak*) echo 1 ;; esac\n' $c "$T" > "$T/bin/$c"; chmod +x "$T/bin/$c"; done
 command -v ssh-keygen >/dev/null || { printf '#!/bin/bash\nwhile [ $# -gt 1 ]; do [ "$1" = -f ] && f=$2; shift; done\npython3 - "$f" <<"E"\nimport sys\nfrom cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey as K\nfrom cryptography.hazmat.primitives import serialization as s\nk = K.generate()\nopen(sys.argv[1], "wb").write(k.private_bytes(s.Encoding.PEM, s.PrivateFormat.OpenSSH, s.NoEncryption()))\nopen(sys.argv[1] + ".pub", "wb").write(k.public_key().public_bytes(s.Encoding.OpenSSH, s.PublicFormat.OpenSSH) + b"\\n")\nE\n' > "$T/bin/ssh-keygen"; chmod +x "$T/bin/ssh-keygen"; }
 export AWS_DEFAULT_REGION=us-east-1 PATH=$T/bin:$PATH AWS_ENDPOINT_URL=http://127.0.0.1:$PORT AWS_ACCESS_KEY_ID=testing AWS_SECRET_ACCESS_KEY=testing NO_PROXY=127.0.0.1 no_proxy=127.0.0.1
 # Nothing may reach the real AWS. The CLI gets the mock's address with every call (one version of it ignored AWS_ENDPOINT_URL for `rds`
@@ -53,6 +53,8 @@ run heal b pg3; is "heal: the main group again" '[ $RC = 0 ] && [ "$(sg)" = "$(c
 echo "\$ run.sh setup b; run.sh go b; run.sh event lose; run.sh event cut"
 { "$T/cloud/run.sh" setup b && "$T/cloud/run.sh" go b && "$T/cloud/run.sh" event lose && CUT_S=0 "$T/cloud/run.sh" event cut; } 2>&1 | sed 's/^/    /'; RC=${PIPESTATUS[0]}
 is "run.sh: setup, start and both events of stage b" '[ $RC = 0 ] && grep -q "node.sh setup cluster" "$T/calls" && grep -q "node.sh setup spare" "$T/calls" && grep -q "unit=lab-stage-b" "$T/calls" && grep -q "finish lose pg1" "$T/calls" && grep -q "finish cut pg1" "$T/calls"'
+CUT_S=0 "$T/cloud/run.sh" events > "$T/events" 2>&1; RC=$?; sed 's/^/    /' "$T/events"
+is "run.sh events: two rounds, the second after the quiet hours" '[ $RC = 0 ] && [ "$(grep -c "stopping pg1 by force" "$T/events")" = 2 ] && [ "$(grep -c "cutting pg1 off" "$T/events")" = 2 ] && [ "$(grep -c "second round starts" "$T/events")" = 1 ]'
 is "after them all five machines of b run" '[ "$(q describe-instances --filters "Name=tag:Name,Values=b-*" Name=instance-state-name,Values=running --query "Reservations[].Instances[].InstanceId" | wc -w)" = 5 ]'
 is "and the one that was cut off is in the main group" '[ "$(q describe-instances --filters "Name=tag:Name,Values=b-pg1" --query "Reservations[].Instances[].SecurityGroups[].GroupId")" = "$(cat "$T/cloud/.state/sg.main")" ]'
 run up d; is "stage d without a price for RDS is refused" '[ $RC != 0 ]'
@@ -67,6 +69,21 @@ run down; is "down again: nothing left, exit 0" '[ $RC = 0 ]'
 run list
 run alarm nobody@example.com; is "budget alarm" '[ $RC = 0 ]'
 run quota   # (the mock has no quota for EC2: its error is expected)
+# ---- the plan for 20 USD
+rm -rf -- "${T:?}/cloud/.state"; export LAB_EXTRA=$T/cloud/cheap.env
+for s in smoke b a; do run up $s; is "cheap: up $s" '[ $RC = 0 ]'; done
+R=$(cat "$T/cloud/.state/run"); sum=$(for s in smoke b a; do "$A" plan $s | sed -n 's/.*= \([0-9.]*\) USD$/\1/p'; done | awk '{t += $1} END {print t}'); echo "    worst case of all three: $sum USD"
+is "cheap: the worst case of all three is under 20 USD" 'awk "BEGIN{exit !($sum > 5 && $sum < 20)}"'
+is "cheap: seven machines, only of the small types" '[ "$(q describe-instances --filters Name=tag:Run,Values=$R Name=instance-state-name,Values=running --query "Reservations[].Instances[].InstanceType" | tr "\t" "\n" | sort | uniq -c | tr -s " " | tr "\n" ",")" = " 2 c8i.large, 4 i8g.large, 1 i8g.xlarge," ]'
+is "cheap: three databases in three zones" '[ "$(grep ^pg "$T/cloud/.state/hosts.b" | cut -d" " -f6 | sort -u | wc -l)" = 3 ]'
+is "cheap: each machine type is in the policy" '! for t in $(sed -n "s/^MACHINES_[a-z0-9]*=//p" "$T/cloud/cheap.env" | tr " \"" "\n\n" | cut -d: -f2 -s | sort -u); do grep -q "\"$t\"" "$T/cloud/iam-policy.json" || echo "$t"; done | grep .'
+run up c; is "cheap: stage c is not offered" '[ $RC != 0 ]'
+run push b; is "cheap: the machines get the small settings" 'grep -q "extra.env .*:/lab/" "$T/calls" && grep -q LAB_SIZE=cheap "$T/cloud/.state/extra.env"'
+run down; is "cheap: down" '[ $RC = 0 ]'
+BUDGET=$(sed -n 's/^BUDGET_USD=\([0-9]*\).*/\1/p' "$T/cloud/cheap.env"); sed 's/^HOURS_b=7/HOURS_b=40/; s/HOURS_b=7;/HOURS_b=40;/' "$T/cloud/cheap.env" > "$T/cloud/long.env"
+LAB_EXTRA=$T/cloud/long.env run up b; is "cheap: a stage b of 40 hours would pass $BUDGET USD: refused, and nothing is made" '[ $RC = 3 ] && [ -z "$(q describe-instances --filters Name=instance-state-name,Values=pending,running,stopping,stopped --query "Reservations[].Instances[].InstanceId")" ]'
+unset LAB_EXTRA
+
 "$T/cloud/run.sh" report > "$T/report" 2>&1; RC=$?; is "run.sh report without results: exit 2" '[ $RC = 2 ]'
 [ -z "${KEEP_CALLS:-}" ] || cp "$T/calls" "$KEEP_CALLS"
 echo; [ $bad = 0 ] && echo "all checks passed" || echo "SOME CHECKS FAILED"; exit $bad

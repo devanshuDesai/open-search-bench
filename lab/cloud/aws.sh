@@ -17,6 +17,7 @@
 # Each machine ends itself at its deadline: a timer on the machine powers it off, and a power-off terminates it.
 set -euo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
+if [ -n "${LAB_EXTRA:-}" ]; then [ -f "$LAB_EXTRA" ] || { echo "aws.sh: no file $LAB_EXTRA" >&2; exit 1; }; LAB_EXTRA=$(cd "$(dirname "$LAB_EXTRA")" && pwd)/$(basename "$LAB_EXTRA"); export LAB_EXTRA; fi
 # shellcheck disable=SC1091
 . "$HERE/config.env"
 ST=$HERE/.state; mkdir -p "$ST"; chmod 700 "$ST"
@@ -24,14 +25,10 @@ export AWS_DEFAULT_REGION=$REGION AWS_REGION=$REGION AWS_PAGER=""
 TAG=proven-lab
 STAGES="smoke a b c c4 d"
 SSH=(ssh -i "$ST/key" -o "UserKnownHostsFile=$ST/known_hosts" -o StrictHostKeyChecking=accept-new -o ConnectTimeout=8 -o ServerAliveInterval=15 -o LogLevel=ERROR)
-
-die() { echo "aws.sh: $*" >&2; exit 1; }
-var() { eval "echo \"\${$1:-}\""; }                  # (bash 3 on a Mac has no ${!name:-} for unset names under set -u)
+RSH="${SSH[*]}"
+. "$HERE/reach.sh"
 price() { local p; p=$(var "PRICE_${1//./_}"); [ -n "$p" ] || die "no price for $1 in config.env"; echo "$p"; }
 calc() { awk "BEGIN { printf \"%.2f\", $* }"; }
-run_id() { [ -f "$ST/run" ] || die "no run yet (aws.sh up starts one)"; cat "$ST/run"; }
-group() { echo "${1%4}"; }                          # c4 joins the machines of c
-machines() { local m; m=$(var "MACHINES_$1"); [ -n "$m" ] || die "unknown stage $1 (one of $STAGES)"; echo "$m"; }
 q() { aws "$@" --output text; }                     # an answer as text ("None" for nothing)
 
 # ---------------------------------------------------------------- money
@@ -186,32 +183,7 @@ ready() {  # ssh answers and the deadline timer runs; else the machine is ended 
   die "$2 did not answer, or its deadline could not be set: it was ended. 'aws.sh down' ends the rest"
 }
 
-# ---------------------------------------------------------------- reaching them. hosts.STAGE: name id type public private zone
-host() { local v; v=$(awk -v n="$2" -v f="$3" '$1==n{print $f}' "$ST/hosts.$(group "$1")" 2>/dev/null); [ -n "$v" ] || die "no machine $2 in stage $1"; echo "$v"; }
-sshto() { local ip; ip=$(host "$1" "$2" 4); shift 2; "${SSH[@]}" "ubuntu@$ip" "$@"; }
-push() {
-  local g f n ip lg; for f in "$ST"/hosts.${1:+$(group "$1")}*; do
-    g=${f##*.}; lg=$(host "$g" lg 5)
-    awk '{print $1, $5, $3, $6}' "$f" > "$ST/hosts"
-    while read -r n _ _ ip _ _ <&3; do
-      "${SSH[@]}" "ubuntu@$ip" "sudo install -d -o ubuntu -g ubuntu /lab /lab/cloud && command -v rsync >/dev/null || (sudo apt-get update -q && sudo apt-get install -y -q rsync) >/dev/null"
-      rsync -az -e "${SSH[*]}" --exclude .state --exclude results --exclude loadgen --exclude __pycache__ "$HERE/" "ubuntu@$ip:/lab/cloud/"
-      rsync -az -e "${SSH[*]}" "$ST/hosts" "ubuntu@$ip:/lab/hosts"; rsync -az -e "${SSH[*]}" "$ST/run" "ubuntu@$ip:/lab/run_id"
-      # the load generator runs the others: its key opens them, from its address only
-      if [ "$n" = lg ]; then rsync -az -e "${SSH[*]}" "$ST/node_key" "ubuntu@$ip:.ssh/id_ed25519"; "${SSH[@]}" "ubuntu@$ip" "chmod 600 .ssh/id_ed25519"
-        [ "$g" != d ] || rsync -az -e "${SSH[*]}" "$ST/rds-host" "$ST/rds-password" "ubuntu@$ip:/lab/"
-      else "${SSH[@]}" "ubuntu@$ip" "grep -q nodes .ssh/authorized_keys || echo 'from=\"$lg\" $(cat "$ST/node_key.pub")' >> .ssh/authorized_keys"; fi
-      echo "pushed to $g $n"
-    done 3< "$f"
-  done
-}
-pull() {
-  local f g ip; mkdir -p "$HERE/results"
-  for f in "$ST"/hosts.${1:+$(group "$1")}*; do
-    g=${f##*.}; ip=$(host "$g" lg 4); local to=$HERE/results; [ "$g" != smoke ] || to=$to/smoke   # (small numbers must not mix with real ones)
-    mkdir -p "$to"; rsync -az -e "${SSH[*]}" "ubuntu@$ip:/lab/results/" "$to/" && echo "pulled $g to $to" || echo "stage $g: its load generator does not answer; nothing fetched" >&2
-  done
-}
+# ---------------------------------------------------------------- (host, sshto, push and pull are in reach.sh)
 status() {
   run_id >/dev/null; RUN=$(run_id); [ "${1:-}" != --here ] || network
   echo "run $RUN, committed $(committed) of $BUDGET_USD USD"
@@ -309,6 +281,7 @@ quota() {
   [ -z "${1:-}" ] || aws service-quotas request-service-quota-increase --service-code ec2 --quota-code $code --desired-value "$1"
 }
 
+{ # (bash reads all of this block before it starts: a change of this file cannot break a run that takes a day)
 c=${1:-}; [ $# -eq 0 ] || shift
 case $c in
   plan) h=${2:-}; [ -n "$h" ] || h=$(var "HOURS_${1:?stage}"); show_plan "$1" "$h" ;;
@@ -317,3 +290,4 @@ case $c in
   down) down "$@" ;; list) left "" ;; alarm) alarm "$@" ;; quota) quota "$@" ;;
   *) sed -n '2,20p' "$0"; exit 2 ;;
 esac
+exit $?; }

@@ -27,7 +27,7 @@
       "Condition": {
         "StringEquals": {
           "aws:RequestTag/Project": "proven-lab",
-          "ec2:InstanceType": ["i7i.4xlarge", "i7i.8xlarge", "i8g.4xlarge", "c8i.4xlarge", "c8i.2xlarge", "c8g.2xlarge"],
+          "ec2:InstanceType": ["i7i.4xlarge", "i7i.8xlarge", "i8g.4xlarge", "c8i.4xlarge", "c8i.2xlarge", "c8g.2xlarge", "i8g.large", "i8g.xlarge", "c8i.large"],
           "ec2:MetadataHttpTokens": "required"
         }
       }

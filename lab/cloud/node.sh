@@ -155,7 +155,7 @@ conf() {  # the settings of a mode: the same for every engine in the cluster
   local unit=$1 mode=$2 sb mwm cache
   if [ -n "$LOCAL" ]; then sb=${LOCAL_SB:-256MB}; mwm=${LOCAL_MWM:-512MB}; cache=2GB
   elif [ "$mode" = full ]; then sb=$((RAM_MB * 40 / 100))MB; mwm=$((RAM_MB * 40 / 100))MB; cache=$((RAM_MB * 75 / 100))MB
-  else sb=4GB; mwm=2GB; cache=12GB; fi
+  else sb=$((${mode%G} * 256))MB; mwm=$((${mode%G} * 128))MB; cache=$((${mode%G} * 768))MB; fi
   cat <<E
 listen_addresses = '${LISTEN:-*}'
 port = $([ "$unit" = v1 ] && echo "${PORT_V1:-5433}" || echo "${PORT_MAIN:-5432}")
@@ -336,10 +336,10 @@ postgresql:
     rewind: {username: bench, password: bench}
   parameters:
     unix_socket_directories: ''
-    shared_buffers: ${B_SB:-32GB}
-    effective_cache_size: 96GB
-    maintenance_work_mem: ${B_MWM:-8GB}
-    autovacuum_work_mem: ${B_AVWM:-1GB}
+    shared_buffers: ${B_SB:-$((RAM_MB / 4))MB}
+    effective_cache_size: $((RAM_MB * 3 / 4))MB
+    maintenance_work_mem: ${B_MWM:-$((RAM_MB / 8 > 8192 ? 8192 : RAM_MB / 8))MB}
+    autovacuum_work_mem: ${B_AVWM:-$((RAM_MB / 32 > 1024 ? 1024 : RAM_MB / 32))MB}
     max_parallel_workers: $CPUS
     max_parallel_maintenance_workers: $((CPUS / 2))
     max_parallel_workers_per_gather: 0
@@ -366,7 +366,7 @@ import glob, hashlib, json, os, platform, subprocess, sys
 b, lab = sys.argv[1:]; lib = subprocess.run([b + "/pg_config", "--pkglibdir"], capture_output=True, text=True).stdout.strip()
 cpu = next((l.split(":")[1].strip() for l in open("/proc/cpuinfo") if l.startswith("model name")), "")
 sha = lambda p: hashlib.sha256(open(p, "rb").read()).hexdigest()[:16]
-print(json.dumps({"machine": platform.machine(), "cpu": cpu, "cpus": os.cpu_count(), "kernel": platform.release(),
+print(json.dumps({"machine": platform.machine(), "cpu": cpu, "cpus": os.cpu_count(), "memory_mb": os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES") >> 20, "kernel": platform.release(),
   "postgres": subprocess.run([b + "/postgres", "--version"], capture_output=True, text=True).stdout.strip(),
   "libraries": {n: sha(p) for n in ("pg_proven", "vector", "vchord", "pg_vectorsearch") for p in glob.glob(f"{lib}/{n}.so")}}))
 E

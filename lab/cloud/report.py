@@ -1,13 +1,15 @@
 """Reads results/*.jsonl and says, for each criterion of criteria.json, pass, FAIL or not run; then what was measured, losses included.
 
   report.py [RESULTS_DIR] [--stage a ...] [--json]      exit 0: every criterion of the stages with results passed; 1: one failed;
-                                                        2: none failed, but one could not be judged for want of results
+                                                        2: none failed, but one could not be judged: no result, or the run was
+                                                        too short or too small for it, and the verdict says so
 It drops no line: lines it cannot read or place are counted and shown, and a line made under other criteria is a failure.
 """
 import argparse, hashlib, json, statistics as st, sys
 from collections import defaultdict
 from pathlib import Path
 
+SHORT, ONE = "too short", "one computer"  # verdicts of small runs
 HERE = Path(__file__).resolve().parent
 CR = json.loads((HERE / "criteria.json").read_text())
 SHA = hashlib.sha256((HERE / "criteria.json").read_bytes()).hexdigest()[:12]
@@ -15,7 +17,8 @@ checks, notes = [], []  # (stage, what, verdict, detail)
 
 
 def check(stage, what, ok, detail=""):
-    checks.append((stage, what, "not run" if ok is None else "pass" if ok else "FAIL", detail))
+    """ok: True, False, None (no result), or a text: why the run could not meet the condition, so that it is neither a pass nor a failure."""
+    checks.append((stage, what, f"not run ({ok})" if isinstance(ok, str) else "not run" if ok is None else "pass" if ok else "FAIL", detail))
 
 
 def med(rows, f):
@@ -63,6 +66,12 @@ def stage_a(rows):
         print("Stage a, builds")
         table(["host dataset engine", "minutes", "index MB", "peak MB", "written MB", "CPU min", "result"],
               [[" ".join(k), num(r["seconds"] / 60, 1), num(r["index_mb"]), num(r["peak_mb"]), num(r["written_mb"]), num(r["cpu_s"] / 60, 1), r.get("error", "ok")[:60]] for k, r in built.items()])
+    ram = {r["host"]: r["memory_mb"] for r in rows if r["kind"] == "versions" and r.get("memory_mb")}
+    table_mb = {(r["host"], r["dataset"]): r["table_mb"] for r in rows if r["kind"] == "load"}
+    for (h, d, e), r in built.items():  # (a comparison in which one index is in memory and the other is not must say so)
+        need = r["index_mb"] + table_mb.get((h, d), 0)
+        if r.get("index_mb") and h in ram and need > 0.8 * ram[h]:
+            notes.append(f"{h} {d}: {e}'s index ({num(r['index_mb'])} MB) and the table ({num(table_mb.get((h, d), 0))} MB) do not fit in {num(0.8 * ram[h])} MB, 80% of the machine's memory" + ("; the index alone does" if r["index_mb"] <= 0.8 * ram[h] else "; the index alone does not either"))
     tuned = {(r["host"], r["dataset"], r["engine"], r["target"]): r for r in rows if r["kind"] == "tuned"}
     allc, losses = cells(rows), []
     for (h, d, m), targets in allc.items():
@@ -143,7 +152,7 @@ def stage_b(rows):
     other = sum(r.get("unexpected", 0) + r.get("wrong_vectors", 0) for r in fin)
     check("b", "rows the logs do not explain", other == 0 if fin else None, str(other))
     n, bad = sum(r["checked"] for r in ex), sum(r["wrong"] for r in ex)
-    check("b", "wrong exact answers", None if not ex else bad <= c["max_wrong_answers"] and n >= c["min_exact_checks"], f"{bad} of {n} (wants at least {c['min_exact_checks']} checks); searches with no index to check: {sum(r.get('no_index', 0) for r in ex)}")
+    check("b", "wrong exact answers", None if not ex else False if bad > c["max_wrong_answers"] else True if n >= c["min_exact_checks"] else SHORT, f"{bad} of {n} (wants at least {c['min_exact_checks']} checks); searches with no index to check: {sum(r.get('no_index', 0) for r in ex)}")
     for kind, limit in (("planned", c["max_gap_planned_s"]), ("unplanned", c["max_gap_unplanned_s"])):
         for name in c[kind]:
             e = [r for r in ev if r["event"] == name and r.get("gap_s") is not None]
@@ -151,7 +160,7 @@ def stage_b(rows):
     for name in c["events_twice"]:
         e = [r for r in ev if r["event"] == name]
         good = [r for r in e if not r.get("error")]
-        check("b", f"twice: {name}", None if not e else len(good) >= 2 and len(good) == len(e), f"{len(good)} of {len(e)} went through")
+        check("b", f"twice: {name}", None if not e else False if len(good) < len(e) else True if len(good) >= 2 else SHORT, f"{len(good)} of {len(e)} went through" + ("; wants two" if len(e) == 1 else ""))
         if name != "pitr":
             q = [r for r in e if "recover_s" in r]
             check("b", f"p99 back within {c['p99_within']} times in {c['p99_within_s']} s: {name}", None if not q else all(r["recover_s"] is not None and r["recover_s"] <= c["p99_within_s"] for r in q),
@@ -166,10 +175,10 @@ def stage_b(rows):
         if a and b:
             seen, g = True, st.median(b) / st.median(a) - 1
             check("b", f"memory of the server's processes, {node}, hour {lo} to {hi}", g <= c["memory_growth"], f"{num(st.median(a))} MB to {num(st.median(b))} MB: {g:+.1%}")
-    if not seen:
-        check("b", f"memory of the server's processes, hour {lo} to {hi}", None)
     soak = max((r["hour"] for v in mem.values() for r in v), default=None)
-    check("b", f"soak of {c['min_soak_hours']} hours", None if soak is None else soak >= c["min_soak_hours"], f"{num(soak)} hours")
+    if not seen:
+        check("b", f"memory of the server's processes, hour {lo} to {hi}", None if soak is None else SHORT, "" if soak is None else f"the soak has {num(soak)} hours")
+    check("b", f"soak of {c['min_soak_hours']} hours", None if soak is None else True if soak >= c["min_soak_hours"] else SHORT, f"{num(soak)} hours")
     for r in rows:
         if r["kind"] == "load_rate" and r.get("searches_s"):
             print(f"Stage b, load: {num(r['searches_s'])} searches a second asked, {num(r['writes_s'])} row changes a second\n")
@@ -191,17 +200,20 @@ def stage_c(rows):
     print()
     if m:
         table(["where engine target what", "recall", "q/s", "p50", "p95", "p99", "p99.9"], [[" ".join(map(str, k)), num(r["recall"], 4), num(r["qps"])] + [num(r.get(f)) for f in ("p50_ms", "p95_ms", "p99_ms", "p999_ms")] for k, r in m.items()])
+    n = max((r["rows"] for r in rows if r["kind"] == "build" and r["where"] == "big"), default=None)  # rows of the run: a small set cannot pass a criterion on 100M
+    big = lambda ok: ok if ok is None or n is None or n >= c["min_rows"] else f"{n / 1e6:g}M rows"
+    vm = any(r.get("size") == "vm" for r in rows)
     for t in c["targets"]:
         x = [r for (w, e, tt, k), r in m.items() if (w, e, tt) == ("big", "proven", t)]
         miss = any(r["kind"] == "tuned" and r["setting"] is None and r["where"] == "big" and r["engine"] == "proven" and r["target"] == t for r in rows)
-        check("c", f"100M rows on one machine hold recall {t}", False if miss else min(r["recall"] for r in x) >= t if x else None, f"least {min(r['recall'] for r in x):.4f}" if x else "")
+        check("c", f"100M rows on one machine hold recall {t}", False if miss or x and min(r["recall"] for r in x) < t else big(True if x else None), f"least {min(r['recall'] for r in x):.4f}" if x else "")
     for k in c["p95_at"]:
         r = m.get(("big", "proven", 0.95, k))
-        check("c", f"p95 at 0.95, {k}", r["p95_ms"] < c["p95_ms_at_095"] if r else None, f"{num(r['p95_ms'])} ms, wants under {c['p95_ms_at_095']}" if r else "")
+        check("c", f"p95 at 0.95, {k}", big(r["p95_ms"] < c["p95_ms_at_095"] if r else None), f"{num(r['p95_ms'])} ms, wants under {c['p95_ms_at_095']}" if r else "")
     for t in c["targets"]:
         a, b = m.get(("four", "proven", t, "capacity")), m.get(("big", "proven", t, "capacity"))
         ok = a and b and a["recall"] >= t and b["recall"] >= t
-        check("c", f"four machines against one at {t}", (ok and a["qps"] / b["qps"] >= c["min_shard_ratio"]) if a and b else None, f"{num(a['qps'])} / {num(b['qps'])} = {a['qps'] / b['qps']:.2f}, wants {c['min_shard_ratio']}" if a and b else "")
+        check("c", f"four machines against one at {t}", (ONE if vm else big(ok and a["qps"] / b["qps"] >= c["min_shard_ratio"])) if a and b else None, ("the shards share its cores, so this shows no scaling: " if vm else "") + f"{num(a['qps'])} / {num(b['qps'])} = {a['qps'] / b['qps']:.2f}, wants {c['min_shard_ratio']}" if a and b else "")
     for (w, e, t, k), r in m.items():
         p = m.get((w, "proven", t, k))
         if e != "proven" and p:
@@ -219,7 +231,7 @@ def stage_d(rows):
         print(f"Stage d, initial copy: {num(r['rows'])} rows in {num(r['copy_s'])} s; index built in {num(r['build_s'])} s\n")
     lag, off, same, ex = f("lag"), f("off"), f("same"), f("exact")
     check("d", "lag p95 under writes", max(r["p95_s"] for r in lag) <= c["max_lag_p95_s"] if lag else None, ", ".join(num(r["p95_s"], 3) for r in lag) + " s" if lag else "")
-    check("d", f"node off {c['off_minutes']} minutes, then level again", all(r["off_minutes"] >= c["off_minutes"] and r["catch_up_s"] is not None and r["catch_up_s"] <= 60 * c["max_catch_up_minutes"] and r["slot"] not in ("lost", "unreserved") for r in off) if off else None,
+    check("d", f"node off {c['off_minutes']} minutes, then level again", None if not off else False if not all(r["catch_up_s"] is not None and r["catch_up_s"] <= 60 * c["max_catch_up_minutes"] and r["slot"] not in ("lost", "unreserved") for r in off) else True if all(r["off_minutes"] >= c["off_minutes"] for r in off) else SHORT,
           "; ".join(f"off {num(r['off_minutes'])} min, WAL kept {num(r['wal_kept_mb'])} MB, slot {r['slot']}, level after {num(r['catch_up_s'])} s" for r in off))
     check("d", "rows the same on both sides", max(r["differ"] for r in same) <= c["max_rows_differ"] if same else None, ", ".join(f"{r['differ']} of {num(r['rows'])}" for r in same))
     check("d", "wrong exact answers", sum(r["wrong"] for r in ex) <= c["max_wrong_answers"] if ex else None, f"{sum(r['wrong'] for r in ex)} of {sum(r['checked'] for r in ex)}")
@@ -246,7 +258,7 @@ def main():
             stages[r["stage"]].append(r)
     fn = {"a": stage_a, "b": stage_b, "c": stage_c, "d": stage_d}
     want = a.stage or [s for s in fn if stages.get(s)]
-    print(f"{lines} result lines in {a.dir}; criteria {SHA}; runs: {', '.join(sorted({str(r.get('run')) for v in stages.values() for r in v}))}\n")
+    print(f"{lines} result lines in {a.dir}; criteria {SHA}; size: {', '.join(sorted({r.get('size', 'full') for v in stages.values() for r in v}))}; runs: {', '.join(sorted({str(r.get('run')) for v in stages.values() for r in v}))}\n")
     for s in want:
         other = {r.get("criteria") for r in stages[s]} - {SHA}
         if other:
@@ -270,7 +282,7 @@ def main():
         for n in notes:
             print("  " + n)
         print()
-    n = {v: sum(x[2] == v for x in checks) for v in ("pass", "FAIL", "not run")}
+    n = {v: sum(x[2].startswith(v) for x in checks) for v in ("pass", "FAIL", "not run")}
     print(f"{n['pass']} passed, {n['FAIL']} failed, {n['not run']} not run")
     if a.json:
         print(json.dumps([dict(stage=s, what=w, verdict=v, detail=d) for s, w, v, d in checks]))
