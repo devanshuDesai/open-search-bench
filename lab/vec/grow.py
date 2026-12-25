@@ -8,16 +8,16 @@ queries, one client. Then the index dropped and created again, timed, and the sa
 rows indexed after the load (a REINDEX, without two copies on the disk at once). One row to
 results/log.tsv for each engine, phase and setting.
 
-    python lab/vec/grow.py [engine ...]          (default: proven hnsw vchordrq)
+    python lab/vec/grow.py [engine ...]          (default: calipers hnsw vchordrq)
 
 FROM (0) rows are in g when the index is created, so that the index grows from FROM to BASE: 0 is a
-table created empty. GROWTH, if set, is put in proven.reindex_growth (ALTER SYSTEM). BULK_REUSE=1 starts writes.py's cluster as it is (table base kept) instead of
+table created empty. GROWTH, if set, is put in calipers.reindex_growth (ALTER SYSTEM). BULK_REUSE=1 starts writes.py's cluster as it is (table base kept) instead of
 making it again.
 
 ORDER=topic loads the rows from FROM on grouped by topic, as data that arrives one source or one
 customer at a time does: the nearest of TOPICS (32) k-means centres (cosine, 10 rounds on 20,000
 of those rows), topic after topic, by id within a topic. The rows, the queries and the truth are
-the same as for ORDER=id (the default); only the order of the load differs. For proven, the
+the same as for ORDER=id (the default); only the order of the load differs. For calipers, the
 server log's count of automatic rebuilds goes to the result rows (rebuilds).
 """
 import os, sys, time
@@ -36,8 +36,8 @@ ORDER = os.environ.get("ORDER", "id")
 TOPICS = int(os.environ.get("TOPICS", "32"))
 SQL = "SELECT id FROM g ORDER BY embedding <=> %s LIMIT 10"
 SWEEP = {
-    "proven": [["SET proven.probes = %d" % p] for p in (8, 16, 32, 64, 128, 256)]
-    + [["SET proven.recall = %s" % r] for r in ("0.95", "0.99")],
+    "calipers": [["SET calipers.probes = %d" % p] for p in (8, 16, 32, 64, 128, 256)]
+    + [["SET calipers.recall = %s" % r] for r in ("0.95", "0.99")],
     "hnsw": [["SET hnsw.ef_search = %d" % e] for e in (40, 80, 160, 320)],
     "vchordrq": [["SET vchordrq.probes = '%d'" % p, "SET vchordrq.epsilon = 1.9"] for p in (20, 40, 80, 160)],
 }
@@ -104,11 +104,11 @@ def rebuilds():
 
 
 def wait_for_folds(c):
-    """Waits for proven's background folds, and a rebuild (proven.reindex_growth) if one runs."""
+    """Waits for calipers's background folds, and a rebuild (calipers.reindex_growth) if one runs."""
     t = time.perf_counter()
     quiet = 0  # (a rebuild's worker starts a moment after the fold that asks for it: 2 s with none running)
     while quiet < 4:
-        busy = c.execute("SELECT count(*) FROM pg_stat_activity WHERE backend_type IN ('proven fold', 'proven reindex')").fetchone()[0]
+        busy = c.execute("SELECT count(*) FROM pg_stat_activity WHERE backend_type IN ('calipers fold', 'calipers reindex')").fetchone()[0]
         quiet = 0 if busy else quiet + 1
         time.sleep(0.5)
     return time.perf_counter() - t
@@ -153,26 +153,26 @@ def run(engine, gt):
             else:
                 c.execute("INSERT INTO g SELECT * FROM base WHERE id >= %s AND id < %s", (s, min(s + CHUNK, W.BASE)))
         load_s = time.perf_counter() - t
-        fold_wait_s = wait_for_folds(c) if engine == "proven" else 0.0
-        c.execute("VACUUM ANALYZE g")  # proven folds what is left; every engine gets the same statistics
+        fold_wait_s = wait_for_folds(c) if engine == "calipers" else 0.0
+        c.execute("VACUUM ANALYZE g")  # calipers folds what is left; every engine gets the same statistics
         vacuum_s = time.perf_counter() - t - load_s - fold_wait_s
-        if engine == "proven":
+        if engine == "calipers":
             fold_wait_s += wait_for_folds(c)  # (a rebuild the vacuum's fold may have started)
-        built = c.execute("SELECT built_rows FROM proven_index_info('g_ix'::regclass)").fetchone()[0] if engine == "proven" else ""
-        growth = (c.execute("SELECT current_setting('proven.reindex_growth', true)").fetchone()[0] or "none") if engine == "proven" else ""
+        built = c.execute("SELECT built_rows FROM calipers_index_info('g_ix'::regclass)").fetchone()[0] if engine == "calipers" else ""
+        growth = (c.execute("SELECT current_setting('calipers.reindex_growth', true)").fetchone()[0] or "none") if engine == "calipers" else ""
         size = c.execute("SELECT pg_relation_size('g_ix')").fetchone()[0]
-        lists = c.execute("SELECT max(lists) FROM proven_recall('g_ix'::regclass)").fetchone()[0] if engine == "proven" else ""
+        lists = c.execute("SELECT max(lists) FROM calipers_recall('g_ix'::regclass)").fetchone()[0] if engine == "calipers" else ""
         phase = f"created on {FROM} rows, then loaded" if FROM else "created empty, then loaded"
         sweep(c, engine, phase + (" by topic" if ORDER == "topic" else ""), gt,
               dict(create_s=f"{empty_s:.1f}", load_s=f"{load_s:.1f}", fold_wait_s=f"{fold_wait_s:.1f}", vacuum_s=f"{vacuum_s:.1f}",
                    index_mb=size >> 20, recall_table_lists_max=lists, built_rows=built, reindex_growth=growth,
-                   rebuilds=(rebuilds() - rebuilt0) if engine == "proven" else ""))
+                   rebuilds=(rebuilds() - rebuilt0) if engine == "calipers" else ""))
         t = time.perf_counter()
         c.execute("DROP INDEX g_ix")  # not REINDEX: the disk here cannot hold two HNSW indexes at once
         c.execute(f"CREATE INDEX g_ix ON g USING {using}")
         reindex_s = time.perf_counter() - t
         size = c.execute("SELECT pg_relation_size('g_ix')").fetchone()[0]
-        lists = c.execute("SELECT max(lists) FROM proven_recall('g_ix'::regclass)").fetchone()[0] if engine == "proven" else ""
+        lists = c.execute("SELECT max(lists) FROM calipers_recall('g_ix'::regclass)").fetchone()[0] if engine == "calipers" else ""
         sweep(c, engine, "built after the load", gt, dict(build_s=f"{reindex_s:.1f}", index_mb=size >> 20, recall_table_lists_max=lists))
         c.execute("DROP TABLE g")
         c.execute("CHECKPOINT")
@@ -191,13 +191,13 @@ if __name__ == "__main__":
     try:
         if GROWTH is not None:
             with W.connect() as c:
-                c.execute(f"ALTER SYSTEM SET proven.reindex_growth = {float(GROWTH)}")
+                c.execute(f"ALTER SYSTEM SET calipers.reindex_growth = {float(GROWTH)}")
                 c.execute("SELECT pg_reload_conf()")
         gt = truth()
         if ORDER == "topic":
             with W.connect() as c:
                 load_order(c)
-        for engine in sys.argv[1:] or ["proven", "hnsw", "vchordrq"]:
+        for engine in sys.argv[1:] or ["calipers", "hnsw", "vchordrq"]:
             run(engine, gt)
     finally:
         W.pg("pg_ctl", "-D", W.DIR, "-m", "fast", "stop", check=False)

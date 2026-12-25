@@ -3,12 +3,12 @@
 Objection 8: an index that scans codes is bound by memory bandwidth, so inside a busy server it slows down more than a
 graph; the benchmarks ran on an idle machine. Objection 7: the scorecard's HNSW and VectorChord did not fit in
 shared_buffers. Here every engine runs on one table, `cohere_1m_s` (Cohere 1M as halfvec(768) in the row; skewfilters.py
-made it), whose HNSW (m 16, ef_construction 200, 1.9 GB), VectorChord (2,000 lists, full vectors, 1.7 GB) and proven
+made it), whose HNSW (m 16, ef_construction 200, 1.9 GB), VectorChord (2,000 lists, full vectors, 1.7 GB) and calipers
 indexes all fit in pg-fold's 4 GB of shared_buffers with the table in the page cache.
 
 For each engine and setting: the other indexes are marked invalid (as conns.py does), the table and the index are
-prewarmed (pg_prewarm; proven_prewarm for proven's cache file), the plan is checked, and EXPLAIN (ANALYZE, BUFFERS) over
-20 queries must show no shared block read from outside shared_buffers (proven's cache file is not in shared_buffers; its
+prewarmed (pg_prewarm; calipers_prewarm for calipers's cache file), the plan is checked, and EXPLAIN (ANALYZE, BUFFERS) over
+20 queries must show no shared block read from outside shared_buffers (calipers's cache file is not in shared_buffers; its
 pages are counted apart). Recall is over 200 queries against the true 10. Then CLIENTS client processes send queries one
 after another for SECONDS: alone (A), beside STREAMERS processes that copy one 512 MB array into another without end
 (numpy; a load on memory bandwidth and the shared cache), and alone again (B). Logged per phase: median, p95, queries a
@@ -34,8 +34,8 @@ SECONDS = float(os.environ.get("SECONDS", "20"))
 DSN = f"host=localhost port={PORT} user=bench dbname=postgres"
 SPAWN = mp.get_context("spawn")
 SETTINGS = [
-    ("proven", "proven.probes=512"),
-    ("proven", "proven.probes=0;proven.recall=1"),
+    ("calipers", "calipers.probes=512"),
+    ("calipers", "calipers.probes=0;calipers.recall=1"),
     ("hnsw", "hnsw.ef_search=160"),
     ("hnsw", "hnsw.ef_search=320"),
     ("vchordrq", "vchordrq.probes=160;vchordrq.epsilon=1.9"),
@@ -114,7 +114,7 @@ def main():
     print(f"{T}: {n} rows; shared_buffers {text(c.execute('SHOW shared_buffers').fetchone()[0])}", flush=True)
     idx = {text(am): text(name) for name, am in c.execute(
         "SELECT x.relname, a.amname FROM pg_index i JOIN pg_class x ON x.oid = i.indexrelid JOIN pg_am a ON a.oid = x.relam "
-        "WHERE i.indrelid = %s::regclass AND a.amname IN ('proven', 'hnsw', 'vchordrq')", (T,)).fetchall()}
+        "WHERE i.indrelid = %s::regclass AND a.amname IN ('calipers', 'hnsw', 'vchordrq')", (T,)).fetchall()}
     allidx = [text(r[0]) for r in c.execute("SELECT indexrelid::regclass::text FROM pg_index WHERE indrelid = %s::regclass", (T,)).fetchall()]
     flip = "UPDATE pg_index SET indisvalid = %s WHERE indexrelid = ANY(%s::regclass[])"
     c.execute(f"SELECT pg_prewarm('{T}', 'read')")
@@ -124,8 +124,8 @@ def main():
             others = [x for x in allidx if x != own]
             c.execute(flip, (True, allidx))
             c.execute(flip, (False, others))
-            if engine == "proven":
-                c.execute("SELECT proven_prewarm(%s::regclass::oid)", (own,))
+            if engine == "calipers":
+                c.execute("SELECT calipers_prewarm(%s::regclass::oid)", (own,))
             else:
                 c.execute("SELECT pg_prewarm(%s::regclass)", (own,))
             apply(c, setting)

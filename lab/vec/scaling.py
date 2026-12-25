@@ -1,19 +1,19 @@
-"""How a query's time at a fixed recall grows with the row count: proven against pgvector's HNSW, both in memory
+"""How a query's time at a fixed recall grows with the row count: calipers against pgvector's HNSW, both in memory
 (round 14, objection 4: "past 10M a graph wins").
 
-proven is an IVF index: as rows grow it has more lists, and a search at a fixed recall reads more of them. A graph's
+calipers is an IVF index: as rows grow it has more lists, and a search at a fixed recall reads more of them. A graph's
 search grows more slowly with the rows (about with their logarithm) when the graph is in memory. On this machine the
 10M HNSW did not fit in memory, so the 1M to 10M comparison in REPORT is not of like with like. This script measures
 both in memory at 125,000, 250,000, 500,000 and 1,000,000 rows of Cohere 1M (halfvec(768), in the row). It logs each
 setting's recall and time; the fit of time against rows at a fixed recall is made from the logged rows (JOURNAL P103).
 
 For each size below 1M, a table `sc_<rows>` holds the first rows of `cohere_1m_s` (skewfilters.py made it; its HNSW,
-m 16 and ef_construction 200, and its proven index serve the 1M point), with the same column storage, and gets an HNSW
-index (m 16, ef_construction 200) and a proven index (defaults); the build times are logged. For each engine the other
+m 16 and ef_construction 200, and its calipers index serve the 1M point), with the same column storage, and gets an HNSW
+index (m 16, ef_construction 200) and a calipers index (defaults); the build times are logged. For each engine the other
 indexes of the table are marked invalid (as contend.py does), the table and the index are prewarmed, and the plan is
 checked. One client; for each setting, 200 queries once untimed and three timed passes, the middle pass logged (median
 and p95). Recall is against the exact 10 nearest of the table's rows (numpy, cosine, on the float32 data). Settings:
-HNSW ef_search 20 to 640; proven.recall 0.85 to 0.995. A table below 1M is dropped after its run.
+HNSW ef_search 20 to 640; calipers.recall 0.85 to 0.995. A table below 1M is dropped after its run.
 
     VECBENCH_PG=/root/vecbench/pg-fold python -I lab/vec/scaling.py   (the server running on port 28900)
 """
@@ -33,7 +33,7 @@ SIZES = [int(x) for x in os.environ.get("SIZES", "125000,250000,500000,1000000")
 NQ = 200
 SETTINGS = {
     "hnsw": [f"hnsw.ef_search={e}" for e in (20, 40, 80, 160, 320, 640)],
-    "proven": [f"proven.recall={r}" for r in (0.85, 0.9, 0.95, 0.97, 0.98, 0.99, 0.995)],
+    "calipers": [f"calipers.recall={r}" for r in (0.85, 0.9, 0.95, 0.97, 0.98, 0.99, 0.995)],
 }
 
 
@@ -78,7 +78,7 @@ def make(c, n):
     c.execute("SET max_parallel_maintenance_workers = 3")
     times = {}
     for engine, sql in (("hnsw", f"CREATE INDEX {t}_hnsw ON {t} USING hnsw (embedding halfvec_cosine_ops) WITH (m = 16, ef_construction = 200)"),
-                        ("proven", f"CREATE INDEX {t}_proven ON {t} USING proven (embedding halfvec_cosine_ops)")):
+                        ("calipers", f"CREATE INDEX {t}_calipers ON {t} USING calipers (embedding halfvec_cosine_ops)")):
         t0 = time.perf_counter()
         c.execute(sql)
         times[engine] = time.perf_counter() - t0
@@ -104,8 +104,8 @@ def run(c, t, n, gt, texts, build):
             own, size = idx[engine]
             c.execute(flip, (True, allidx))
             c.execute(flip, (False, [x for x in allidx if x != own]))
-            if engine == "proven":
-                c.execute("SELECT proven_prewarm(%s::regclass::oid)", (own,))  # (index_mb is then its pages; the codes are in its cache file)
+            if engine == "calipers":
+                c.execute("SELECT calipers_prewarm(%s::regclass::oid)", (own,))  # (index_mb is then its pages; the codes are in its cache file)
             else:
                 c.execute("SELECT pg_prewarm(%s::regclass)", (own,))
             for setting in settings:

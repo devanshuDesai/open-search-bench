@@ -1,10 +1,10 @@
-"""A managed-service profile for pg_proven: no preload, the cache on a local volume of its own.
+"""A managed-service profile for pg_calipers: no preload, the cache on a local volume of its own.
 
 A managed Postgres service lets a customer add only the provider's libraries to
-shared_preload_libraries, and keeps fast local storage apart from the data volume. pg_proven works
-without its preload library (only `proven.preload` needs it), and `proven.cache_dir` puts its cache
+shared_preload_libraries, and keeps fast local storage apart from the data volume. pg_calipers works
+without its preload library (only `calipers.preload` needs it), and `calipers.cache_dir` puts its cache
 files on another volume. This script measures what that costs on pg-fold's `cohere_1m_s` (Cohere 1M
-as halfvec(768)), through the proven index only (the table's other indexes are marked invalid while
+as halfvec(768)), through the calipers index only (the table's other indexes are marked invalid while
 it runs, as conns.py does). The driver (a shell script) restarts the server between steps and sets
 PROFILE to name the setup; steady-state speed comes from conns.py.
 
@@ -12,10 +12,10 @@ PROFILE to name the setup; steady-state speed comes from conns.py.
     python -I lab/vec/managed.py gap [SECONDS]   a search from a new connection every 0.5 s until 20 in a row take
                                                  under 10 ms (a node whose cache volume is empty: a failover to a new
                                                  instance); START (epoch seconds) is when the server was started
-    python -I lab/vec/managed.py verify          proven_verify on the index, as a scheduled job (pg_cron) would run it
+    python -I lab/vec/managed.py verify          calipers_verify on the index, as a scheduled job (pg_cron) would run it
                                                  (needs the extension's current SQL objects, which pg-fold's database lacks)
 
-Each search: the 10 nearest rows to one of the dataset's 1,000 queries, `proven.recall = 0.95`.
+Each search: the 10 nearest rows to one of the dataset's 1,000 queries, `calipers.recall = 0.95`.
 """
 import glob, os, sys, time
 from contextlib import contextmanager
@@ -30,7 +30,7 @@ from common import Dataset, log
 PORT = int(os.environ.get("PORT", "28900"))
 DSN = f"host=localhost port={PORT} user=bench dbname=postgres"
 T = os.environ.get("TABLE", "cohere_1m_s")
-INDEX = os.environ.get("INDEX", "cohere_1m_s_proven")
+INDEX = os.environ.get("INDEX", "cohere_1m_s_calipers")
 PROFILE = os.environ.get("PROFILE", "unnamed")
 ds = Dataset("cohere-1m")
 Q = [HalfVector(q) for q in ds.queries]
@@ -44,14 +44,14 @@ def text(v):
 def connect():
     c = psycopg.connect(DSN, autocommit=True)
     register_vector(c)
-    c.execute("SET proven.recall = 0.95")
+    c.execute("SET calipers.recall = 0.95")
     return c
 
 
 @contextmanager
-def only_proven():
-    """The table's indexes other than INDEX marked invalid, so that a search without the proven
-    index's cache falls to a sequential scan (what a table with only a proven index gives), not to
+def only_calipers():
+    """The table's indexes other than INDEX marked invalid, so that a search without the calipers
+    index's cache falls to a sequential scan (what a table with only a calipers index gives), not to
     HNSW or VectorChord; restored on exit."""
     c = psycopg.connect(DSN, autocommit=True)
     others = [text(r[0]) for r in c.execute(
@@ -72,7 +72,7 @@ def ms(t0):
 
 def first(n):
     rng = np.random.default_rng(229)
-    with only_proven():
+    with only_calipers():
         rows = []
         for i in range(n):
             t0 = time.perf_counter()
@@ -104,11 +104,11 @@ def first(n):
 def gap(seconds):
     start = float(os.environ.get("START", time.time()))
     rng = np.random.default_rng(230)
-    # (pg-fold's database holds an older copy of the extension's SQL objects, without the proven_rebuilds
+    # (pg-fold's database holds an older copy of the extension's SQL objects, without the calipers_rebuilds
     # view: the rebuild's end is taken from its file, which it renames into place when done)
     cache_glob = os.environ.get("CACHE_GLOB", "")
     fast_run, first_fast, steady_at, slow, worst, n, cache_at = 0, None, None, 0, 0.0, 0, None
-    with only_proven():
+    with only_calipers():
         while time.time() - start < seconds:
             t_loop = time.time()
             q = Q[rng.integers(len(Q))]
@@ -146,7 +146,7 @@ def gap(seconds):
 def verify():
     c = psycopg.connect(DSN, autocommit=True)
     t0 = time.perf_counter()
-    rows = c.execute("SELECT \"check\", ok, detail FROM proven_verify(%s::regclass)", (INDEX,)).fetchall()
+    rows = c.execute("SELECT \"check\", ok, detail FROM calipers_verify(%s::regclass)", (INDEX,)).fetchall()
     t = ms(t0)
     log("managed", ds.name, profile=PROFILE, step="verify", seconds=f"{t / 1000:.1f}", all_ok=all(r[1] for r in rows),
         checks="; ".join(f"{text(r[0])}: {r[1]} ({text(r[2])[:120]})" for r in rows))

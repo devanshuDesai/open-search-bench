@@ -1,8 +1,8 @@
-"""Does pg_proven stay correct in the multi-node and recovery setups enterprises run: point-in-time recovery from a
+"""Does pg_calipers stay correct in the multi-node and recovery setups enterprises run: point-in-time recovery from a
 base backup and a WAL archive, a base backup or a file-level backup taken while folds rewrite the cache file,
 logical replication, a transaction-pooling connection pooler (pgbouncer), and pg_upgrade from 17?
 
-The checks are robust.py's: pg_proven's default search is exact, so in one snapshot (REPEATABLE READ) the index scan's
+The checks are robust.py's: pg_calipers's default search is exact, so in one snapshot (REPEATABLE READ) the index scan's
 ten distances must equal a sequential scan's, position by position. A restored node is also checked row by row: its
 table must hold exactly the rows of the transactions committed before the recovery target (each writer logs every
 transaction's xid and an LSN; the restored node's commit log says which committed, and the LSNs say whether that
@@ -37,7 +37,7 @@ OLD17, NEW18 = (OPS / "old17", PORT + 6), (OPS / "new18", PORT + 7)
 ARCHIVE, BACKUP, LOGS = OPS / "archive", OPS / "base", OPS / "logs"
 AS = ["runuser", "-u", "vecbench", "--"] if os.geteuid() == 0 else []
 DS = "cohere-100k"
-T, IDX = "items", "items_proven"
+T, IDX = "items", "items_calipers"
 SPAWN = multiprocessing.get_context("spawn")
 results = []
 
@@ -93,7 +93,7 @@ def conf(port, extra=""):
 
 
 def init(node, extra="", bin=None, extensions=True):
-    """A fresh cluster at `node`, started, with vector and pg_proven."""
+    """A fresh cluster at `node`, started, with vector and pg_calipers."""
     if node[0].exists():
         if running(node, bin):
             stop(node, "immediate", bin)
@@ -107,7 +107,7 @@ def init(node, extra="", bin=None, extensions=True):
     if extensions:
         with connect(node) as c:
             c.execute("CREATE EXTENSION vector")
-            c.execute("CREATE EXTENSION pg_proven")
+            c.execute("CREATE EXTENSION pg_calipers")
 
 
 def drop(node, bin=None):
@@ -155,7 +155,7 @@ def load_items(node, ds, table=T, index=IDX):
         copy_rows(c, np.arange(ds.n, dtype=np.int32), np.asarray(ds.base), table)
         t0 = time.time()
         if index:
-            c.execute(f"CREATE INDEX {index} ON {table} USING proven (embedding vector_cosine_ops)")
+            c.execute(f"CREATE INDEX {index} ON {table} USING calipers (embedding vector_cosine_ops)")
         build = time.time() - t0
         c.execute(f"VACUUM ANALYZE {table}")
     return build
@@ -196,17 +196,17 @@ def topk(c, q, k=10, index=True, table=T, cast=""):
 
 
 def plan_of(c, table=T, cast=""):
-    """The planner's own choice (no setting forced) for an ORDER BY ... LIMIT 10: 'index' if a proven index scan, else the plan's first line."""
+    """The planner's own choice (no setting forced) for an ORDER BY ... LIMIT 10: 'index' if a calipers index scan, else the plan's first line."""
     q = np.zeros(768, dtype=np.float32)
     q[0] = 1
     plan = "\n".join(r[0] for r in c.execute(f"EXPLAIN SELECT id FROM {table} ORDER BY embedding <=> %s{cast} LIMIT 10", (q,)).fetchall())
     used = re.findall(r"Index Scan using (\S+)", plan)
     ams = {r[0] for r in c.execute("SELECT am.amname FROM pg_class i JOIN pg_am am ON am.oid = i.relam WHERE i.relname = ANY(%s)", (used,)).fetchall()}
-    return ("index" if used and ams == {"proven"} else ("seq scan" if "Seq Scan" in plan else plan.splitlines()[0])), plan
+    return ("index" if used and ams == {"calipers"} else ("seq scan" if "Seq Scan" in plan else plan.splitlines()[0])), plan
 
 
 def check_sides(c, table=T, cast="", k=10):
-    """Exits unless, in this transaction, the index side plans a proven index scan and the other side a Seq Scan (in the
+    """Exits unless, in this transaction, the index side plans a calipers index scan and the other side a Seq Scan (in the
     order the check runs them, the index side first)."""
     q = np.zeros(768, dtype=np.float32)
     q[0] = 1
@@ -214,7 +214,7 @@ def check_sides(c, table=T, cast="", k=10):
     for index in (True, False, True, False):
         sides(c, index)
         plan = "\n".join(r[0] for r in c.execute(f"EXPLAIN SELECT id, embedding <=> %s{cast} FROM {table} ORDER BY embedding <=> %s{cast} LIMIT {k}", (q, q)).fetchall())
-        got.append("index" if re.search(r"Index Scan using \S*proven", plan) and "Disabled: true" not in plan else ("seq" if "Seq Scan" in plan and "Index" not in plan else plan))
+        got.append("index" if re.search(r"Index Scan using \S*calipers", plan) and "Disabled: true" not in plan else ("seq" if "Seq Scan" in plan and "Index" not in plan else plan))
     if got != ["index", "seq", "index", "seq"]:
         sys.exit(f"the check's two sides do not plan as they should: {got}")
 
@@ -250,17 +250,17 @@ def rebuilt(node, timeout=600, table=T, cast=""):
 
 def info(c, index=IDX):
     cols = ("format", "generation", "fold", "nonce", "built_rows", "built_bytes", "model_bytes", "delta_bytes", "folded", "cache_file")
-    return dict(zip(cols, c.execute("SELECT * FROM proven_index_info(%s::regclass)", (index,)).fetchone()))
+    return dict(zip(cols, c.execute("SELECT * FROM calipers_index_info(%s::regclass)", (index,)).fetchone()))
 
 
-# (a cache file being written: `<name>.<what>tmp.<pid>`; after pg_proven 3a7d34b, `pgsql_tmp<name>.<what>tmp.<pid>`)
+# (a cache file being written: `<name>.<what>tmp.<pid>`; after pg_calipers 3a7d34b, `pgsql_tmp<name>.<what>tmp.<pid>`)
 NAME = re.compile(r"^(?:pgsql_tmp)?(\d+)-(\d+)-(\d+)-([0-9a-f]{16})-(\d+)(?:\.([0-9a-f]{16}))?\.seg(?:\.(\w*)tmp\.(\d+))?$")
 
 
 def cache_files(path):
-    """[(name, MiB, fold, nonce, temporary?)] under a data directory's pg_proven."""
+    """[(name, MiB, fold, nonce, temporary?)] under a data directory's pg_calipers."""
     out = []
-    root = Path(path) / "pg_proven"
+    root = Path(path) / "pg_calipers"
     for p in sorted(root.rglob("*")) if root.exists() else []:
         if p.is_file():
             m = NAME.match(p.name)
@@ -268,14 +268,14 @@ def cache_files(path):
     return out
 
 
-def proven_log(node, since=0):
-    """The server log's lines about pg_proven, and its errors, from byte `since`."""
+def calipers_log(node, since=0):
+    """The server log's lines about pg_calipers, and its errors, from byte `since`."""
     p = node[0] / "server.log"
     if not p.exists():
         return []
     with open(p, errors="replace") as f:
         f.seek(since)
-        return [l.rstrip() for l in f if "proven" in l or re.search(r"\b(ERROR|FATAL|PANIC|WARNING)\b", l)]
+        return [l.rstrip() for l in f if "calipers" in l or re.search(r"\b(ERROR|FATAL|PANIC|WARNING)\b", l)]
 
 
 def log_size(node):
@@ -399,7 +399,7 @@ def reader(node, seconds, seed, table, cast, out):
 
 
 class Folder(threading.Thread):
-    """Folds the index every `every` seconds (proven_fold), and VACUUMs the table every `vacuum_every` (vacuum folds
+    """Folds the index every `every` seconds (calipers_fold), and VACUUMs the table every `vacuum_every` (vacuum folds
     when it removes rows); notes (time, what, fold after) for each."""
 
     def __init__(self, node, index=IDX, table=T, every=2.0, vacuum_every=8.0):
@@ -419,7 +419,7 @@ class Folder(threading.Thread):
                     c.execute(f"VACUUM {self.table}")
                     what, last_vac = "vacuum", time.time()
                 else:
-                    c.execute("SELECT proven_fold(%s::regclass)", (self.index,))
+                    c.execute("SELECT calipers_fold(%s::regclass)", (self.index,))
                     what = "fold"
                 self.events.append((t0, time.time(), what, info(c, self.index)["fold"]))
             except psycopg.Error as e:
@@ -533,7 +533,7 @@ def restore_and_check(ds, name, target, logs, lo_hi, queries):
         status = dict(c.execute("SELECT x, pg_xact_status(x::text::xid8) FROM unnest(%s::bigint[]) AS x", ([x for x in allx if x < xmax],)).fetchall())
         meta = info(c)
         first_plan = plan_of(c)[0]
-        rebuilds = c.execute("SELECT state, phase, rows_done, rows_total FROM proven_rebuilds").fetchall()
+        rebuilds = c.execute("SELECT state, phase, rows_done, rows_total FROM calipers_rebuilds").fetchall()
     committed = lambda x: status.get(x) == "committed"
     state, breaks, model = expected_state(ds, logs, committed)
     late, lost, between = boundary(logs, committed, *lo_hi) if lo_hi else (0, 0, 0)
@@ -546,7 +546,7 @@ def restore_and_check(ds, name, target, logs, lo_hi, queries):
     del got_vecs
     bad = exact(RESTORED, queries)
     files_after = cache_files(RESTORED[0])
-    lines = proven_log(RESTORED)
+    lines = calipers_log(RESTORED)
     # it takes writes on its new timeline, and stays exact
     fails = []
     with connect(RESTORED, autocommit=False) as c:
@@ -564,7 +564,7 @@ def restore_and_check(ds, name, target, logs, lo_hi, queries):
         c.rollback()
     with connect(RESTORED) as c:
         c.execute(f"VACUUM {T}")
-        c.execute("SELECT proven_fold(%s::regclass)", (IDX,))
+        c.execute("SELECT calipers_fold(%s::regclass)", (IDX,))
         meta_after = info(c)
     bad2 = exact(RESTORED, ds.queries[600:650])
     stop(RESTORED)
@@ -590,7 +590,7 @@ def restore_and_check(ds, name, target, logs, lo_hi, queries):
 
 def t_pitr(ds):
     """Point-in-time recovery: a base backup taken while three writers insert, update and delete and the index folds
-    (proven_fold every 2 s, VACUUM every 8 s, and an insert that crosses the fold line); a restore point in the middle of
+    (calipers_fold every 2 s, VACUUM every 8 s, and an insert that crosses the fold line); a restore point in the middle of
     a later write phase, an LSN at its end, then REINDEX CONCURRENTLY and more writes. The backup is restored to the
     restore point, to the LSN, and to the end of the archive."""
     for node in (RESTORED, PRIMARY):
@@ -643,7 +643,7 @@ def t_pitr(ds):
     ev.set()
     for p in ps:
         p.join()
-    folds_in_backup = list(range(fold_b0 + 1, fold_b1 + 1))  # (proven_fold, VACUUM, autovacuum and the bulk insert's)
+    folds_in_backup = list(range(fold_b0 + 1, fold_b1 + 1))  # (calipers_fold, VACUUM, autovacuum and the bulk insert's)
     label = (BACKUP / "backup_label").read_text()
     print(f"base backup: {t_b1 - t_b0:.1f} s, {du(BACKUP)} MiB, cache files {cache_files(BACKUP)}; folds reached during it {folds_in_backup}; "
           f"the bulk insert folded {bulk_fold} time(s)\n{label}", flush=True)
@@ -702,7 +702,7 @@ def t_incremental(ds):
     """Incremental backups and point-in-time recovery across folds (round 21, objection 9: "our DR runs pgBackRest
     with PITR"; Ubuntu's pgBackRest, 2.50, predates Postgres 18, so this uses Postgres's own pg_basebackup
     --incremental and pg_combinebackup). summarize_wal on; a full base backup, then two incremental ones, each taken
-    while three writers insert, update and delete and the index folds (proven_fold every 2 s, VACUUM every 8 s), the
+    while three writers insert, update and delete and the index folds (calipers_fold every 2 s, VACUUM every 8 s), the
     first across an insert that crosses the fold line. A cache file is not a relation file: an incremental backup
     copies each cache file it finds whole, and pg_combinebackup takes each file from the newest backup that has it.
     The chain to the first incremental is restored to a restore point between the two; the chain to the second to a
@@ -862,16 +862,16 @@ def racer(node, seconds, out, stop_evt):
             c.execute("VACUUM big")
             what = "vacuum"
         else:
-            c.execute("SELECT proven_fold('big_proven'::regclass)")
+            c.execute("SELECT calipers_fold('big_calipers'::regclass)")
             what = "fold"
-        events.append((s, time.time(), what, int(info(c, "big_proven")["fold"])))
+        events.append((s, time.time(), what, int(info(c, "big_calipers")["fold"])))
     out.put(events)
 
 
 def t_backup(ds):
     """pg_basebackup (streamed WAL) while a 300k-row table's 190 MB cache is folded again and again: does a backup ever
     hold a half-written cache, or one newer than its WAL, that the restored node uses? Three backups at different
-    rates, each started as a node and checked; a fourth with proven.cache_in_backups = off (the restore makes the cache
+    rates, each started as a node and checked; a fourth with calipers.cache_in_backups = off (the restore makes the cache
     from the table)."""
     for node in (RESTORED, PRIMARY):
         drop(node)
@@ -886,16 +886,16 @@ def t_backup(ds):
             v = np.asarray(ds.base[ids % ds.n]) + (ids >= ds.n)[:, None] * rng.normal(0, 0.02, (len(ids), ds.d))
             copy_rows(c, ids.astype(np.int32), v.astype(np.float32), "big", half=True)
         t0 = time.time()
-        c.execute("CREATE INDEX big_proven ON big USING proven (embedding halfvec_cosine_ops)")
+        c.execute("CREATE INDEX big_calipers ON big USING calipers (embedding halfvec_cosine_ops)")
         build = time.time() - t0
         c.execute("VACUUM ANALYZE big")
     q = ds.queries
     bad0 = exact(PRIMARY, q[:50], table="big", cast="::halfvec")
     t0 = time.time()
     with connect(PRIMARY) as c:
-        c.execute("SELECT proven_fold('big_proven'::regclass)")  # (nothing to fold: a no-op)
+        c.execute("SELECT calipers_fold('big_calipers'::regclass)")  # (nothing to fold: a no-op)
         c.execute(f"INSERT INTO big SELECT 1999999, embedding FROM big WHERE id = 7")
-        c.execute("SELECT proven_fold('big_proven'::regclass)")
+        c.execute("SELECT calipers_fold('big_calipers'::regclass)")
     one_fold = time.time() - t0
     print(f"big: {n} rows, build {build:.1f} s, table {du(PRIMARY[0] / 'base')} MiB, cache {cache_files(PRIMARY[0])}, a fold {one_fold:.2f} s", flush=True)
     out, stop_evt = SPAWN.Queue(), SPAWN.Event()
@@ -909,7 +909,7 @@ def t_backup(ds):
         shutil.rmtree(bdir, ignore_errors=True)
         if in_backups:  # new cache files go where pg_basebackup does not look (the next fold writes one there)
             with connect(PRIMARY) as c:
-                c.execute(f"ALTER SYSTEM SET proven.cache_in_backups = {in_backups}")
+                c.execute(f"ALTER SYSTEM SET calipers.cache_in_backups = {in_backups}")
                 c.execute("SELECT pg_reload_conf()")
             time.sleep(8)
         t_b0 = time.time()
@@ -925,7 +925,7 @@ def t_backup(ds):
         start(node)
         up_s = time.time() - t0
         with connect(node) as c:
-            meta = info(c, "big_proven")
+            meta = info(c, "big_calipers")
             first_plan = plan_of(c, "big", "::halfvec")[0]
         named = [f for f in files if f[2] == meta["fold"] and f[3] == meta["nonce"] and not f[4]]
         newer = [f for f in files if f[2] is not None and f[2] > meta["fold"] and not f[4]]
@@ -935,7 +935,7 @@ def t_backup(ds):
         first_s, first_heap = first_query(node, q[0], "big", "::halfvec")
         took = 0.0 if first_plan == "index" else rebuilt(node, table="big", cast="::halfvec")
         bad = exact(node, q[:100], table="big", cast="::halfvec")
-        lines = proven_log(node)
+        lines = calipers_log(node)
         after = cache_files(bdir)
         stop(node)
         print(f"--- backup {i} (rate {rate or 'unlimited'}, cache_in_backups {in_backups or 'on'}): {t_b1 - t_b0:.1f} s; files {files}\n"
@@ -1004,7 +1004,7 @@ def t_filecopy(ds):
     """A file-level backup (pg_backup_start, a copy of the files, pg_backup_stop, then the WAL) while a 300k-row
     table's 190 MB cache is folded again and again: the copy can catch a cache file half written, a temporary file, or
     a new file and not the old one. Does the restored node ever use a cache that does not match its WAL? Four copies at
-    different rates, the last with proven.cache_in_backups = off; each restored node is checked against a sequential
+    different rates, the last with calipers.cache_in_backups = off; each restored node is checked against a sequential
     scan. A replication slot holds the WAL from the backup's start until it is copied, and the copy takes every segment
     up to the current insert point, so the restored node replays past the backup's end."""
     for node in (RESTORED, PRIMARY):
@@ -1020,7 +1020,7 @@ def t_filecopy(ds):
             v = np.asarray(ds.base[ids % ds.n]) + (ids >= ds.n)[:, None] * rng.normal(0, 0.02, (len(ids), ds.d))
             copy_rows(c, ids.astype(np.int32), v.astype(np.float32), "big", half=True)
         t0 = time.time()
-        c.execute("CREATE INDEX big_proven ON big USING proven (embedding halfvec_cosine_ops)")
+        c.execute("CREATE INDEX big_calipers ON big USING calipers (embedding halfvec_cosine_ops)")
         build = time.time() - t0
         c.execute("VACUUM ANALYZE big")
     q = ds.queries
@@ -1038,7 +1038,7 @@ def t_filecopy(ds):
         bdir.mkdir(parents=True)
         if in_backups:
             with connect(PRIMARY) as c:
-                c.execute(f"ALTER SYSTEM SET proven.cache_in_backups = {in_backups}")
+                c.execute(f"ALTER SYSTEM SET calipers.cache_in_backups = {in_backups}")
                 c.execute("SELECT pg_reload_conf()")
             time.sleep(8)
         t_b0 = time.time()
@@ -1071,7 +1071,7 @@ def t_filecopy(ds):
         start(node)
         up_s = time.time() - t0
         with connect(node) as c:
-            meta = info(c, "big_proven")
+            meta = info(c, "big_calipers")
             first_plan = plan_of(c, "big", "::halfvec")[0]
         named = [f for f in files if f[2] == meta["fold"] and f[3] == meta["nonce"] and not f[4]]
         newer = [f for f in files if f[2] is not None and f[2] > meta["fold"] and not f[4]]
@@ -1080,7 +1080,7 @@ def t_filecopy(ds):
         first_s, first_heap = first_query(node, q[0], "big", "::halfvec")
         took = 0.0 if first_plan == "index" else rebuilt(node, table="big", cast="::halfvec")
         bad = exact(node, q[:100], table="big", cast="::halfvec")
-        lines = proven_log(node)
+        lines = calipers_log(node)
         stop(node)
         print(f"--- file copy {i} (rate {rate >> 20 if rate else 'unlimited'} MiB/s, cache_in_backups {in_backups or 'on'}): "
               f"{t_b1 - t_b0:.1f} s, {copied} files, {vanished} vanished, {segs} WAL segments; cache files {files}\n"
@@ -1127,7 +1127,7 @@ def latency(node, queries, table=T, cast=""):
 
 
 def t_logical(ds):
-    """Logical replication: a publisher with a proven index; one subscriber whose proven index exists before the initial
+    """Logical replication: a publisher with a calipers index; one subscriber whose calipers index exists before the initial
     copy (the copy fills an index built empty), another whose index is created after the copy, while a writer runs.
     Readers check the subscribers while it writes; after catch-up both must be exact and hold the publisher's rows."""
     for node in (SUB2, SUB1, PRIMARY):
@@ -1140,7 +1140,7 @@ def t_logical(ds):
         c.execute(f"ALTER TABLE {T} ALTER COLUMN embedding SET STORAGE PLAIN")
         copy_rows(c, np.arange(ds.n, dtype=np.int32), np.asarray(ds.base), half=True)
         t0 = time.time()
-        c.execute(f"CREATE INDEX {IDX} ON {T} USING proven (embedding halfvec_cosine_ops)")
+        c.execute(f"CREATE INDEX {IDX} ON {T} USING calipers (embedding halfvec_cosine_ops)")
         build = time.time() - t0
         c.execute(f"VACUUM ANALYZE {T}")
         c.execute(f"CREATE PUBLICATION pub FOR TABLE {T}")
@@ -1150,7 +1150,7 @@ def t_logical(ds):
             c.execute(f"CREATE TABLE {T} (id int PRIMARY KEY, embedding halfvec({ds.d}))")
             c.execute(f"ALTER TABLE {T} ALTER COLUMN embedding SET STORAGE PLAIN")
     with connect(SUB1) as c:
-        c.execute(f"CREATE INDEX {IDX} ON {T} USING proven (embedding halfvec_cosine_ops)")
+        c.execute(f"CREATE INDEX {IDX} ON {T} USING calipers (embedding halfvec_cosine_ops)")
     t0 = time.time()
     for node, name in ((SUB1, "sub1"), (SUB2, "sub2")):
         with connect(node) as c:
@@ -1170,7 +1170,7 @@ def t_logical(ds):
         sub1_after_copy = info(c)
     with connect(SUB2) as c:
         t1 = time.time()
-        c.execute(f"CREATE INDEX {IDX} ON {T} USING proven (embedding halfvec_cosine_ops)")
+        c.execute(f"CREATE INDEX {IDX} ON {T} USING calipers (embedding halfvec_cosine_ops)")
         sub2_build = time.time() - t1
     left = max(10, 90 - (time.time() - t0) - 5)
     q = SPAWN.Queue()
@@ -1199,7 +1199,7 @@ def t_logical(ds):
         bad = exact(node, ds.queries[:100], cast=H)
         with connect(node) as c:
             meta = info(c)
-        lines = [l for l in proven_log(node) if re.search(r"\b(ERROR|FATAL|PANIC|WARNING)\b", l)]
+        lines = [l for l in calipers_log(node) if re.search(r"\b(ERROR|FATAL|PANIC|WARNING)\b", l)]
         out[name] = (same_ids, same_vecs, bad, meta, len(ids), lines)
     bad_p = exact(PRIMARY, ds.queries[:100], cast=H)
     ms = {name: latency(node, ds.queries[300:400], cast=H) for node, name in ((PRIMARY, "pub"), (SUB1, "sub1"), (SUB2, "sub2"))}
@@ -1270,7 +1270,7 @@ def pooled(db="many", **kw):
 
 
 def setting(c):
-    return c.execute("SELECT current_setting('proven.probes', true), pg_backend_pid()").fetchone()
+    return c.execute("SELECT current_setting('calipers.probes', true), pg_backend_pid()").fetchone()
 
 
 def compare_one(c, q, k=10, prepared=False):
@@ -1288,10 +1288,10 @@ def compare_one(c, q, k=10, prepared=False):
 
 
 def t_pooler(ds):
-    """pgbouncer in transaction pooling: exact through it; SET LOCAL proven.probes stays in its transaction (also on a
-    server connection that has not loaded pg_proven yet); prepared statements (max_prepared_statements), including a
+    """pgbouncer in transaction pooling: exact through it; SET LOCAL calipers.probes stays in its transaction (also on a
+    server connection that has not loaded pg_calipers yet); prepared statements (max_prepared_statements), including a
     generic plan made under SET LOCAL probes and one whose planned LIMIT another client's planning replaced;
-    ALTER ROLE / ALTER DATABASE SET proven.probes on new server connections."""
+    ALTER ROLE / ALTER DATABASE SET calipers.probes on new server connections."""
     bouncer_stop()
     drop(PRIMARY)
     init(PRIMARY)
@@ -1307,32 +1307,32 @@ def t_pooler(ds):
         bad += not ok
         pids.add(pid)
     record("pooler_exact", bad == 0, queries=100, mismatched=bad, clients=8, server_connections=len(pids))
-    # 2. SET LOCAL stays in its transaction; first on fresh server connections (pg_proven not loaded there yet)
+    # 2. SET LOCAL stays in its transaction; first on fresh server connections (pg_calipers not loaded there yet)
     admin("RECONNECT one")
     a, b = pooled("one"), pooled("one")
     with a.transaction():
-        loaded_before = a.execute("SELECT count(*) FROM pg_settings WHERE name = 'proven.probes'").fetchone()[0]  # (0: a fresh backend)
-        a.execute("SET LOCAL proven.probes = 1")
+        loaded_before = a.execute("SELECT count(*) FROM pg_settings WHERE name = 'calipers.probes'").fetchone()[0]  # (0: a fresh backend)
+        a.execute("SET LOCAL calipers.probes = 1")
         pid_a = a.execute("SELECT pg_backend_pid()").fetchone()[0]
         found = [topk(a, q, 10, True)[0] for q in qs[:100]]
-        inner = a.execute("SELECT current_setting('proven.probes')").fetchone()[0]
+        inner = a.execute("SELECT current_setting('calipers.probes')").fetchone()[0]
     recall_local = float(np.mean([len(set(f) & set(map(int, g[:10]))) / 10 for f, g in zip(found, ds.gt[:100])]))
     with b.transaction():
         after_b, pid_b = setting(b)
     bad_b = sum(not compare_one(b, q)[0] for q in qs[:100])
     if recall_local >= 0.999:
-        fails.append(f"SET LOCAL proven.probes = 1 had no effect (recall {recall_local:.3f})")
+        fails.append(f"SET LOCAL calipers.probes = 1 had no effect (recall {recall_local:.3f})")
     if pid_a != pid_b:
         fails.append("the two clients did not share the server connection")
     if after_b not in ("0", None) or bad_b:
         fails.append(f"after the SET LOCAL transaction: probes {after_b}, {bad_b} mismatched")
-    record("pooler_set_local", not fails, proven_loaded_before=bool(loaded_before), setting_inside=inner, recall_inside=f"{recall_local:.3f}", same_server_connection=pid_a == pid_b,
+    record("pooler_set_local", not fails, calipers_loaded_before=bool(loaded_before), setting_inside=inner, recall_inside=f"{recall_local:.3f}", same_server_connection=pid_a == pid_b,
            setting_next_transaction=after_b, next_transaction_mismatched=bad_b, failures="; ".join(fails) or "none")
     # 2b. (what any GUC does in transaction pooling) a session-level SET leaks to the next client of that server connection
-    a.execute("SET proven.probes = 1")
+    a.execute("SET calipers.probes = 1")
     leaked, pid_leak = setting(b)
     bad_leak = sum(not compare_one(b, q)[0] for q in qs[:100])
-    a.execute("RESET proven.probes")
+    a.execute("RESET calipers.probes")
     notes["session_set_leaks"] = f"{leaked == '1'} ({bad_leak}/100 approximate)"
     # 3. prepared statements through pgbouncer's max_prepared_statements: 6 clients, 2 server connections
     fails = []
@@ -1343,11 +1343,11 @@ def t_pooler(ds):
         pbad += not ok
         ppids.add(pid)
     srv = admin("SHOW SERVERS")
-    # a generic plan made inside a transaction with SET LOCAL proven.probes = 1, executed in the next one
+    # a generic plan made inside a transaction with SET LOCAL calipers.probes = 1, executed in the next one
     g = pooled("one")
     sql = f"SELECT id, embedding <=> %s FROM {T} ORDER BY embedding <=> %s LIMIT 10"
     with g.transaction():
-        g.execute("SET LOCAL proven.probes = 1")
+        g.execute("SET LOCAL calipers.probes = 1")
         g.execute("SET LOCAL plan_cache_mode = force_generic_plan")
         g.execute("SET LOCAL enable_seqscan = off")
         approx = [[r[0] for r in g.execute(sql, (q, q), prepare=True).fetchall()] for q in qs[200:250]]
@@ -1384,9 +1384,9 @@ def t_pooler(ds):
         c.execute("SET plan_cache_mode = force_generic_plan")
         lit = "'[" + ",".join(repr(float(x)) for x in qs[0]) + "]'"
         gplan = "\n".join(r[0] for r in c.execute(f"EXPLAIN EXECUTE p({lit})").fetchall())
-    record("pooler_prepared", pbad == 0 and gbad == 0 and lbad == 0 and "items_proven" in gplan, executions=120, mismatched=pbad,
+    record("pooler_prepared", pbad == 0 and gbad == 0 and lbad == 0 and "items_calipers" in gplan, executions=120, mismatched=pbad,
            server_connections=len(ppids), generic_after_set_local_mismatched=gbad, recall_under_set_local=f"{approx_recall:.3f}",
-           limit50_after_other_limit1_mismatched=lbad, generic_plan_uses_index="items_proven" in gplan,
+           limit50_after_other_limit1_mismatched=lbad, generic_plan_uses_index="items_calipers" in gplan,
            pgbouncer_servers=len([l for l in srv.splitlines() if "|" in l]))
     # 4. ALTER ROLE / ALTER DATABASE SET: server connections opened before keep their setting until pgbouncer replaces them
     fails = []
@@ -1394,22 +1394,22 @@ def t_pooler(ds):
     for c in m:
         c.execute("SELECT 1")
     with connect(PRIMARY) as c:
-        c.execute("ALTER ROLE bench SET proven.probes = 32")
+        c.execute("ALTER ROLE bench SET calipers.probes = 32")
     old = {setting(c)[0] for c in m}
     admin("RECONNECT many")
     time.sleep(0.5)
     new = {setting(c)[0] for c in m}
     role_bad = sum(not compare_one(m[i % 4], qs[300 + i])[0] for i in range(100))
-    override_bad = sum(not compare_one_with(m[i % 4], qs[300 + i], "SET LOCAL proven.probes = 0") for i in range(100))
+    override_bad = sum(not compare_one_with(m[i % 4], qs[300 + i], "SET LOCAL calipers.probes = 0") for i in range(100))
     with connect(PRIMARY) as c:
-        c.execute("ALTER ROLE bench RESET proven.probes")
-        c.execute("ALTER DATABASE postgres SET proven.probes = 16")
+        c.execute("ALTER ROLE bench RESET calipers.probes")
+        c.execute("ALTER DATABASE postgres SET calipers.probes = 16")
     admin("RECONNECT many")
     time.sleep(0.5)
     dbset = {setting(c)[0] for c in m}
     db_bad = sum(not compare_one(m[i % 4], qs[400 + i])[0] for i in range(100))
     with connect(PRIMARY) as c:
-        c.execute("ALTER DATABASE postgres RESET proven.probes")
+        c.execute("ALTER DATABASE postgres RESET calipers.probes")
     admin("RECONNECT many")
     time.sleep(0.5)
     reset = {setting(c)[0] for c in m}
@@ -1442,17 +1442,17 @@ def compare_one_with(c, q, first):
 # ---------------------------------------------------------------- 5. pg_upgrade from 17
 
 def t_upgrade(ds):
-    """pg_upgrade --link from Postgres 17 (pg_proven 0.2.0, a format 4 index) to 18.7 (the 0.3.0 library): exact after
+    """pg_upgrade --link from Postgres 17 (pg_calipers 0.2.0, a format 4 index) to 18.7 (the 0.3.0 library): exact after
     the upgrade (the cache made from the pages), after ALTER EXTENSION UPDATE, and after REINDEX CONCURRENTLY (format 5)."""
-    if not (BIN17 / "pg_upgrade").exists() or not (BIN17.parent / "lib" / "postgresql" / "pg_proven.so").exists():
-        record("upgrade", True, skipped="no Postgres 17 build with pg_proven")
+    if not (BIN17 / "pg_upgrade").exists() or not (BIN17.parent / "lib" / "postgresql" / "pg_calipers.so").exists():
+        record("upgrade", True, skipped="no Postgres 17 build with pg_calipers")
         return
     for node, b in ((NEW18, None), (OLD17, BIN17)):
         drop(node, b)
     small = "max_wal_size = 256MB\nmin_wal_size = 32MB\n"
     init(OLD17, small, bin=BIN17)
     with connect(OLD17) as c:
-        v17 = c.execute("SELECT extversion FROM pg_extension WHERE extname = 'pg_proven'").fetchone()[0]
+        v17 = c.execute("SELECT extversion FROM pg_extension WHERE extname = 'pg_calipers'").fetchone()[0]
     load_items(OLD17, ds)
     bad17 = exact(OLD17, ds.queries[:100])
     stop(OLD17, bin=BIN17)
@@ -1473,17 +1473,17 @@ def t_upgrade(ds):
     took = 0.0 if first_plan == "index" else rebuilt(NEW18)
     bad1 = exact(NEW18, ds.queries[:100])
     with connect(NEW18) as c:
-        c.execute("ALTER EXTENSION pg_proven UPDATE")
-        v18 = c.execute("SELECT extversion FROM pg_extension WHERE extname = 'pg_proven'").fetchone()[0]
-        fmt0 = info(c)["format"]  # (proven_index_info came with 0.3.0's SQL)
+        c.execute("ALTER EXTENSION pg_calipers UPDATE")
+        v18 = c.execute("SELECT extversion FROM pg_extension WHERE extname = 'pg_calipers'").fetchone()[0]
+        fmt0 = info(c)["format"]  # (calipers_index_info came with 0.3.0's SQL)
     bad2 = exact(NEW18, ds.queries[100:200])
     with connect(NEW18) as c:
         c.execute(f"REINDEX INDEX CONCURRENTLY {IDX}")
         fmt1 = info(c)["format"]
         c.execute(f"INSERT INTO {T} VALUES (70000000, %b)", (ds.queries[700],))
     bad3 = exact(NEW18, ds.queries[200:300])
-    lines = proven_log(NEW18)
-    record("upgrade", bad17 == [] and bad1 == [] and bad2 == [] and bad3 == [], old=f"17 pg_proven {v17}", new=f"18.7 pg_proven {v18}",
+    lines = calipers_log(NEW18)
+    record("upgrade", bad17 == [] and bad1 == [] and bad2 == [] and bad3 == [], old=f"17 pg_calipers {v17}", new=f"18.7 pg_calipers {v18}",
            upgrade_s=f"{up_s:.1f}", format_after_upgrade=fmt0, first_plan=first_plan, index_ready_s=f"{took:.1f}" if took is not None else "never",
            mismatched_17=len(bad17) if bad17 is not None else "no index", mismatched_after_upgrade=len(bad1) if bad1 is not None else "no index",
            mismatched_after_update=len(bad2) if bad2 is not None else "no index", format_after_reindex=fmt1,

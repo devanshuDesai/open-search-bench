@@ -1,10 +1,10 @@
 """Bulk loads into a built index, engines in turn: M rows by COPY (binary), M by one
 INSERT ... SELECT from a staging table, and M by INSERT ... VALUES of 100 rows a statement, into a
 table of the first 800k rows of Cohere 1M (writes.py's cluster) with its index built. After each
-proven load, Q queries by the index against a sequential scan: the same 10 rows (proven's default
+calipers load, Q queries by the index against a sequential scan: the same 10 rows (calipers's default
 search is exact). One row to results/log.tsv for each engine and turn.
 
-    python lab/vec/bulkload.py [engine ...]          (default: proven vchordrq)
+    python lab/vec/bulkload.py [engine ...]          (default: calipers vchordrq)
 
 TURNS (2), M (50,000) and Q (20) from the environment; BULK_REUSE=1 starts writes.py's cluster as
 it is (table base kept) instead of making it again.
@@ -69,7 +69,7 @@ def run(engine, turn):
             cur.execute(f"INSERT INTO w (id, embedding) VALUES {values}", args)
         values_s = time.perf_counter() - t
         differ = None
-        if engine == "proven":
+        if engine == "calipers":
             differ = 0
             for k in range(Q):
                 q = HalfVector(ds.base[W.BASE + k * (3 * M // Q)] + np.float16(0.01))
@@ -95,7 +95,7 @@ else:
     W.setup(ds)
 try:
     for turn in range(TURNS):
-        for engine in sys.argv[1:] or ["proven", "vchordrq"]:
+        for engine in sys.argv[1:] or ["calipers", "vchordrq"]:
             run(engine, turn)
 finally:
     W.pg("pg_ctl", "-D", W.DIR, "-m", "fast", "stop", check=False)

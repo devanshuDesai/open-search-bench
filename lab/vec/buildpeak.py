@@ -1,4 +1,4 @@
-"""How much address space and resident memory a proven build takes, by rows, dimensions and threads.
+"""How much address space and resident memory a calipers build takes, by rows, dimensions and threads.
 
 On once-oom (oomrepro.py setup), no limit. For each case: a fresh connection, its backend's VmPeak and VmHWM
 (from /proc) before and after CREATE INDEX, and the index dropped. Usage: vmpeak.py [bigrows]
@@ -44,7 +44,7 @@ if __name__ == "__main__":
                     c.execute(f"SET max_parallel_maintenance_workers = {workers}")
                     before = status(pid)
                     t0 = time.time()
-                    c.execute(f"CREATE INDEX vm_ix ON {table} USING proven ({cols})")
+                    c.execute(f"CREATE INDEX vm_ix ON {table} USING calipers ({cols})")
                     ms = (time.time() - t0) * 1000
                     after = status(pid)
                     c.execute("DROP INDEX vm_ix")

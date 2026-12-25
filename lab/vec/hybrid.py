@@ -1,5 +1,5 @@
 """Hybrid search with its keyword half timed (round 16, objection 7: "you never timed the keyword half of hybrid
-search"): Postgres (full-text search with a GIN index, and proven for the vectors, in one SQL statement) against
+search"): Postgres (full-text search with a GIN index, and calipers for the vectors, in one SQL statement) against
 Weaviate's own hybrid search, on the same text and the same Cohere 1M vectors.
 
 Text. The Cohere rows carry no text, and this machine has no corpus with judged queries. So each row gets a synthetic
@@ -17,19 +17,19 @@ The same question to both engines:
           (fusion RANKED, alpha 0.5) scores 1/(60 + i) with i counted from 0, so the SQL uses 59 + row_number().
           Weaviate takes QUERY_HYBRID_MAXIMUM_RESULTS rows from each half (default 100); hybrid.sh starts it with 20,
           and the hy rows log how many rows a hybrid search for 100 returns (at most 40 if each half gives 20)
-  vectors the vector half at the same recall: pg-run measures proven's recall@20 at PROBES (mode vec, logged) and
+  vectors the vector half at the same recall: pg-run measures calipers's recall@20 at PROBES (mode vec, logged) and
           wv-run picks the smallest ef whose recall@20 reaches it (each ef tried is logged), unless --ef is given
   answers each engine's top-10 ids are saved, and Weaviate's rows log their mean overlap with Postgres's
 The keyword scores still differ (ts_rank_cd against BM25), so the keyword top 10s differ; the overlap says by how much.
 
 Postgres (pg-fold, port 28900): table cohere_1m_text (id int primary key, body text, tsv tsvector generated from
 body with the 'simple' configuration) and a GIN index on tsv (fastupdate off). Modes:
-  vec             the top 20 by cosine distance from cohere_1m's proven index (proven.probes = PROBES); recall@20 logged
+  vec             the top 20 by cosine distance from cohere_1m's calipers index (calipers.probes = PROBES); recall@20 logged
   kw_or, kw_and   rows whose tsv matches any word (OR) or every word (AND), ranked by ts_rank_cd, top 10
-  hy_or, hy_and   Supabase's hybrid_search form in one statement: the keyword top 20 and the proven top 20, fused as above
+  hy_or, hy_and   Supabase's hybrid_search form in one statement: the keyword top 20 and the calipers top 20, fused as above
 Before each mode is timed, the statement is prepared and run six times, and EXPLAIN ANALYZE EXECUTE shows the plan
-Postgres runs, custom and then forced generic: it must read the GIN index (and the proven index in vec and hy_*),
-and the proven scan must hand out at most 100 rows (pg_proven takes out the sort that would otherwise read every row
+Postgres runs, custom and then forced generic: it must read the GIN index (and the calipers index in vec and hy_*),
+and the calipers scan must hand out at most 100 rows (pg_calipers takes out the sort that would otherwise read every row
 of the window; without that, the scan would hand out the whole table).
 Weaviate (inside lab/vec/loonly.sh): collection Hybrid1m (rid int, body text tokenized by word, the vectors as
 given, Weaviate's HNSW defaults with no compression, read back, and ef set on the collection). Modes: vec (near-vector
@@ -42,7 +42,7 @@ Each mode: the queries once untimed, then three timed passes from one client; th
 median and p95 and the three medians. Then CLIENTS clients at once (queries a second; with Weaviate, its CPU a query).
 
   python -I lab/vec/hybrid.py pg-load | pg-run | pg-drop      [--nq 500] [--clients 8] [--probes 256]
-  python -I lab/vec/hybrid.py wv-load | wv-run                [--nq 500] [--clients 8] [--ef 0 (match proven)]
+  python -I lab/vec/hybrid.py wv-load | wv-run                [--nq 500] [--clients 8] [--ef 0 (match calipers)]
   HYBRID_N=20000 ...: a smoke test on the first 20,000 rows (table cohere_1m_text_smoke, collection Hybrid1mSmoke)
 """
 import argparse, json, multiprocessing, os, sys, time, uuid
@@ -216,8 +216,8 @@ def plan_nodes(node):
 
 def pg_plan_check(mode, sql, x, sets, own):
     """EXPLAIN ANALYZE of the prepared statement's seventh run, as Postgres plans it and then forced generic: the GIN
-    index (kw_*, hy_*) and the proven index (vec, hy_*) must be read, and the proven scan must hand out at most 100
-    rows. Returns the rows the proven scan handed out, custom and generic."""
+    index (kw_*, hy_*) and the calipers index (vec, hy_*) must be read, and the calipers scan must hand out at most 100
+    rows. Returns the rows the calipers scan handed out, custom and generic."""
     lits = ["'" + v + "'" if isinstance(v, str) else "'[" + ",".join(f"{float(f):.9g}" for f in v) + "]'" for v in x]
     body = sql
     for i in range(len(x)):
@@ -241,7 +241,7 @@ def pg_plan_check(mode, sql, x, sets, own):
                 sys.exit(f"{mode} ({cache}): the plan does not read {need}:\n{json.dumps(out)[:3000]}")
             got = sum(n["Actual Rows"] * n["Actual Loops"] for n in nodes if pg_text(n.get("Index Name")) == own)
             if own in need and got > 100:
-                sys.exit(f"{mode} ({cache}): the proven scan handed out {got} rows; the LIMIT does not reach it:\n{json.dumps(out)[:3000]}")
+                sys.exit(f"{mode} ({cache}): the calipers scan handed out {got} rows; the LIMIT does not reach it:\n{json.dumps(out)[:3000]}")
             rows.append(int(got))
             c.execute(f"DEALLOCATE check_{cache}")
     return rows
@@ -252,9 +252,9 @@ def pg_run(a):
     words, p = vocab()
     qs = queries(a.nq, words, p)
     dfm = df_median(qs, words, np.load(a.dir / f"df-{TABLE}.npy"))
-    own = pgbench.index_name(ds, "proven")
+    own = pgbench.index_name(ds, "calipers")
     flip = "UPDATE pg_index SET indisvalid = %s WHERE indexrelid = ANY(%s::regclass[])"
-    sets = ["SET enable_seqscan = off", f"SET proven.probes = {a.probes}"]
+    sets = ["SET enable_seqscan = off", f"SET calipers.probes = {a.probes}"]
     ids = {}
     with pg_connect() as c:
         others = [n for n in pgbench.index_names(c, ds) if n != own]
@@ -279,7 +279,7 @@ def pg_run(a):
                     extra["recall20"] = f"{recall_at(found, ds.gt, 20):.4f}"
                     saved(a, "pg-vec").write_text(json.dumps({"probes": a.probes, "recall20": recall_at(found, ds.gt, 20)}))
                 if mode in ("vec", "hy_or", "hy_and"):
-                    extra["proven_rows"] = "/".join(map(str, scanned))  # (custom/generic plan, from EXPLAIN ANALYZE)
+                    extra["calipers_rows"] = "/".join(map(str, scanned))  # (custom/generic plan, from EXPLAIN ANALYZE)
                 log("hybrid", DS, engine="postgres", rows=N or ds.n, mode=mode, text="simple",
                     setting=f"probes={a.probes}" if mode in ("vec", "hy_or", "hy_and") else "",
                     ms_median=f"{np.median(ms):.3f}", ms_p95=f"{np.quantile(ms, .95):.3f}", pass_medians="/".join(f"{x:.2f}" for x in meds),
@@ -375,7 +375,7 @@ def wv_run(a):
     try:
         vreqs = [wv_request("vec", None, ds.queries[j]) for j in range(a.nq)]
         ef = a.ef
-        if not ef:  # the smallest ef whose recall@20 reaches proven's in pg-run
+        if not ef:  # the smallest ef whose recall@20 reaches calipers's in pg-run
             target = json.loads(saved(a, "pg-vec").read_text())["recall20"]
             for ef in EFS:
                 wb.configure(COLLECTION, ef=ef)

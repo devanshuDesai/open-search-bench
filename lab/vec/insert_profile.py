@@ -1,6 +1,6 @@
-"""Where a proven insert spends its time: one session inserts rows one a transaction into the
+"""Where a calipers insert spends its time: one session inserts rows one a transaction into the
 800k-row index (writes.py's cluster), synchronous_commit off so the CPU shows; perf samples the
-backend. Engines: proven, vchordrq (same table, same rows). Prints rows/s; perf data to the
+backend. Engines: calipers, vchordrq (same table, same rows). Prints rows/s; perf data to the
 directory given first. PERF names the perf binary (on some kernels the wrapper in PATH fails; give
 the one under /usr/lib/linux-tools-*).
 
@@ -17,7 +17,7 @@ N = 20000
 ds = W.Dataset(W.DS)
 W.setup(ds)
 try:
-    for engine in sys.argv[2:] or ["proven", "vchordrq"]:
+    for engine in sys.argv[2:] or ["calipers", "vchordrq"]:
         using, settings, _ = W.ENGINES[engine]
         with W.connect() as c:
             c.execute("DROP TABLE IF EXISTS w")

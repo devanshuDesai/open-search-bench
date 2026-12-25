@@ -1,6 +1,6 @@
-"""Per-query recall of HNSW and plain IVF, to set beside proven's (recalldist.py) at equal mean recall.
+"""Per-query recall of HNSW and plain IVF, to set beside calipers's (recalldist.py) at equal mean recall.
 
-recalldist.py measures proven in Postgres. The benchmark cluster has no HNSW index on Cohere 1M, so
+recalldist.py measures calipers in Postgres. The benchmark cluster has no HNSW index on Cohere 1M, so
 this script builds the graphs with Faiss, in memory, and measures them the same way: the same first
 NQ queries, the same truth (the dataset's gt.i32, top 10), the same per-query recall@10, and the
 same summary (recalldist.dist: the mean, the share of queries at or below 0.5 and 0.8, the share

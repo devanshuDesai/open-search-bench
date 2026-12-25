@@ -1,11 +1,11 @@
 #!/bin/bash
 # Sets up the vector benchmark on a fresh Linux machine (Ubuntu/Debian): a release build of
 # Postgres 18.7 on loopback port 28900, the engines at the commits measured on the laptop,
-# pg_proven and the proven kernel's lab from their repositories, the Python environment, the Cohere datasets, and their tables.
+# pg_calipers and the calipers kernel's lab from their repositories, the Python environment, the Cohere datasets, and their tables.
 #
 #   lab/vec/cloud/setup.sh [step ...]      (from the repository root; no step = all of them, in order)
 #
-# Steps: deps postgres rust extensions proven python data load. Each can be rerun alone.
+# Steps: deps postgres rust extensions calipers python data load. Each can be rerun alone.
 # Everything built goes under $VECBENCH (default ~/vecbench); the datasets under data/vec/ here.
 # Needs about 25 GB of disk for Cohere 1M (download, prepared files, table and indexes) and
 # 16 GB of memory or more (the HNSW build on 1M rows takes about 4 GB at once).
@@ -28,9 +28,10 @@ PGVECTOR="https://github.com/pgvector/pgvector.git 26b1afd09e6c571820b7538451f5e
 VCHORD="https://github.com/tensorchord/VectorChord.git 0768657e5738ac8d33a0c4b01117281d8a3ac76a"
 PRISM="https://github.com/timescale/pg_vectorsearch.git b7cef3d4dc05589eb3ace40722e1c5ea23521689"        # pg_vectorsearch 0.3.0-dev
 SCALE="https://github.com/timescale/pgvectorscale.git 3ae6fccff8fe451f55825752e46a60b42dfdfa0d"          # 0.9.2-dev
-# proven and its Postgres extension, in their own repositories
-PROVEN="https://github.com/devanshuDesai/proven.git 67029a5acbb14f4a2504e40568b24511861595e5"
-PG_PROVEN="https://github.com/devanshuDesai/pg_proven.git 04b72666586b1cf8d81ffcb0ec94d0af421377d4"
+# calipers and its Postgres extension, in their own repositories: the first commits with these names, which this lab's scripts use
+# (the numbers of REPORT.md are of the commits it names, when they were proven and pg_proven)
+CALIPERS="https://github.com/devanshuDesai/proven.git b60eb584f63af8e8e2d7650cdfe496cc1b3d40ac"
+PG_CALIPERS="https://github.com/devanshuDesai/pg_proven.git 466fb588da1224fd82337be62a7ca194002c5d84"
 
 # set -e does not stop at a failed command inside "a && b" or "a || b" unless it is the last one:
 # so each step that must not fail stands on its own line.
@@ -88,7 +89,7 @@ rust() {
   # the toolchain the results were built with (an older one is too old for cargo-pgrx 0.20.1)
   rustup toolchain install --no-self-update $RUST
   rustup default $RUST
-  # pg_proven builds with cargo-pgrx 0.20.1; pgvectorscale with 0.16.1, kept apart with its own home
+  # pg_calipers builds with cargo-pgrx 0.20.1; pgvectorscale with 0.16.1, kept apart with its own home
   [ "$(cargo pgrx --version 2>/dev/null)" = "cargo-pgrx 0.20.1" ] || cargo install -q --locked cargo-pgrx --version 0.20.1
   PGRX_HOME=$VECBENCH/pgrx cargo pgrx init --pg18 "$PG_CONFIG"
   [ -x "$VECBENCH/pgrx-0.16/bin/cargo-pgrx" ] || cargo install -q --locked cargo-pgrx --version 0.16.1 --root "$VECBENCH/pgrx-0.16"
@@ -110,17 +111,17 @@ extensions() {
   cd "$REPO"
 }
 
-proven() {
+calipers() {
   cd "$VECBENCH/src"
-  checkout $PG_PROVEN pg_proven
-  (cd pg_proven; PGRX_HOME=$VECBENCH/pgrx cargo pgrx install --release --pg-config "$PG_CONFIG")
-  checkout $PROVEN proven
-  (cd proven; cargo test --release -q)
-  (cd proven/lab
-    cargo build --release -q --bin provenlab
-    cp target/release/provenlab "$VECBENCH/provenlab-plain"
-    cargo build --release -q --features pages --bin provenlab
-    cp target/release/provenlab "$VECBENCH/provenlab-pages")
+  checkout $PG_CALIPERS pg_calipers
+  (cd pg_calipers; PGRX_HOME=$VECBENCH/pgrx cargo pgrx install --release --pg-config "$PG_CONFIG")
+  checkout $CALIPERS calipers
+  (cd calipers; cargo test --release -q)
+  (cd calipers/lab
+    cargo build --release -q --bin caliperslab
+    cp target/release/caliperslab "$VECBENCH/caliperslab-plain"
+    cargo build --release -q --features pages --bin caliperslab
+    cp target/release/caliperslab "$VECBENCH/caliperslab-pages")
   cd "$REPO"
 }
 
@@ -144,11 +145,11 @@ load() {
   VECBENCH_PG=$PG lab/vec/pg.sh status || VECBENCH_PG=$PG lab/vec/pg.sh start
   VECBENCH_PG=$PG lab/vec/pg.sh psql -q -c "CREATE EXTENSION IF NOT EXISTS vector" -c "CREATE EXTENSION IF NOT EXISTS vchord CASCADE" \
     -c "CREATE EXTENSION IF NOT EXISTS pg_vectorsearch" -c "CREATE EXTENSION IF NOT EXISTS vectorscale" \
-    -c "CREATE EXTENSION IF NOT EXISTS pg_proven" -c "CREATE EXTENSION IF NOT EXISTS pg_buffercache"
+    -c "CREATE EXTENSION IF NOT EXISTS pg_calipers" -c "CREATE EXTENSION IF NOT EXISTS pg_buffercache"
   for ds in cohere-100k cohere-1m; do .venv/bin/python -I lab/vec/pgbench.py load $ds; done
   VECBENCH_PG=$PG lab/vec/pg.sh stop  # keep the server down when nothing is measured
 }
 
 steps=("$@")
-[ ${#steps[@]} -gt 0 ] || steps=(deps postgres rust extensions proven python data load)
+[ ${#steps[@]} -gt 0 ] || steps=(deps postgres rust extensions calipers python data load)
 for s in "${steps[@]}"; do echo "== $s"; $s; done

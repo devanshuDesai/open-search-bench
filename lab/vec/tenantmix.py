@@ -9,7 +9,7 @@ tenants 1,000 to 2,000 hold 40 to 86 rows; tags int4[] of 500):
   nine      tenants 1001 to 1009 in turn: one more than the backend keeps
   random    a tenant drawn from 1,000 to 2,000 for each query
   random2   as random, and a tag drawn from 100 to 500 (tags @> ARRAY[t]): two columns read for each query
-  btree     as random, through the b-tree on tenant and a sort (the proven index hidden): the plan a buyer
+  btree     as random, through the b-tree on tenant and a sort (the calipers index hidden): the plan a buyer
             compares with
 
 and, for round 25's A3, filters joined by OR, which Postgres does not hand to an index scan's conditions (but for
@@ -20,11 +20,11 @@ values of one column, which Postgres 18 makes `= ANY`), so the executor checks t
   union     or_cols as a UNION ALL of one ordered search a term, LIMIT 10 each, and an outer ORDER BY ... LIMIT 10. The second
             term leaves out the rows of the first (`(tenant = 1500) IS NOT TRUE`): without that a row that meets both terms
             comes twice and pushes a true neighbour out (as it did until 2026-12-24)
-  or_tree   or_cols through the b-tree and the GIN index on tags (a BitmapOr) and a sort, the proven index hidden
+  or_tree   or_cols through the b-tree and the GIN index on tags (a BitmapOr) and a sort, the calipers index hidden
 
-The proven index is (embedding halfvec_cosine_ops, tenant, tags). Every other vector index on the table is marked
+The calipers index is (embedding halfvec_cosine_ops, tenant, tags). Every other vector index on the table is marked
 invalid for the run (as conns.py does), and valid again after it. Each form: 200 queries to warm up, then N timed
-(default 2,000); median, p95 and p99 of the client's time. Then 30 queries of each proven form are checked against
+(default 2,000); median, p95 and p99 of the client's time. Then 30 queries of each calipers form are checked against
 a sequential scan's distances (exact: same distances).
 
     python -I lab/vec/tenantmix.py            (PORT 28900, TABLE cohere_1m_s, N 2000; the pg-fold cluster, started here)"""
@@ -96,9 +96,9 @@ def main():
             idx = [(text(a), text(b), text(d)) for a, b, d in c.execute(
                 "SELECT x.relname, a.amname, pg_get_indexdef(x.oid) FROM pg_index i JOIN pg_class x ON x.oid = i.indexrelid "
                 "JOIN pg_am a ON a.oid = x.relam WHERE i.indrelid = %s::regclass ORDER BY x.relname", (T,)).fetchall()]
-            own = [r[0] for r in idx if r[1] == "proven" and "tenant" in r[2]][0]
+            own = [r[0] for r in idx if r[1] == "calipers" and "tenant" in r[2]][0]
             tree = [r[0] for r in idx if r[1] == "btree" and r[2].endswith("(tenant)")][0]
-            others = [r[0] for r in idx if r[0] != own and r[1] in ("proven", "hnsw", "ivfflat", "vchordrq", "diskann")]
+            others = [r[0] for r in idx if r[0] != own and r[1] in ("calipers", "hnsw", "ivfflat", "vchordrq", "diskann")]
             c.execute("UPDATE pg_index SET indisvalid = false WHERE indexrelid = ANY(%s::regclass[])", (others,))
         try:
             run(own, tree)
@@ -115,7 +115,7 @@ def run(own, tree):
         # (rows of the table as queries, read without a sort: ORDER BY id over 1M rows of 768 dimensions spills to disk)
         qs = [text(r[0]) for r in c.execute(f"SELECT embedding::text FROM {T} WHERE id %% 400 = 7 LIMIT %s", (N + 200,)).fetchall()]
         assert len(qs) == N + 200, len(qs)
-        lib = subprocess.run(["md5sum", str(PG / "18.7/lib/postgresql/pg_proven.so")], capture_output=True, text=True).stdout[:8]
+        lib = subprocess.run(["md5sum", str(PG / "18.7/lib/postgresql/pg_calipers.so")], capture_output=True, text=True).stdout[:8]
         rows = {t: c.execute(f"SELECT count(*) FROM {T} WHERE tenant = %s", (t,)).fetchone()[0] for t in (1000, 1500, 2000)}
     print(f"table {T}, index {own} (library {lib}); rows of tenants 1000, 1500, 2000: {rows}; {N} timed queries a form")
     plan_of = {}
@@ -144,7 +144,7 @@ def run(own, tree):
         q = lambda p: times[min(len(times) - 1, int(p * len(times)))] * 1e3
         out[name] = (q(0.5), q(0.95), q(0.99))
         print(f"{name:8s} median {q(0.5):.3f} ms, p95 {q(0.95):.3f}, p99 {q(0.99):.3f}   plan: {plan_of[name][:160]}", flush=True)
-    # Exact: the proven forms' distances equal the b-tree plan's, on 100 queries each.
+    # Exact: the calipers forms' distances equal the b-tree plan's, on 100 queries each.
     bad = {}
     with psycopg.connect(DSN, autocommit=True) as c:
         for name in ("fixed", "nine", "random", "random2", "or_same", "or_cols", "union"):

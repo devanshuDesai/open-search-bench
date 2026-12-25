@@ -1,4 +1,4 @@
-"""One proven index, swept over list counts: recall and single-client latency, logged as `pg_sweep`.
+"""One calipers index, swept over list counts: recall and single-client latency, logged as `pg_sweep`.
 
 For variants of the index pgbench.py does not build (an index option, a build of another version):
 build it under any name, then
@@ -22,7 +22,7 @@ ap = argparse.ArgumentParser()
 ap.add_argument("dataset"); ap.add_argument("index"); ap.add_argument("label")
 ap.add_argument("--nq", type=int, default=500)
 ap.add_argument("--probes", default="1,8,16,32,64,128,256,512,1024")
-ap.add_argument("--set", action="append", default=[], help="a further SET, e.g. 'proven.hedge = 0.25' (logged)")
+ap.add_argument("--set", action="append", default=[], help="a further SET, e.g. 'calipers.hedge = 0.25' (logged)")
 a = ap.parse_args()
 ds = Dataset(a.dataset)
 table = ds.name.replace("-", "_")
@@ -37,7 +37,7 @@ with psycopg.connect(DSN) as c:
     plan = "\n".join(text(r[0]) for r in c.execute(f"EXPLAIN {sql}", (Q[0],)).fetchall())
     assert a.index in plan, plan
     for p in [int(x) for x in a.probes.split(",")]:
-        c.execute(f"SET LOCAL proven.probes = {p}")
+        c.execute(f"SET LOCAL calipers.probes = {p}")
         for x in a.set:
             c.execute(f"SET LOCAL {x}")
         for q in Q:  # the whole set once, untimed, as pgbench.py does

@@ -5,12 +5,12 @@ full rewrite of the cache (7 GB at 10M rows). Read replicas stall after every fo
 This script measures that.
 
 Each argument is one variant:
-- proven: pg_proven's defaults (proven.reindex_growth = 0, so no automatic REINDEX runs during the test).
-- proven_preload: the same with proven.preload = on on both nodes.
-- hnsw: a pgvector HNSW index (m 16, ef_construction 64, ef_search 40) in place of proven's, for comparison.
-- proven_large: proven with proven.view_rows_max = 0 on the standby: its scans never make a view's mask themselves,
+- calipers: pg_calipers's defaults (calipers.reindex_growth = 0, so no automatic REINDEX runs during the test).
+- calipers_preload: the same with calipers.preload = on on both nodes.
+- hnsw: a pgvector HNSW index (m 16, ef_construction 64, ef_search 40) in place of calipers's, for comparison.
+- calipers_large: calipers with calipers.view_rows_max = 0 on the standby: its scans never make a view's mask themselves,
   as on an index over 2 million rows; only the worker does, before it folds forward (red team round 20, B1).
-- proven_recall: proven with proven.recall = 0.95 on the standby (approximate searches; round 20, B2).
+- calipers_recall: calipers with calipers.recall = 0.95 on the standby (approximate searches; round 20, B2).
 
 Each variant starts from nothing. A primary loads the first FOLLOW_FIRST rows (250,000) of Cohere 1M as
 halfvec(768) and builds the index (halfvec_cosine_ops). An async hot standby is made from it with pg_basebackup and
@@ -24,7 +24,7 @@ with a 500 ms statement_timeout, as in gaptest.py (its Load class):
   SELECT id FROM t ORDER BY embedding <=> $1::halfvec LIMIT 10
 The queries go on FOLLOW_TAIL (30) seconds after the writer stops, so that the last fold reaches the standby.
 
-A sampler reads the primary's fold number (proven_index_info) every 0.5 s. The standby's log gives each
+A sampler reads the primary's fold number (calipers_index_info) every 0.5 s. The standby's log gives each
 fold-forward: when it ended, from which fold to which, and how long it took. A second is bad when a query due in it
 timed out or failed, or its p99 was over 50 ms. Logged: bad seconds; timeouts; p50 and p99; the primary's folds and
 the standby's fold-forwards (count, total and longest seconds); the bad seconds that fall within a fold-forward
@@ -36,14 +36,14 @@ A variant needs about 4 GB of disk at its peak.
 
 A checker (round 20, B2) asks the standby one more query every FOLLOW_CHECK_S seconds (2; 0: none), by the index
 and then by a sequential scan in the same REPEATABLE READ snapshot: for exact searches it counts the queries whose 10
-distances differ; at proven.recall below 1 it gives the mean recall of the index's 10 against the scan's. A sampler
-reads the size of each node's pg_proven directory every second and logs the largest (round 20, B3).
+distances differ; at calipers.recall below 1 it gives the mean recall of the index's 10 against the scan's. A sampler
+reads the size of each node's pg_calipers directory every second and logs the largest (round 20, B3).
 
 Knobs: FOLLOW_FIRST (250000), FOLLOW_SECONDS (300), FOLLOW_WRITES (1000 rows a second), FOLLOW_TAIL (30),
 FOLLOW_BATCH (100), FOLLOW_CHECK_S (2), and gaptest.py's GAP_RATE, GAP_CLIENTS, GAP_TIMEOUT for the queries.
 
 Usage, as root:
-  .venv/bin/python -I lab/vec/followtest.py proven proven_preload hnsw
+  .venv/bin/python -I lab/vec/followtest.py calipers calipers_preload hnsw
 """
 import os, re, shutil, signal, subprocess, sys, threading, time
 from pathlib import Path
@@ -62,8 +62,8 @@ WRITES = float(os.environ.get("FOLLOW_WRITES", "1000"))
 TAIL = float(os.environ.get("FOLLOW_TAIL", "30"))
 BATCH = int(os.environ.get("FOLLOW_BATCH", "100"))
 CHECK_S = float(os.environ.get("FOLLOW_CHECK_S", "2"))
-VARIANTS = ("proven", "proven_preload", "hnsw", "proven_large", "proven_recall")
-STANDBY_CONF = {"proven_large": "proven.view_rows_max = 0\n", "proven_recall": "proven.recall = 0.95\n"}
+VARIANTS = ("calipers", "calipers_preload", "hnsw", "calipers_large", "calipers_recall")
+STANDBY_CONF = {"calipers_large": "calipers.view_rows_max = 0\n", "calipers_recall": "calipers.recall = 0.95\n"}
 P, S, T, IDX = g.P, g.S, g.T, g.IDX
 VIEW = re.compile(r"searches read the cache of fold \d+ \((\d+) of its rows alive\) and (\d+) records past it .*\(view made by (a scan|the fold-forward) in ([\d.]+) s")
 FORWARD = re.compile(r"folded the cache of index (\d+) forward from fold (\d+) to fold (\d+) \((\d+) rows\) in ([\d.]+) s")
@@ -73,14 +73,14 @@ LABEL = ""
 def setup(variant, ds, f):
     """The primary with FIRST rows and the index, and a streaming standby that has answered one query."""
     g.pg("initdb", "-D", P[0], "-U", "bench", "--no-sync", "--data-checksums")
-    gv = {"proven": "steady", "proven_preload": "steady_preload", "hnsw": "steady_hnsw", "proven_large": "steady", "proven_recall": "steady"}[variant]
+    gv = {"calipers": "steady", "calipers_preload": "steady_preload", "hnsw": "steady_hnsw", "calipers_large": "steady", "calipers_recall": "steady"}[variant]
     with open(P[0] / "postgresql.conf", "a") as fh:
         fh.write(g.conf(P[1], gv))
     g.start(P)
-    am = "hnsw" if variant == "hnsw" else "proven"
+    am = "hnsw" if variant == "hnsw" else "calipers"
     with mn.connect(g.ci(P)) as c:
         c.execute("CREATE EXTENSION vector")
-        c.execute("CREATE EXTENSION pg_proven")
+        c.execute("CREATE EXTENSION pg_calipers")
         c.execute(f"CREATE TABLE {T} (id int PRIMARY KEY, embedding halfvec({ds.d}))")
         c.execute(f"ALTER TABLE {T} ALTER COLUMN embedding SET STORAGE PLAIN")
         ops.copy_rows(c, np.arange(FIRST, dtype=np.int32), np.asarray(ds.base[:FIRST]), table=T, half=True)
@@ -114,12 +114,12 @@ def writer(ds, am, t0, stop_at, out):
     """Inserts rows FIRST.. into the primary at WRITES rows a second, in COPYs of BATCH; samples the fold number."""
     lat, folds, i = [], [], FIRST
     with mn.connect(g.ci(P)) as c, mn.connect(g.ci(P)) as m:
-        last_fold, next_sample = (fold_of(m) if am == "proven" else None), 0.0
+        last_fold, next_sample = (fold_of(m) if am == "calipers" else None), 0.0
         k = 0
         while time.time() < stop_at and i + BATCH <= ds.n:
             due = t0 + k * BATCH / WRITES
             now = time.time()
-            if am == "proven" and now >= next_sample:
+            if am == "calipers" and now >= next_sample:
                 fo = fold_of(m)
                 if fo != last_fold:
                     folds.append((now, last_fold, fo))
@@ -134,7 +134,7 @@ def writer(ds, am, t0, stop_at, out):
             i += BATCH
             k += 1
         out.update(inserted=i - FIRST, write_s=time.time() - t0, lat=lat, folds=folds)
-        if am == "proven":
+        if am == "calipers":
             # (the folds the last inserts started: they reach the standby in the tail)
             end = time.time() + TAIL - 5
             while time.time() < end:
@@ -177,7 +177,7 @@ def checker(stop_at, out, approximate):
 
 
 def sizes(stop_at, out):
-    """The largest size of each node's pg_proven directory, read every second."""
+    """The largest size of each node's pg_calipers directory, read every second."""
     def du(d):
         n = 0
         for root, _, files in os.walk(d):
@@ -189,7 +189,7 @@ def sizes(stop_at, out):
         return n
     while time.time() < stop_at:
         for k, node in (("primary", P), ("standby", S)):
-            out[k] = max(out.get(k, 0), du(node[0] / "pg_proven"))
+            out[k] = max(out.get(k, 0), du(node[0] / "pg_calipers"))
         time.sleep(1.0)
 
 
@@ -201,7 +201,7 @@ def run(variant, ds):
     load = g.Load(g.ci(S), LITS, t0, stop_w + TAIL)
     w, chk, du = {}, {}, {}
     wt = threading.Thread(target=writer, args=(ds, am, t0, stop_w, w), daemon=True)
-    ct = threading.Thread(target=checker, args=(stop_w + TAIL, chk, variant in ("hnsw", "proven_recall")), daemon=True)
+    ct = threading.Thread(target=checker, args=(stop_w + TAIL, chk, variant in ("hnsw", "calipers_recall")), daemon=True)
     dt = threading.Thread(target=sizes, args=(stop_w + TAIL, du), daemon=True)
     load.start()
     wt.start()
@@ -261,7 +261,7 @@ def run(variant, ds):
           + (f"; the last over {views[-1][2]} rows of its file and {views[-1][3]} records past it" if views else ""))
     g.say(f"[{variant}] checks: {f['checks']} by the index and a scan in one snapshot, {f['check_differ']} differ, recall "
           f"{f['check_recall']} (lowest {f['check_recall_min']}), {f['check_errors']} failed {chk.get('check_error', [])}; "
-          f"pg_proven directories at most {f['primary_cache_max_mb']} MB (primary), {f['standby_cache_max_mb']} MB (standby)")
+          f"pg_calipers directories at most {f['primary_cache_max_mb']} MB (primary), {f['standby_cache_max_mb']} MB (standby)")
     for e, a0, b0, n, took in fwd:
         g.say(f"[{variant}]   fold-forward ended at {e:6.1f} s: fold {a0} -> {b0}, {n} rows, {took:.1f} s")
     if load.errors:
@@ -285,9 +285,9 @@ def main():
     variants = sys.argv[1:] or list(VARIANTS)
     if [v for v in variants if v not in VARIANTS]:
         sys.exit(f"usage: followtest.py [{' | '.join(VARIANTS)}] ...")
-    lib = Path(subprocess.run([str(g.BIN / "pg_config"), "--pkglibdir"], capture_output=True, text=True).stdout.strip()) / "pg_proven.so"
+    lib = Path(subprocess.run([str(g.BIN / "pg_config"), "--pkglibdir"], capture_output=True, text=True).stdout.strip()) / "pg_calipers.so"
     md5 = subprocess.run(["md5sum", str(lib)], capture_output=True, text=True).stdout[:8]
-    LABEL = os.environ.get("RUN_LABEL") or f"pg_proven library {md5}"
+    LABEL = os.environ.get("RUN_LABEL") or f"pg_calipers library {md5}"
     ds = Dataset("cohere-1m")
     if FIRST + SECONDS * WRITES > ds.n:
         sys.exit("FOLLOW_FIRST + FOLLOW_SECONDS x FOLLOW_WRITES passes the data set's rows")
@@ -308,12 +308,12 @@ def main():
                 g.DIR.mkdir(parents=True)
                 ops.own(g.DIR)
                 f = run(v, ds)
-                log("follow", f"cohere-1m-{FIRST // 1000}k", engine="hnsw" if v == "hnsw" else "proven", build=LABEL,
+                log("follow", f"cohere-1m-{FIRST // 1000}k", engine="hnsw" if v == "hnsw" else "calipers", build=LABEL,
                     variant=v, built=FIRST, rate=f"{g.RATE:g}", clients=g.CLIENTS, timeout=g.TIMEOUT, **f)
             except (SystemExit, Exception) as e:
                 msg = re.sub(r"\s+", " ", str(e.code if isinstance(e, SystemExit) else f"{type(e).__name__}: {e}")).strip()[:300]
                 g.say(f"[{v}] failed: {msg}")
-                log("follow", f"cohere-1m-{FIRST // 1000}k", engine="hnsw" if v == "hnsw" else "proven", build=LABEL,
+                log("follow", f"cohere-1m-{FIRST // 1000}k", engine="hnsw" if v == "hnsw" else "calipers", build=LABEL,
                     variant=v, built=FIRST, error=msg)
             finally:
                 g.clean()

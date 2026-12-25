@@ -1,8 +1,8 @@
-"""Query time against the unfolded rows: proven at 800k built rows, folds off, the delta grown in
+"""Query time against the unfolded rows: calipers at 800k built rows, folds off, the delta grown in
 steps. At each step: 500 queries with no writes, then 500 with one row inserted before each query
 (so each query lays out a new batch). Uses lab/vec/writes.py's cluster and table.
 
-Found (P41): before pg_proven 71c8064 a query after an insert copied the backend's whole delta,
+Found (P41): before pg_calipers 71c8064 a query after an insert copied the backend's whole delta,
 18.9 ms in median at 48,000 unfolded rows against 1.0 ms with no insert; after it, 1.0 ms at
 every size. Usage: VECBENCH_PG=... python -I lab/vec/delta_cost.py"""
 import sys, time
@@ -19,11 +19,11 @@ with W.connect() as c:
     c.execute("INSERT INTO w SELECT * FROM base")
     c.execute("VACUUM ANALYZE w")
     c.execute("ALTER TABLE w SET (autovacuum_enabled = off)")
-    c.execute("CREATE INDEX w_ix ON w USING proven (embedding halfvec_cosine_ops)")
+    c.execute("CREATE INDEX w_ix ON w USING calipers (embedding halfvec_cosine_ops)")
     c.execute("CHECKPOINT")
 nxt = W.BASE
 wr = W.connect()
-wr.execute("SET proven.background_fold = off")
+wr.execute("SET calipers.background_fold = off")
 wcur = wr.cursor(binary=True)
 
 
@@ -37,7 +37,7 @@ def insert(n):
 def queries(n, write_between):
     out = []
     with W.connect() as c:
-        c.execute("SET proven.probes = 256")
+        c.execute("SET calipers.probes = 256")
         cur = c.cursor(binary=True)
         cur.execute(W.SQL, (HalfVector(ds.queries[999]),)).fetchall()  # lay out the delta once
         for i in range(n):
@@ -53,7 +53,7 @@ done = 0
 for target in [0, 5_000, 10_000, 20_000, 30_000, 40_000, 48_000]:
     insert(target - done)
     done = target
-    info = W.connect().execute("SELECT fold, delta_bytes, folded FROM proven_index_info('w_ix'::regclass)").fetchone()
+    info = W.connect().execute("SELECT fold, delta_bytes, folded FROM calipers_index_info('w_ix'::regclass)").fetchone()
     a = queries(500, False)
     b = queries(500, True)
     done += 500

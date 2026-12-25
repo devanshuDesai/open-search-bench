@@ -1,18 +1,18 @@
-"""What `proven.recall` finds when it searches the first list count the build measured to reach
+"""What `calipers.recall` finds when it searches the first list count the build measured to reach
 its target, against a count read between that one and the one before.
 
 The build measures the share of the true 10 nearest found at 1, 2, 4, ... lists
-(`proven_recall`), with the index's own rows as queries. `proven.recall = t` searches the first of
+(`calipers_recall`), with the index's own rows as queries. `calipers.recall = t` searches the first of
 those counts that reached t: up to twice the lists the table says t needs. The other pick reads the
 count off a straight line, in the logarithm of the count, between that one and the one before (it
-reaches t in the table), and is run as `SET proven.probes`: a scan whose lists `proven.probes`
-named runs at the same proven.tail and proven.hedge defaults (0.5 and 0.4) as one whose lists
-`proven.recall` chose, so it is the same search. (The rows of 2026-12-07 ran that pick on a build of
-pg_proven that made it itself, as `proven.recall`; it was not kept.) Both run on one index, in turns.
+reaches t in the table), and is run as `SET calipers.probes`: a scan whose lists `calipers.probes`
+named runs at the same calipers.tail and calipers.hedge defaults (0.5 and 0.4) as one whose lists
+`calipers.recall` chose, so it is the same search. (The rows of 2026-12-07 ran that pick on a build of
+pg_calipers that made it itself, as `calipers.recall`; it was not kept.) Both run on one index, in turns.
 
 Uses writes.py's cluster and table base (BULK_REUSE=1 keeps it), as grow.py does: table g holds
-the first BASE rows, with a proven index built after the load (FROM > 0: built on the first FROM
-rows, then loaded to BASE, with proven.reindex_growth 0). For each target: recall@10 on NQ queries
+the first BASE rows, with a calipers index built after the load (FROM > 0: built on the first FROM
+rows, then loaded to BASE, with calipers.reindex_growth 0). For each target: recall@10 on NQ queries
 against the exact top 10, and the median time of NQ other queries, one client, ROUNDS times, the two
 picks in turns. One row to results/log.tsv for each target, pick and round.
 
@@ -36,7 +36,7 @@ TARGETS = [float(t) for t in os.environ.get("TARGETS", "0.8 0.85 0.9 0.93 0.95 0
 
 
 def new_pick(table, t):
-    """pg_proven's lists_for: the line in log2 between the first rung that reached t and the one before."""
+    """pg_calipers's lists_for: the line in log2 between the first rung that reached t and the one before."""
     before = None
     for p, r in table:
         if r >= t:
@@ -66,13 +66,13 @@ def compare(c, table, gt, phase, ds, rows, label, **kw):
     """Old and new picks for each target, in turns, ROUNDS times."""
     print("table:", " ".join(f"{p}:{r:.4f}" for p, r in table), flush=True)
     cur = c.cursor(binary=True)
-    measure(c, cur, ["SET proven.recall = 0.95"], gt, **kw)  # (warm the cache)
+    measure(c, cur, ["SET calipers.recall = 0.95"], gt, **kw)  # (warm the cache)
     for rnd in range(ROUNDS):
         for t in TARGETS:
             old = next((p for p, r in table if r >= t), 0)
             new = new_pick(table, t)
-            picks = [("first rung", [f"SET proven.recall = {t}"], old),
-                     ("between rungs", [f"SET proven.probes = {new}"] if new else ["SET proven.recall = 1"], new)]
+            picks = [("first rung", [f"SET calipers.recall = {t}"], old),
+                     ("between rungs", [f"SET calipers.probes = {new}"] if new else ["SET calipers.recall = 1"], new)]
             if rnd % 2:
                 picks.reverse()
             for name, settings, p in picks:
@@ -93,8 +93,8 @@ def pg10m(index):
             flip = "UPDATE pg_index SET indisvalid = %s WHERE indexrelid = ANY(%s::regclass[])"
             c.execute(flip, (False, others))
             try:
-                c.execute("SELECT proven_prewarm(%s::regclass)", (index,))
-                table = [(p, r) for p, r in c.execute("SELECT lists, recall FROM proven_recall(%s::regclass) ORDER BY lists", (index,))]
+                c.execute("SELECT calipers_prewarm(%s::regclass)", (index,))
+                table = [(p, r) for p, r in c.execute("SELECT lists, recall FROM calipers_recall(%s::regclass) ORDER BY lists", (index,))]
                 compare(c, table, gt, index, P.DS, P.N, P.BIN.parent.parent.name, sql=P.SQL, Q=Q, nq=nq)
             finally:
                 c.execute(flip, (True, others))
@@ -112,19 +112,19 @@ def main():
             c.execute("ALTER TABLE g SET (autovacuum_enabled = off)")
             c.execute("INSERT INTO g SELECT * FROM base WHERE id < %s", (FROM or W.BASE,))
             c.execute("VACUUM ANALYZE g")
-            c.execute(f"CREATE INDEX g_ix ON g USING {W.ENGINES['proven'][0]}")
+            c.execute(f"CREATE INDEX g_ix ON g USING {W.ENGINES['calipers'][0]}")
             if FROM:
-                c.execute("ALTER SYSTEM SET proven.reindex_growth = 0")
+                c.execute("ALTER SYSTEM SET calipers.reindex_growth = 0")
                 c.execute("SELECT pg_reload_conf()")
                 for s in range(FROM, W.BASE, G.CHUNK):
                     c.execute("INSERT INTO g SELECT * FROM base WHERE id >= %s AND id < %s", (s, min(s + G.CHUNK, W.BASE)))
                 G.wait_for_folds(c)
                 c.execute("VACUUM ANALYZE g")
                 G.wait_for_folds(c)
-            table = [(p, r) for p, r in c.execute("SELECT lists, recall FROM proven_recall('g_ix'::regclass) ORDER BY lists")]
+            table = [(p, r) for p, r in c.execute("SELECT lists, recall FROM calipers_recall('g_ix'::regclass) ORDER BY lists")]
             compare(c, table, gt, f"built on {FROM} rows, then loaded" if FROM else "built after the load", W.DS, W.BASE, W.LABEL)
             c.execute("DROP TABLE g")
-            c.execute("ALTER SYSTEM RESET proven.reindex_growth")
+            c.execute("ALTER SYSTEM RESET calipers.reindex_growth")
             c.execute("SELECT pg_reload_conf()")
     finally:
         W.pg("pg_ctl", "-D", W.DIR, "-m", "fast", "stop", check=False)

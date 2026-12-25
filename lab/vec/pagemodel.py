@@ -1,8 +1,8 @@
 """A cache model over the pages each query read: how each engine would do if its index and table
 did not fit in memory. A model of page counts, not a measurement of time.
 
-Input: the page sets lab/vec/pages.py wrote (Postgres's engines, and proven's table and TOAST
-pages), proven's segment pages from the kernel (`provenlab --pages`), and the recall of each
+Input: the page sets lab/vec/pages.py wrote (Postgres's engines, and calipers's table and TOAST
+pages), calipers's segment pages from the kernel (`caliperslab --pages`), and the recall of each
 setting on the second half of the queries (research/vec/results/log.tsv, rows `pg_recall` or
 `pg_pages` with `recall_test`).
 
@@ -27,13 +27,13 @@ Time, two bounds for one device (read latency L, at most R reads a second; a slo
 both by the same factor):
   serial    every miss waits L. An upper bound: pgvector HNSW (PrefetchBuffer on Postgres 18),
             VectorChord (read streams) and PRISM (list prefetch, heap read stream) already overlap
-            some reads; proven's page faults and pgvectorscale's reads do not, as far as their code shows.
+            some reads; calipers's page faults and pgvectorscale's reads do not, as far as their code shows.
   steps     (list indexes, lru cache) one L for each dependent step with a miss: list centres,
             lists, table pages, TOAST index, TOAST pages; plus misses / R. A lower bound that no
             engine reaches today: it assumes every read of a step is issued at once.
 
-Usage: python -I lab/vec/pagemodel.py <pg pages> <proven pages> [--dataset cohere-1m] [--cache 0.25,0.5,1,2] [--sizes FILE] [--swap] [--md out.md]
-  --sizes  lines `engine kind pages` (kinds: i index, p proven's segment, h table, t TOAST, x TOAST index)
+Usage: python -I lab/vec/pagemodel.py <pg pages> <calipers pages> [--dataset cohere-1m] [--cache 0.25,0.5,1,2] [--sizes FILE] [--swap] [--md out.md]
+  --sizes  lines `engine kind pages` (kinds: i index, p calipers's segment, h table, t TOAST, x TOAST index)
 """
 import argparse, collections, math, pathlib, sys
 
@@ -41,13 +41,13 @@ PAGE = 8192
 LOG = pathlib.Path(__file__).resolve().parents[2] / "research" / "vec" / "results" / "log.tsv"
 DEVICE = ("local NVMe", 80, 400_000)  # name, read latency in microseconds, reads a second at most
 TARGETS = [0.95, 0.97, 0.99]
-LISTS = ("proven", "vchordrq", "prism")  # list indexes: they know every list to read once the centres are ranked
-NAMES = {"proven": "proven", "hnsw": "pgvector HNSW", "vchordrq": "VectorChord", "prism": "PRISM", "diskann": "pgvectorscale"}
+LISTS = ("calipers", "vchordrq", "prism")  # list indexes: they know every list to read once the centres are ranked
+NAMES = {"calipers": "calipers", "hnsw": "pgvector HNSW", "vchordrq": "VectorChord", "prism": "PRISM", "diskann": "pgvectorscale"}
 POLICIES = ("frozen", "uniform", "ranked", "lru")
 
 
 def kind(p):
-    """A page is an int: its kind letter (i index, h table, t TOAST table, x TOAST index, p proven's
+    """A page is an int: its kind letter (i index, h table, t TOAST table, x TOAST index, p calipers's
     segment) in the high bits, its page number in the low 32."""
     return chr(p >> 32)
 
@@ -56,12 +56,12 @@ def page(k, n):
     return ord(k) << 32 | int(n)
 
 
-def index_pages(pg_file, proven_file):
+def index_pages(pg_file, calipers_file):
     """(engine, setting) -> {source: {query: (file, offset)}}, the last line of each query in each
     source: a setting's page sets are read one at a time (all at once took more memory than the
     machine had), and a rerun replaces a query's line rather than adding to it."""
     where = collections.defaultdict(lambda: collections.defaultdict(dict))
-    for name, src in ((pg_file, "pg"), (proven_file, "kernel")):
+    for name, src in ((pg_file, "pg"), (calipers_file, "kernel")):
         with open(name, "rb") as fh:
             at = 0
             for line in fh:
@@ -69,16 +69,16 @@ def index_pages(pg_file, proven_file):
                 if src == "pg":
                     key, qi = (f[0].decode(), f[1].decode()), int(f[2])
                 else:
-                    key, qi = ("proven", f"probes={f[0].decode()}"), int(f[1])
+                    key, qi = ("calipers", f"probes={f[0].decode()}"), int(f[1])
                 where[key][src][qi] = (name, at)
                 at += len(line)
     return where
 
 
 def load(key, sources):
-    """{query: set of pages} for one setting. proven's come from two sources (the kernel's segment
+    """{query: set of pages} for one setting. calipers's come from two sources (the kernel's segment
     pages, Postgres's table and TOAST pages), which must hold the same queries."""
-    if key[0] == "proven" and set(sources.get("pg", {})) != set(sources.get("kernel", {})):
+    if key[0] == "calipers" and set(sources.get("pg", {})) != set(sources.get("kernel", {})):
         sys.exit(f"{key}: the kernel's and Postgres's page files hold different queries")
     runs, files = collections.defaultdict(set), {}
     for src, lines in sources.items():
@@ -104,6 +104,7 @@ def read_recall(dataset, swap=False):
         if len(f) > 3 and f[1] in ("pg_pages", "pg_recall") and f[2] == dataset:
             kv = dict(x.split("=", 1) for x in f[3:])
             if "recall_test" in kv:
+                kv["engine"] = kv["engine"].replace("proven", "calipers")  # (its name in the rows logged before the rename)
                 r = float(kv["recall_test"])
                 recall[(kv["engine"], kv["setting"])] = 2 * float(kv["recall"]) - r if swap else r
     return recall
@@ -191,14 +192,14 @@ def at_recall(points, target):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("pg"), ap.add_argument("proven")
+    ap.add_argument("pg"), ap.add_argument("calipers")
     ap.add_argument("--dataset", default="cohere-1m")
     ap.add_argument("--cache", default="0.25,0.5,1,2", help="GiB")
     ap.add_argument("--sizes")
     ap.add_argument("--swap", action="store_true", help="train on the second half, count the first")
     ap.add_argument("--md")
     a = ap.parse_args()
-    where, recall = index_pages(a.pg, a.proven), read_recall(a.dataset, a.swap)
+    where, recall = index_pages(a.pg, a.calipers), read_recall(a.dataset, a.swap)
     half = "first" if a.swap else "second"
     sizes = collections.defaultdict(dict)
     for line in open(a.sizes) if a.sizes else []:

@@ -13,7 +13,7 @@
 #   aws.sh alarm EMAIL            an AWS budget that mails you at 50%, 80% and 100% of BUDGET_USD
 #   aws.sh quota [VCPUS]          the quota for on-demand vCPUs; with a number, asks AWS for it
 #
-# State (run id, key, host lists, ledger) is in .state/. Every resource has the tags Project=proven-lab and Run=ID.
+# State (run id, key, host lists, ledger) is in .state/. Every resource has the tags Project=calipers-lab and Run=ID.
 # Each machine ends itself at its deadline: a timer on the machine powers it off, and a power-off terminates it.
 set -euo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -22,7 +22,7 @@ if [ -n "${LAB_EXTRA:-}" ]; then [ -f "$LAB_EXTRA" ] || { echo "aws.sh: no file 
 . "$HERE/config.env"
 ST=$HERE/.state; mkdir -p "$ST"; chmod 700 "$ST"
 export AWS_DEFAULT_REGION=$REGION AWS_REGION=$REGION AWS_PAGER=""
-TAG=proven-lab
+TAG=calipers-lab
 STAGES="smoke a b c c4 d"
 SSH=(ssh -i "$ST/key" -o "UserKnownHostsFile=$ST/known_hosts" -o StrictHostKeyChecking=accept-new -o ConnectTimeout=8 -o ServerAliveInterval=15 -o LogLevel=ERROR)
 RSH="${SSH[*]}"
@@ -90,7 +90,7 @@ network() {  # the key pair and two security groups of the run: main (ssh from h
   for g in main cut; do
     local id; id=$(q ec2 describe-security-groups --filters "Name=group-name,Values=$TAG-$RUN-$g" "Name=vpc-id,Values=$VPC" --query 'SecurityGroups[0].GroupId')
     if [ "$id" = None ]; then
-      id=$(q ec2 create-security-group --group-name "$TAG-$RUN-$g" --description "proven-lab run $RUN" --vpc-id "$VPC" --tag-specifications "ResourceType=security-group,$(tags "$g")" --query GroupId)
+      id=$(q ec2 create-security-group --group-name "$TAG-$RUN-$g" --description "calipers-lab run $RUN" --vpc-id "$VPC" --tag-specifications "ResourceType=security-group,$(tags "$g")" --query GroupId)
       [ $g = cut ] || aws ec2 authorize-security-group-ingress --group-id "$id" --ip-permissions "IpProtocol=-1,UserIdGroupPairs=[{GroupId=$id}]" >/dev/null
       [ $g = main ] || aws ec2 revoke-security-group-egress --group-id "$id" --ip-permissions 'IpProtocol=-1,IpRanges=[{CidrIp=0.0.0.0/0}]' >/dev/null
     fi

@@ -1,7 +1,7 @@
-"""Whether pg_proven's automatic rebuild starts only when the disk has room for all it writes.
+"""Whether pg_calipers's automatic rebuild starts only when the disk has room for all it writes.
 
-A REINDEX of a proven index writes a second cache beside the first and, while it reads the table,
-a temporary file of every row (the spool: 2 bytes a dimension for halfvec). Up to pg_proven
+A REINDEX of a calipers index writes a second cache beside the first and, while it reads the table,
+a temporary file of every row (the spool: 2 bytes a dimension for halfvec). Up to pg_calipers
 5b2f6e7 the rebuild worker checked for room for the cache only. This script makes three cases in
 which the disk has room for the cache but not for the spool, and records what the worker does:
 
@@ -16,10 +16,10 @@ or resets the limit) and waits for the worker's next try (1 minute after a faile
 must rebuild the index.
 
 Each case uses its own cluster on 127.0.0.1:28945 (only), run by vecbench, of the Postgres tree
-ROOM_PG (a copy of pg-sb with one pg_proven.so installed). Rows go to log.tsv as test=room.
+ROOM_PG (a copy of pg-sb with one pg_calipers.so installed). Rows go to log.tsv as test=room.
 
 Usage, as root (it mounts tmpfs):
-  ROOM_PG=/root/vecbench/pg-room-new ROOM_LABEL="pg_proven library <md5>" \
+  ROOM_PG=/root/vecbench/pg-room-new ROOM_LABEL="pg_calipers library <md5>" \
       .venv/bin/python -I lab/vec/roomtest.py [shared] [temp] [limit]
 """
 import os, re, shutil, subprocess, sys, threading, time
@@ -75,8 +75,8 @@ def unmount(path):
 def conf(extra=""):
     return (f"listen_addresses = '127.0.0.1'\nunix_socket_directories = ''\nport = {PORT}\nshared_buffers = 128MB\n"
             "maintenance_work_mem = 256MB\nmax_connections = 20\njit = off\nwal_level = replica\nmax_wal_size = 64MB\n"
-            "min_wal_size = 32MB\nmax_worker_processes = 16\nshared_preload_libraries = 'pg_proven'\n"
-            "proven.reindex_growth = 0\nlog_line_prefix = '%m [%p] %b '\n" + extra)
+            "min_wal_size = 32MB\nmax_worker_processes = 16\nshared_preload_libraries = 'pg_calipers'\n"
+            "calipers.reindex_growth = 0\nlog_line_prefix = '%m [%p] %b '\n" + extra)
 
 
 class Cluster:
@@ -91,7 +91,7 @@ class Cluster:
         self.start()
         with connect() as c:
             c.execute("CREATE EXTENSION vector")
-            c.execute("CREATE EXTENSION pg_proven")
+            c.execute("CREATE EXTENSION pg_calipers")
 
     def start(self):
         pg("pg_ctl", "-D", self.data, "-l", self.log, "-w", "-t", "300", "start")
@@ -107,7 +107,7 @@ class Cluster:
 def wait_folds(c, quiet_s=2.0, limit_s=300):
     t, quiet = time.time(), 0.0
     while quiet < quiet_s and time.time() - t < limit_s:
-        busy = c.execute("SELECT count(*) FROM pg_stat_activity WHERE backend_type = 'proven fold'").fetchone()[0]
+        busy = c.execute("SELECT count(*) FROM pg_stat_activity WHERE backend_type = 'calipers fold'").fetchone()[0]
         quiet = 0.0 if busy else quiet + 0.5
         time.sleep(0.5)
 
@@ -117,23 +117,23 @@ def load(c, rng):
     c.execute(f"ALTER TABLE {T} ALTER COLUMN embedding SET STORAGE PLAIN")
     vecs = rng.standard_normal((FIRST + MORE, D)).astype(np.float16)
     ops.copy_rows(c, np.arange(FIRST, dtype=np.int32), vecs[:FIRST], table=T, half=True)
-    c.execute(f"CREATE INDEX {IDX} ON {T} USING proven (embedding halfvec_l2_ops)")
+    c.execute(f"CREATE INDEX {IDX} ON {T} USING calipers (embedding halfvec_l2_ops)")
     for s in range(FIRST, FIRST + MORE, 5_000):
         ops.copy_rows(c, np.arange(s, s + 5_000, dtype=np.int32), vecs[s : s + 5_000], table=T, half=True)
     c.execute("CREATE TABLE side (id serial PRIMARY KEY, t text)")
     wait_folds(c)
-    c.execute(f"SELECT proven_fold('{IDX}'::regclass)")
+    c.execute(f"SELECT calipers_fold('{IDX}'::regclass)")
     wait_folds(c)
     c.execute("CHECKPOINT")
 
 
 def sizes(c, data):
-    # (proven_index_info's cache_file is the file's name only; the file is under pg_proven/<db>/)
+    # (calipers_index_info's cache_file is the file's name only; the file is under pg_calipers/<db>/)
     name = ops.info(c, IDX)["cache_file"]
-    files = [p for p in (Path(data) / "pg_proven").rglob(name) if p.is_file()] if name else []
+    files = [p for p in (Path(data) / "pg_calipers").rglob(name) if p.is_file()] if name else []
     cache = sum(p.stat().st_size for p in files)
     if cache == 0:
-        sys.exit(f"no cache file {name!r} under {data}/pg_proven: the room arithmetic needs its size")
+        sys.exit(f"no cache file {name!r} under {data}/pg_calipers: the room arithmetic needs its size")
     rel = c.execute(f"SELECT pg_relation_size('{IDX}')").fetchone()[0]
     rows = c.execute(f"SELECT count(*) FROM {T}").fetchone()[0]
     return cache, rel, rows
@@ -183,9 +183,9 @@ def first(text, since, pats, limit_s):
     return None, time.time() - t
 
 
-REFUSED = r"proven: index \"[^\"]+\" holds .*: not rebuilt"
+REFUSED = r"calipers: index \"[^\"]+\" holds .*: not rebuilt"
 REBUILT = r"rebuilt it with REINDEX CONCURRENTLY"
-STOPPED = r"proven: [^\n]* stopped \("
+STOPPED = r"calipers: [^\n]* stopped \("
 PANIC = r" PANIC: "
 
 
@@ -244,12 +244,12 @@ def run(case):
             for th in threads:
                 th.start()
             since = len(node.text())
-            c.execute("ALTER SYSTEM SET proven.reindex_growth = 2")
+            c.execute("ALTER SYSTEM SET calipers.reindex_growth = 2")
             c.execute("SELECT pg_reload_conf()")
             time.sleep(1)
             extra = rng.standard_normal((500, D)).astype(np.float16)
             ops.copy_rows(c, np.arange(FIRST + MORE, FIRST + MORE + 500, dtype=np.int32), extra, table=T, half=True)
-            c.execute(f"SELECT proven_fold('{IDX}'::regclass)")
+            c.execute(f"SELECT calipers_fold('{IDX}'::regclass)")
             outcome, secs = first(node.text, since, {"refused": REFUSED, "rebuilt": REBUILT, "stopped": STOPPED, "panic": PANIC}, 120)
             print(f"[{case}] first try: {outcome} after {secs:.1f} s", flush=True)
             # give the room back
@@ -285,7 +285,7 @@ def run(case):
     errs = "; ".join(f"{k} x{v}" for k, v in sorted(wout.get("errors", {}).items()))
     print(f"[{case}] reason: {reason or '-'}; REINDEX stopped: {stopped or '-'}; ENOSPC lines {enospc}; PANIC {panic}; "
           f"side inserts {wout.get('ok')} ok, errors: {errs or 'none'}; least free {sout.get('low', 0) >> 20} MB of {free0 >> 20} MB", flush=True)
-    log("room", "random-45k-768", engine="proven", build=LABEL, case=case, rows=rows, cache_mb=cache >> 20, index_mb=rel >> 20,
+    log("room", "random-45k-768", engine="calipers", build=LABEL, case=case, rows=rows, cache_mb=cache >> 20, index_mb=rel >> 20,
         spool_mb=spool >> 20, need_old_mb=need_old >> 20, need_new_mb=need_new >> 20, free_mb=free0 >> 20,
         least_free_mb=sout.get("low", 0) >> 20, first_try=outcome or "none", first_s=f"{secs:.1f}", reason=reason, reindex_error=stopped,
         enospc_lines=enospc, panics=panic, crashes=crashed, side_ok=wout.get("ok", 0), side_errors=sum(wout.get("errors", {}).values()),
@@ -299,9 +299,9 @@ def main():
     if not (BIN / "postgres").exists():
         sys.exit(f"no Postgres at {BIN}")
     global LABEL
-    lib = Path(sh(BIN / "pg_config", "--pkglibdir").stdout.strip()) / "pg_proven.so"
+    lib = Path(sh(BIN / "pg_config", "--pkglibdir").stdout.strip()) / "pg_calipers.so"
     md5 = sh("md5sum", lib).stdout[:8]
-    LABEL = LABEL or f"pg_proven library {md5}"
+    LABEL = LABEL or f"pg_calipers library {md5}"
     print(f"{PGROOT}: {LABEL} ({lib})", flush=True)
     cases = sys.argv[1:] or ["shared", "temp", "limit"]
     for case in cases:

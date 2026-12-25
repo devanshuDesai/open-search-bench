@@ -1,18 +1,18 @@
 """SERIALIZABLE: how often a transaction that searches, then writes, fails with a serialization
-failure (SQLSTATE 40001), when the search goes through proven, through HNSW, or through no vector
+failure (SQLSTATE 40001), when the search goes through calipers, through HNSW, or through no vector
 index.
 
 The objection: an index that takes no predicate locks of its own (its access method sets
 ampredlocks to false, as pgvector's HNSW and IVFFlat) has Postgres lock the whole index for each
 scan under SERIALIZABLE, so every insert into the table conflicts with every search that runs
-beside it; a sequential scan locks the whole table. pg_proven (0.3.0) locks the lists a search
+beside it; a sequential scan locks the whole table. pg_calipers (0.3.0) locks the lists a search
 read, or their groups (see its README), and checks an insert against the lock of its row's list.
 Postgres turns a transaction's page locks on one relation into one lock of the relation past
 max_pred_locks_per_relation (by default PRED_LOCKS / 2 - 1), so PRED_LOCKS sets how many lists a
 search can lock. This measures what each costs, and against what.
 
 One cluster (PORT, loopback only), a table of ROWS rows of Cohere 1M (halfvec, a b-tree primary
-key), and in turn: a proven index (searched at proven.recall = 0.95), an HNSW index (m 16,
+key), and in turn: a calipers index (searched at calipers.recall = 0.95), an HNSW index (m 16,
 ef_construction 64, ef_search 40 as shipped), and no vector index (a sequential scan). For each,
 first at SERIALIZABLE, then at READ COMMITTED for scale: CLIENTS clients for RUN_S seconds, each a
 transaction at a time:
@@ -25,14 +25,14 @@ transaction, and the median time of its three steps (search, INSERT, COMMIT). Af
 recall of the search: for RECALL_Q query vectors (the same each run), the share of the 10 nearest
 rows by a sequential scan of the table as it is then that the search, at the run's settings, gives.
 
-RECALL sets proven.recall (0.95), EF sets HNSW's ef_search (40, as shipped).
+RECALL sets calipers.recall (0.95), EF sets HNSW's ef_search (40, as shipped).
 
-ENGINES may also name proven_pages: a proven index WITH (codes_in_pages = true), format 4, which
-keeps its codes in the pages too. Up to pg_proven 181abd9 its inserts had no built rows' bmax and
+ENGINES may also name calipers_pages: a calipers index WITH (codes_in_pages = true), format 4, which
+keeps its codes in the pages too. Up to pg_calipers 181abd9 its inserts had no built rows' bmax and
 checked ELSEWHERE with every row, so each conflicted with each search of some lists beside it.
 
 TENANTS=n (0: off): the table has a column tenant (id mod n), and each transaction picks a tenant
-at random, searches only its rows (WHERE tenant = t), and inserts its new row into it. proven's
+at random, searches only its rows (WHERE tenant = t), and inserts its new row into it. calipers's
 index then holds the column (a filter the index applies); HNSW's does not, and searches with
 hnsw.iterative_scan = relaxed_order (pgvector 0.8: without it a filter of 1 row in n leaves short
 results); engine "btree" is a b-tree on tenant and no vector index (the planner then sorts the
@@ -98,7 +98,7 @@ threads of one Python process on the same CPUs as Postgres.
 
 Before each SERIALIZABLE run, what a search locks of the index: for LOCK_Q query vectors (other
 than the recall's), each in a SERIALIZABLE transaction of its own, the SIRead locks it holds on the
-index after the search (pg_locks). Logged: the index's lists (proven: its built rows / 64), the mean
+index after the search (pg_locks). Logged: the index's lists (calipers: its built rows / 64), the mean
 page locks of lists and of groups, the share of searches that hold a lock of the whole index (which
 HNSW always does), and the mean share of the lists the locks cover (a group's lock covers each list
 in it; a lock of the whole index, every list). An insert into a covered list conflicts with the
@@ -125,9 +125,9 @@ CLIENTS = int(os.environ.get("CLIENTS", "8"))
 RUN_S = float(os.environ.get("RUN_S", "60"))
 PRED_LOCKS = int(os.environ.get("PRED_LOCKS", "256"))  # max_pred_locks_per_transaction; a relation's page locks past half of it become one relation lock
 PRED_REL = int(os.environ.get("PRED_REL", "-2"))  # max_pred_locks_per_relation (-2, Postgres's default: PRED_LOCKS / 2 - 1); a reload sets it
-ENGINES = os.environ.get("ENGINES", "proven,hnsw,none").split(",")
+ENGINES = os.environ.get("ENGINES", "calipers,hnsw,none").split(",")
 LEVELS = os.environ.get("LEVELS", "serializable,read committed").split(",")
-RECALL = float(os.environ.get("RECALL", "0.95"))  # proven.recall
+RECALL = float(os.environ.get("RECALL", "0.95"))  # calipers.recall
 EF = int(os.environ.get("EF", "40"))  # hnsw.ef_search
 RECALL_Q = int(os.environ.get("RECALL_Q", "200"))  # query vectors for the recall measure
 LOCK_Q = int(os.environ.get("LOCK_Q", "50"))  # query vectors for the lock count
@@ -194,11 +194,11 @@ def setup():
     with open(DIR / "postgresql.conf", "a") as f:
         f.write(f"listen_addresses = 'localhost'\nport = {PORT}\nunix_socket_directories = ''\nshared_buffers = 1GB\n"
                 f"max_connections = {max(40, CLIENTS + 10)}\nmax_pred_locks_per_transaction = {PRED_LOCKS}\nmax_pred_locks_per_relation = {PRED_REL}\njit = off\nmax_parallel_workers_per_gather = 0\n"
-                f"shared_preload_libraries = 'pg_proven{", vchord" if "vchordrq" in ENGINES else ""}'\n" + ("wal_level = minimal\nmax_wal_senders = 0\n" if WAL_MINIMAL else ""))
+                f"shared_preload_libraries = 'pg_calipers{", vchord" if "vchordrq" in ENGINES else ""}'\n" + ("wal_level = minimal\nmax_wal_senders = 0\n" if WAL_MINIMAL else ""))
     W.pg("pg_ctl", "-D", DIR, "-l", DIR / "log", "-w", "start")
     with psycopg.connect(f"host=localhost port={PORT} user=bench dbname=postgres", autocommit=True) as c:
         c.execute("CREATE EXTENSION IF NOT EXISTS vector")
-        c.execute("CREATE EXTENSION IF NOT EXISTS pg_proven")
+        c.execute("CREATE EXTENSION IF NOT EXISTS pg_calipers")
         if "vchordrq" in ENGINES:
             c.execute("CREATE EXTENSION IF NOT EXISTS vchord CASCADE")
 
@@ -234,9 +234,9 @@ def load(engine):
 def index(engine):
     with connect() as c:
         t = time.perf_counter()
-        if engine in ("proven", "proven_pages"):
-            c.execute(f"CREATE INDEX s_ix ON s USING proven (embedding halfvec_cosine_ops{', tenant' if TENANTS else ''})"
-                      + (" WITH (codes_in_pages = true)" if engine == "proven_pages" else ""))
+        if engine in ("calipers", "calipers_pages"):
+            c.execute(f"CREATE INDEX s_ix ON s USING calipers (embedding halfvec_cosine_ops{', tenant' if TENANTS else ''})"
+                      + (" WITH (codes_in_pages = true)" if engine == "calipers_pages" else ""))
         elif engine == "btree":
             c.execute("CREATE INDEX s_ix ON s (tenant)")
         elif engine == "ivfflat":
@@ -361,8 +361,8 @@ def client(k, level, engine, pool, items, stop, out):
 
 
 def settings(c, engine):
-    if engine.startswith("proven"):
-        c.execute(f"SET proven.recall = {RECALL}")
+    if engine.startswith("calipers"):
+        c.execute(f"SET calipers.recall = {RECALL}")
     elif engine == "ivfflat":
         c.execute(f"SET ivfflat.probes = {IVF_PROBES}")
         if TENANTS:
@@ -395,7 +395,7 @@ def recall(engine):
 
 def locks(engine):
     """What a SERIALIZABLE search locks of the index s_ix (see the module's text); {} without one."""
-    if engine not in ("proven", "proven_pages", "hnsw", "btree", "hnsw_part", "seq_part", "ivfflat", "vchordrq"):
+    if engine not in ("calipers", "calipers_pages", "hnsw", "btree", "hnsw_part", "seq_part", "ivfflat", "vchordrq"):
         return {}
     qs = [HalfVector(ds.base[ds.n - 2 - i * (QUERIES // LOCK_Q)]) for i in range(LOCK_Q)]
     if engine.endswith("_part"):  # (what a search holds of any relation: its partition, or that partition's index)
@@ -413,7 +413,7 @@ def locks(engine):
         return dict(lists=0, lock_relations=f"{np.mean(rels):.2f}", lock_relation_kinds="+".join(sorted(names)) or "-", lock_pages=f"{np.mean(pages):.1f}",
                     lock_whole=f"{np.mean([r > 0 for r in rels]):.2f}")
     with connect(autocommit=False) as c:
-        lists = c.execute("SELECT greatest(1, built_rows / 64) FROM proven_index_info('s_ix'::regclass)").fetchone()[0] if engine.startswith("proven") else 0
+        lists = c.execute("SELECT greatest(1, built_rows / 64) FROM calipers_index_info('s_ix'::regclass)").fetchone()[0] if engine.startswith("calipers") else 0
         c.rollback()
         per = -(-lists // max(1, int(lists ** 0.5 + 0.5))) if lists > 1024 else 0
         n_lists, n_groups, n_values, n_pages, whole, covered = [], [], [], [], [], []
@@ -426,7 +426,7 @@ def locks(engine):
             pages = [int(pg) for t, pg in rows if t == "page"]
             ls = {pg for pg in pages if 0 <= pg < lists}
             gs = {pg - lists for pg in pages if lists and pg >= lists}
-            n_values.append(sum(1 for pg in pages if -(2 ** 31) <= pg < -(2 ** 30)))  # (proven's filter-value targets)
+            n_values.append(sum(1 for pg in pages if -(2 ** 31) <= pg < -(2 ** 30)))  # (calipers's filter-value targets)
             n_pages.append(len(pages))
             rel = any(t == "relation" for t, _ in rows)
             n_lists.append(len(ls))
@@ -521,7 +521,7 @@ def run(engine, level, r=0):
         tenants=TENANTS, skew=SKEW, read_share=READ_SHARE, searches=SEARCHES, retry=int(RETRY), backoff_ms=BACKOFF_MS if RETRY else "-",
         retries_per_commit=f"{fails / max(1, done):.3f}" if RETRY else "-", unfinished=len(unfinished), unfinished_ms_max=f"{max(unfinished) * 1e3:.0f}" if unfinished else "-",
         pred_locks=PRED_LOCKS, pred_rel=PRED_REL,
-        knob=f"recall={RECALL}" if engine.startswith("proven") else f"ef_search={EF}" if engine.startswith("hnsw") else f"probes={IVF_PROBES}" if engine == "ivfflat" else f"probes={VCHORD_PROBES}" if engine == "vchordrq" else "-", recall10=f"{rec:.4f}",
+        knob=f"recall={RECALL}" if engine.startswith("calipers") else f"ef_search={EF}" if engine.startswith("hnsw") else f"probes={IVF_PROBES}" if engine == "ivfflat" else f"probes={VCHORD_PROBES}" if engine == "vchordrq" else "-", recall10=f"{rec:.4f}",
         plan="bitmap" if "Bitmap" in plan else "index" if "Index Scan" in plan else "seq", commits=done, commits_per_s=f"{done / RUN_S:.0f}", serialization_failures=fails,
         failed_share=f"{fails / max(1, done + fails):.3f}", reads=reads, read_failed_share=f"{read_fails / max(1, reads + read_fails):.3f}" if READ_SHARE else "-",
         inserted=tot("inserted"), found=tot("found"), other_errors=tot("other"), other_kinds=";".join(f"{a}:{b}" for a, b in why.items()) or "-",

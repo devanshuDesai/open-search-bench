@@ -1,17 +1,17 @@
-"""Power cuts: a proven index under writes, cut at random moments, then recovery checks.
+"""Power cuts: a calipers index under writes, cut at random moments, then recovery checks.
 
-The objection (round 16, JOURNAL P107 item 6): "proven's cache and mask files live outside the WAL,
+The objection (round 16, JOURNAL P107 item 6): "calipers's cache and mask files live outside the WAL,
 and every crash test kept the OS page cache. Show a power cut."
 
-The cluster (Postgres 18.7 of $VECBENCH_PG with its pg_proven; data checksums, fsync,
+The cluster (Postgres 18.7 of $VECBENCH_PG with its pg_calipers; data checksums, fsync,
 synchronous_commit and full_page_writes on) keeps its data directory on cutfs (lab/vec/cutfs.py), a
 FUSE layer over ~/vecbench/cut/back that holds written data in memory until its file is synced. The
-table holds CUT_ROWS rows of Cohere 1M as halfvec(768), with a proven index. Each cycle:
+table holds CUT_ROWS rows of Cohere 1M as halfvec(768), with a calipers index. Each cycle:
 
   1. Two writers run transactions that insert BATCH new rows, delete BATCH and give BATCH/2 a new
      vector; each notes what a transaction did once its COMMIT returns. A maintainer runs VACUUM
-     (which writes masks), proven_fold, CHECKPOINT, ANALYZE and, now and then, REINDEX INDEX
-     CONCURRENTLY. A reader searches at proven.recall 0.9.
+     (which writes masks), calipers_fold, CHECKPOINT, ANALYZE and, now and then, REINDEX INDEX
+     CONCURRENTLY. A reader searches at calipers.recall 0.9.
   2. After a random 2 to 20 s, every server process is killed with SIGKILL (the postmaster stopped
      first, so that it forks no more), and the layer cuts: every held page is dropped, or each kept
      with probability KEEP; in STRICT mode the layer also undoes the directory changes that no fsync
@@ -19,8 +19,8 @@ table holds CUT_ROWS rows of Cohere 1M as halfvec(768), with a proven index. Eac
   3. The layer is mounted again with nothing held, and the server starts and recovers from the WAL.
   4. Checks: each row whose last committed change is known has it (present with the source row of
      its vector, or absent after a committed delete); no row exists that was never committed; 30
-     queries by the index searching every list (proven.recall = 1) give the same 10 distances as a
-     sequential scan in one snapshot; proven_verify finds the cache file sound and exact answers
+     queries by the index searching every list (calipers.recall = 1) give the same 10 distances as a
+     sequential scan in one snapshot; calipers_verify finds the cache file sound and exact answers
      right; the server log after the restart has no PANIC and no ERROR.
 
 Cycles rotate over (KEEP, STRICT) = (0, lenient), (0.5, lenient), (0, strict), (0.5, strict).
@@ -249,7 +249,7 @@ def maintainer(stop, counts):
         c = connect()
     except psycopg.Error:
         return
-    acts = [("vacuum", 0.35, "VACUUM t"), ("fold", 0.25, "SELECT proven_fold('t_ix'::regclass)"),
+    acts = [("vacuum", 0.35, "VACUUM t"), ("fold", 0.25, "SELECT calipers_fold('t_ix'::regclass)"),
             ("checkpoint", 0.15, "CHECKPOINT"), ("reindex", 0.08, "REINDEX INDEX CONCURRENTLY t_ix"),
             ("analyze", 0.07, "ANALYZE t"), ("pause", 0.10, None)]
     while not stop.is_set():
@@ -270,7 +270,7 @@ def reader(stop, counts):
     r = random.Random(rng.random())
     try:
         c = connect()
-        c.execute("SET proven.recall = 0.9")
+        c.execute("SET calipers.recall = 0.9")
     except psycopg.Error:
         return
     while not stop.is_set():
@@ -305,7 +305,7 @@ def check(known):
         sql = "SELECT embedding <=> %s FROM t ORDER BY embedding <=> %s LIMIT 10"
         with c.transaction():
             c.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
-            c.execute("SET LOCAL proven.recall = 1")
+            c.execute("SET LOCAL calipers.recall = 1")
             lit = "'[" + ",".join(f"{x:.6f}" for x in qs[0].to_list()) + "]'::halfvec"
             plan = " ".join(r[0] for r in c.execute("EXPLAIN " + sql.replace("%s", lit)))
             a = [[round(d, 5) for (d,) in c.execute(sql, (q, q))] for q in qs]
@@ -315,7 +315,7 @@ def check(known):
         out["index_plan"] = "t_ix" in plan
         out["differ"] = sum(x != y for x, y in zip(a, b))
         try:
-            v = c.execute('SELECT "check", ok, detail FROM proven_verify(\'t_ix\'::regclass, 30)').fetchall()
+            v = c.execute('SELECT "check", ok, detail FROM calipers_verify(\'t_ix\'::regclass, 30)').fetchall()
             out["verify"] = ";".join(f"{ch}={ok}" for ch, ok, _ in v)
             out["verify_ok"] = all(ok is not False for _, ok, _ in v)
             bad = [f"{ch}: {d}" for ch, ok, d in v if ok is False]
@@ -331,7 +331,7 @@ def classify(lost):
     for path, n in lost.items():
         if "/pg_wal/" in path:
             k["wal"] += n
-        elif "/pg_proven/" in path:
+        elif "/pg_calipers/" in path:
             k["cache"] += n
         elif "/base/" in path or "/global/" in path:
             k["rel"] += n
@@ -347,11 +347,11 @@ def scan_log(text):
                 "the database system is not yet accepting connections", "consistent recovery state has not been yet reached",
                 "terminating connection due to administrator command")
     bad = [l for l in errs if not any(s in l for s in fatal_ok)]
-    proven = [l for l in lines if "proven:" in l]
+    calipers = [l for l in lines if "calipers:" in l]
     norm = lambda l: re.sub(r"\d+", "N", l.split("] ", 1)[-1])[:160]
     return dict(log_errors=len(bad), log_panics=sum("PANIC:" in l for l in lines),
-                error_kinds=sorted({norm(l) for l in bad})[:6], proven_log=len(proven),
-                proven_kinds=sorted({norm(l) for l in proven})[:8])
+                error_kinds=sorted({norm(l) for l in bad})[:6], calipers_log=len(calipers),
+                calipers_kinds=sorted({norm(l) for l in calipers})[:8])
 
 
 # the run
@@ -373,7 +373,7 @@ def setup():
         f.write(f"listen_addresses = '127.0.0.1'\nport = {PORT}\nunix_socket_directories = ''\nshared_buffers = 128MB\n"
                 "fsync = on\nsynchronous_commit = on\nfull_page_writes = on\nwal_level = replica\n"
                 "max_wal_size = 256MB\nmin_wal_size = 80MB\ncheckpoint_timeout = 30s\nmax_connections = 30\njit = off\n"
-                "shared_preload_libraries = 'pg_proven'\nproven.preload = on\n"
+                "shared_preload_libraries = 'pg_calipers'\ncalipers.preload = on\n"
                 "autovacuum_naptime = 2s\nautovacuum_vacuum_scale_factor = 0.02\nautovacuum_vacuum_threshold = 200\n"
                 "log_line_prefix = '%m [%p] %b '\nlog_min_messages = warning\n")
 
@@ -381,14 +381,14 @@ def setup():
 def load():
     with connect(vector=False) as c:
         c.execute("CREATE EXTENSION IF NOT EXISTS vector")
-        c.execute("CREATE EXTENSION IF NOT EXISTS pg_proven")
+        c.execute("CREATE EXTENSION IF NOT EXISTS pg_calipers")
     with connect() as c:
         c.execute(f"CREATE TABLE t (id bigint PRIMARY KEY, src int NOT NULL, embedding halfvec({ds.d}) NOT NULL)")
         with c.cursor().copy("COPY t (id, src, embedding) FROM STDIN") as cp:
             for i in range(ROWS):
                 cp.write_row((i, i, hv(i)))
         c.execute("VACUUM ANALYZE t")
-        c.execute("CREATE INDEX t_ix ON t USING proven (embedding halfvec_cosine_ops)")
+        c.execute("CREATE INDEX t_ix ON t USING calipers (embedding halfvec_cosine_ops)")
         c.execute("CHECKPOINT")
 
 

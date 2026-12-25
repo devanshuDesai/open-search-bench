@@ -1,6 +1,6 @@
 """The second hill: approximate search. How much must be scanned to reach a recall?
 
-The scan inside a list is exact (every row not proven out is scored), so a query's recall after
+The scan inside a list is exact (every row not calipers out is scored), so a query's recall after
 its first p lists is the share of its true top 10 held by those lists. A partition and a probing
 order can therefore be scored from the ground truth alone, with no noise.
 

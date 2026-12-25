@@ -1,4 +1,4 @@
-"""E05: can whole groups of rows be proven out without reading them?
+"""E05: can whole groups of rows be calipers out without reading them?
 
 Rows are grouped by k-means on the 128 leading PCA coordinates (groups of about 16, 64, 256 rows).
 A group keeps a summary: its centre on those coordinates, and either its radius there (ball) or a

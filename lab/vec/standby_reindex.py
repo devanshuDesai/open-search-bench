@@ -3,7 +3,7 @@
 The objection: in format 5 a standby has no cache for an index REINDEXed on the primary, so its
 queries take sequential scans until it makes one. This measures what a client of the standby
 sees. A primary and a streaming standby of `--rows` rows of Cohere 1M (halfvec(768)); clients
-query the standby at a fixed rate (`--rate` a second in all, LIMIT 10, `proven.recall` 0.95,
+query the standby at a fixed rate (`--rate` a second in all, LIMIT 10, `calipers.recall` 0.95,
 `statement_timeout` 1 s), each query timed from the moment it was due, so a query that waits
 behind a slow one counts its wait. After `--settle` seconds the primary runs
 `REINDEX INDEX CONCURRENTLY`; the clients go on until the standby's p99 has been under 50 ms for
@@ -12,7 +12,7 @@ timed out, failed, p50 and p99 of those answered.
 
     VECBENCH_PG=/root/vecbench/pg-fold python lab/vec/standby_reindex.py [--variant preload|nopreload|codes_in_pages]
 
-Variants: `preload` (`proven.preload = on` on the standby, as the README recommends); `nopreload`
+Variants: `preload` (`calipers.preload = on` on the standby, as the README recommends); `nopreload`
 (the first query after the swap starts the cache's rebuild); `codes_in_pages` (the index keeps
 its codes in its pages, so the standby makes its cache from the WAL it replays). Loopback only;
 the nodes live under STANDBY_DIR (/root/vecbench/standby) and are removed at the end.
@@ -30,15 +30,15 @@ from ops import SPAWN, cache_files, copy_rows, own, pg, running
 
 DIR = Path(os.environ.get("STANDBY_DIR", "/root/vecbench/standby")).resolve()
 P, S = (DIR / "primary", 28990), (DIR / "standby", 28991)
-T, IDX = "items", "items_proven"
+T, IDX = "items", "items_calipers"
 
 
 def conf(port, preload):
     return (f"listen_addresses = 'localhost'\nunix_socket_directories = ''\nport = {port}\nshared_buffers = 256MB\n"
             "maintenance_work_mem = 1GB\nmax_connections = 40\njit = off\nwal_level = replica\nmax_wal_senders = 4\n"
             "max_wal_size = 512MB\nmin_wal_size = 64MB\nwal_keep_size = 256MB\nhot_standby = on\nhot_standby_feedback = on\n"
-            "max_worker_processes = 16\nshared_preload_libraries = 'pg_proven'\n"
-            f"proven.preload = {'on' if preload else 'off'}\nlog_line_prefix = '%m [%p] %b '\n")
+            "max_worker_processes = 16\nshared_preload_libraries = 'pg_calipers'\n"
+            f"calipers.preload = {'on' if preload else 'off'}\nlog_line_prefix = '%m [%p] %b '\n")
 
 
 def drop(node):
@@ -60,7 +60,7 @@ def main():
     ap.add_argument("--settle", type=float, default=20)
     ap.add_argument("--after", type=float, default=240)
     ap.add_argument("--variant", choices=["preload", "nopreload", "codes_in_pages"], default="preload")
-    ap.add_argument("--rebuild-wait", default="0", help="proven.rebuild_wait on the standby (e.g. 30s): its queries wait for the cache, and leave the CPU to the rebuild")
+    ap.add_argument("--rebuild-wait", default="0", help="calipers.rebuild_wait on the standby (e.g. 30s): its queries wait for the cache, and leave the CPU to the rebuild")
     ap.add_argument("--timeout", default="1s", help="the clients' statement_timeout")
     ap.add_argument("--probe", action="store_true", help="print the standby's backends (state, wait event, statement age) every 0.5 s after the REINDEX")
     a = ap.parse_args()
@@ -79,13 +79,13 @@ def main():
         ops.start(P)
         with ops.connect(P) as c:
             c.execute("CREATE EXTENSION vector")
-            c.execute("CREATE EXTENSION pg_proven")
+            c.execute("CREATE EXTENSION pg_calipers")
             c.execute(f"CREATE TABLE {T} (id int PRIMARY KEY, embedding halfvec({ds.d}))")
             c.execute(f"ALTER TABLE {T} ALTER COLUMN embedding SET STORAGE PLAIN")
             copy_rows(c, np.arange(n, dtype=np.int32), np.asarray(ds.base[:n]), half=True)
             opts = " WITH (codes_in_pages = true)" if a.variant == "codes_in_pages" else ""
             t0 = time.time()
-            c.execute(f"CREATE INDEX {IDX} ON {T} USING proven (embedding halfvec_cosine_ops){opts}")
+            c.execute(f"CREATE INDEX {IDX} ON {T} USING calipers (embedding halfvec_cosine_ops){opts}")
             build = time.time() - t0
             c.execute(f"VACUUM ANALYZE {T}")
             c.execute("CHECKPOINT")
@@ -93,12 +93,12 @@ def main():
         pg("pg_basebackup", "-h", "localhost", "-p", P[1], "-U", "bench", "-D", S[0], "-X", "stream", "-c", "fast", "-R")
         with open(S[0] / "postgresql.auto.conf", "a") as f:
             f.write(conf(S[1], a.variant != "nopreload"))
-            f.write(f"proven.rebuild_wait = '{a.rebuild_wait}'\n")
+            f.write(f"calipers.rebuild_wait = '{a.rebuild_wait}'\n")
         own(S[0] / "postgresql.auto.conf")
         ops.start(S)
         # the standby's cache (a base backup carries the primary's file) and a warm table
         with ops.connect(S) as c:
-            c.execute("SET proven.recall = 0.95")
+            c.execute("SET calipers.recall = 0.95")
             q = ds.queries[0]
             for _ in range(3):
                 c.execute(f"SELECT id FROM {T} ORDER BY embedding <=> %s::halfvec LIMIT 10", ("[" + ",".join(map(str, q)) + "]",)).fetchall()
@@ -161,7 +161,7 @@ def main():
                 ops.stop(node, "fast")
         # the standby's rebuild, as its log tells it (the phase times are in the line that ends it)
         if (S[0] / "server.log").exists():
-            for line in [x.rstrip() for x in open(S[0] / "server.log", errors="replace") if "proven:" in x][-12:]:
+            for line in [x.rstrip() for x in open(S[0] / "server.log", errors="replace") if "calipers:" in x][-12:]:
                 print("standby log:", line, flush=True)
     # per second, from the REINDEX's start
     t0 = events["reindex_start"]
@@ -206,7 +206,7 @@ def client_until(cid, nc, rate, queries, stop_at, out, timeout="1s"):
     rows = []
     with psycopg.connect(ci(S), autocommit=True) as c:
         c.execute(f"SET statement_timeout = '{timeout}'")
-        c.execute("SET proven.recall = 0.95")
+        c.execute("SET calipers.recall = 0.95")
         cur = c.cursor(binary=True)
         sql = f"SELECT id FROM {T} ORDER BY embedding <=> %s::halfvec LIMIT 10"
         lit = ["[" + ",".join(f"{x:.6g}" for x in q) + "]" for q in queries]

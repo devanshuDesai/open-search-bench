@@ -1,4 +1,4 @@
-"""Round 26 A1: does a failed allocation in pg_proven end one session with an ERROR, or crash the server?
+"""Round 26 A1: does a failed allocation in pg_calipers end one session with an ERROR, or crash the server?
 
 A scratch cluster (once-oom, port 28991) is loaded without a limit, then restarted under `prlimit --as=L` for each
 L given (in MB). At each L: a second session holds an open transaction; the first runs SELECT 1, a B-tree build, and
@@ -55,7 +55,7 @@ def setup():
     start()
     with conn() as c:
         c.execute("CREATE EXTENSION vector")
-        c.execute("CREATE EXTENSION pg_proven")
+        c.execute("CREATE EXTENSION pg_calipers")
         c.execute("CREATE TABLE a (id int PRIMARY KEY, tenant int, embedding halfvec(768))")
         c.execute("INSERT INTO a SELECT i, i % 2000, (SELECT array_agg(random()::real) FROM generate_series(1, 768) "
                   "WHERE i > 0)::halfvec(768) FROM generate_series(1, 50000) i")
@@ -69,11 +69,11 @@ def setup():
 
 CASES = {
     "a": ("CREATE INDEX on 50,000 rows of halfvec(768)",
-          ["CREATE INDEX a_ix ON a USING proven (embedding halfvec_cosine_ops)"], ["DROP INDEX IF EXISTS a_ix"]),
+          ["CREATE INDEX a_ix ON a USING calipers (embedding halfvec_cosine_ops)"], ["DROP INDEX IF EXISTS a_ix"]),
     "f": ("CREATE INDEX on 50,000 rows of halfvec(768) with a tenant column",
-          ["CREATE INDEX a_fx ON a USING proven (embedding halfvec_cosine_ops, tenant)"], ["DROP INDEX IF EXISTS a_fx"]),
+          ["CREATE INDEX a_fx ON a USING calipers (embedding halfvec_cosine_ops, tenant)"], ["DROP INDEX IF EXISTS a_fx"]),
     "c": ("CREATE INDEX on 12,000 rows of vector(4096)",
-          ["CREATE INDEX w_ix ON w USING proven (embedding vector_cosine_ops)"], ["DROP INDEX IF EXISTS w_ix"]),
+          ["CREATE INDEX w_ix ON w USING calipers (embedding vector_cosine_ops)"], ["DROP INDEX IF EXISTS w_ix"]),
     "h": ("control: HNSW build, maintenance_work_mem 2GB",
           ["SET maintenance_work_mem = '2GB'", "SET max_parallel_maintenance_workers = 0",
            "CREATE INDEX a_hx ON a USING hnsw (embedding halfvec_cosine_ops)"], ["DROP INDEX IF EXISTS a_hx"]),

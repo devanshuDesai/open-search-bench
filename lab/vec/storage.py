@@ -1,9 +1,9 @@
 """What TOAST costs an index that has the executor check its candidates: the same rows in a table
 whose vector column is stored inline (STORAGE PLAIN) and in one where it is TOASTed (the default
-for 768 floats), each with only a proven index.
+for 768 floats), each with only a calipers index.
 
 Usage: python -I lab/vec/storage.py [dataset] [rows] [engine ...]   (the benchmark Postgres must be up)
-Engines: proven (default) and prism (pg_vectorsearch), each with its own settings below.
+Engines: calipers (default) and prism (pg_vectorsearch), each with its own settings below.
 With `rows`, only the dataset's first rows are copied (a large table would not fit the machine
 this ran on) and recall is against the index's own exact search of that subset."""
 import shutil, sys, time
@@ -14,10 +14,10 @@ from common import Dataset, log, recall
 ds = Dataset(sys.argv[1] if len(sys.argv) > 1 else "cohere-100k")
 src = ds.name.replace("-", "_")
 rows = int(sys.argv[2]) if len(sys.argv) > 2 else 0
-INDEXES = {"proven": ("proven (embedding vector_cosine_ops)", [f"SET proven.probes = {p}" for p in (0, 32, 256)]),
+INDEXES = {"calipers": ("calipers (embedding vector_cosine_ops)", [f"SET calipers.probes = {p}" for p in (0, 32, 256)]),
            "prism": ("prism (embedding vec32_cosine_ops)", [f"SET prism.nprobe = {p}" for p in (10, 20, 40, 80)]),
            "diskann": ("diskann (embedding vector_cosine_ops)", [f"SET diskann.query_rescore = {r}" for r in (50, 100, 200, 400)])}
-engines = sys.argv[3:] or ["proven"]
+engines = sys.argv[3:] or ["calipers"]
 truth = ds.gt[:500]
 conn = psycopg.connect("host=localhost port=28900 user=bench dbname=postgres", autocommit=True)
 register_vector(conn)
@@ -54,7 +54,7 @@ for storage in ("external", "plain"):
                     ms.append((time.perf_counter() - s) * 1e3)
                 if rep:
                     medians.append(float(np.median(ms)))
-            if rows and setting == "SET proven.probes = 0":
+            if rows and setting == "SET calipers.probes = 0":
                 truth = np.array(found)  # the exact search's answer on the subset
             log("pg_storage", ds.name + (f"/{rows}" if rows else ""), storage=storage, table_mb=mb, engine=e, setting=setting[4:], recall=f"{recall(found, truth):.4f}", ms_median=f"{sorted(medians)[1]:.3f}")
     cur.execute(f"DROP TABLE {t}")

@@ -1,12 +1,11 @@
-# pg_proven under load: a test you can run at home for free, on AWS for under 20 USD, or on AWS in full
+# pg_calipers under load: a test you can run at home for free, on AWS for under 20 USD, or on AWS in full
 
 This directory holds a test plan and its scripts. You supply the machines. The scripts load the data, run the load, cause failures, and
 judge the results against criteria that were fixed before the run.
 
-The subject is [pg_proven](https://github.com/devanshuDesai/pg_proven) 0.3.1, a vector index for Postgres 17 and 18. The tests use
-Postgres 18 and the released packages, with checksums.
-Before the run, set `config.env` to 0.3.2 and its checksums if that release is out: it repairs what
-`proven.recall` finds past a million rows, which stage a measures beside the tuned settings.
+The subject is [pg_calipers](https://github.com/devanshuDesai/pg_proven) 0.5.0, a vector index for Postgres 17 and 18 (named pg_proven up
+to 0.4.0). The tests use Postgres 18 and the released packages, with checksums.
+Before the run, put the checksums of the 0.5.0 packages in `config.env`. They are empty until that release is out.
 
 **State on 2026-12-24: no way has run in full, and nothing here has run on real AWS or on Fedora.** See "What has run, and what has not".
 
@@ -24,7 +23,7 @@ What each can show:
 
 | Question | 1. Virtual machines | 2. AWS, small | 3. AWS, in full |
 |---|---|---|---|
-| Is pg_proven faster than HNSW at equal recall, all in memory? | Yes: 2M rows, x86 | Yes: 2M rows, Arm | Yes: 10M rows, x86 and Arm |
+| Is pg_calipers faster than HNSW at equal recall, all in memory? | Yes: 2M rows, x86 | Yes: 2M rows, Arm | Yes: 10M rows, x86 and Arm |
 | And when HNSW does not fit in memory? | Yes: 10M rows on 20 GB | No | Yes: 10M rows held to 16 GB |
 | Does a cluster keep every commit through failures? | Yes: 1M rows, 28 hours | Yes, but 5 hours are too short for three criteria | Yes: 10M rows, 28 hours |
 | Does it keep them when a real machine is lost, or a real zone is cut off? | No: all machines share one kernel, one drive and one power supply | **Yes. This is why way 2 exists** | Yes |
@@ -85,7 +84,7 @@ Both threads of a core go to the same machine, so the load generator never share
 **Why 2M rows, and then 10M.** A comparison is fair when both engines have their index and the table in memory. The database machine has 20 GB,
 of which 8 GB are for shared buffers and 8 GB for an index build. The columns are `halfvec(768)`.
 
-| Rows | Table | pg_proven's index | Sum | HNSW's index (m 16) | Sum | HNSW's graph while it builds |
+| Rows | Table | pg_calipers's index | Sum | HNSW's index (m 16) | Sum | HNSW's graph while it builds |
 |---|---|---|---|---|---|---|
 | 2M | 3.1 GB | 1.5 GB | **4.6 GB, fits** | 3.9 GB | **7.0 GB, fits** | 4.3 GB, fits in 8 GB |
 | 5M | 7.8 GB | 3.7 GB | 11.5 GB, fits | 9.8 GB | 17.6 GB, too close | 11 GB, does not fit |
@@ -110,7 +109,7 @@ that HNSW is slow on a machine that is large enough. `report.py` writes a note f
   for the stage. A usual 1 TB drive is rated for about 600 TB. This is also why the plan says 200 and not 500.
 - **btrfs.** This is Fedora's default file system. It writes each changed block to a new place and adds a checksum. A drive image that a database
   writes to at random then falls into very many pieces and becomes slow, and that would change the results. `fit` turns this off for the image
-  directory (`chattr +C` on the empty directory: it holds for files made later). The directory is `~/.local/share/proven-lab`, or `VM_DIR`.
+  directory (`chattr +C` on the empty directory: it holds for files made later). The directory is `~/.local/share/calipers-lab`, or `VM_DIR`.
 
 ### Downloads
 
@@ -162,7 +161,7 @@ export LAB_EXTRA=cheap.env LAB_PROVIDER=aws
 
 With the traffic of stage b and the disks, expect about 10 USD. `up` refuses a stage that would pass 20 USD in the worst case.
 
-- **It leaves out the speed test on x86.** Way 1 does that for nothing. Here stage a runs only on Arm, on the same 2M rows, with pg_proven and two
+- **It leaves out the speed test on x86.** Way 1 does that for nothing. Here stage a runs only on Arm, on the same 2M rows, with pg_calipers and two
   HNSW builds, so that you can compare the two processors.
 - **Stage b runs for 5 hours**, with every event twice, except the restore: it needs a spare machine, and way 1 does it. Three criteria need 24 hours or 1,000
   checks. They come out as `not run (too short)`. The exit code is then 2, not 0. Judge those by way 1.
@@ -180,15 +179,15 @@ If way 1 has not run, run it first. Each error that it finds is an hour you do n
 | Stage | Machines | Question |
 |---|---|---|
 | smoke | 1 x c8i.2xlarge | Do all scripts run on a real machine? Its numbers mean nothing. |
-| a | i7i.4xlarge, i8g.4xlarge, c8i.4xlarge | At equal recall, is pg_proven faster than HNSW, and where does it lose to any engine? |
+| a | i7i.4xlarge, i8g.4xlarge, c8i.4xlarge | At equal recall, is pg_calipers faster than HNSW, and where does it lose to any engine? |
 | b | 3 x i8g.4xlarge in 3 zones, c8i.4xlarge, c8g.2xlarge | Does a cluster keep every commit and give correct answers for a day, through failures? |
 | c | i7i.8xlarge, c8i.4xlarge | Does it hold recall and latency on 100 million rows? |
 | c4 | 4 x i8g.4xlarge, added to stage c | Do four machines answer more queries than one? |
-| d (optional) | RDS, 2 x c8i.2xlarge | Can a machine with pg_proven serve searches for a managed Postgres that cannot load it? |
+| d (optional) | RDS, 2 x c8i.2xlarge | Can a machine with pg_calipers serve searches for a managed Postgres that cannot load it? |
 
 **Stage a.** Data: Cohere, 10 million rows of 768 dimensions, and OpenAI, 1 million rows of 1,536 dimensions, both as 16-bit floats.
 10,000 rows of each set leave the table and become extra queries. Their true neighbors are computed exactly and compared with sequential
-scans on 20 queries. Engines: pg_proven (its default lists, and 4 x sqrt(rows) lists), pgvector 0.8.7 HNSW with (m, ef_construction) of
+scans on 20 queries. Engines: pg_calipers (its default lists, and 4 x sqrt(rows) lists), pgvector 0.8.7 HNSW with (m, ef_construction) of
 (16, 64), (16, 200) and (32, 400), pgvector 1.0.0 HNSW with (16, 200), VectorChord 1.1.1, PRISM (pg_vectorsearch 0.3.0), and Qdrant
 1.20.3 (int8 with rescoring, m 32). One half of the queries tunes each engine. The report uses the other half. Engines run in turn, in
 alternating order, for three rounds. Each engine runs with one client, then with more clients until its capacity is found, then in an
@@ -204,10 +203,10 @@ standby. Writers change 500 rows a second. Two checkers run all the time or afte
 Events, two rounds each: switchover, SIGKILL of the primary, loss of the primary's machine, a cut network, `REINDEX CONCURRENTLY`, a full
 disk, a point-in-time restore on a spare machine, and an extension update and back (only if you name a next release).
 
-**Stage c.** LAION, 100 million rows of 768 dimensions, L2, as 16-bit floats. pg_proven first, then PRISM, then HNSW (16, 64) if its build
+**Stage c.** LAION, 100 million rows of 768 dimensions, L2, as 16-bit floats. pg_calipers first, then PRISM, then HNSW (16, 64) if its build
 ends in 8 hours. Then the same rows as four shards of 25 million.
 
-**Stage d.** A table on RDS goes to a machine with pg_proven by logical replication. The stage measures the copy, the lag under 500 changed
+**Stage d.** A table on RDS goes to a machine with pg_calipers by logical replication. The stage measures the copy, the lag under 500 changed
 rows a second, and what happens when the machine is off for 30 minutes.
 
 ### Cost
@@ -294,7 +293,7 @@ another checksum, so a change after the start shows.
 Three rules need a warning:
 
 - **Stage a, latency.** Each engine runs at a share of its *own* capacity. An engine with three times the capacity then gets three times the
-  queries. The rule is strict for the faster engine. In the local dry run pg_proven had 3.3 times the queries a second and still failed some
+  queries. The rule is strict for the faster engine. In the local dry run pg_calipers had 3.3 times the queries a second and still failed some
   of these checks.
 - **Stage c, four machines.** The criterion was 3 times. It was changed to 2 on 2026-12-24, before any run, for a reason of arithmetic. Each query
   goes to all four shards. A shard has a quarter of the rows, but a list index does about half of the work on a quarter of the rows. The four
@@ -322,7 +321,7 @@ aws service-quotas request-service-quota-increase --region us-east-1 --service-c
 ```
 
 **3. An IAM user** with [iam-policy.json](iam-policy.json) and nothing else. It can rent only the machine types of the two plans, only in
-us-east-1, and only with the tag `Project=proven-lab`. It can stop, change and end only what has that tag. If you change `REGION` or a machine
+us-east-1, and only with the tag `Project=calipers-lab`. It can stop, change and end only what has that tag. If you change `REGION` or a machine
 type, change the policy too.
 
 **4. A budget alarm**: `./aws.sh alarm you@example.com`. It mails you at 50%, 80% and 100%. AWS updates costs some hours late, so the alarm is a
@@ -334,7 +333,7 @@ second net. It counts the whole account, not only this test.
 
 - `up` adds the worst case of the new stage to what is committed. If the sum passes `BUDGET_USD` it refuses and makes nothing.
 - Each machine has a timer that powers it off at its deadline. A power-off terminates it. `up` ends a machine whose timer it cannot confirm.
-- Every resource has the tags `Project=proven-lab` and `Run=ID`. `down` works by tag. `aws.sh list` shows what any run left behind.
+- Every resource has the tags `Project=calipers-lab` and `Run=ID`. `down` works by tag. `aws.sh list` shows what any run left behind.
 - RDS has no such timer. Stage d costs money until you run `down`.
 - A machine that hangs may not power off. Look at the console after the deadline.
 
@@ -343,11 +342,11 @@ IAM role. Postgres trusts the addresses of the run's machines without a password
 
 ## Read the result
 
-`report.py` prints the measurements, every loss of pg_proven against any engine, and one line for each criterion: `pass`, `FAIL` or
+`report.py` prints the measurements, every loss of pg_calipers against any engine, and one line for each criterion: `pass`, `FAIL` or
 `not run`, with the reason if the run was too short or too small. It exits with 0 if all passed, 1 if one failed, and 2 if none failed but one was not run. It drops no line. It counts lines that it
 cannot read, and it fails the run for them.
 
-- **"proven" is judged by its best build, HNSW by its best build.** Both are chosen by queries a second at that target.
+- **"calipers" is judged by its best build, HNSW by its best build.** Both are chosen by queries a second at that target.
 - **A failed criterion is a result.** Do not change `criteria.json` and run the report again.
 - **`not run`** on the update events is normal if there is no next release.
 - Compare the two processors of stage a separately. Do not average them.
@@ -362,7 +361,7 @@ cannot read, and it fails the run for them.
 - One computer, or a few machine types in one region. Network disks (EBS) are not tested: all data is on local NVMe drives.
 - It does not test a loss of two nodes, a corrupt disk, or an operator's mistake.
 - Qdrant, VectorChord and PRISM run with settings from their documents. Their authors may know better ones.
-- The choices in this plan can favor pg_proven without intent. Let a person outside the project read `criteria.json` and `stage_a.py` before
+- The choices in this plan can favor pg_calipers without intent. Let a person outside the project read `criteria.json` and `stage_a.py` before
   the run.
 
 ## Risks
@@ -385,9 +384,9 @@ All of this ran on 2026-12-24 on one shared 4-core x86 machine that other jobs k
 |---|---|---|
 | `aws.sh`, `run.sh` | moto, a mock of AWS on loopback, with stand-ins for ssh and rsync (`dryrun.sh`) | up, refusal over the budget, status, stop, start, cut, heal, `run.sh events`, RDS, down, the list of leftovers, and the plan for 20 USD with its refusal: all 42 checks pass. The mock does not know EC2 quotas |
 | `vm.sh` | Two emulated machines on a computer without KVM and without Fedora, 1 virtual CPU and 1.8 GB each | up, ssh, push, status, list, stop, start, cut, heal, down: all work. A cut lost all packets, and heal lost none. After stop and start the data drive was blank and the system drive was whole. `fit` was tried with pretended sizes of 16, 32 and 64 GB |
-| `node.sh setup` for a cluster machine | In one of those two machines | All steps but the last ended: packages, data drive, kernel settings, pgvector, the pg_proven 0.3.1 package, etcd, Patroni; `loadgen` compiled. The Python packages were still being installed when the time for the test was over. `node.sh patroni START` then ran etcd and Patroni as systemd services for the first time: one node, leader with the lock, pg_proven loaded, an index built and used. Three things differ from a real run: Postgres 18.7 came from a stand-in package of a local build, most of pgvector was compiled outside, and two of Ubuntu's background jobs were off, as they are slow under emulation |
+| `node.sh setup` for a cluster machine | In one of those two machines | All steps but the last ended: packages, data drive, kernel settings, pgvector, the package of 0.3.1 (then pg_proven), etcd, Patroni; `loadgen` compiled. The Python packages were still being installed when the time for the test was over. `node.sh patroni START` then ran etcd and Patroni as systemd services for the first time: one node, leader with the lock, pg_calipers loaded, an index built and used. Three things differ from a real run: Postgres 18.7 came from a stand-in package of a local build, most of pgvector was compiled outside, and two of Ubuntu's background jobs were off, as they are slow under emulation |
 | `loadgen` | A real Postgres 18.7 with 49,000 rows; a real Qdrant | Closed loop, open loop, Zipf parameter, shards. A SIGKILL of the server in the open loop: one gap of 2.10 s in the log, 164 errors, all queries answered later |
-| stage a | 49,000 rows, all six engines at recall 0.95, with short times; pg_proven and one HNSW build at 0.99 too | Runs from end to end. Not tried: the 16 GB limit, the full matrix |
+| stage a | 49,000 rows, all six engines at recall 0.95, with short times; pg_calipers and one HNSW build at 0.99 too | Runs from end to end. Not tried: the 16 GB limit, the full matrix |
 | stage b | Three Patroni nodes and one etcd on loopback, 20,000 rows, soaks of 2 to 3 minutes | Switchover (gap 2.5 s), SIGKILL (gap 3.1 s), Patroni and Postgres of the primary killed together (gap 19.4 s: the leader key lives 20 s), reindex, point-in-time restore: 0 acknowledged commits lost, 0 wrong answers. Each event ran one to three times |
 | stage c | 8,000 rows on one server and on four shards; the real LAION queries and neighbors were read | Runs from end to end. No LAION row file was loaded |
 | stage d | 4,000 rows between two local servers, off for 12 s | Runs from end to end, 0 rows differ |

@@ -1,5 +1,5 @@
 """The int16 copy of an index's basis, on against off, over PAIRS fresh pairs of connections to one server: in each pair
-one backend searches with proven.int16_basis on and one with it off ("aa": off in both, the noise), in turns of TURN
+one backend searches with calipers.int16_basis on and one with it off ("aa": off in both, the noise), in turns of TURN
 queries, the order swapped each turn; which connection is made first alternates. The index must be built WITH
 (int16_basis = true). CPU of each backend from /proc/PID/schedstat, summed over a pair's QUERIES (single short queries
 cannot be timed by it: its counter may not move between two reads). Prints the ratio of the CPU, on / off, with a 95%
@@ -15,8 +15,8 @@ label, pairs, m, mode, turn, names = sys.argv[1], int(sys.argv[2]), int(sys.argv
 DSN = "host=localhost port=28900 user=bench dbname=postgres"
 co = Dataset('cohere-1m')
 F = lambda keep: f"WHERE (id %% {keep}) = 7"
-cells = {"1/10000": ("cohere_1m", "cohere_1m_proven", "", F(10000)), "1/1000": ("cohere_1m", "cohere_1m_proven", "", F(1000)),
-         "all": ("cohere_1m", "cohere_1m_proven", "", ""), "half-all": ("cohere_1m_s", "cohere_1m_s_proven", "::halfvec", "")}
+cells = {"1/10000": ("cohere_1m", "cohere_1m_calipers", "", F(10000)), "1/1000": ("cohere_1m", "cohere_1m_calipers", "", F(1000)),
+         "all": ("cohere_1m", "cohere_1m_calipers", "", ""), "half-all": ("cohere_1m_s", "cohere_1m_s_calipers", "::halfvec", "")}
 dec = lambda x: x.decode() if isinstance(x, (bytes, bytearray)) else x
 cpu = lambda pid: int(open(f"/proc/{pid}/schedstat").read().split()[0])
 rng = np.random.default_rng(1)
@@ -34,7 +34,7 @@ for name in names:
             for k in ((0, 1) if p % 2 == 0 else (1, 0)):
                 c = psycopg.connect(DSN, autocommit=True); register_vector(c)
                 on = mode == "ab" and k == 0
-                for x in ("enable_seqscan = off", "enable_bitmapscan = off", f"proven.int16_basis = {'on' if on else 'off'}", "proven.probes = 0"):
+                for x in ("enable_seqscan = off", "enable_bitmapscan = off", f"calipers.int16_basis = {'on' if on else 'off'}", "calipers.probes = 0"):
                     c.execute("SET " + x)
                 conns[k] = (c, c.info.backend_pid)
             tot = np.zeros(2)

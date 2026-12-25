@@ -1,16 +1,16 @@
-"""Which query feature tells how many lists a query needs? An offline model of proven's recall table.
+"""Which query feature tells how many lists a query needs? An offline model of calipers's recall table.
 
-proven.recall picks one list count for a target: the first that reached it when the build used
+calipers.recall picks one list count for a target: the first that reached it when the build used
 up to 200 of its own rows as queries. Queries unlike the rows need more (drift.py: with the index on
 side A of Cohere 1M, side B's queries found 0.833 for a target of 0.9). This models the lists only:
-k-means lists over side A's rows (n/64 of them, as proven makes), each query's lists ranked by centre
+k-means lists over side A's rows (n/64 of them, as calipers makes), each query's lists ranked by centre
 distance, and the share of its true 10 nearest (among side A's rows) in its nearest c lists, for c =
-1, 2, 4, ... (proven also drops rows inside the lists it reads; that is left out here).
+1, 2, 4, ... (calipers also drops rows inside the lists it reads; that is left out here).
 
 Three sets of queries: CAL rows of side A as the build would use them (each one's own row set
 aside), and the dataset's queries on side A and on side B. For each: features known before or
 after a first search, and the share found at each count. It prints, for each target, the recall
-each set gets with (a) the one count from the calibration rows, as proven does now, and (b) a count
+each set gets with (a) the one count from the calibration rows, as calipers does now, and (b) a count
 for each feature bucket: the calibration rows split into BUCKETS by the feature, each bucket's own
 count, and a query given the count of the bucket its feature falls in (past the last bucket: the
 last bucket's count, doubled for each doubling of a distance feature past the bucket's top).

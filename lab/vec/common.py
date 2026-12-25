@@ -28,7 +28,7 @@ def recall(found, gt, k=10):
 
 def log(experiment, dataset, **fields):
     """One row per measurement, appended: time, experiment, dataset, then key=value pairs. With RUN_LABEL
-    set (the build measured, such as a pg_proven commit), a row with no build field gets build=RUN_LABEL."""
+    set (the build measured, such as a pg_calipers commit), a row with no build field gets build=RUN_LABEL."""
     if os.environ.get("RUN_LABEL") and "build" not in fields:
         fields = {**fields, "build": os.environ["RUN_LABEL"]}
     LOG.parent.mkdir(parents=True, exist_ok=True)

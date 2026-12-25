@@ -1,4 +1,4 @@
-"""proven and Qdrant side by side: both servers up, every setting of both in each round, about a minute a round.
+"""calipers and Qdrant side by side: both servers up, every setting of both in each round, about a minute a round.
 
 A shared cloud machine changes its speed from minute to minute (JOURNAL P158: the same library on the same index cost
 1.70 ms of CPU a query, and 1.27 ms eight minutes later), so blocks of one system after the other do not compare them well.
@@ -21,7 +21,7 @@ from common import LOG, Dataset, log
 from srvonly import DIR, NQ, PGCLIENT, QCLIENT, QD_URL, recall, taskset, truth
 
 ROUNDS = int(os.environ.get("ROUNDS", "12"))
-# part -> (collection, its filter for qclient, [(filter, proven's lists)], [(filter, hnsw_ef, oversampling)], the pairs)
+# part -> (collection, its filter for qclient, [(filter, calipers's lists)], [(filter, hnsw_ef, oversampling)], the pairs)
 # (0 lists: exact; filter 0: none; the pairs are of settings with the nearest recall)
 PARTS = {
     "served": ("cohere_1m_int8_m32", "", [(0, 512), (0, 1024), (100, 4096), (100, 6144)], [(0, 64, 2.0), (0, 128, 2.0), (0, 256, 2.0), (100, 64, 2.0), (100, 128, 2.0)],
@@ -49,31 +49,31 @@ def run(part, pg_pid, qd_pid):
     import psycopg
     coll, kw, ps, qs, _ = PARTS[part]
     ds = Dataset("cohere-1m")
-    t, own = pgbench.table(ds), pgbench.index_name(ds, "proven")
+    t, own = pgbench.table(ds), pgbench.index_name(ds, "calipers")
     gts = {keep: truth(ds, keep) for keep in {x[0] for x in ps}}
     a, b = np.ones(32 << 20, np.float64), np.zeros(32 << 20, np.float64)  # (256 MB each)
 
-    def proven(keep, lists, clients, ids="-"):
+    def calipers(keep, lists, clients, ids="-"):
         where = f"WHERE (id % {keep}) = {pgbench.residue(keep)} " if keep else ""
         sql = f"SELECT id FROM {t} {where}ORDER BY embedding <=> $1 LIMIT 10"
-        return taskset([PGCLIENT, pgbench.DSN, DIR / "q.f32", ds.d, NQ, clients, sql, ids, "SET enable_seqscan = off", f"SET proven.probes = {lists}"], pg_pid)
+        return taskset([PGCLIENT, pgbench.DSN, DIR / "q.f32", ds.d, NQ, clients, sql, ids, "SET enable_seqscan = off", f"SET calipers.probes = {lists}"], pg_pid)
 
     def qdrant(keep, ef, os_, clients, ids="-"):
         return taskset([QCLIENT, QD_URL, coll, DIR / "q.f32", ds.d, NQ, clients, ef, os_, f"{kw}{keep}" if keep else 0, ids], qd_pid)
 
-    items = [("proven", x) for x in ps] + [("qdrant", x) for x in qs]
-    call = {"proven": proven, "qdrant": qdrant}
+    items = [("calipers", x) for x in ps] + [("qdrant", x) for x in qs]
+    call = {"calipers": calipers, "qdrant": qdrant}
     with psycopg.connect(pgbench.DSN, autocommit=True) as c:
         others = [n for n in pgbench.index_names(c, ds) if n != own]
         flip = "UPDATE pg_index SET indisvalid = %s WHERE indexrelid = ANY(%s::regclass[])"
         c.execute(flip, (False, others))
         try:
-            c.execute(f"SELECT proven_prewarm('{own}'::regclass)")
-            for keep, lists in ps:  # (each setting must read proven's index)
+            c.execute(f"SELECT calipers_prewarm('{own}'::regclass)")
+            for keep, lists in ps:  # (each setting must read calipers's index)
                 where = f"WHERE (id %% {keep}) = {pgbench.residue(keep)} " if keep else ""
                 with c.transaction(force_rollback=True):
                     c.execute("SET LOCAL enable_seqscan = off")
-                    c.execute(f"SET LOCAL proven.probes = {lists}")
+                    c.execute(f"SET LOCAL calipers.probes = {lists}")
                     plan = "\n".join(srvonly.text(r[0]) for r in c.execute(f"EXPLAIN SELECT id FROM {t} {where}ORDER BY embedding <=> %s::vector LIMIT 10", (str(ds.queries[0].tolist()),)).fetchall())
                 if own not in plan:
                     sys.exit(f"under 1 in {keep or 1} the plan does not read {own}")
@@ -93,7 +93,7 @@ def run(part, pg_pid, qd_pid):
                     rows.append((name, x, one, many))
                 s1, n1 = steal()
                 for name, x, one, many in rows:
-                    log("paired", ds.name, part=part, round=r, engine=name, setting=f"probes={x[1]}" if name == "proven" else f"hnsw_ef={x[1]},oversampling={x[2]}",
+                    log("paired", ds.name, part=part, round=r, engine=name, setting=f"probes={x[1]}" if name == "calipers" else f"hnsw_ef={x[1]},oversampling={x[2]}",
                         keep_one_in=x[0] or 1, recall=f"{rec[name, x]:.4f}", ms_median=one["ms_median"], ms_p95=one["ms_p95"], srv_cpu_ms_1=one["srv_cpu_ms"],
                         clients=8, qps=many["qps"], srv_cpu_ms=many["srv_cpu_ms"], steal=f"{(s1 - s0) / max(n1 - n0, 1):.4f}", copy_gb_s=f"{speed:.1f}", nq=NQ)
                 print(f"{part} round {r}: steal {(s1 - s0) / max(n1 - n0, 1):.3f}, copy {speed:.1f} GB/s, " +
@@ -125,19 +125,20 @@ def table(path):
             if d["round"] == "0" and rows.get(d["part"], {}).get("round") != "0":
                 rows[d["part"]] = {}
             rows[d["part"]]["round"] = d["round"]
-            rows[d["part"]].setdefault((d["engine"], int(d["keep_one_in"]) if d["keep_one_in"] != "1" else 0, d["setting"]), []).append(d)
+            engine = d["engine"].replace("proven", "calipers")  # (its name in the rows logged before the rename)
+            rows[d["part"]].setdefault((engine, int(d["keep_one_in"]) if d["keep_one_in"] != "1" else 0, d["setting"]), []).append(d)
     for part, (_, _, _, _, pairs) in PARTS.items():
         if part not in rows:
             continue
         for (pk, pl), (qk, ef, os_) in pairs:
-            P, Q = rows[part]["proven", pk, f"probes={pl}"], rows[part]["qdrant", qk, f"hnsw_ef={ef},oversampling={os_}"]
+            P, Q = rows[part]["calipers", pk, f"probes={pl}"], rows[part]["qdrant", qk, f"hnsw_ef={ef},oversampling={os_}"]
             out = []
             for f in ("srv_cpu_ms", "ms_median", "qps"):
                 x, y = np.array([float(d[f]) for d in P]), np.array([float(d[f]) for d in Q])
                 q = np.sort(x / y)
-                out.append(f"{f}: proven {np.median(x):.3g} ({x.min():.3g} to {x.max():.3g}), Qdrant {np.median(y):.3g} ({y.min():.3g} to {y.max():.3g}), "
+                out.append(f"{f}: calipers {np.median(x):.3g} ({x.min():.3g} to {x.max():.3g}), Qdrant {np.median(y):.3g} ({y.min():.3g} to {y.max():.3g}), "
                            f"ratio {np.median(q):.2f} (middle half {np.quantile(q, .25):.2f} to {np.quantile(q, .75):.2f})")
-            print(f"{part}, 1 in {pk or 1}: proven {pl} lists ({P[0]['recall']}), Qdrant ef {ef} ({Q[0]['recall']}), {len(P)} rounds\n   " + "\n   ".join(out))
+            print(f"{part}, 1 in {pk or 1}: calipers {pl} lists ({P[0]['recall']}), Qdrant ef {ef} ({Q[0]['recall']}), {len(P)} rounds\n   " + "\n   ".join(out))
 
 
 if __name__ == "__main__":

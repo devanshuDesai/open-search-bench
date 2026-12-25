@@ -1,12 +1,12 @@
-"""Round 20, B7: a selective JSONB filter that has a GIN index of its own, beside a proven index.
+"""Round 20, B7: a selective JSONB filter that has a GIN index of its own, beside a calipers index.
 
 vecs filters with `meta @> '{"cat": 3}'` (1% of rows) under a GIN (jsonb_path_ops) index. Postgres estimates the
 share for jsonb `@>` from the histogram of whole JSONB values that ANALYZE samples (`matchingsel`: at the default
 statistics target, 101 entries less the two ends, blended with the 1% default), so the estimate moves in steps of
-about 1% between ANALYZE runs, and the plan with it: at 1% the GIN bitmap and a sort, at 2% the proven scan. This
+about 1% between ANALYZE runs, and the plan with it: at 1% the GIN bitmap and a sort, at 2% the calipers scan. This
 script runs ANALYZE 5 times at each statistics target on `meta` (the default 100, then 1,000) and logs the rows
 estimated, the plan chosen and the median time of 20 queries by it; then the medians with each plan forced, at
-proven.recall 1 and 0.95 (recall against the GIN plan's rows).
+calipers.recall 1 and 0.95 (recall against the GIN plan's rows).
 
 Needs the frameworks table (python -I lab/vec/frameworks.py setup) on the fw cluster. Usage: python -I lab/vec/ginest.py
 """
@@ -25,7 +25,7 @@ SQL = "SELECT id FROM docs WHERE meta @> '{{\"cat\": 3}}' ORDER BY embedding <=>
 def plan_of(c, q):
     lines = [r[0] for r in c.execute("EXPLAIN " + SQL.format(q=q)).fetchall()]
     est = next((int(l.split("rows=")[1].split()[0]) for l in lines if "docs_gin" in l or ("Filter" not in l and "rows=" in l and "docs" in l)), None)
-    kind = "gin" if any("docs_gin" in l for l in lines) else "proven" if any("docs_proven" in l for l in lines) else "other"
+    kind = "gin" if any("docs_gin" in l for l in lines) else "calipers" if any("docs_calipers" in l for l in lines) else "other"
     return kind, est
 
 
@@ -48,8 +48,8 @@ def main():
     with psycopg.connect(DSN, autocommit=True) as c:
         c.execute("SET client_encoding = 'UTF8'")
         idx = {r[0] for r in c.execute("SELECT indexrelid::regclass::text FROM pg_index WHERE indrelid = 'docs'::regclass")}
-        if not {"docs_gin", "docs_proven"} <= idx:
-            sys.exit(f"docs needs docs_gin and docs_proven (has {sorted(idx)})")
+        if not {"docs_gin", "docs_calipers"} <= idx:
+            sys.exit(f"docs needs docs_gin and docs_calipers (has {sorted(idx)})")
         truth = timed(c, qs[:1])  # (warm)
         gin_ms, truth = timed(c, qs, ["SET enable_indexscan = off"])
         for target in (100, 1000):
@@ -64,9 +64,9 @@ def main():
         c.execute("ANALYZE docs")
         forced = {"gin (bitmap, sort)": gin_ms}
         for recall in (1.0, 0.95):
-            ms, rows = timed(c, qs, ["SET enable_bitmapscan = off", f"SET proven.recall = {recall}"])
+            ms, rows = timed(c, qs, ["SET enable_bitmapscan = off", f"SET calipers.recall = {recall}"])
             got = statistics.mean(len(set(a) & set(b)) / max(1, len(b)) for a, b in zip(rows, truth))
-            forced[f"proven at {recall} (recall {got:.3f})"] = ms
+            forced[f"calipers at {recall} (recall {got:.3f})"] = ms
         for k, v in forced.items():
             print(f"forced {k}: median {v:.1f} ms", flush=True)
             log("gin_forced", "cohere-1m/halfvec", case="vecs cat @> (1%)", plan=k, ms_median=f"{v:.2f}")

@@ -11,7 +11,7 @@ The cut. Writing "cut" to the control file /.cutfs-ctl (as root) stops the layer
     (KEEP 0 drops them all; a kept page of a file whose other pages are dropped is a torn write);
   - in STRICT mode, every create, rename, unlink, mkdir, rmdir, link and symlink that no fsync of
     its directory made durable is undone, newest first (POSIX lets a file system lose them, and
-    Postgres's durable_rename and pg_proven's sync_dir fsync the directory for that reason);
+    Postgres's durable_rename and pg_calipers's sync_dir fsync the directory for that reason);
   - every later write is dropped, and the report (JSON) goes to the REPORT path.
 Without STRICT, those directory changes are durable at once (closer to ext4, whose journal commit at
 any fsync carries them). Truncation, chmod, chown and times are applied at once in both modes.

@@ -5,7 +5,7 @@
     "rule": "The cheapest setting whose recall on the tuning half, less margin_se standard errors, reaches the target. The report uses the other half only."
   },
   "a": {
-    "judged": "The best proven build (proven, proven_sqrt) against the best HNSW build (all four), each the one with the most queries a second at that target; medians of the rounds.",
+    "judged": "The best calipers build (calipers, calipers_sqrt) against the best HNSW build (all four), each the one with the most queries a second at that target; medians of the rounds.",
     "targets": [0.95, 0.99, 0.995],
     "min_qps_ratio": 1.5,
     "latency_no_worse": ["p95_ms", "p99_ms"],

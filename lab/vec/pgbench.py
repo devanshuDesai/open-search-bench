@@ -1,7 +1,7 @@
 """Vector indexes inside Postgres: same table, same queries, scored against exact ground truth.
 
   load:  python -I lab/vec/pgbench.py load cohere-100k
-  run:   python -I lab/vec/pgbench.py run cohere-100k proven hnsw vchordrq pinecone seqscan [--nq 200]
+  run:   python -I lab/vec/pgbench.py run cohere-100k calipers hnsw vchordrq pinecone seqscan [--nq 200]
 
   --keep N     add a filter one row in N passes (`id % N = 7`), scored against the exact nearest of
                the rows that pass; engines then include btree and hnsw_partial
@@ -13,7 +13,7 @@
   --only TEXT  only the settings whose label contains TEXT
   --settings 'LABEL:SET a = 1;SET b = 2'  run these settings in place of each engine's own (repeat it)
   --lists L    VectorChord's list count (default: 2,000 from 400k rows, else sqrt(rows))
-  --proven-cols 10000,1000,100,10  the filter columns (`id % N`) of the proven index (default 100,10;
+  --calipers-cols 10000,1000,100,10  the filter columns (`id % N`) of the calipers index (default 100,10;
                an index already built keeps the columns it was built with)
   --type halfvec  a halfvec(d) column (table `<dataset>_h`) and the engines' halfvec operator classes
                (pgvector's HNSW indexes a vector of at most 2,000 dimensions, a halfvec of 4,000)
@@ -42,7 +42,7 @@ TYPE = "vector"  # --type: the column's type, vector or halfvec
 PLAIN = False  # --storage plain: a copy of the table (`<dataset>_p`) with the vectors kept in the row
 METRIC = "cos"  # the dataset's metric (meta.json): "cos" (unit vectors, <=>) or "l2" (<->)
 WARM = 10  # --warm: the queries each throughput connection runs before it is timed
-PROVEN_COLS = (100, 10)  # --proven-cols: the proven index's filter columns, as `id % N`
+CALIPERS_COLS = (100, 10)  # --calipers-cols: the calipers index's filter columns, as `id % N`
 
 
 def col(keep):
@@ -51,10 +51,10 @@ def col(keep):
 
 # name -> (CREATE INDEX ... USING, session settings to sweep as (label, [SET statements]))
 ENGINES = {
-    # The proven index carries two filter columns; the others have no way to.
-    "proven": ("proven (embedding vector_cosine_ops, {cols})", [(f"probes={p}", [f"SET proven.probes = {p}"]) for p in (0, 32, 64, 128, 256, 512, 1024)] + [(f"recall={r}", ["SET proven.probes = 0", f"SET proven.recall = {r}"]) for r in (0.9, 0.95, 0.99)]),
+    # The calipers index carries two filter columns; the others have no way to.
+    "calipers": ("calipers (embedding vector_cosine_ops, {cols})", [(f"probes={p}", [f"SET calipers.probes = {p}"]) for p in (0, 32, 64, 128, 256, 512, 1024)] + [(f"recall={r}", ["SET calipers.probes = 0", f"SET calipers.recall = {r}"]) for r in (0.9, 0.95, 0.99)]),
     # The same index with no read checks (WITH (read_checks = false)): a search checks no cache unit it reads.
-    "proven_nc": ("proven (embedding vector_cosine_ops, {cols}) WITH (read_checks = false)", [(f"probes={p}", [f"SET proven.probes = {p}"]) for p in (0, 32, 64, 128, 256, 512, 1024)] + [(f"recall={r}", ["SET proven.probes = 0", f"SET proven.recall = {r}"]) for r in (0.9, 0.95, 0.99)]),
+    "calipers_nc": ("calipers (embedding vector_cosine_ops, {cols}) WITH (read_checks = false)", [(f"probes={p}", [f"SET calipers.probes = {p}"]) for p in (0, 32, 64, 128, 256, 512, 1024)] + [(f"recall={r}", ["SET calipers.probes = 0", f"SET calipers.recall = {r}"]) for r in (0.9, 0.95, 0.99)]),
     "hnsw": ("hnsw (embedding vector_cosine_ops) WITH (m = 16, ef_construction = 200)", [(f"ef_search={e}", [f"SET hnsw.ef_search = {e}"]) for e in (10, 20, 40, 80, 160, 320, 640, 1000)]),
     # a stronger graph (the red team's objection that m 16 under-builds HNSW): twice the links, twice the build effort
     "hnsw32": ("hnsw (embedding vector_cosine_ops) WITH (m = 32, ef_construction = 400)", [(f"ef_search={e}", [f"SET hnsw.ef_search = {e}"]) for e in (10, 20, 40, 80, 160, 320, 640, 1000)]),
@@ -63,7 +63,7 @@ ENGINES = {
         [(f"probes={p},epsilon={e}", [f"SET vchordrq.probes = '{p}'", f"SET vchordrq.epsilon = {e}"]) for p in (10, 20, 40, 80, 160, 320) for e in (1.9,)],
     ),
     # the same index with the sweep taken on to every list (2,000 from 400k rows), for data on which a list
-    # search needs far more lists than usual (flat.sh's whitened sets): proven's own sweep reaches every list
+    # search needs far more lists than usual (flat.sh's whitened sets): calipers's own sweep reaches every list
     "vchordrq_deep": (
         "vchordrq (embedding vector_cosine_ops) WITH (options = $$\nresidual_quantization = true\n[build.internal]\nlists = [{lists}]\nspherical_centroids = true\nbuild_threads = 8\n$$)",
         [(f"probes={p},epsilon={e}", [f"SET vchordrq.probes = '{p}'", f"SET vchordrq.epsilon = {e}"]) for p in (10, 20, 40, 80, 160, 320, 640, 1000, 2000) for e in (1.9,)],
@@ -97,8 +97,8 @@ def residue(keep):
 
 # With a WHERE clause: what each engine offers for it.
 FILTERED = {
-    "proven": [(f"probes={p}", [f"SET proven.probes = {p}"]) for p in (0, 256, 512, 1024, 2048, 4096)],
-    "proven_nc": [(f"probes={p}", [f"SET proven.probes = {p}"]) for p in (0, 256, 512, 1024, 2048, 4096)],
+    "calipers": [(f"probes={p}", [f"SET calipers.probes = {p}"]) for p in (0, 256, 512, 1024, 2048, 4096)],
+    "calipers_nc": [(f"probes={p}", [f"SET calipers.probes = {p}"]) for p in (0, 256, 512, 1024, 2048, 4096)],
     "hnsw": [(f"ef_search={e},iterative,max_scan={m}", [f"SET hnsw.ef_search = {e}", "SET hnsw.iterative_scan = relaxed_order", f"SET hnsw.max_scan_tuples = {m}"]) for e in (40, 200) for m in (20000, 1000000)],
     "vchordrq": [(f"probes={p},prefilter", [f"SET vchordrq.probes = '{p}'", "SET vchordrq.epsilon = 1.9", "SET vchordrq.prefilter = on"]) for p in (20, 80, 320)],
     "pinecone": [("default", [])] + [(f"scan_fraction={f}", [f"SET pinecone.scan_fraction = {f}"]) for f in (0.75, 1.0)],
@@ -205,7 +205,7 @@ def ensure_index(c, ds, engine, keep=0):
         return
     if using is None or c.execute("SELECT 1 FROM pg_class WHERE relname = %s", (name,)).fetchone():
         return
-    for ext in ("vector", "pg_proven", "vchord") + (("pg_pinecone",) if engine == "pinecone" else ()) + (("pg_vectorsearch",) if engine == "prism" else ()) + (("vectorscale",) if engine == "diskann" else ()):
+    for ext in ("vector", "pg_calipers", "vchord") + (("pg_pinecone",) if engine == "pinecone" else ()) + (("pg_vectorsearch",) if engine == "prism" else ()) + (("vectorscale",) if engine == "diskann" else ()):
         c.execute(f"CREATE EXTENSION IF NOT EXISTS {ext} CASCADE")
     c.execute("SET maintenance_work_mem = '6GB'")
     c.execute("SET max_parallel_maintenance_workers = 7")
@@ -215,7 +215,7 @@ def ensure_index(c, ds, engine, keep=0):
         c.execute("SET diskann.min_vectors_for_parallel_build = 2000000000")
     start = time.perf_counter()
     lists = LISTS or (2000 if ds.n >= 400_000 else max(1, int(ds.n ** 0.5)))
-    c.execute(f"CREATE INDEX {name} ON {table(ds)} USING {using.format(lists=lists, residue=residue(keep), col=col(keep) if keep else '', col100=col(100), col10=col(10), cols=', '.join(col(n) for n in PROVEN_COLS), filter=f', {col(keep)}' if keep else '')}")
+    c.execute(f"CREATE INDEX {name} ON {table(ds)} USING {using.format(lists=lists, residue=residue(keep), col=col(keep) if keep else '', col100=col(100), col10=col(10), cols=', '.join(col(n) for n in CALIPERS_COLS), filter=f', {col(keep)}' if keep else '')}")
     seconds = time.perf_counter() - start
     size = c.execute("SELECT pg_relation_size(%s::regclass)", (name,)).fetchone()[0]
     log("pg_build", logged(ds), engine=engine + (f"_{keep}" if name.endswith(f"_{keep}") else ""), seconds=f"{seconds:.1f}", index_mb=size >> 20, lists=lists if "{lists}" in using else "")
@@ -359,7 +359,7 @@ def run(ds, engines, nq, keep=0, k=10, clients=1):
                         c.execute(f"DROP INDEX {other}")
                 if ENGINES[e][0] and (keep or e != "btree"):  # every engine starts with its index in memory
                     c.execute("CREATE EXTENSION IF NOT EXISTS pg_prewarm")
-                    c.execute(f"SELECT {'proven_prewarm' if e.startswith('proven') else 'pg_prewarm'}('{index_name(ds, e, keep)}'::regclass)")
+                    c.execute(f"SELECT {'calipers_prewarm' if e.startswith('calipers') else 'pg_prewarm'}('{index_name(ds, e, keep)}'::regclass)")
                 indexed = bool(ENGINES[e][0]) and (keep or e not in ("btree", "hnsw_partial"))
                 if indexed:
                     c.execute("SET LOCAL enable_seqscan = off")
@@ -398,7 +398,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("what", choices=["load", "run"])
     ap.add_argument("dataset")
-    ap.add_argument("engines", nargs="*", default=["proven", "hnsw", "vchordrq", "seqscan"])
+    ap.add_argument("engines", nargs="*", default=["calipers", "hnsw", "vchordrq", "seqscan"])
     ap.add_argument("--nq", type=int, default=200)
     ap.add_argument("--keep", type=int, default=0)
     ap.add_argument("--k", type=int, default=10)
@@ -409,11 +409,11 @@ def main():
     ap.add_argument("--columns", action="store_true")
     ap.add_argument("--type", choices=["vector", "halfvec"], default="vector")
     ap.add_argument("--storage", choices=["default", "plain"], default="default")
-    ap.add_argument("--proven-cols", default="100,10")
+    ap.add_argument("--calipers-cols", default="100,10")
     ap.add_argument("--settings", action="append", default=[], help="LABEL:SQL[;SQL], in place of the engines' own settings (repeat)")
     a = ap.parse_args()
     ds = Dataset(a.dataset)
-    global LISTS, COLUMNS, TYPE, PROVEN_COLS, METRIC, WARM, PLAIN
+    global LISTS, COLUMNS, TYPE, CALIPERS_COLS, METRIC, WARM, PLAIN
     WARM = a.warm
     LISTS, COLUMNS, TYPE, METRIC = a.lists, a.columns, a.type, ds.meta.get("metric", "cos")
     PLAIN = a.storage == "plain"
@@ -421,7 +421,7 @@ def main():
         sys.exit("--storage plain copies the loaded table, and not with --columns")
     if METRIC == "l2" and a.keep:
         sys.exit("--keep scores filtered truth by cosine (filtered_truth): not for an l2 dataset")
-    PROVEN_COLS = tuple(int(x) for x in a.proven_cols.split(","))
+    CALIPERS_COLS = tuple(int(x) for x in a.calipers_cols.split(","))
     if a.settings:
         given = [(label, [x.strip() for x in sql.split(";") if x.strip()]) for label, sql in (x.split(":", 1) for x in a.settings)]
         for name in a.engines:

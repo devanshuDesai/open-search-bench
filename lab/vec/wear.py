@@ -1,6 +1,6 @@
 """Write volume under steady writes: the bytes each engine makes the server write.
 
-The objection: a proven fold writes the whole cache file again, so under steady writes proven
+The objection: a calipers fold writes the whole cache file again, so under steady writes calipers
 writes far more bytes, and wears an SSD faster, than an index that changes its pages in place.
 
 One throwaway cluster of the benchmark's build ($VECBENCH_PG), on loopback port WEAR_PORT, in
@@ -19,16 +19,16 @@ Counted from setup's end to the end (writes, vacuums and the closing checkpoint)
   wal_bytes, wal_fpi          pg_stat_wal
   relation bytes written      pg_stat_io, objects relation and temp relation, write_bytes, every
                               backend type (the table, its indexes, temporary files of relations)
-  cache bytes written         files under $PGDATA/pg_proven, polled every 0.05 s: for each file
+  cache bytes written         files under $PGDATA/pg_calipers, polled every 0.05 s: for each file
                               (inode), the largest size it reached, less its size at the start
                               (a fold faster than the poll is missed: compare folds times the
                               cache's size, logged too)
   device bytes written        /proc/diskstats sectors written on WEAR_DIR's device (none on tmpfs)
-and the folds (proven), checkpoints, vacuum times, and the sizes of the table and index.
+and the folds (calipers), checkpoints, vacuum times, and the sizes of the table and index.
 
 The engine "none" has no vector index: the bytes the table, its primary key and the WAL cost alone.
 
-Usage: python -I lab/vec/wear.py engine ...   (engines: proven hnsw vchordrq none)
+Usage: python -I lab/vec/wear.py engine ...   (engines: calipers hnsw vchordrq none)
 """
 import os, random, subprocess, sys, threading, time
 from pathlib import Path
@@ -56,7 +56,7 @@ SB = os.environ.get("WEAR_SB", "1GB")
 AS = ["runuser", "-u", "vecbench", "--"] if os.geteuid() == 0 else []
 
 ENGINES = {
-    "proven": "proven (embedding halfvec_cosine_ops)",
+    "calipers": "calipers (embedding halfvec_cosine_ops)",
     "hnsw": "hnsw (embedding halfvec_cosine_ops) WITH (m = 16, ef_construction = 64)",
     "vchordrq": ("vchordrq (embedding halfvec_cosine_ops) WITH (options = $$\nresidual_quantization = true\nrerank_in_table = true\n"
                  "[build.internal]\nlists = [2000]\nspherical_centroids = true\nbuild_threads = 4\n$$)"),
@@ -97,10 +97,10 @@ def setup():
                 f"wal_level = replica\ncheckpoint_timeout = {CKPT}\nmax_wal_size = {MAX_WAL}\nfsync = on\nsynchronous_commit = on\n"
                 "full_page_writes = on\njit = off\nmax_connections = 40\nmax_worker_processes = 16\n"
                 "shared_preload_libraries = 'vchord'\nlog_autovacuum_min_duration = 0\nlog_checkpoints = on\n"
-                "proven.replaced_cache_keep = 0\n")
+                "calipers.replaced_cache_keep = 0\n")
     pg("pg_ctl", "-D", DIR, "-l", DIR / "log", "-w", "start")
     with connect() as c:
-        for ext in ("vector", "pg_proven", "vchord"):
+        for ext in ("vector", "pg_calipers", "vchord"):
             c.execute(f"CREATE EXTENSION IF NOT EXISTS {ext} CASCADE")
 
 
@@ -153,9 +153,9 @@ def counters(c):
 
 
 class CacheWatch:
-    """The bytes written to files under $PGDATA/pg_proven: for each inode, the largest size seen less its size at the start."""
+    """The bytes written to files under $PGDATA/pg_calipers: for each inode, the largest size seen less its size at the start."""
     def __init__(self):
-        self.root = DIR / "pg_proven"
+        self.root = DIR / "pg_calipers"
         self.start = self.scan()
         self.top = dict(self.start)
         self.stop = threading.Event()
@@ -196,8 +196,8 @@ def run(engine, ds):
     time.sleep(2)  # (the closed connections' statistics reach shared memory)
     with connect() as c:
         size0 = c.execute("SELECT pg_table_size('w'), pg_indexes_size('w')").fetchone()
-        fold0 = c.execute("SELECT fold FROM proven_index_info('w_ix'::regclass)").fetchone()[0] if engine == "proven" else 0
-        cache_files0 = sum(f.stat().st_size for f in (DIR / "pg_proven").rglob("*") if f.is_file()) if (DIR / "pg_proven").exists() else 0
+        fold0 = c.execute("SELECT fold FROM calipers_index_info('w_ix'::regclass)").fetchone()[0] if engine == "calipers" else 0
+        cache_files0 = sum(f.stat().st_size for f in (DIR / "pg_calipers").rglob("*") if f.is_file()) if (DIR / "pg_calipers").exists() else 0
         before = counters(c)
     watch = CacheWatch()
     lock = threading.Lock()
@@ -274,10 +274,10 @@ def run(engine, ds):
         after = counters(c)
         size1 = c.execute("SELECT pg_table_size('w'), pg_indexes_size('w')").fetchone()
         rows = c.execute("SELECT count(*) FROM w").fetchone()[0]
-        fold1 = c.execute("SELECT fold FROM proven_index_info('w_ix'::regclass)").fetchone()[0] if engine == "proven" else 0
+        fold1 = c.execute("SELECT fold FROM calipers_index_info('w_ix'::regclass)").fetchone()[0] if engine == "calipers" else 0
     elapsed = time.time() - t0
     cache_bytes, cache_files = watch.finish()
-    cache_files1 = sum(f.stat().st_size for f in (DIR / "pg_proven").rglob("*") if f.is_file()) if (DIR / "pg_proven").exists() else 0
+    cache_files1 = sum(f.stat().st_size for f in (DIR / "pg_calipers").rglob("*") if f.is_file()) if (DIR / "pg_calipers").exists() else 0
     d = {k: (after[k] - before[k]) if after[k] is not None and before[k] is not None else None for k in before}
     changed = state["ins"] + state["del"]
     total = d["wal_bytes"] + d["rel_write_bytes"] + cache_bytes

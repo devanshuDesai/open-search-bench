@@ -1,12 +1,12 @@
-"""A partitioned table under a LIMIT and a filter the proven index does not hold (the review of red team round 25's
+"""A partitioned table under a LIMIT and a filter the calipers index does not hold (the review of red team round 25's
 A3 price). Under a MergeAppend each partition gives only its share of the LIMIT's rows; a price that charges each
 partition for the whole LIMIT makes a sequential scan of the whole table win. Which plan does the planner pick, and
 which is faster, at 768 dimensions?
 
 On pg-fold: `pl768` = Cohere 1M as halfvec(768) (pg-fold's `cohere_1m_s` rows), 16 hash partitions of about 62,500
-rows, g = id % 60 (1.7% of rows a value) with statistics but no index, one proven index on the parent (embedding
+rows, g = id % 60 (1.7% of rows a value) with statistics but no index, one calipers index on the parent (embedding
 halfvec_cosine_ops). For LIMIT 10 and 100, `WHERE g = 3 ORDER BY embedding <=> q LIMIT k`: the planner's plan (auto),
-the proven scans forced (enable_seqscan, enable_bitmapscan and enable_sort off), and the rest (enable_indexscan off:
+the calipers scans forced (enable_seqscan, enable_bitmapscan and enable_sort off), and the rest (enable_indexscan off:
 a parallel sequential scan and a sort), and that with no parallel workers. Each: one query to warm up, then the
 median of NQ queries' client time, and the plan's estimated cost. The auto plan's distances are checked against the
 sequential scan's.
@@ -24,7 +24,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import tenantmix as tm
 
 T = "pl768"
-FORCE = {"auto": [], "proven": ["enable_seqscan", "enable_bitmapscan", "enable_sort"], "other": ["enable_indexscan"],
+FORCE = {"auto": [], "calipers": ["enable_seqscan", "enable_bitmapscan", "enable_sort"], "other": ["enable_indexscan"],
          "other, serial": ["enable_indexscan", "max_parallel_workers_per_gather"]}
 
 
@@ -40,7 +40,7 @@ def plan_kind(c, sql, q):
             walk(s)
     walk(top)
     if "Index Scan" in names:
-        kind = "merge of proven" if "Merge Append" in names else "proven"
+        kind = "merge of calipers" if "Merge Append" in names else "calipers"
     else:
         kind = "parallel seq" if "Gather" in names or "Gather Merge" in names else "seq" if "Seq Scan" in names else "other"
     return kind, top["Total Cost"]
@@ -55,12 +55,12 @@ def setup(c):
     print(f"loaded in {time.time() - t0:.0f} s", flush=True)
     c.execute(f"VACUUM ANALYZE {T}")
     t0 = time.time()
-    c.execute(f"CREATE INDEX {T}_ix ON {T} USING proven (embedding halfvec_cosine_ops)")
+    c.execute(f"CREATE INDEX {T}_ix ON {T} USING calipers (embedding halfvec_cosine_ops)")
     print(f"indexed in {time.time() - t0:.0f} s", flush=True)
 
 
 def run(c, a):
-    lib = subprocess.run(["md5sum", str(tm.PG / "18.7/lib/postgresql/pg_proven.so")], capture_output=True, text=True).stdout[:8]
+    lib = subprocess.run(["md5sum", str(tm.PG / "18.7/lib/postgresql/pg_calipers.so")], capture_output=True, text=True).stdout[:8]
     qs = [tm.text(r[0]) for r in c.execute(f"SELECT embedding::text FROM {tm.T} WHERE id %% 400 = 9 LIMIT %s", (a.nq + 1,)).fetchall()]
     pages = c.execute(f"SELECT sum(relpages) FROM pg_class WHERE relname ~ '^{T}_[0-9]+$'").fetchone()[0]
     print(f"{T}: 16 partitions, {pages} pages; library {lib}; {a.nq} timed queries a plan; "

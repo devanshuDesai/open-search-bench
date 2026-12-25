@@ -1,9 +1,9 @@
-"""Plan choice under a filter the proven index does not hold (red team round 25, A3). The executor checks such a
-filter on each row the proven scan hands out, and fetches each of those rows from the table, about a page each, so
+"""Plan choice under a filter the calipers index does not hold (red team round 25, A3). The executor checks such a
+filter on each row the calipers scan hands out, and fetches each of those rows from the table, about a page each, so
 where the filter keeps few rows the scan reads many pages before the LIMIT is met. Where another index serves the
 filter, a bitmap scan of the rows that pass and a sort can be far faster. Does the planner pick the faster plan?
 
-On pg-fold's `cohere_1m_s` (Cohere 1M as halfvec(768); the proven index on (embedding, tenant, tags) is the only
+On pg-fold's `cohere_1m_s` (Cohere 1M as halfvec(768); the calipers index on (embedding, tenant, tags) is the only
 vector index left valid, as in tenantmix.py), inside one transaction that is rolled back at the end:
 
   served    (id::int8 * 7919) % 1000003 < X, with a B-tree on that expression made in the transaction and the table
@@ -13,7 +13,7 @@ vector index left valid, as in tenantmix.py), inside one transaction that is rol
             made in the transaction): the planner knows the share, and the other plan is a sequential scan.
   unserved  (id::int8 * 7907) % 1000003 < X, no index: the planner guesses a third of the rows.
 
-For X of 100 (0.01%) to 100,000 (10%), LIMIT 10 (or --limit), each plan is timed: the planner's own (auto), the proven scan
+For X of 100 (0.01%) to 100,000 (10%), LIMIT 10 (or --limit), each plan is timed: the planner's own (auto), the calipers scan
 (enable_bitmapscan, enable_seqscan and enable_sort off) and the rest (enable_indexscan off: a bitmap scan and a sort, or a
 sequential scan). Each: one query to warm up, then the median of NQ queries' client time; the Limit's estimated
 total cost from EXPLAIN. Run at random_page_cost 4 and 1.1. The auto plan's distances are checked against the
@@ -32,8 +32,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import tenantmix as tm
 
 LEVELS = [100, 1000, 3000, 10000, 30000, 100000]
-# (the proven scan forced: no bitmap, no sequential scan, and no sort, so not a B-tree scan and a sort either)
-FORCE = {"auto": [], "proven": ["enable_bitmapscan", "enable_seqscan", "enable_sort"], "other": ["enable_indexscan"]}
+# (the calipers scan forced: no bitmap, no sequential scan, and no sort, so not a B-tree scan and a sort either)
+FORCE = {"auto": [], "calipers": ["enable_bitmapscan", "enable_seqscan", "enable_sort"], "other": ["enable_indexscan"]}
 
 
 def main():
@@ -49,8 +49,8 @@ def main():
             idx = [(tm.text(x), tm.text(y), tm.text(d)) for x, y, d in c.execute(
                 "SELECT x.relname, a.amname, pg_get_indexdef(x.oid) FROM pg_index i JOIN pg_class x ON x.oid = i.indexrelid "
                 "JOIN pg_am a ON a.oid = x.relam WHERE i.indrelid = %s::regclass ORDER BY x.relname", (tm.T,)).fetchall()]
-            own = [r[0] for r in idx if r[1] == "proven" and "tenant" in r[2]][0]
-            others = [r[0] for r in idx if r[0] != own and r[1] in ("proven", "hnsw", "ivfflat", "vchordrq", "diskann")]
+            own = [r[0] for r in idx if r[1] == "calipers" and "tenant" in r[2]][0]
+            others = [r[0] for r in idx if r[0] != own and r[1] in ("calipers", "hnsw", "ivfflat", "vchordrq", "diskann")]
             c.execute("UPDATE pg_index SET indisvalid = false WHERE indexrelid = ANY(%s::regclass[])", (others,))
         try:
             run(a, own)
@@ -62,7 +62,7 @@ def main():
 
 
 def run(a, own):
-    lib = subprocess.run(["md5sum", str(tm.PG / "18.7/lib/postgresql/pg_proven.so")], capture_output=True, text=True).stdout[:8]
+    lib = subprocess.run(["md5sum", str(tm.PG / "18.7/lib/postgresql/pg_calipers.so")], capture_output=True, text=True).stdout[:8]
     with psycopg.connect(tm.DSN, autocommit=False) as c:
         qs = [tm.text(r[0]) for r in c.execute(f"SELECT embedding::text FROM {tm.T} WHERE id %% 400 = 9 LIMIT %s", (a.nq + 1,)).fetchall()]
         c.execute(f"CREATE INDEX sweep_h ON {tm.T} (((id::int8 * 7919) % 1000003))")
@@ -73,7 +73,7 @@ def run(a, own):
         for rpc in ("4", "1.1"):
             c.execute(f"SET random_page_cost = {rpc}")
             print(f"\nrandom_page_cost {rpc}")
-            print(f"{'filter':9s} {'rows':>7s} {'est':>7s} | {'auto plan':9s} {'ms':>8s} | {'proven cost':>11s} {'ms':>8s} | "
+            print(f"{'filter':9s} {'rows':>7s} {'est':>7s} | {'auto plan':9s} {'ms':>8s} | {'calipers cost':>11s} {'ms':>8s} | "
                   f"{'other':6s} {'cost':>9s} {'ms':>8s} | best  differ")
             kinds = {"served": 7919, "stats": 7901, "unserved": 7907}
             for kind_f, mult in ((k, kinds[k]) for k in a.kinds.split(",")):
@@ -104,10 +104,10 @@ def run(a, own):
                         for s in sets:
                             c.execute(f"RESET {s}")
                     differ = sum(x != y for x, y in zip(dists.get("auto", []), dists.get("other", []))) if not a.explain else "-"
-                    best = "-" if a.explain else min(("proven", "other"), key=lambda h: out[h][2])
+                    best = "-" if a.explain else min(("calipers", "other"), key=lambda h: out[h][2])
                     f = lambda v: "-" if v is None else f"{v:.1f}"
                     print(f"{kind_f[:3]} {x/1e4:5.2f}% {rows:7d} {est:7.0f} | {out['auto'][0]:9s} {f(out['auto'][2]):>8s} | "
-                          f"{out['proven'][1]:11.0f} {f(out['proven'][2]):>8s} | {out['other'][0]:6s} {out['other'][1]:9.0f} "
+                          f"{out['calipers'][1]:11.0f} {f(out['calipers'][2]):>8s} | {out['other'][0]:6s} {out['other'][1]:9.0f} "
                           f"{f(out['other'][2]):>8s} | {best:6s} {differ}", flush=True)
         c.rollback()
 
@@ -125,7 +125,7 @@ def plan_kind(c, sql1, q):
         for s in n.get("Plans", []):
             walk(s)
     walk(top)
-    kind = "proven" if any("proven" in x for x in names) else "bitmap" if "Bitmap Heap Scan" in names else \
+    kind = "calipers" if any("calipers" in x for x in names) else "bitmap" if "Bitmap Heap Scan" in names else \
         "btree" if "Index Scan" in names else "seq"
     return kind, top["Total Cost"]
 

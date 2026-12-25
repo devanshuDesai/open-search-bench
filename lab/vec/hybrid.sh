@@ -1,5 +1,5 @@
 #!/bin/bash
-# Hybrid search at 1M (hybrid.py): Postgres on pg-fold (text table, GIN, proven), then Weaviate 1.41.3 with its data on
+# Hybrid search at 1M (hybrid.py): Postgres on pg-fold (text table, GIN, calipers), then Weaviate 1.41.3 with its data on
 # disk (with text, its data and memory would pass the 16 GB limit in /dev/shm), in a loopback-only namespace, started
 # with QUERY_HYBRID_MAXIMUM_RESULTS=20 (each half hands the fusion 20 rows, as the SQL's two LIMIT 20).
 # First a smoke test of both engines on 20,000 rows (its rows go to $HYBRID_DIR/smoke.tsv, not log.tsv): a fault there
@@ -49,7 +49,7 @@ cleanup() {
   say "hybrid stopped ($(free_gb) GB free)"
 }
 trap cleanup EXIT
-export RUN_LABEL=toast$(md5sum < $VECBENCH_PG/18.7/lib/postgresql/pg_proven.so | cut -c1-8)
+export RUN_LABEL=toast$(md5sum < $VECBENCH_PG/18.7/lib/postgresql/pg_calipers.so | cut -c1-8)
 # the Weaviate steps, run inside loonly.sh: start, load, run, its memory and data size, stop
 cat > $HYBRID_DIR/wv.sh <<'EOF'
 cd /home/user/open-search-bench

@@ -26,15 +26,15 @@ def engines(meta):
     """name -> (server, index SQL after USING, settings of the build, families of search settings). A family is (its name, the integer
     setting that is tuned, least, most, other settings); the family that answers one client fastest at the target is taken."""
     ops, n = lab.OPS[meta["metric"]][0], meta["rows"]
-    lists = round(4 * n ** 0.5)  # what pgvector, VectorChord and pg_proven advise at millions of rows, or close to it
+    lists = round(4 * n ** 0.5)  # what pgvector, VectorChord and pg_calipers advise at millions of rows, or close to it
     hv, two = f"halfvec_{ops}_ops", f"[{max(8, lists // 64)}, {lists}]" if n >= 50_000_000 else f"[{lists}]"
 
     def hnsw(m, ef):
         return f"hnsw (embedding {hv}) WITH (m = {m}, ef_construction = {ef})", [], [("ef", "hnsw.ef_search", 10, 1000, [])]
-    probes = [("probes", "proven.probes", 1, 1 << 15, []), ("probes,tail=1", "proven.probes", 1, 1 << 15, ["SET proven.tail = 1"])]
+    probes = [("probes", "calipers.probes", 1, 1 << 15, []), ("probes,tail=1", "calipers.probes", 1, 1 << 15, ["SET calipers.tail = 1"])]
     return {
-        "proven": ("main", f"proven (embedding {hv})", [], probes),
-        "proven_sqrt": ("main", f"proven (embedding {hv}) WITH (lists = {lists})", [], probes),
+        "calipers": ("main", f"calipers (embedding {hv})", [], probes),
+        "calipers_sqrt": ("main", f"calipers (embedding {hv}) WITH (lists = {lists})", [], probes),
         "hnsw_16_64": ("main", *hnsw(16, 64)),
         "hnsw_16_200": ("main", *hnsw(16, 200)),
         "hnsw_32_400": ("main", *hnsw(32, 400)),
@@ -77,8 +77,8 @@ class Bench:
                 self.qdrant_load()
                 continue
             with connect(self.dsn(unit)) as c:
-                for x in ["vector", "pg_prewarm"] + (["pg_proven", "vchord", "pg_vectorsearch"] if unit == "main" else []):
-                    if x in ("vector", "pg_prewarm", "pg_proven") or any(n in mine for n in {"vchord": ("vchord",), "pg_vectorsearch": ("prism",)}[x]):
+                for x in ["vector", "pg_prewarm"] + (["pg_calipers", "vchord", "pg_vectorsearch"] if unit == "main" else []):
+                    if x in ("vector", "pg_prewarm", "pg_calipers") or any(n in mine for n in {"vchord": ("vchord",), "pg_vectorsearch": ("prism",)}[x]):
                         c.execute(f"CREATE EXTENSION IF NOT EXISTS {x} CASCADE")
                 got = dict(c.execute("SELECT extname, extversion FROM pg_extension").fetchall())
                 # (the file the server has mapped: v1 must run 1.0.0's library, not the one beside it)
@@ -104,7 +104,7 @@ class Bench:
             c.execute(f"DROP INDEX IF EXISTS {ix}")
             c.execute("CHECKPOINT")
             c.execute(f"SET statement_timeout = '{CFG['A_BUILD_HOURS']}h'")
-            cache = lambda: int(self.h.sh(f"du -sb {lab.NVME}/pg/{unit}/pg_proven 2>/dev/null | cut -f1").strip() or 0)
+            cache = lambda: int(self.h.sh(f"du -sb {lab.NVME}/pg/{unit}/pg_calipers 2>/dev/null | cut -f1").strip() or 0)
             before, t, err = cache(), time.time(), None
             with Peak(self.h, unit) as p:
                 try:
@@ -185,9 +185,9 @@ class Bench:
         with connect(self.dsn(unit)) as c:
             c.execute("UPDATE pg_index SET indisvalid = (indexrelid = %s::regclass) WHERE indrelid = %s::regclass", (ix, self.ds))
             c.execute("SELECT pg_prewarm(%s)", (self.ds,))
-            c.execute("SELECT proven_prewarm(%s::regclass)" if name.startswith("proven") else "SELECT pg_prewarm(%s::regclass)", (ix,))
+            c.execute("SELECT calipers_prewarm(%s::regclass)" if name.startswith("calipers") else "SELECT pg_prewarm(%s::regclass)", (ix,))
             q = lab.halfvec(np.fromfile(DATA / self.ds / "report.f32", np.float32, self.meta["dim"]))
-            c.execute({"proven": "SET proven.probes = 16", "vchord": "SET vchordrq.probes = '16'"}.get(name.split("_")[0], "SELECT 1"))
+            c.execute({"calipers": "SET calipers.probes = 16", "vchord": "SET vchordrq.probes = '16'"}.get(name.split("_")[0], "SELECT 1"))
             plan = "\n".join(r[0] for r in c.execute(f"EXPLAIN SELECT id FROM {self.ds} ORDER BY embedding {self.op} '{q}'::halfvec({self.meta['dim']}) LIMIT 10").fetchall())
             if f"using {ix} " not in plan:
                 raise RuntimeError(f"{ix} is not in the plan:\n{plan}")
@@ -209,7 +209,7 @@ class Bench:
         _, guc, lo, hi, _ = next(f for f in self.e[name][3] if f[0] == fam)
         if guc:
             with connect(self.dsn(self.e[name][0])) as c:
-                c.execute("LOAD '%s'" % {"hnsw": "vector", "vchordrq": "vchord", "prism": "pg_vectorsearch", "proven": "pg_proven"}[guc.split(".")[0]])  # (its settings are known once it is loaded)
+                c.execute("LOAD '%s'" % {"hnsw": "vector", "vchordrq": "vchord", "prism": "pg_vectorsearch", "calipers": "pg_calipers"}[guc.split(".")[0]])  # (its settings are known once it is loaded)
                 r = c.execute("SELECT max_val FROM pg_settings WHERE name = %s AND vartype = 'integer'", (guc,)).fetchone()
                 hi = min(hi, int(r[0])) if r and r[0] else hi
         return lo, hi
@@ -253,12 +253,12 @@ class Bench:
             go("open", ["-n", max(cap["clients"], 32), "-t", s["open_s"], "-r", cap["qps"] * float(f)], fraction=float(f))
 
     def once(self, name, target, t, mode):
-        """Recall alone: the data set's own queries at the tuned setting, and what `proven.recall` gives as a user would set it."""
+        """Recall alone: the data set's own queries at the tuned setting, and what `calipers.recall` gives as a user would set it."""
         k = dict(engine=name, target=target, **self.key)
         if not R.done("official", **k):
             R.emit("official", **k, **loadgen([*self.args(name, t["family"], t["setting"], "official"), "--once", "-n", 8]))
-        if name.startswith("proven") and not R.done("asked", **k):
-            a = self.args(name, None, None, extra_sets=[f"SET proven.recall = {target}"])
+        if name.startswith("calipers") and not R.done("asked", **k):
+            a = self.args(name, None, None, extra_sets=[f"SET calipers.recall = {target}"])
             R.emit("asked", **k, **loadgen([*a, "--once", "-n", 1 if lab.LOCAL else 4]))
 
 

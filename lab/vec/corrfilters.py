@@ -5,7 +5,7 @@ filters often are not: a product's category goes with what its description says.
 Cohere 1M gets
   topic  the nearest of TOPICS k-means centres (k-means on a sample, from SEED): a filter on it
          keeps rows of one region of the space;
-  price  numeric, uniform in [0, 100) from SEED, independent of the vector. pg_proven cannot hold a
+  price  numeric, uniform in [0, 100) from SEED, independent of the vector. pg_calipers cannot hold a
          numeric filter column, so its index leaves this filter to the executor (and HNSW's and
          VectorChord's leave every filter to it, or to a prefilter).
 Filters, per query (the 10 nearest rows that pass, scored against the exact ones):
@@ -13,19 +13,19 @@ Filters, per query (the 10 nearest rows that pass, scored against the exact ones
   far topic     topic = the query's FARth nearest centre: the kept rows are far from it, so its
                 nearest kept rows are not among its nearest rows at all.
   price < 10    10% of the rows, in no vector index (the prefilter engine has a b-tree on it; VectorChord
-                checks it inside its scan with its prefilter on, proven and HNSW leave it to the executor).
+                checks it inside its scan with its prefilter on, calipers and HNSW leave it to the executor).
   price < 1     1%, likewise.
   same topic and price < 10, far topic and price < 10.
 Engines, each through its own index alone (as skewfilters.py):
-  proven     (embedding halfvec_cosine_ops, topic): topic answered in the index, price by the executor.
+  calipers     (embedding halfvec_cosine_ops, topic): topic answered in the index, price by the executor.
   hnsw       m 16, ef_construction 200, iterative scan (relaxed order).
   vchordrq   2,000 lists, prefilter on.
   prefilter  a b-tree on topic and one on price, then a sort: exact.
 
   load:  python -I lab/vec/corrfilters.py load      (from skewfilters.py's table cohere_1m_s)
-  index: python -I lab/vec/corrfilters.py index proven hnsw vchordrq support
-  run:   python -I lab/vec/corrfilters.py run proven hnsw vchordrq prefilter [--nq 100]
-  each:  python -I lab/vec/corrfilters.py each proven hnsw vchordrq prefilter   (build, run, drop: one index at a time)
+  index: python -I lab/vec/corrfilters.py index calipers hnsw vchordrq support
+  run:   python -I lab/vec/corrfilters.py run calipers hnsw vchordrq prefilter [--nq 100]
+  each:  python -I lab/vec/corrfilters.py each calipers hnsw vchordrq prefilter   (build, run, drop: one index at a time)
   --generic: the price limit becomes a parameter (price < $n) and each setting runs with
          plan_cache_mode = force_generic_plan, as drivers that prepare statements (asyncpg; JDBC
          after 5 runs) get: the plan then estimates the share of rows that pass without the limit.
@@ -47,13 +47,13 @@ T = "cohere_1m_c"
 TOPICS, FAR, SEED = 100, 50, 20261209
 
 INDEXES = {
-    "proven": [f"CREATE INDEX {T}_proven ON {T} USING proven (embedding halfvec_cosine_ops, topic)"],
+    "calipers": [f"CREATE INDEX {T}_calipers ON {T} USING calipers (embedding halfvec_cosine_ops, topic)"],
     "hnsw": [f"CREATE INDEX {T}_hnsw ON {T} USING hnsw (embedding halfvec_cosine_ops) WITH (m = 16, ef_construction = 200)"],
     "vchordrq": [f"CREATE INDEX {T}_vchordrq ON {T} USING vchordrq (embedding halfvec_cosine_ops) WITH (options = $$\nresidual_quantization = true\n"
                  "[build.internal]\nlists = [2000]\nspherical_centroids = true\nbuild_threads = 4\n$$)"],
     "support": [f"CREATE INDEX {T}_topic ON {T} (topic)", f"CREATE INDEX {T}_price ON {T} (price)"],
 }
-READS = {"proven": [f"{T}_proven"], "hnsw": [f"{T}_hnsw"], "vchordrq": [f"{T}_vchordrq"], "prefilter": [f"{T}_topic", f"{T}_price"]}
+READS = {"calipers": [f"{T}_calipers"], "hnsw": [f"{T}_hnsw"], "vchordrq": [f"{T}_vchordrq"], "prefilter": [f"{T}_topic", f"{T}_price"]}
 SETTINGS = dict(S.SETTINGS, prefilter=[("bitmap, then sort", ["SET enable_indexscan = off", "SET max_parallel_workers_per_gather = 0"])])
 # label -> (SQL condition with a %s for the query's topic where it has one, which topic: "same", "far" or None)
 FILTERS = [
@@ -187,11 +187,11 @@ def run(ds, engines, nq, only, generic=None):
                         c.execute(f"DROP INDEX {other}")
                 c.execute("CREATE EXTENSION IF NOT EXISTS pg_prewarm")
                 # the table into the page cache first (not shared_buffers, where it would push the
-                # index out), then the index: into shared_buffers, or proven's cache file into the
+                # index out), then the index: into shared_buffers, or calipers's cache file into the
                 # page cache
                 c.execute(f"SELECT pg_prewarm('{T}'::regclass, 'read')")
                 for name in READS[e]:
-                    c.execute(f"SELECT {'proven_prewarm' if e == 'proven' else 'pg_prewarm'}('{name}'::regclass)")
+                    c.execute(f"SELECT {'calipers_prewarm' if e == 'calipers' else 'pg_prewarm'}('{name}'::regclass)")
                 c.execute("SET LOCAL enable_seqscan = off")
                 c.execute("SET LOCAL statement_timeout = '20s'")
                 for label, cond, which in FILTERS:

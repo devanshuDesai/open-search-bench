@@ -5,7 +5,7 @@
 
 Usage: python -I lab/vec/baselines.py cohere-100k [exact|hnsw|ivfrabitq ...] [--nq 200] [--passes 1]
 
---passes N times each query N times and keeps its best (as the kernel's provenlab --passes does, so the
+--passes N times each query N times and keeps its best (as the kernel's caliperslab --passes does, so the
 two can be compared in the same hour by the same rule).
 """
 import argparse, sys, time

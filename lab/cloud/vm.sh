@@ -21,7 +21,7 @@ export LAB_EXTRA=${LAB_EXTRA:-$HERE/vm.env}; [ -f "$LAB_EXTRA" ] || LAB_EXTRA=""
 . "$HERE/config.env"; . "$HERE/reach.sh"
 STAGES="smoke a b c c4"
 ST=$HERE/.state-vm; mkdir -p "$ST"; chmod 700 "$ST"
-VM_DIR=${VM_DIR:-$HOME/.local/share/proven-lab}      # the image and the drives
+VM_DIR=${VM_DIR:-$HOME/.local/share/calipers-lab}      # the image and the drives
 VM_ACCEL=${VM_ACCEL:-kvm}                            # tcg: emulated, about 20 times slower; for a test of this script only
 VM_CPU=${VM_CPU:-host}
 NET=10.77.0
@@ -123,8 +123,8 @@ MACHINES_a="pgx:$((db * t))c20g200d:1:20 lg:$((lg * t))c4g1d:1:110"
 MACHINES_b="pg1:${t}c5g50d:1:16 pg2:${t}c5g50d:2:16 pg3:${t}c5g50d:3:16 lg:$((lg * t))c5g1d:1:40 spare:${t}c3g40d:2:16"
 MACHINES_c="big:$((lg * t))c8g60d:1:20 lg:$((lg * t))c4g1d:1:40"
 MACHINES_c4="sh1:${t}c2.5g20d:1:16 sh2:${t}c2.5g20d:1:16 sh3:${t}c2.5g20d:1:16 sh4:${t}c2.5g20d:1:16"
-# 2M rows: every index and the table are in memory. 10M rows: pg_proven's index is in memory (7 GB), HNSW's (19.5 GB) is not
-A_RUNS="cohere2m:full:3 cohere10m:full:1:proven+proven_sqrt+hnsw_16_64+vchord+prism+qdrant"
+# 2M rows: every index and the table are in memory. 10M rows: pg_calipers's index is in memory (7 GB), HNSW's (19.5 GB) is not
+A_RUNS="cohere2m:full:3 cohere10m:full:1:calipers+calipers_sqrt+hnsw_16_64+vchord+prism+qdrant"
 B_DATASET=cohere1m; B_ROWS=990000; B_WAL_SIZE=8GB; B_WAL_KEEP=8GB
 E
   ;; 64) cat <<E
@@ -133,7 +133,7 @@ MACHINES_a="pgx:$((db * t))c40g300d:1:20 lg:$((lg * t))c8g1d:1:110"
 MACHINES_b="pg1:${t}c11g80d:1:16 pg2:${t}c11g80d:2:16 pg3:${t}c11g80d:3:16 lg:$((lg * t))c8g1d:1:60 spare:${t}c4g60d:2:16"
 MACHINES_c="big:$((lg * t))c16g60d:1:20 lg:$((lg * t))c6g1d:1:40"
 MACHINES_c4="sh1:${t}c5g20d:1:16 sh2:${t}c5g20d:1:16 sh3:${t}c5g20d:1:16 sh4:${t}c5g20d:1:16"
-A_RUNS="cohere5m:full:3 cohere10m:full:1:proven+proven_sqrt+hnsw_16_64+vchord+prism+qdrant"
+A_RUNS="cohere5m:full:3 cohere10m:full:1:calipers+calipers_sqrt+hnsw_16_64+vchord+prism+qdrant"
 B_DATASET=cohere2m; B_ROWS=1990000; B_WAL_SIZE=16GB; B_WAL_KEEP=16GB
 E
   ;; esac
@@ -182,7 +182,7 @@ net_up() {
 }
 awake() {  # no suspend while the machines are up (a soak takes a day)
   alive "$ST/awake" && return 0; command -v systemd-inhibit >/dev/null || { echo "  no systemd-inhibit: turn automatic suspend off yourself"; return 0; }
-  setsid systemd-inhibit --what=idle:sleep --who=proven-lab --why="virtual machines of a long test (vm.sh down ends it)" --mode=block sleep infinity 9>&- > /dev/null 2>&1 < /dev/null & local p=$!; sleep 0.5; note "$ST/awake" $p
+  setsid systemd-inhibit --what=idle:sleep --who=calipers-lab --why="virtual machines of a long test (vm.sh down ends it)" --mode=block sleep infinity 9>&- > /dev/null 2>&1 < /dev/null & local p=$!; sleep 0.5; note "$ST/awake" $p
   alive "$ST/awake" || echo "  systemd-inhibit was refused: turn automatic suspend off yourself"
 }
 image() {  # Ubuntu's cloud image, by its pinned checksum
@@ -211,7 +211,7 @@ E
   smp=$(part "$t" 1); [ $((smp % 2)) = 1 ] || smp="$smp,cores=$((smp / 2)),threads=2"
   local vhost=off; [ -w /dev/vhost-net ] && vhost=on
   # The data drive says "Instance Storage", as the NVMe drive of an AWS machine does: node.sh finds it by that name
-  printf '%q ' qemu-system-x86_64 -name "proven-lab-$g-$n,debug-threads=on" -machine q35 -accel "$VM_ACCEL" -cpu "$VM_CPU" -smp "$smp" -m "$(awk "BEGIN{print int($(part "$t" 2) * 1024)}")" \
+  printf '%q ' qemu-system-x86_64 -name "calipers-lab-$g-$n,debug-threads=on" -machine q35 -accel "$VM_ACCEL" -cpu "$VM_CPU" -smp "$smp" -m "$(awk "BEGIN{print int($(part "$t" 2) * 1024)}")" \
     -nodefaults -no-user-config -display none -serial "file:$d/console.log" -device virtio-rng-pci \
     -blockdev "driver=qcow2,node-name=root,discard=unmap,file.driver=file,file.filename=$d/root.qcow2,cache.direct=on,file.cache.direct=on" -device virtio-blk-pci,drive=root,bootindex=1 \
     -blockdev "driver=raw,node-name=data,discard=unmap,file.driver=file,file.filename=$d/data.raw,cache.direct=on,file.cache.direct=on" -device virtio-scsi-pci -device "scsi-hd,drive=data,vendor=LAB,product=Instance Storage" \
@@ -260,8 +260,8 @@ up() {
   if ! ge "$(gb MemAvailable)" "$(sum "$s" g) + 1.5"; then echo "REFUSED: the machines need $(sum "$s" g) GB and this computer needs 1.5 GB more; $(gb MemAvailable) GB are free. Close programs, or take smaller machines. Nothing was made." >&2; exit 3; fi
   if ! ge "$(free_gb) * ${VM_DISK_SHARE:-0.6}" "$(sum "$s" d)"; then echo "REFUSED: the drives can grow to $(sum "$s" d) GB, more than ${VM_DISK_SHARE:-0.6} of the $(free_gb) GB that are free in $VM_DIR. Nothing was made." >&2; exit 3; fi
   [ -f "$ST/run" ] || echo "v$(date -u +%y%m%d%H%M%S)" > "$ST/run"
-  [ -f "$ST/key" ] || ssh-keygen -q -t ed25519 -N "" -C "proven-lab" -f "$ST/key"
-  [ -f "$ST/node_key" ] || ssh-keygen -q -t ed25519 -N "" -C "proven-lab-nodes" -f "$ST/node_key"
+  [ -f "$ST/key" ] || ssh-keygen -q -t ed25519 -N "" -C "calipers-lab" -f "$ST/key"
+  [ -f "$ST/node_key" ] || ssh-keygen -q -t ed25519 -N "" -C "calipers-lab-nodes" -f "$ST/node_key"
   printf '#!/bin/bash\nexec nsenter -t "$(cut -d" " -f1 %q)" -U -n --preserve-credentials -- ssh -F none -i %q -o UserKnownHostsFile=%q -o StrictHostKeyChecking=accept-new -o ConnectTimeout=${VM_SSH_WAIT:-10} -o ServerAliveInterval=15 -o LogLevel=ERROR "$@"\n' "$ST/net" "$ST/key" "$ST/known_hosts" > "$ST/ssh"; chmod 700 "$ST/ssh"
   image; net_up; awake
   # whole cores, in order, while they last: lines "core thread thread"
@@ -290,7 +290,7 @@ status() {
 }
 left() {  # what of this test is on this computer
   local p
-  for p in $(pgrep -u "$(id -u)" -f 'qemu-system-x86_64 .*proven-lab-' || true); do echo "process $p: $(tr '\0' ' ' < "/proc/$p/cmdline" | cut -c1-60)"; done
+  for p in $(pgrep -u "$(id -u)" -f 'qemu-system-x86_64 .*calipers-lab-' || true); do echo "process $p: $(tr '\0' ' ' < "/proc/$p/cmdline" | cut -c1-60)"; done
   for p in net uplink awake; do ! alive "$ST/$p" || echo "process $(cut -d' ' -f1 "$ST/$p"): $p"; done
   [ ! -d "$VM_DIR" ] || find "$VM_DIR" -mindepth 1 -maxdepth 1 ! -name "$(basename "$IMAGE")" | sed 's/^/files /'
   if [ -f "$IMAGE" ] && [ "${1:-}" != quiet ]; then echo "image $IMAGE ($(du -sm "$IMAGE" | cut -f1) MB; 'vm.sh down --image' removes it)"; fi

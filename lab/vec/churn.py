@@ -14,11 +14,11 @@ against the exact top 10 of the rows g holds then, and the median and p95 time o
 (one client). Before the vacuum, every index still holds the deleted rows. For each round: the bytes
 the block device wrote (after a CHECKPOINT and a sync; the check is taken only between rounds, so a
 page changed by both the writes and the vacuum is not written twice for the check's sake), Postgres's
-own writes from pg_stat_io (relations and WAL, not proven's cache file, which is plain file I/O),
+own writes from pg_stat_io (relations and WAL, not calipers's cache file, which is plain file I/O),
 the WAL bytes of the writes and of the vacuum, the full-page images and checkpoints among them, and
-the busy CPU seconds of the whole machine (which counts proven's fold workers, which run beside the
+the busy CPU seconds of the whole machine (which counts calipers's fold workers, which run beside the
 client). The device counts the whole disk, so nothing else may run; the idle rate is measured first
-and logged. proven's cache is not in the WAL: each standby writes its own, so its cache bytes are
+and logged. calipers's cache is not in the WAL: each standby writes its own, so its cache bytes are
 paid again on every server, while the others' page writes reach a standby as WAL.
 
 The engine "none" has the b-tree only: the table's own cost, which every engine also pays. After the
@@ -26,7 +26,7 @@ last round the index is dropped and made again, and measured. One row to results
 engine, round, phase and setting.
 
     VECBENCH_PG=~/vecbench/pg-fold WRITES_BASE=1000000 python -I lab/vec/churn.py [engine ...]
-        (default: none proven hnsw vchordrq; BULK_REUSE=1 starts writes.py's cluster as it is)
+        (default: none calipers hnsw vchordrq; BULK_REUSE=1 starts writes.py's cluster as it is)
 """
 import os, sys, time
 from pathlib import Path
@@ -46,7 +46,7 @@ MODE = os.environ.get("MODE", "random")
 # HNSW as in the scorecard (pgbench.py), not writes.py's ef_construction 64
 ENGINES = dict(W.ENGINES, hnsw=("hnsw (embedding halfvec_cosine_ops) WITH (m = 16, ef_construction = 200)",))
 SWEEP = {
-    "proven": [["SET proven.probes = 64"]] + [["SET proven.recall = %s" % r] for r in ("0.9", "0.95", "0.99", "1")],
+    "calipers": [["SET calipers.probes = 64"]] + [["SET calipers.recall = %s" % r] for r in ("0.9", "0.95", "0.99", "1")],
     "hnsw": [["SET hnsw.ef_search = %d" % e] for e in (40, 80, 160, 320, 640)],
     "vchordrq": [["SET vchordrq.probes = '%d'" % p, "SET vchordrq.epsilon = 1.9"] for p in (20, 40, 80, 160)],
     "none": [],
@@ -118,11 +118,11 @@ def state(c, engine):
     if engine == "none":
         return out
     out["index_mb"] = c.execute("SELECT pg_relation_size('g_ix')").fetchone()[0] >> 20
-    if engine == "proven":
-        fold, built, name = c.execute("SELECT fold, built_rows, cache_file FROM proven_index_info('g_ix'::regclass)").fetchone()
-        cache = c.execute("SELECT (pg_stat_file('pg_proven/' || (SELECT oid FROM pg_database WHERE datname = current_database()) || '/' || %s)).size",
+    if engine == "calipers":
+        fold, built, name = c.execute("SELECT fold, built_rows, cache_file FROM calipers_index_info('g_ix'::regclass)").fetchone()
+        cache = c.execute("SELECT (pg_stat_file('pg_calipers/' || (SELECT oid FROM pg_database WHERE datname = current_database()) || '/' || %s)).size",
                           (name,)).fetchone()[0]
-        out.update(folds=fold, built_rows=built, cache_mb=cache >> 20, reindex_growth=c.execute("SELECT current_setting('proven.reindex_growth')").fetchone()[0])
+        out.update(folds=fold, built_rows=built, cache_mb=cache >> 20, reindex_growth=c.execute("SELECT current_setting('calipers.reindex_growth')").fetchone()[0])
     return out
 
 
@@ -199,14 +199,14 @@ def run(engine, idle):
                     assert d == n == len(gone[i:i + BATCH]), (d, n)
             dml_s = time.perf_counter() - t
             live[gone], live[back] = False, True
-            fold_wait_s = G.wait_for_folds(c) if engine == "proven" else 0.0
+            fold_wait_s = G.wait_for_folds(c) if engine == "calipers" else 0.0
             cpu1 = busy_cpu_s()
             l1, f1, k1, _ = counters(c)
             sweep(c, engine, "before vacuum", rnd, live, dict(**state(c, engine)))
             cpu2, t = busy_cpu_s(), time.perf_counter()
             c.execute("VACUUM (PARALLEL 0) g")
             vacuum_s = time.perf_counter() - t
-            if engine == "proven":
+            if engine == "calipers":
                 fold_wait_s += G.wait_for_folds(c)
             cpu3 = busy_cpu_s()
             l2, f2, k2, _ = counters(c)
@@ -238,7 +238,7 @@ if __name__ == "__main__":
             c.execute("CHECKPOINT")
         idle = idle_rate()
         print(f"idle device writes: {idle / 1024:.0f} kB/s", flush=True)
-        for engine in sys.argv[1:] or ["none", "proven", "hnsw", "vchordrq"]:
+        for engine in sys.argv[1:] or ["none", "calipers", "hnsw", "vchordrq"]:
             run(engine, idle)
     finally:
         W.pg("pg_ctl", "-D", W.DIR, "-m", "fast", "stop", check=False)

@@ -19,9 +19,9 @@ It runs these steps in order; any one can be rerun alone (`lab/vec/cloud/setup.s
 |---|---|
 | `deps` | apt packages (compilers, clang for bindgen, meson), and `uv` |
 | `postgres` | Postgres 18.7 from source, a release build, under `~/vecbench/pg-bench/18.7`; a data directory on loopback port 28900, user `bench` (`lab/vec/pg.sh init`), with VectorChord preloaded |
-| `rust` | rustup with Rust 1.100.1 (the toolchain the measured builds used), cargo-pgrx 0.20.1 (pg_proven) and 0.16.1 (pgvectorscale, installed apart) |
+| `rust` | rustup with Rust 1.100.1 (the toolchain the measured builds used), cargo-pgrx 0.20.1 (pg_calipers) and 0.16.1 (pgvectorscale, installed apart) |
 | `extensions` | pgvector 0.8.7, VectorChord, pg_vectorsearch (PRISM) and pgvectorscale, each at the commit measured |
-| `proven` | [pg_proven](https://github.com/devanshuDesai/pg_proven) and [proven](https://github.com/devanshuDesai/proven) at pinned commits: the extension installed, the kernel's tests, and its lab harness `provenlab` as `~/vecbench/provenlab-plain` and, with the `pages` feature, `~/vecbench/provenlab-pages` |
+| `calipers` | [pg_calipers](https://github.com/devanshuDesai/pg_proven) and [calipers](https://github.com/devanshuDesai/proven) at pinned commits: the extension installed, the kernel's tests, and its lab harness `caliperslab` as `~/vecbench/caliperslab-plain` and, with the `pages` feature, `~/vecbench/caliperslab-pages` |
 | `python` | `.venv` with numpy, psycopg, pgvector and pyarrow at the versions used |
 | `data` | VectorDBBench's Cohere 1M from `assets.zilliz.com` (about 3.2 GB), prepared into `data/vec/cohere-1m` and `data/vec/cohere-100k` |
 | `load` | starts Postgres if it is not running, creates the extensions, loads both tables, stops Postgres |
@@ -36,13 +36,13 @@ server listens only on localhost, and clients on the machine connect as `bench` 
 password (initdb's default): do not use the cluster for anything but benchmark data.
 
 The indexes are built the first time a benchmark asks for one (`lab/vec/pgbench.py run cohere-1m
-<engine>`). On 1M rows: proven about 1.5 minutes, HNSW about 10 minutes with 4 GB of memory at
+<engine>`). On 1M rows: calipers about 1.5 minutes, HNSW about 10 minutes with 4 GB of memory at
 once, VectorChord about 2 minutes, pgvectorscale about 24 minutes (49 on the 4-core cloud machine; it is built
 serially: its parallel build gave a worse graph).
 
 ## The page-count model (2026-12-03; revised after a review, JOURNAL P28)
 
-The question: if the indexes do not fit in memory, does proven keep its lead? Instead of a 10M
+The question: if the indexes do not fit in memory, does calipers keep its lead? Instead of a 10M
 dataset, count the 8 KiB pages each query reads on 1M rows, then model a cache of a given size over
 them. Results: `research/vec/REPORT.md` ("If the index does not fit in memory") and JOURNAL P26 to P28.
 To run it again (about 3 hours on 4 cores, most of it building HNSW and pgvectorscale; the recall
@@ -50,22 +50,22 @@ run about 30 minutes):
 
 ```bash
 mkdir -p lab/vec/scratch/pages
-# proven's own pages, from the kernel
-~/vecbench/provenlab-pages data/vec/cohere-1m --cosine --probes 64,128,256,512,1024 \
-  --tail 0.5 --nq 1000 --passes 1 --pages lab/vec/scratch/pages/proven-1m.txt
+# calipers's own pages, from the kernel
+~/vecbench/caliperslab-pages data/vec/cohere-1m --cosine --probes 64,128,256,512,1024 \
+  --tail 0.5 --nq 1000 --passes 1 --pages lab/vec/scratch/pages/calipers-1m.txt
 # every engine's pages in Postgres (it builds missing indexes first)
 VECBENCH_PG=~/vecbench/pg-bench lab/vec/pg.sh start
-.venv/bin/python -I lab/vec/pages.py cohere-1m lab/vec/scratch/pages/pg-1m.txt proven hnsw vchordrq prism diskann --nq 1000
+.venv/bin/python -I lab/vec/pages.py cohere-1m lab/vec/scratch/pages/pg-1m.txt calipers hnsw vchordrq prism diskann --nq 1000
 .venv/bin/python -I lab/vec/pages.py cohere-1m lab/vec/scratch/pages/pg-1m.txt vchordrq --nq 1000 --only probes=320,epsilon=1.9
 # recall on the half the model counts (the page runs above log it too; this is only for older runs)
-.venv/bin/python -I lab/vec/pages.py cohere-1m - proven hnsw vchordrq prism diskann --nq 1000 --recall-only
+.venv/bin/python -I lab/vec/pages.py cohere-1m - calipers hnsw vchordrq prism diskann --nq 1000 --recall-only
 VECBENCH_PG=~/vecbench/pg-bench lab/vec/pg.sh stop
-# the model; --sizes takes lines `engine kind pages` (kinds: i index, p proven's segment,
+# the model; --sizes takes lines `engine kind pages` (kinds: i index, p calipers's segment,
 # h table, t TOAST, x TOAST index), from pg_relation_size and the segment's last page
-.venv/bin/python -I lab/vec/pagemodel.py lab/vec/scratch/pages/pg-1m.txt lab/vec/scratch/pages/proven-1m.txt \
+.venv/bin/python -I lab/vec/pagemodel.py lab/vec/scratch/pages/pg-1m.txt lab/vec/scratch/pages/calipers-1m.txt \
   --sizes lab/vec/scratch/pages/sizes-1m.txt --md research/vec/results/pagemodel/cohere-1m.md
 # the same with the halves swapped (train on the second, count the first)
-.venv/bin/python -I lab/vec/pagemodel.py lab/vec/scratch/pages/pg-1m.txt lab/vec/scratch/pages/proven-1m.txt \
+.venv/bin/python -I lab/vec/pagemodel.py lab/vec/scratch/pages/pg-1m.txt lab/vec/scratch/pages/calipers-1m.txt \
   --sizes lab/vec/scratch/pages/sizes-1m.txt --swap --md research/vec/results/pagemodel/cohere-1m-swap.md
 ```
 
@@ -75,10 +75,10 @@ dataset.
 
 ## What is different on this machine
 
-- **x86.** proven's hand-written kernels are NEON (Arm). On x86-64 its sketches use pshufb but its
+- **x86.** calipers's hand-written kernels are NEON (Arm). On x86-64 its sketches use pshufb but its
   int8 levels run plain loops, and nothing has been timed there: its query times will be worse
   than the laptop's. Page counts do not depend on the processor; timings do. An Arm machine
   (Graviton) is the fair comparison with the report's numbers.
 - **`lab/vec/job.py`** reads memory through macOS's libproc and will not run here; the guards it
   and the laptop's scratch scripts enforced were for that laptop.
-- **CPU counters.** `provenlab` reports instructions and cycles on macOS only (0 elsewhere).
+- **CPU counters.** `caliperslab` reports instructions and cycles on macOS only (0 elsewhere).

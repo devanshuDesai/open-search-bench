@@ -11,7 +11,7 @@ an index with a high fixed cost a scan loses there to an index with a low one.
 Each case is compared with the same query planned with no index scans (exact), distance by distance with ties allowed.
 
     python partitions.py setup [--parts 100]
-    python partitions.py run [--index proven|hnsw] [--set "SET proven.recall = 0.95"] [--nq 20]
+    python partitions.py run [--index calipers|hnsw] [--set "SET calipers.recall = 0.95"] [--nq 20]
     python partitions.py drop
 """
 import argparse, re, statistics, sys, time
@@ -23,7 +23,7 @@ from common import Dataset, log
 from frameworks import DSN, text
 
 INDEXES = {
-    "proven": ("parts_proven", "proven (embedding halfvec_cosine_ops)"),
+    "calipers": ("parts_calipers", "calipers (embedding halfvec_cosine_ops)"),
     "hnsw": ("parts_hnsw", "hnsw (embedding halfvec_cosine_ops) WITH (m = 16, ef_construction = 64)"),
 }
 
@@ -154,7 +154,7 @@ def main():
     ap.add_argument("cmd", choices=["setup", "run", "drop"])
     ap.add_argument("--dsn", default=DSN)
     ap.add_argument("--parts", type=int, default=100)
-    ap.add_argument("--index", default="proven", choices=list(INDEXES))
+    ap.add_argument("--index", default="calipers", choices=list(INDEXES))
     ap.add_argument("--set", default="")
     ap.add_argument("--nq", type=int, default=20)
     a = ap.parse_args()

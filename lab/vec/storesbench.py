@@ -1,9 +1,9 @@
-"""OpenSearch, Milvus and proven in one harness, on the first ROWS rows of a dataset: load time, then recall, latency for
+"""OpenSearch, Milvus and calipers in one harness, on the first ROWS rows of a dataset: load time, then recall, latency for
 one client, and queries a second and server CPU for several clients, with no filter and with one.
 
-  python -I lab/vec/storesbench.py load opensearch|milvus|proven cohere-1m --rows 250000
+  python -I lab/vec/storesbench.py load opensearch|milvus|calipers cohere-1m --rows 250000
   python -I lab/vec/storesbench.py reindex milvus cohere-1m --rows 250000 --index IVF_RABITQ
-  python -I lab/vec/storesbench.py run  opensearch|milvus|proven cohere-1m --rows 250000 [--keep 100] [--clients 8] [--round A]
+  python -I lab/vec/storesbench.py run  opensearch|milvus|calipers cohere-1m --rows 250000 [--keep 100] [--clients 8] [--round A]
 
 The servers run beside this script, in a network namespace with only loopback (OpenSearch on 9200, Milvus on 19530),
 or as a Postgres server on 28900 (PGDSN overrides it). SERVER_PID is the store's process, for its CPU.
@@ -13,7 +13,7 @@ the pgvector and Qdrant runs here have:
   opensearch  k-NN plugin, engine faiss, cosine; loaded with no refresh, then merged into one segment and warmed.
   milvus      standalone, HNSW, COSINE; flushed, compacted into one segment, and the index built before the first search. `--index
               IVF_RABITQ` builds that index in its place (1-bit codes, refined with the full vectors).
-  proven      Postgres, vector(768), one index with both filter columns; tables are analyzed and vacuumed.
+  calipers      Postgres, vector(768), one index with both filter columns; tables are analyzed and vacuumed.
 The filter is m100 = 7 (one row in 100) or m10 = 7 (one in 10), scored against the exact nearest of the rows that pass.
 
 Every request is built before the clock starts, and answers are read after it stops, so that a client's language adds as
@@ -187,8 +187,8 @@ class Milvus:
         return pgbench.proc_cpu(int(os.environ["SERVER_PID"]))
 
 
-# ---- proven
-class Proven:
+# ---- calipers
+class Calipers:
     efs = [(f"recall={r}", r) for r in (0.9, 0.95, 0.98, 0.99, 0.995)] + [("exact", 1)]
 
     def __init__(self):
@@ -208,20 +208,20 @@ class Proven:
                 for i, v in enumerate(np.ascontiguousarray(ds.base[lo:lo + 5000]), lo):
                     cp.write_row((i, i % 100, i % 10, v))
         yield "sent"
-        c.execute(f"CREATE INDEX bench_{ds.n}_ix ON bench_{ds.n} USING proven (embedding vector_cosine_ops, m100, m10)")
+        c.execute(f"CREATE INDEX bench_{ds.n}_ix ON bench_{ds.n} USING calipers (embedding vector_cosine_ops, m100, m10)")
         c.execute(f"VACUUM (ANALYZE) bench_{ds.n}")
         yield "ready"
 
     def config(self):
         c = self.c
         c.execute(f"SELECT pg_prewarm('bench_{N}'), pg_prewarm((SELECT reltoastrelid FROM pg_class WHERE oid = 'bench_{N}'::regclass)::regclass)")
-        c.execute(f"SELECT proven_prewarm('bench_{N}_ix'::regclass::oid)")
-        return {"version": c.execute("SELECT extversion FROM pg_extension WHERE extname = 'pg_proven'").fetchone()[0],
-                "disk_mb": c.execute(f"SELECT (pg_total_relation_size('bench_{N}') + (SELECT (pg_stat_file('pg_proven/' || d.oid || '/' || i.cache_file)).size "
-                                     f"FROM proven_index_info('bench_{N}_ix'::regclass) i, pg_database d WHERE datname = current_database()))::bigint >> 20").fetchone()[0]}
+        c.execute(f"SELECT calipers_prewarm('bench_{N}_ix'::regclass::oid)")
+        return {"version": c.execute("SELECT extversion FROM pg_extension WHERE extname = 'pg_calipers'").fetchone()[0],
+                "disk_mb": c.execute(f"SELECT (pg_total_relation_size('bench_{N}') + (SELECT (pg_stat_file('pg_calipers/' || d.oid || '/' || i.cache_file)).size "
+                                     f"FROM calipers_index_info('bench_{N}_ix'::regclass) i, pg_database d WHERE datname = current_database()))::bigint >> 20").fetchone()[0]}
 
     def set(self, r):
-        self.c.execute(f"SET proven.recall = {r}")
+        self.c.execute(f"SET calipers.recall = {r}")
 
     @staticmethod
     def sql(keep):
@@ -244,7 +244,7 @@ class Proven:
         return pgbench.proc_cpu(self.pid)
 
 
-STORES = {"opensearch": OpenSearch, "milvus": Milvus, "proven": Proven}
+STORES = {"opensearch": OpenSearch, "milvus": Milvus, "calipers": Calipers}
 N = 0
 
 
@@ -261,14 +261,14 @@ def client(store, n, index, Q, keep, setting, k, ready, go, out, bye):
         s.ask(r)
     ready.release()
     go.wait()
-    own = s.cpu() if store == "proven" else 0
+    own = s.cpu() if store == "calipers" else 0
     c0, start, done, i = time.process_time(), time.perf_counter(), 0, k
     while time.perf_counter() - start < SECONDS:
         a = s.ask(reqs[i % len(reqs)])
         done, i = done + 1, i + 1
         if done % 100 == 0:  # (one answer in 100 is opened: every row asked for is there)
             assert len(s.ids(a)) == 10, "a search gave fewer than 10 rows"
-    out.put((done, time.perf_counter() - start, time.process_time() - c0, s.cpu() - own if store == "proven" else 0))
+    out.put((done, time.perf_counter() - start, time.process_time() - c0, s.cpu() - own if store == "calipers" else 0))
     bye.wait()
 
 
@@ -278,14 +278,14 @@ def throughput(store, s, Q, keep, setting, clients):
     procs = [ctx.Process(target=client, args=(store, N, getattr(s, "index", None), Q, keep, setting, k * len(Q) // clients, ready, go, out, bye)) for k in range(clients)]
     [p.start() for p in procs]
     [ready.acquire() for _ in procs]
-    b0, c0 = pgbench.busy(), 0 if store == "proven" else s.cpu()
+    b0, c0 = pgbench.busy(), 0 if store == "calipers" else s.cpu()
     go.set()
     got = [out.get(timeout=600) for _ in procs]
-    b1, c1 = pgbench.busy(), 0 if store == "proven" else s.cpu()
+    b1, c1 = pgbench.busy(), 0 if store == "calipers" else s.cpu()
     bye.set()
     [p.join() for p in procs]
     n = sum(g[0] for g in got)
-    server = sum(g[3] for g in got) if store == "proven" else c1 - c0
+    server = sum(g[3] for g in got) if store == "calipers" else c1 - c0
     return dict(qps=f"{sum(g[0] / g[1] for g in got):.0f}", srv_cpu_ms=f"{server / n * 1e3:.3f}", cli_cpu_ms=f"{sum(g[2] for g in got) / n * 1e3:.3f}",
                 busy_cores=f"{(b1 - b0) / max(g[1] for g in got):.2f}")
 

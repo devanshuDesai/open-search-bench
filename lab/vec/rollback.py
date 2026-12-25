@@ -1,10 +1,10 @@
-"""A library rollback drill under writes (round 13, objection 1): swap pg_proven builds while a writer runs.
+"""A library rollback drill under writes (round 13, objection 1): swap pg_calipers builds while a writer runs.
 
-  RB_SOS=/path/new.so,/path/old.so,/path/new.so,... RB_SQL=/path/pg_proven--0.3.0.sql python -I lab/vec/rollback.py
+  RB_SOS=/path/new.so,/path/old.so,/path/new.so,... RB_SQL=/path/pg_calipers--0.3.0.sql python -I lab/vec/rollback.py
 
 One cluster runs under each library of RB_SOS in turn, each in its own copy of one Postgres 18 install (VECBENCH_PG,
 default ~/vecbench/pg-sb), as compat.py makes them (the SQL is RB_SQL's, less each C function a library lacks). The
-first library creates two tables of RB_ROWS rows of Cohere 1M (id, embedding, t = id % 10), each with a proven index
+first library creates two tables of RB_ROWS rows of Cohere 1M (id, embedding, t = id % 10), each with a calipers index
 on (embedding, t): w5, vector, format 5 (the default); w4, halfvec, format 4 (codes_in_pages = true).
 
 A writer process runs from the first phase to the end: one statement a transaction, in turn an INSERT of a new row,
@@ -16,8 +16,8 @@ in that window that were not about the connection (the server stopping or starti
 library is the failure a rollback must not have.
 
 The check, for each table, while the writer runs: RB_NQ queries, with and without `WHERE t = 3`, each in one
-REPEATABLE READ transaction, the index's top 10 at proven.recall = 1 against a sequential scan's by distance (a query
-differs if a row is missing or out of order), and at proven.recall = 0.95 the share of the true 10 found; also how
+REPEATABLE READ transaction, the index's top 10 at calipers.recall = 1 against a sequential scan's by distance (a query
+differs if a row is missing or out of order), and at calipers.recall = 0.95 the share of the true 10 found; also how
 many of those searches were planned without the index (a format 5 node whose cache is not yet made answers from the
 table), and the server log's crashes. One log.tsv row per phase and table (`rollback`), one per swap (`rollback_swap`).
 """
@@ -72,19 +72,19 @@ def make_installs():
         if inst.exists():
             continue
         shutil.copytree(SRC, inst, symlinks=True)
-        lib = inst / "lib" / "postgresql" / "pg_proven.so"
+        lib = inst / "lib" / "postgresql" / "pg_calipers.so"
         lib.unlink()
         shutil.copyfile(so, lib)
         lib.chmod(0o755)
         syms = set(subprocess.run(["nm", "-D", "--defined-only", str(so)], capture_output=True, text=True).stdout.split())
         keep = []
-        for b in re.split(r"(?=^-- pg_proven::)", new_sql, flags=re.M):
+        for b in re.split(r"(?=^-- pg_calipers::)", new_sql, flags=re.M):
             m = re.search(r"AS 'MODULE_PATHNAME', '(\w+)'", b)
-            if m and m.group(1) not in syms and b.lstrip().startswith("-- pg_proven::"):
+            if m and m.group(1) not in syms and b.lstrip().startswith("-- pg_calipers::"):
                 say(f"{name}: SQL leaves out {m.group(1)} (not in this library)")
                 continue
             keep.append(b)
-        (inst / "share" / "postgresql" / "extension" / "pg_proven--0.3.0.sql").write_text("".join(keep))
+        (inst / "share" / "postgresql" / "extension" / "pg_calipers--0.3.0.sql").write_text("".join(keep))
     return names
 
 
@@ -136,7 +136,7 @@ def writer(stop, out):
 
 
 def check(c, t):
-    """(queries that differ at proven.recall = 1, queries, mean recall at 0.95, searches planned without the index)"""
+    """(queries that differ at calipers.recall = 1, queries, mean recall at 0.95, searches planned without the index)"""
     typ = TABLES[t][0]
     bad = n = table = 0
     rec = []
@@ -152,9 +152,9 @@ def check(c, t):
             c.execute("SET LOCAL enable_seqscan = off")
             res = {}
             for r in ("1", "0.95"):
-                c.execute(f"SET LOCAL proven.recall = {r}")
+                c.execute(f"SET LOCAL calipers.recall = {r}")
                 plan = "\n".join(str(x[0]) for x in c.execute("EXPLAIN " + sql, (v, v)).fetchall())
-                table += f"{t}_proven" not in plan
+                table += f"{t}_calipers" not in plan
                 res[r] = c.execute(sql, (v, v)).fetchall()
             c.execute("COMMIT")
             n += 1
@@ -186,11 +186,11 @@ def main():
     run(pgbin(names[0], "initdb"), "-D", DATA, "-U", "bench")
     with open(DATA / "postgresql.conf", "a") as f:
         f.write(f"listen_addresses = 'localhost'\nport = {PORT}\nunix_socket_directories = ''\nshared_buffers = 512MB\n"
-                "shared_preload_libraries = 'pg_proven'\njit = off\nmax_parallel_workers_per_gather = 0\nmax_wal_size = 2GB\n")
+                "shared_preload_libraries = 'pg_calipers'\njit = off\nmax_parallel_workers_per_gather = 0\nmax_wal_size = 2GB\n")
     run(pgbin(names[0], "pg_ctl"), "-D", DATA, "-l", DATA / "log", "-w", "start")
     c = connect()
     c.execute("CREATE EXTENSION vector")
-    c.execute("CREATE EXTENSION pg_proven")
+    c.execute("CREATE EXTENSION pg_calipers")
     c.execute("CREATE TABLE w5 (id int PRIMARY KEY, embedding vector(768), t int)")
     with c.cursor().copy("COPY w5 (id, embedding, t) FROM STDIN") as cp:
         for i in range(ROWS):
@@ -200,7 +200,7 @@ def main():
     c.execute("SET maintenance_work_mem = '1GB'")
     for t, (typ, opts) in TABLES.items():
         c.execute(f"VACUUM ANALYZE {t}")
-        c.execute(f"CREATE INDEX {t}_proven ON {t} USING proven (embedding {typ}_cosine_ops, t){opts}")
+        c.execute(f"CREATE INDEX {t}_calipers ON {t} USING calipers (embedding {typ}_cosine_ops, t){opts}")
     c.close()
     stop, out = mp.Event(), mp.Queue()
     w = mp.Process(target=writer, args=(stop, out))

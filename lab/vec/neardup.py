@@ -14,10 +14,10 @@ Truth: a sequential scan's top 10 in the same database (pgvector's own arithmeti
 engine and setting, per query set: recall by row (the true 10 found), recall within ties (a found row counts when its
 distance is at most 1e-6 past the true 10th's: float4 rounding of a 768-term sum is of that order, so rows that
 close are equally good answers), the queries whose 10 differ
-from the truth at all, and the median time (one client, after a warm pass). proven at proven.recall = 1 must return
+from the truth at all, and the median time (one client, after a warm pass). calipers at calipers.recall = 1 must return
 exactly the sequential scan's rows.
 
-One index at a time: proven (default options), then HNSW (m 16, ef_construction 200, as the scorecard). The other is
+One index at a time: calipers (default options), then HNSW (m 16, ef_construction 200, as the scorecard). The other is
 dropped, so each plan is checked to use the index under test. The table is dropped at the end.
 
     VECBENCH_PG=/root/vecbench/pg-sb python -I lab/vec/neardup.py   (the server running on port 28900)
@@ -43,9 +43,9 @@ T = "nd"
 TIE = 1e-6
 SQL = f"SELECT id, embedding <=> %(q)s::vector FROM {T} ORDER BY embedding <=> %(q)s::vector LIMIT 10"
 ENGINES = [
-    ("proven", f"CREATE INDEX nd_proven ON {T} USING proven (embedding vector_cosine_ops)",
-     [("exact", ["SET proven.probes = 0", "SET proven.recall = 1"])]
-     + [(f"recall={r}", ["SET proven.probes = 0", f"SET proven.recall = {r}"]) for r in ("0.9", "0.95", "0.99")]),
+    ("calipers", f"CREATE INDEX nd_calipers ON {T} USING calipers (embedding vector_cosine_ops)",
+     [("exact", ["SET calipers.probes = 0", "SET calipers.recall = 1"])]
+     + [(f"recall={r}", ["SET calipers.probes = 0", f"SET calipers.recall = {r}"]) for r in ("0.9", "0.95", "0.99")]),
     ("hnsw", f"CREATE INDEX nd_hnsw ON {T} USING hnsw (embedding vector_cosine_ops) WITH (m = 16, ef_construction = 200)",
      [(f"ef_search={e}", [f"SET hnsw.ef_search = {e}"]) for e in (40, 100, 200, 400)]),
 ]

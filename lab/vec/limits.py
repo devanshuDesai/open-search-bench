@@ -15,14 +15,14 @@ a table of ROWS rows of Cohere 1M. A file on the volume (the filler) sets the ro
   inserts      the filler set so that ROOM_MB stay free, and set again after each batch of BATCH
                rows, so the table can always grow: INSERTS rows, a batch a transaction. A fold that
                writes a new cache needs more room than that. Counted: the batches that failed and
-               their first error, the folds, the unfolded rows; then 20 exact queries (proven.recall
+               their first error, the folds, the unfolded rows; then 20 exact queries (calipers.recall
                = 1) against a sequential scan;
   vacuum       DELETE of DELETES rows, then VACUUM, still with ROOM_MB free: its error, if any; then
                VACUUM (INDEX_CLEANUP OFF);
   autovacuum   AV_ROUNDS rounds, still with ROOM_MB free: DELETE of DELETES other rows, then autovacuum
                turned on for the table (naptime 5 s, threshold 1,000 rows) for up to AV_WAIT_S
                seconds, until it has run and left no dead rows. Counted: its runs, the dead rows
-               left, the errors in the server's log, the masks (proven), the exact queries;
+               left, the errors in the server's log, the masks (calipers), the exact queries;
   room again   the filler gone: a batch of inserts, the folds waited for, VACUUM, and the exact
                queries again.
 
@@ -70,17 +70,17 @@ NQ = 100
 CG = Path("/sys/fs/cgroup/memory/vecbench_limits")
 SQL = "SELECT id FROM g ORDER BY embedding <=> %s LIMIT 10"
 USING = {
-    "proven": "proven (embedding halfvec_cosine_ops)",
+    "calipers": "calipers (embedding halfvec_cosine_ops)",
     "vchordrq": W.ENGINES["vchordrq"][0],
     # VectorChord's build samples sampling_factor x lists rows for k-means (256 x 2,000 by default:
     # about 1.5 GB at 768 d), whatever maintenance_work_mem says; a smaller sample for small machines.
     "vchordrq_small": W.ENGINES["vchordrq"][0].replace("[build.internal]\n", "[build.internal]\nsampling_factor = 32\n"),
     "hnsw": W.ENGINES["hnsw"][0],
 }
-SEARCH = {"proven": ["SET proven.recall = 0.95"], "vchordrq": W.ENGINES["vchordrq"][2], "vchordrq_small": W.ENGINES["vchordrq"][2],
+SEARCH = {"calipers": ["SET calipers.recall = 0.95"], "vchordrq": W.ENGINES["vchordrq"][2], "vchordrq_small": W.ENGINES["vchordrq"][2],
           "hnsw": W.ENGINES["hnsw"][2]}
-# (every list, so the answer is exact or nearly: proven.recall = 1 is exact)
-EXACT = {"proven": ["SET proven.recall = 1"], "vchordrq": ["SET vchordrq.probes = '2000'", "SET vchordrq.epsilon = 4"]}
+# (every list, so the answer is exact or nearly: calipers.recall = 1 is exact)
+EXACT = {"calipers": ["SET calipers.recall = 1"], "vchordrq": ["SET vchordrq.probes = '2000'", "SET vchordrq.epsilon = 4"]}
 
 
 # ---- disk -------------------------------------------------------------------------------------
@@ -130,7 +130,7 @@ def mount():
         f.write(f"listen_addresses = 'localhost'\nport = {PORT}\nunix_socket_directories = ''\nshared_buffers = 128MB\n"
                 "maintenance_work_mem = 512MB\nmax_parallel_maintenance_workers = 3\nwal_level = replica\nmax_wal_size = 1GB\n"
                 "jit = off\nmax_connections = 20\nmax_worker_processes = 16\nshared_preload_libraries = 'vchord'\n"
-                "proven.replaced_cache_keep = 0\nlog_autovacuum_min_duration = 0\n")
+                "calipers.replaced_cache_keep = 0\nlog_autovacuum_min_duration = 0\n")
     PGLOG.touch()
     os.chown(PGLOG, 996, 995)
     PGLOG.write_text("")
@@ -158,7 +158,7 @@ def copy_rows(c, lo, hi, ids_from=None):
 
 def leftovers(c):
     """Files in the cache directory and in pgsql_tmp: (cache files, temporary files)."""
-    caches = sorted(p.name for p in (DATA / "pg_proven").rglob("*") if p.is_file()) if (DATA / "pg_proven").exists() else []
+    caches = sorted(p.name for p in (DATA / "pg_calipers").rglob("*") if p.is_file()) if (DATA / "pg_calipers").exists() else []
     tmp = sorted(p.name for p in DATA.rglob("pgsql_tmp*") if p.is_file())
     return len(caches), len(tmp)
 
@@ -186,9 +186,9 @@ def exact(c, engine):
 
 
 def info(c, engine):
-    if engine != "proven":
+    if engine != "calipers":
         return dict(index_mb=c.execute("SELECT pg_relation_size('g_ix') >> 20").fetchone()[0])
-    fold, delta, folded = c.execute("SELECT fold, delta_bytes, folded FROM proven_index_info('g_ix'::regclass)").fetchone()
+    fold, delta, folded = c.execute("SELECT fold, delta_bytes, folded FROM calipers_index_info('g_ix'::regclass)").fetchone()
     return dict(fold=fold, unfolded_mb=(delta - folded) >> 20, index_mb=c.execute("SELECT pg_relation_size('g_ix') >> 20").fetchone()[0])
 
 
@@ -204,7 +204,7 @@ def disk(engine):
     mount()
     try:
         c = dconnect()
-        for ext in ("vector", "pg_proven", "vchord"):
+        for ext in ("vector", "pg_calipers", "vchord"):
             c.execute(f"CREATE EXTENSION IF NOT EXISTS {ext} CASCADE")
         c.close()
         c = dconnect()
@@ -262,7 +262,7 @@ def disk(engine):
                 why[re.sub(r'[0-9a-f]{6,}|\d+', 'N', err(x))[:70]] += 1
             fill(ROOM_MB)
         s = time.perf_counter() - t
-        if engine == "proven":
+        if engine == "calipers":
             time.sleep(5)
         log("limits", W.DS, step="inserts", **base, room_mb=ROOM_MB, batches=INSERTS // BATCH, failed=failed, errors="; ".join(f"{n}x {m}" for m, n in why.most_common(3)),
             s=f"{s:.1f}", rows_now=c.execute("SELECT count(*) FROM g").fetchone()[0], folds=(info(c, engine).get("fold") or 0) - (folds0 or 0),
@@ -311,25 +311,25 @@ def disk(engine):
             log("limits", W.DS, step="autovacuum", **base, round=r + 1, room_mb=ROOM_MB, free_mb=f"{free_mb():.0f}",
                 waited_s=f"{s:.0f}", autovacuums=av - av0, dead=dead, ok=av > av0 and dead == 0 and not errors,
                 errors=len(errors), error=errors[0][:160].replace("\t", " ") if errors else "",
-                masks=len(list((DATA / "pg_proven").rglob("*.mask"))) if (DATA / "pg_proven").exists() else 0,
+                masks=len(list((DATA / "pg_calipers").rglob("*.mask"))) if (DATA / "pg_calipers").exists() else 0,
                 exact_differ=exact(c, engine), **info(c, engine))
         c.execute("ALTER SYSTEM RESET autovacuum_naptime")
         c.execute("SELECT pg_reload_conf()")
 
         # room again
         fill(0)
-        if engine == "proven":
+        if engine == "calipers":
             time.sleep(61)  # (a fold worker that failed is not started again for a minute)
         with c.transaction():
             copy_rows(c, ROWS + INSERTS, ROWS + INSERTS + BATCH)
-        if engine == "proven":
+        if engine == "calipers":
             G.wait_for_folds(c)
         e = None
         try:
             c.execute("VACUUM g")
         except psycopg.Error as x:
             e = x
-        if engine == "proven":
+        if engine == "calipers":
             G.wait_for_folds(c)
         log("limits", W.DS, step="room again", **base, vacuum_ok=e is None, error=err(e), free_mb=f"{free_mb():.0f}",
             exact_differ=exact(c, engine), **info(c, engine))
@@ -454,7 +454,7 @@ def memory(engines):
 
 
 if __name__ == "__main__":
-    what, engines = sys.argv[1], sys.argv[2:] or ["proven", "vchordrq"]
+    what, engines = sys.argv[1], sys.argv[2:] or ["calipers", "vchordrq"]
     if what == "disk":
         for engine in engines:
             disk(engine)

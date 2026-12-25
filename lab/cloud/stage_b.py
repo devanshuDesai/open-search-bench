@@ -134,8 +134,8 @@ def setup():
     wait(writable, 300, "a primary that takes writes")
     with connect(RW) as c:
         c.execute("CREATE EXTENSION IF NOT EXISTS vector")
-        c.execute("CREATE EXTENSION IF NOT EXISTS pg_proven")
-        if not c.execute("SELECT to_regclass('items_proven')").fetchone()[0]:
+        c.execute("CREATE EXTENSION IF NOT EXISTS pg_calipers")
+        if not c.execute("SELECT to_regclass('items_calipers')").fetchone()[0]:
             c.execute("DROP TABLE IF EXISTS items")
             c.execute(f"CREATE TABLE items (id bigint, tenant int NOT NULL, status int NOT NULL, ver bigint NOT NULL, vver bigint NOT NULL, embedding halfvec({m['dim']}) NOT NULL)")
             t = time.time()
@@ -147,8 +147,8 @@ def setup():
             c.execute("VACUUM ANALYZE items")
             load = time.time() - t
             t = time.time()
-            c.execute("CREATE INDEX items_proven ON items USING proven (embedding halfvec_cosine_ops, tenant, status)")
-            R.emit("setup", rows=ROWS, load_s=round(load, 1), build_s=round(time.time() - t, 1), extversion=c.execute("SELECT extversion FROM pg_extension WHERE extname = 'pg_proven'").fetchone()[0])
+            c.execute("CREATE INDEX items_calipers ON items USING calipers (embedding halfvec_cosine_ops, tenant, status)")
+            R.emit("setup", rows=ROWS, load_s=round(load, 1), build_s=round(time.time() - t, 1), extversion=c.execute("SELECT extversion FROM pg_extension WHERE extname = 'pg_calipers'").fetchone()[0])
     wait(healthy, 3600, "both standbys level")
     R.emit("versions", **json.loads(H[NODES[0]].node("versions")))
     if not R.done("load_rate"):
@@ -161,7 +161,7 @@ def setup():
 def search_args():
     q = "ORDER BY embedding <=> $1 LIMIT"
     st = [(40, 10, f"SELECT id FROM items {q} 10"), (35, 10, f"SELECT id FROM items WHERE tenant = $2 {q} 10"), (15, 100, f"SELECT id FROM items {q} 100"), (10, 10, f"SELECT id FROM items WHERE status = 3 {q} 10")]
-    return ["-q", DATA / DS / "report.f32", "-D", meta()["dim"], "-z", f"{TENANTS}:{CFG['B_ZIPF']}", "-S", f"SET proven.recall = {RECALL}"] + [x for w, k, s in st for x in ("-s", f"{w}:{k}:{s}")]
+    return ["-q", DATA / DS / "report.f32", "-D", meta()["dim"], "-z", f"{TENANTS}:{CFG['B_ZIPF']}", "-S", f"SET calipers.recall = {RECALL}"] + [x for w, k, s in st for x in ("-s", f"{w}:{k}:{s}")]
 
 
 # ---------------------------------------------------------------- writers
@@ -375,13 +375,13 @@ def exact_once(dsn, qs, seed, workers=4):
                 try:
                     with c.transaction():
                         c.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
-                        for s in ("proven.recall = 1", "enable_seqscan = off", "enable_bitmapscan = off", "enable_sort = off"):
+                        for s in ("calipers.recall = 1", "enable_seqscan = off", "enable_bitmapscan = off", "enable_sort = off"):
                             c.execute("SET LOCAL " + s)
-                        if "items_proven" not in "\n".join(r[0] for r in c.execute("EXPLAIN (COSTS OFF) " + sql).fetchall()):
+                        if "items_calipers" not in "\n".join(r[0] for r in c.execute("EXPLAIN (COSTS OFF) " + sql).fetchall()):
                             out["no_index"] += 1
                             continue
                         a = c.execute(sql).fetchall()
-                        c.execute(f"SET LOCAL proven.recall = {RECALL}")
+                        c.execute(f"SET LOCAL calipers.recall = {RECALL}")
                         near = c.execute(sql).fetchall()
                         for s in ("enable_seqscan = on", "enable_sort = on", "enable_indexscan = off", f"max_parallel_workers_per_gather = {workers}"):
                             c.execute("SET LOCAL " + s)
@@ -535,7 +535,7 @@ def kill9():
 def reindex():
     t = time.time()
     with connect(RW) as c:
-        c.execute("REINDEX INDEX CONCURRENTLY items_proven")
+        c.execute("REINDEX INDEX CONCURRENTLY items_calipers")
     return f"{time.time() - t:.0f} s"
 
 
@@ -581,7 +581,7 @@ def pitr():
         wait(lambda: spare.sh(f"ls {d}/wal/{seg} 2>/dev/null || true").strip(), 300, f"{seg} on the spare")
         t = time.time()
         conf = (f"listen_addresses = '{'127.0.0.1' if LOCAL else '*'}'\nport = {port}\nunix_socket_directories = ''\nshared_buffers = {'128MB' if LOCAL else '3GB'}\nmax_connections = 300\nmax_worker_processes = 48\nmax_wal_senders = 12\n"
-                f"shared_preload_libraries = 'pg_proven'\nproven.preload = on\nhot_standby = on\njit = off\nrestore_command = 'cp {d}/wal/%f %p'\nrecovery_target_name = 'lab_{k}'\nrecovery_target_action = 'promote'\nsynchronous_standby_names = ''\nprimary_conninfo = ''\nprimary_slot_name = ''\n")
+                f"shared_preload_libraries = 'pg_calipers'\ncalipers.preload = on\nhot_standby = on\njit = off\nrestore_command = 'cp {d}/wal/%f %p'\nrecovery_target_name = 'lab_{k}'\nrecovery_target_action = 'promote'\nsynchronous_standby_names = ''\nprimary_conninfo = ''\nprimary_slot_name = ''\n")
         spare.sh(f"cat > {d}/data/postgresql.conf <<'E'\n{conf}E\n: > {d}/data/postgresql.auto.conf; touch {d}/data/recovery.signal; {HERE}/node.sh hba > {d}/data/pg_hba.conf; rm -f {d}/data/standby.signal; chown {u} {d}/data/postgresql.conf {d}/data/recovery.signal {d}/data/pg_hba.conf")
         spare.sh(f"cd /; setsid runuser -u {u} -- {bindir}/pg_ctl -D {d}/data -l {d}/server.log -w -t 5000 start > /dev/null 2>&1 9>&- < /dev/null", timeout=5400)
         dsn = f"host={spare.addr} port={port} user=bench dbname=postgres connect_timeout=5"
@@ -597,7 +597,7 @@ def pitr():
         with connect(dsn) as c:
             m = {r[0] for r in c.execute("SELECT id FROM marks").fetchall()}
             r = compare(c, held)
-            c.execute("SELECT proven_rebuild('items_proven'::regclass)")
+            c.execute("SELECT calipers_rebuild('items_calipers'::regclass)")
         ex = exact_once(dsn, np.fromfile(DATA / DS / "tune.f32", np.float32).reshape(-1, meta()["dim"])[:5], k, workers=2)
         what = f"backup {backup_s:.0f} s, restore {restore_s:.0f} s, marks {'right' if 2 * k in m and 2 * k + 1 not in m else 'WRONG'}, rows {r}, exact {ex}"
         if 2 * k not in m or 2 * k + 1 in m or r["lost"] or r["unexpected"] or r["wrong_vectors"] or ex["wrong"] or not ex["checked"]:
@@ -608,12 +608,12 @@ def pitr():
 
 
 def library(version):
-    """Another pg_proven on every node: the standbys first, then a switchover, then the old primary."""
-    v = {"new": (CFG["NEXT_VERSION"], CFG["NEXT_URL"], CFG["NEXT_SHA256_arm64"]), "old": (CFG["PROVEN_VERSION"], CFG["PROVEN_URL"], CFG["PROVEN_SHA256_arm64"])}[version]
-    deb = f"postgresql-{CFG['PGMAJOR']}-pg-proven_{v[0]}_arm64.deb"
+    """Another pg_calipers on every node: the standbys first, then a switchover, then the old primary."""
+    v = {"new": (CFG["NEXT_VERSION"], CFG["NEXT_URL"], CFG["NEXT_SHA256_arm64"]), "old": (CFG["CALIPERS_VERSION"], CFG["CALIPERS_URL"], CFG["CALIPERS_SHA256_arm64"])}[version]
+    deb = f"postgresql-{CFG['PGMAJOR']}-pg-calipers_{v[0]}_arm64.deb"
 
     def put(n):
-        H[n].sh(f"cd /lab/dl && (echo '{v[2]}  {deb}' | sha256sum -c --quiet 2>/dev/null || curl -fsSL --retry 5 -o {deb} {v[1]}/{deb}) && echo '{v[2]}  {deb}' | sha256sum -c --quiet && {HERE}/node.sh proven /lab/dl/{deb}")
+        H[n].sh(f"cd /lab/dl && (echo '{v[2]}  {deb}' | sha256sum -c --quiet 2>/dev/null || curl -fsSL --retry 5 -o {deb} {v[1]}/{deb}) && echo '{v[2]}  {deb}' | sha256sum -c --quiet && {HERE}/node.sh calipers /lab/dl/{deb}")
         s, body = rest(n, "/restart", "POST", {})
         if s != 200:
             raise RuntimeError(f"restart of {n}: {s} {body}")
@@ -625,8 +625,8 @@ def library(version):
     put(was)
     with connect(RW) as c:
         if version == "new":
-            c.execute("ALTER EXTENSION pg_proven UPDATE")
-        ext = c.execute("SELECT extversion FROM pg_extension WHERE extname = 'pg_proven'").fetchone()[0]
+            c.execute("ALTER EXTENSION pg_calipers UPDATE")
+        ext = c.execute("SELECT extversion FROM pg_extension WHERE extname = 'pg_calipers'").fetchone()[0]
         bad = c.execute("SELECT count(*) FROM pg_index WHERE NOT indisvalid").fetchone()[0]
     if bad:
         raise RuntimeError(f"{bad} invalid indexes")

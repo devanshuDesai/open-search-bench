@@ -13,7 +13,7 @@ the proxies' ports:
              every link at 20 ms one way. Rows: `multinode` with test=lossy_<multinode's test name>.
   blackhole  A primary P and its asynchronous standby S (2 ms links, no loss). S's replication link drops every packet
              in both directions (no reset: S's WAL receiver waits for wal_receiver_timeout, and its reconnects time
-             out) while a writer on P folds about 3 times a second, until P has folded at least 150 times. pg_proven's
+             out) while a writer on P folds about 3 times a second, until P has folded at least 150 times. pg_calipers's
              metapage keeps the last 128 folds' history, and a cache older than that cannot be folded forward. A
              checker runs multinode's exactness check on S throughout. After the link heals, S must catch up, hold P's
              rows, and answer exactly; P must hold every acknowledged write. Rows: `multinode` with test=blackhole_*.

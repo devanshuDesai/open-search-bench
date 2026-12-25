@@ -1,7 +1,7 @@
 """Re-embedding in place: every row's vector replaced by its vector under a new model, index kept.
 
 A team that changes embedding models can rewrite the column in place (UPDATE ... SET embedding =
-new_model(text)) and keep the index. An IVF index (proven's lists and PCA basis, VectorChord's
+new_model(text)) and keep the index. An IVF index (calipers's lists and PCA basis, VectorChord's
 centres) was trained on the old vectors; a graph (HNSW) takes each new vector as an insert.
 
 The new model here is a fixed random rotation of the space (seeded): each row's new vector is its
@@ -17,11 +17,11 @@ Rows: the first ROWS rows of writes.py's table base. Phases, for each engine:
    vectors, CHUNK rows a transaction; new queries. Truth: the exact top 10 among the column as it
    is (old and new vectors together; the old ones are rarely near a new query).
 3. "all re-embedded": the other half too, then VACUUM; new queries.
-4. proven: phase 3 after proven_calibrate on NQ other new queries.
+4. calipers: phase 3 after calipers_calibrate on NQ other new queries.
 5. "rebuilt": the index dropped and made again; new queries.
 Recall on NQ queries, times on NQ others, one client.
 
-    VECBENCH_PG=~/vecbench/pg-F python -I lab/vec/reembed.py [engine ...]   (default: proven vchordrq hnsw)
+    VECBENCH_PG=~/vecbench/pg-F python -I lab/vec/reembed.py [engine ...]   (default: calipers vchordrq hnsw)
 """
 import os, sys, time
 from pathlib import Path
@@ -89,21 +89,21 @@ def sweep(c, engine, phase, recall_q, timed_q, gt, extra, settings_list=None):
 
 def size(c, engine):
     out = dict(index_mb=c.execute("SELECT pg_relation_size('g_ix')").fetchone()[0] >> 20)
-    if engine == "proven":
-        built, name = c.execute("SELECT built_rows, cache_file FROM proven_index_info('g_ix'::regclass)").fetchone()
+    if engine == "calipers":
+        built, name = c.execute("SELECT built_rows, cache_file FROM calipers_index_info('g_ix'::regclass)").fetchone()
         out.update(built_rows=built, cache_mb=c.execute(
-            "SELECT (pg_stat_file('pg_proven/' || (SELECT oid FROM pg_database WHERE datname = current_database()) || '/' || %s)).size",
+            "SELECT (pg_stat_file('pg_calipers/' || (SELECT oid FROM pg_database WHERE datname = current_database()) || '/' || %s)).size",
             (name,)).fetchone()[0] >> 20)
     return out
 
 
 def rewrite(c, engine, ids):
-    """New vectors for the rows ids, CHUNK a transaction; then proven's folds. Wall and machine CPU seconds."""
+    """New vectors for the rows ids, CHUNK a transaction; then calipers's folds. Wall and machine CPU seconds."""
     cpu0, t = D.busy_cpu_s(), time.perf_counter()
     for a in range(0, len(ids), CHUNK):
         c.execute("UPDATE g SET embedding = r.embedding FROM reembed_new r WHERE r.id = g.id AND g.id = ANY(%s)", (ids[a:a + CHUNK].tolist(),))
     wall = time.perf_counter() - t
-    fold = G.wait_for_folds(c) if engine == "proven" else 0.0
+    fold = G.wait_for_folds(c) if engine == "calipers" else 0.0
     return dict(update_s=f"{wall:.1f}", update_cpu_s=f"{D.busy_cpu_s() - cpu0:.1f}", fold_wait_s=f"{fold:.1f}")
 
 
@@ -131,18 +131,18 @@ def run(engine, old, new, q_old, q_new):
         cpu0, t = D.busy_cpu_s(), time.perf_counter()
         c.execute("VACUUM (PARALLEL 0) g")
         extra.update(vacuum_s=f"{time.perf_counter() - t:.1f}", vacuum_cpu_s=f"{D.busy_cpu_s() - cpu0:.1f}")
-        if engine == "proven":
+        if engine == "calipers":
             extra["fold_wait_s"] = f"{float(extra['fold_wait_s']) + G.wait_for_folds(c):.1f}"
         c.execute("ANALYZE g")
         sweep(c, engine, "all re-embedded", q_new[:NQ], q_new[NQ:2 * NQ], gt_all, dict(extra, **size(c, engine)))
-        if engine == "proven":
+        if engine == "calipers":
             t = time.perf_counter()
-            table = c.execute("SELECT lists, recall, mean FROM proven_calibrate('g_ix', %s::halfvec[])",
+            table = c.execute("SELECT lists, recall, mean FROM calipers_calibrate('g_ix', %s::halfvec[])",
                               ([HalfVector(v) for v in q_new[2 * NQ:]] if len(q_new) > 2 * NQ else [HalfVector(v) for v in q_new[NQ:2 * NQ]],)).fetchall()
             sweep(c, engine, "all re-embedded, calibrated", q_new[:NQ], q_new[NQ:2 * NQ], gt_all,
                   dict(calibrate_s=f"{time.perf_counter() - t:.1f}", calibrated=" ".join(f"{p}:{r:.3f}" for p, r, _ in table)),
-                  [s for s in D.SWEEP[engine] if "proven.recall" in s[0]])
-            c.execute("SELECT proven_calibrate('g_ix', '{}'::halfvec[])")
+                  [s for s in D.SWEEP[engine] if "calipers.recall" in s[0]])
+            c.execute("SELECT calipers_calibrate('g_ix', '{}'::halfvec[])")
         t = time.perf_counter()
         c.execute("DROP INDEX g_ix")
         c.execute(f"CREATE INDEX g_ix ON g USING {using}")
@@ -170,7 +170,7 @@ if __name__ == "__main__":
             with c.cursor().copy("COPY reembed_new (id, embedding) FROM STDIN WITH (FORMAT BINARY)") as cp:
                 cp.write(b"PGCOPY\n\xff\r\n\x00" + bytes(8) + buf.tobytes() + b"\xff\xff")
             c.execute("VACUUM ANALYZE reembed_new")
-        for engine in sys.argv[1:] or ["proven", "vchordrq", "hnsw"]:
+        for engine in sys.argv[1:] or ["calipers", "vchordrq", "hnsw"]:
             run(engine, old, new, q_old, q_new)
         with W.connect() as c:
             c.execute("DROP TABLE reembed_new")
