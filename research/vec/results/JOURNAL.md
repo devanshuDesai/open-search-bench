@@ -15209,5 +15209,7 @@ Other shapes (`lab/vec/shapes.py`), both libraries on one index with the int16 c
 - `docs/switch.md`'s SQL on 18 and 17 (29 checks each), and the migration tool from Qdrant, from the Pinecone stand-in and from the OpenSearch stand-in.
 - W2 of once.py kills workers inside their folds. Folds now end in some 130 ms, so its kills came too late and the test failed ("0 stopped in their folds"). It now kills within 25 ms of the start.
 - The kernel's own tests: 147 passed; Miri and AddressSanitizer passed on GitHub.
+- The branch as a user gets it (a fresh clone, the README's install): 28 checks of 7 tests of once.py passed, `pg_upgrade` and the update from 0.2.0 among them. GitHub built the packages for Postgres 17 and 18 on x86-64 and ARM, installed
+  each on Debian 12 and 13, and searched with it.
 
 Not run: the whole suite with pgvector 1.0.0; the soak and the power cuts (P107) on this build; the 2 MB pages on another file system than ext4 or another kernel than 6.18; and none of this on ARM.
