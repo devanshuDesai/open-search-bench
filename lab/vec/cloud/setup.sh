@@ -31,7 +31,7 @@ SCALE="https://github.com/timescale/pgvectorscale.git 3ae6fccff8fe451f55825752e4
 # calipers and its Postgres extension, in their own repositories: the first commits with these names, which this lab's scripts use
 # (the numbers of REPORT.md are of the commits it names, when they were proven and pg_proven)
 CALIPERS="https://github.com/devanshuDesai/proven.git b60eb584f63af8e8e2d7650cdfe496cc1b3d40ac"
-PG_CALIPERS="https://github.com/devanshuDesai/pg_proven.git 0d4a29aecc43ac760ff081cdb30fe8a1bb730e9d"
+PG_CALIPERS="https://github.com/devanshuDesai/pg_proven.git 466fb588da1224fd82337be62a7ca194002c5d84"
 
 # set -e does not stop at a failed command inside "a && b" or "a || b" unless it is the last one:
 # so each step that must not fail stands on its own line.

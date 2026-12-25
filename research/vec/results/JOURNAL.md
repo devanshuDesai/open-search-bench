@@ -15216,11 +15216,12 @@ Not run: the whole suite with pgvector 1.0.0; the soak and the power cuts (P107)
 
 ## P162. The new name: proven is calipers, pg_proven is pg_calipers (2026-12-25)
 
-The kernel's crate `proven` is now `calipers` (b60eb58) and the extension pg_proven is now pg_calipers, from version 0.4.0. The code, the scripts of `lab/` and
+The kernel's crate `proven` is now `calipers` (b60eb58) and the extension pg_proven is now pg_calipers, from version 0.5.0. (pg_proven 0.4.0 was published on the same day; 0.5.0 is its code
+under the new name.) The code, the scripts of `lab/` and
 REPORT.md have the new names. This journal up to P161, `log.tsv`, the notes and the reviews keep the old ones; `lab/vec/pagemodel.py` and `lab/vec/paired.py`
 read both. The marks in the files (`PROVEN04` to `PROVEN10`, `PGPROVN4` and `PGPROVN5`) did not change.
 
-**The files are the same.** One index (20,000 rows of `halfvec(384)`, one build thread) built by pg_proven 0.4.0, by pg_calipers 0.4.0, and by pg_proven again. The two
+**The files are the same.** One index (20,000 rows of `halfvec(384)`, one build thread) built by pg_proven 0.4.0, by pg_calipers, and by pg_proven again. The two
 cache files have 13,563,968 bytes, and 16 of them differ: the build's random id and the check over it. Two builds by pg_proven differ in the same 16 places. In the
 relation the same 21 of 141 pages differ in both pairs.
 
@@ -15229,7 +15230,7 @@ relation the same 21 of 141 pages differ in both pairs.
 step 80 exact searches, half of them under a filter, gave the rows of a sequential scan, and each plan used the index it should. The shorter way (`DROP EXTENSION
 pg_proven CASCADE`, then the new index) passed too. Without pg_proven, Postgres accepts `SET proven.recall` with no error, and it does nothing: the README warns of it.
 
-**Tests of pg_calipers 0d4a29a** (kernel b60eb58, whose own 147 tests pass, as do Miri and AddressSanitizer on GitHub).
+**Tests of pg_calipers 0d4a29a**, which still had the version number 0.4.0 (kernel b60eb58, whose own 147 tests pass, as do Miri and AddressSanitizer on GitHub).
 - `tests/once.py`, whole, on 18.7 (361 checks) and 17.12 (360; X68 skipped): none fail. P161's run had 366 and 360. The difference is the tests that began from pg_proven 0.2.0 or 0.3.1, whose update
   scripts are gone. In the first run three tests failed on both, for reasons in the tests and their setup: X73 cut an error message before the word it looked for, X88 compared a list in the
   order of the names, and X92's server did not have pg_calipers yet.
@@ -15241,7 +15242,10 @@ pg_proven CASCADE`, then the new index) passed too. Without pg_proven, Postgres 
   random vectors from a 3 GB file, which was not in memory.)
 - GitHub built the packages for 17 and 18 on x86-64 and ARM, and installed each on Debian 12 and 13.
 
+**466fb58 has the version number 0.5.0.** On it: `from_proven.py` from the published packages of pg_proven 0.4.0 (whose nine checksums match) on 18 and 17, the 8 tests of
+once.py that depend on the version or on an install (15 checks each on 18 and 17), and check.sql on 18. All pass.
+
 Not run: the timings of this journal under the new name. The two libraries build the same files and gave the same fuzzer results, so we expect the same times.
 
-`lab/cloud` now names 0.4.0, with its checksums left empty until that release is out: a machine's setup stops there. `lab/vec/cloud/setup.sh` pins the first commits with the new names.
+`lab/cloud` now names 0.5.0, with its checksums left empty until that release is out: a machine's setup stops there. `lab/vec/cloud/setup.sh` pins the first commits with the new names.
 The kernel's lab did not build on x86 since the f16 and int16 bases came in (three binaries lacked their fields); it does again, without `veclab`, which uses ARM instructions.
