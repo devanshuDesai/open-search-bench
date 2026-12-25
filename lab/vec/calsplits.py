@@ -1,24 +1,24 @@
-"""How often a proven_calibrate table misses its target on queries it was not measured on.
+"""How often a calipers_calibrate table misses its target on queries it was not measured on.
 
 drift.py calibrated once, on one sample of 500 queries, and checked one held-out set of 500. This
 measures, for each of drift.py's three phases (side A only; side B loaded into side A's index;
 rebuilt on both sides), every query's share of its true 10 nearest at each list count of the build's
-table: the exact search (proven.recall = 1) and then each count, searched as proven_calibrate and
-proven.recall search it (proven.probes = count, proven.tail 0.5, proven.hedge 0.4). With that
-matrix the rest is arithmetic, done here as pg_proven does it:
+table: the exact search (calipers.recall = 1) and then each count, searched as calipers_calibrate and
+calipers.recall search it (calipers.probes = count, calipers.tail 0.5, calipers.hedge 0.4). With that
+matrix the rest is arithmetic, done here as pg_calipers does it:
 
-- proven_calibrate on a sample stores, for each count, the mean share less two standard errors
-  (and, since pg_proven 71b3ea6, 1.5 |skewness| / sqrt(n) more where the shares are skewed to the
+- calipers_calibrate on a sample stores, for each count, the mean share less two standard errors
+  (and, since pg_calipers 71b3ea6, 1.5 |skewness| / sqrt(n) more where the shares are skewed to the
   low side; SKEW=0 gives the earlier margin), or the Wilson lower bound (z = 2) of the share of all
   the true nearest found, if lower;
-- proven.recall picks the first count whose stored share reaches the target (none: every list,
+- calipers.recall picks the first count whose stored share reaches the target (none: every list,
   which is exact);
 - the held-out queries then find their mean share at that count.
 
 So SPLITS random splits of the 1,000 queries cost no more searches than one.
 
-Phase 2 studies an index that keeps its side-A lists, so proven.reindex_growth is 0 (ALTER SYSTEM)
-for it: since pg_proven 347dfe5 the default rebuilds the index while side B loads, as side B's rows
+Phase 2 studies an index that keeps its side-A lists, so calipers.reindex_growth is 0 (ALTER SYSTEM)
+for it: since pg_calipers 347dfe5 the default rebuilds the index while side B loads, as side B's rows
 go to lists several times as long as the build's (twice in one run: at 593k and 800k rows held).
 The setting is reset afterwards. Reported, for each
 phase and sample size: how often the held-out set's mean misses the target, overall and for its
@@ -26,8 +26,8 @@ side-B queries alone; the same for the plain mean (the first version) and the bu
 sample of side-A queries alone applied to side-B queries (a stale sample); and the phase-1 table
 kept through the phase-2 load. Each miss rate is logged beside the rate a bound sitting exactly
 on the target would give by sampling alone (miss_if_bound_on_target: 0.029, 0.037 and 0.079 for
-samples of 100, 200 and 500 of 1,000), and every rate is for splits of this one pool of 1,000. One check runs proven_calibrate itself on one split and sweeps
-proven.recall on the held-out queries, to see that the arithmetic matches the extension.
+samples of 100, 200 and 500 of 1,000), and every rate is for splits of this one pool of 1,000. One check runs calipers_calibrate itself on one split and sweeps
+calipers.recall on the held-out queries, to see that the arithmetic matches the extension.
 
     VECBENCH_PG=~/vecbench/pg-F BULK_REUSE=1 WRITES_BASE=800000 python -I lab/vec/calsplits.py
         (BULK_REUSE=1 keeps writes.py's cluster; without it the cluster is made again)
@@ -44,7 +44,7 @@ from pgvector import HalfVector
 
 SPLITS = int(os.environ.get("SPLITS", "1000"))
 SIZES = [int(x) for x in os.environ.get("SIZES", "100,200,500").split(",")]
-SKEW = os.environ.get("SKEW", "1") == "1"  # 0: the margin of pg_proven 347dfe5 and before (two standard errors)
+SKEW = os.environ.get("SKEW", "1") == "1"  # 0: the margin of pg_calipers 347dfe5 and before (two standard errors)
 TARGETS = (0.9, 0.95, 0.99)
 K = 10
 ds = G.ds
@@ -55,16 +55,16 @@ def shares(c, counts):
     cur = c.cursor(binary=True)
     c.execute("RESET ALL")
     c.execute("SET enable_seqscan = off")
-    c.execute("SET proven.tail = 0.5")
-    c.execute("SET proven.hedge = 0.4")
+    c.execute("SET calipers.tail = 0.5")
+    c.execute("SET calipers.hedge = 0.4")
     out = np.zeros((ds.nq, len(counts)))
     for qi, v in enumerate(ds.queries):
         v = HalfVector(v)
-        c.execute("SET proven.probes = 0")
-        c.execute("SET proven.recall = 1")
+        c.execute("SET calipers.probes = 0")
+        c.execute("SET calipers.recall = 1")
         truth = {r[0] for r in cur.execute(G.SQL, (v,)).fetchall()}
         for ci, p in enumerate(counts):
-            c.execute(f"SET proven.probes = {p}")
+            c.execute(f"SET calipers.probes = {p}")
             got = {r[0] for r in cur.execute(G.SQL, (v,)).fetchall()}
             out[qi, ci] = len(got & truth) / len(truth)
     c.execute("RESET ALL")
@@ -72,7 +72,7 @@ def shares(c, counts):
 
 
 def bounds(s, wilson=True, margin=True):
-    """What proven_calibrate stores for a sample's shares s (queries, counts)."""
+    """What calipers_calibrate stores for a sample's shares s (queries, counts)."""
     n = len(s)
     p = np.minimum(1, s.mean(0))
     if not margin:
@@ -80,7 +80,7 @@ def bounds(s, wilson=True, margin=True):
     se = np.sqrt(np.maximum(0, s.var(0, ddof=1)) / n) if n > 1 else np.full(s.shape[1], 0.5)
     mult = 2.0
     if SKEW:
-        # (pg_proven 71b3ea6 and after: 1.5 |skewness| / sqrt(n) more standard errors where the shares
+        # (pg_calipers 71b3ea6 and after: 1.5 |skewness| / sqrt(n) more standard errors where the shares
         # are skewed to the low side, the skewness from the first three raw moments, as it computes them)
         x, x2, x3 = s.mean(0), (s * s).mean(0), (s ** 3).mean(0)
         v = x2 - x * x
@@ -103,7 +103,7 @@ def exact_bound_miss(n, total):
 
 
 def pick(table, target):
-    """The column proven.recall searches for a target: the first count that reached it; -1: every list."""
+    """The column calipers.recall searches for a target: the first count that reached it; -1: every list."""
     hit = np.nonzero(table >= target)[0]
     return int(hit[0]) if len(hit) else -1
 
@@ -171,11 +171,11 @@ def study(phase, s, on_b, counts, built, rng, kept=None):
 
 
 def check(c, s, counts, rng):
-    """proven_calibrate on one sample of 500, then proven.recall on the other 500: the extension's own
+    """calipers_calibrate on one sample of 500, then calipers.recall on the other 500: the extension's own
     table and search, against this arithmetic."""
     perm = rng.permutation(ds.nq)
     cal, held = perm[:500], perm[500:]
-    rows = c.execute("SELECT lists, recall FROM proven_calibrate('g_ix', %s::halfvec[])", ([HalfVector(v) for v in ds.queries[cal]],)).fetchall()
+    rows = c.execute("SELECT lists, recall FROM calipers_calibrate('g_ix', %s::halfvec[])", ([HalfVector(v) for v in ds.queries[cal]],)).fetchall()
     theirs = np.array([r for _, r in rows])
     ours = bounds(s[cal])
     assert [p for p, _ in rows] == list(counts), (rows, counts)
@@ -184,20 +184,20 @@ def check(c, s, counts, rng):
     for t in TARGETS:
         c.execute("RESET ALL")
         c.execute("SET enable_seqscan = off")
-        c.execute(f"SET proven.recall = {t}")
+        c.execute(f"SET calipers.recall = {t}")
         got = []
         for qi in held:
             v = HalfVector(ds.queries[qi])
-            c.execute("SET proven.recall = 1")
+            c.execute("SET calipers.recall = 1")
             truth = {r[0] for r in cur.execute(G.SQL, (v,)).fetchall()}
-            c.execute(f"SET proven.recall = {t}")
+            c.execute(f"SET calipers.recall = {t}")
             got.append(len({r[0] for r in cur.execute(G.SQL, (v,)).fetchall()} & truth) / len(truth))
         out.append((t, float(np.mean(got)), found(s[held], pick(ours, t))))
-    c.execute("SELECT proven_calibrate('g_ix', '{}'::halfvec[])")
+    c.execute("SELECT calipers_calibrate('g_ix', '{}'::halfvec[])")
     c.execute("RESET ALL")
     log("calsplits", W.DS, build=W.LABEL, phase="check", stored_max_diff=f"{np.abs(theirs - ours).max():.2e}",
         **{f"found_{t}": f"{a:.4f}/{b:.4f}" for t, a, b in out})
-    print("check: stored tables differ by at most %.2e; proven.recall found / arithmetic:" % np.abs(theirs - ours).max(),
+    print("check: stored tables differ by at most %.2e; calipers.recall found / arithmetic:" % np.abs(theirs - ours).max(),
           " ".join(f"{t}: {a:.4f}/{b:.4f}" for t, a, b in out), flush=True)
 
 
@@ -220,10 +220,10 @@ def main():
             c.execute("ALTER TABLE g SET (autovacuum_enabled = off)")
             c.execute("INSERT INTO g SELECT b.* FROM base b JOIN drift_rank d USING (id) WHERE d.r < %s ORDER BY id", (D.FROM,))
             c.execute("VACUUM ANALYZE g")
-            c.execute(f"CREATE INDEX g_ix ON g USING {D.ENGINES['proven'][0]}")
+            c.execute(f"CREATE INDEX g_ix ON g USING {D.ENGINES['calipers'][0]}")
 
             def phase(name, kept=None, same_counts=None):
-                built = dict(c.execute("SELECT lists, recall FROM proven_recall('g_ix'::regclass)").fetchall())
+                built = dict(c.execute("SELECT lists, recall FROM calipers_recall('g_ix'::regclass)").fetchall())
                 counts = sorted(built)
                 # (a table kept through the load is only comparable if the index was not built again)
                 assert same_counts is None or counts == same_counts, (same_counts, counts)
@@ -236,7 +236,7 @@ def main():
 
             s1, counts1 = phase("side A only")
             check(c, s1, counts1, rng)
-            c.execute("ALTER SYSTEM SET proven.reindex_growth = 0")
+            c.execute("ALTER SYSTEM SET calipers.reindex_growth = 0")
             c.execute("SELECT pg_reload_conf()")
             for lo in range(D.FROM, W.BASE, G.CHUNK):
                 c.execute("INSERT INTO g SELECT b.* FROM base b JOIN drift_rank d USING (id) WHERE d.r >= %s AND d.r < %s ORDER BY d.r",
@@ -246,10 +246,10 @@ def main():
             c.execute("ANALYZE g")
             G.wait_for_folds(c)
             phase("side B loaded", kept=s1, same_counts=counts1)
-            c.execute("ALTER SYSTEM RESET proven.reindex_growth")
+            c.execute("ALTER SYSTEM RESET calipers.reindex_growth")
             c.execute("SELECT pg_reload_conf()")
             c.execute("DROP INDEX g_ix")
-            c.execute(f"CREATE INDEX g_ix ON g USING {D.ENGINES['proven'][0]}")
+            c.execute(f"CREATE INDEX g_ix ON g USING {D.ENGINES['calipers'][0]}")
             phase("rebuilt on both sides")
             c.execute("DROP TABLE g")
             c.execute("CHECKPOINT")

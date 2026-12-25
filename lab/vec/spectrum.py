@@ -1,6 +1,6 @@
 """How much of each data set's variance lies in a few directions (JOURNAL, flat spectrum).
 
-proven reads short codes of the leading directions of the rows' covariance first, so it gains most
+calipers reads short codes of the leading directions of the rows' covariance first, so it gains most
 where a few directions hold most of the variance. flat.sh compared it with HNSW on Cohere 500k as
 it is, whitened halfway, and whitened in full (every direction the same variance). This script puts
 the other data sets on the same scale, so a reader can see where theirs falls:

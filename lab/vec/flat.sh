@@ -1,7 +1,7 @@
 #!/bin/bash
 # Flat spectrum (round 15): the first 500,000 rows of Cohere 1M as they are (cohere-500k), half whitened
 # (cohere-500k-half, whiten.py --alpha 0.5) and whitened (cohere-500k-white), each with pgbench.py's settings for
-# proven (probes up to every list) and a sequential scan, HNSW at m 16 (ef_construction 200) and at m 32 (400), and
+# calipers (probes up to every list) and a sequential scan, HNSW at m 16 (ef_construction 200) and at m 32 (400), and
 # VectorChord with its probes taken on to every one of its 2,000 lists (vchordrq_deep), on pg-fold.
 # One table and one index at a time, the whitened set first (whiten.py makes the plain set's ground truth with it),
 # and a whitened set's base.f32 removed after its run (whiten.py makes it again, bit for bit): the disk holds about 8 GB.
@@ -16,7 +16,7 @@ say() { echo "$(date +%H:%M:%S) $*" | tee -a $L; }
 free_gb() { df --output=avail -BG / | tail -1 | tr -dc 0-9; }
 need() { [ "$(free_gb)" -ge "$1" ] || { say "only $(free_gb) GB free, need $1: stop"; exit 1; }; }
 sql() { lab/vec/pg.sh psql -XAtq -c "$1"; }
-export RUN_LABEL=toast$(md5sum < $VECBENCH_PG/18.7/lib/postgresql/pg_proven.so | cut -c1-8)
+export RUN_LABEL=toast$(md5sum < $VECBENCH_PG/18.7/lib/postgresql/pg_calipers.so | cut -c1-8)
 pgrep -f "pg-fold/18.7/bin/[p]ostgres|pg-sb/18.7/bin/[p]ostgres|qdrant-v1.20.3/[q]drant" >/dev/null && { say "a server runs: stop"; exit 1; }
 cleanup() {
   for t in cohere_500k cohere_500k_half cohere_500k_white; do sql "DROP TABLE IF EXISTS $t" >/dev/null 2>&1; done
@@ -39,10 +39,10 @@ for spec in "cohere-500k-white:--alpha 1" "cohere-500k:" "cohere-500k-half:--alp
   say "load $ds"
   $B $PY lab/vec/pgbench.py load $ds >> $L 2>&1 9>&- || { say "load failed"; exit 1; }
   sql "CHECKPOINT"
-  for e in proven hnsw hnsw32 vchordrq_deep; do
+  for e in calipers hnsw hnsw32 vchordrq_deep; do
     need 3
     say "$ds $e"
-    $B $PY lab/vec/pgbench.py run $ds $e $([ $e = proven ] && echo seqscan) --nq $NQ >> $L 2>&1 9>&- || say "$ds $e failed"
+    $B $PY lab/vec/pgbench.py run $ds $e $([ $e = calipers ] && echo seqscan) --nq $NQ >> $L 2>&1 9>&- || say "$ds $e failed"
     sql "DROP INDEX IF EXISTS ${t}_$e" && sql "CHECKPOINT"
   done
   sql "DROP TABLE $t" && sql "CHECKPOINT"

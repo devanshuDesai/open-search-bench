@@ -13,8 +13,8 @@ indexes. The policy, for a role that does not own the table, in three forms:
   exists   EXISTS (SELECT 1 FROM rls_member m WHERE m.tenant = cohere_1m_s.tenant AND m.member = current_user)
 `setting` and `any` give the planner a value it can hand to an index as a condition; `in` and
 `exists` are subqueries, which the planner keeps as filters above the scan (a policy runs before
-the query's own quals, so it cannot become a join) and estimates to keep half the rows. pg_proven
-(proven.rewrite_policies, on by default) rewrites both as the `any` form when a proven index holds
+the query's own quals, so it cannot become a join) and estimates to keep half the rows. pg_calipers
+(calipers.rewrite_policies, on by default) rewrites both as the `any` form when a calipers index holds
 the column; HNSW and VectorChord get them as written. The membership table is analyzed, as
 autovacuum would.
 Tenants 10 (1.3% of the rows), 100 (0.1%) and 1000 (86 rows). Each query: the 10 nearest rows of
@@ -25,7 +25,7 @@ The roles, policies and membership rows are made in a transaction that is rolled
 other engines' indexes hidden as skewfilters.py hides them. One untimed pass, then the median of
 three timed passes.
 
-    python -I lab/vec/rls.py [engine ...]   (default: proven hnsw vchordrq; the scorecard cluster)
+    python -I lab/vec/rls.py [engine ...]   (default: calipers hnsw vchordrq; the scorecard cluster)
 """
 import sys, time
 from pathlib import Path
@@ -47,7 +47,7 @@ POLICIES = {
 }
 TENANTS = [(10, "tenant 10 (1.3%)"), (100, "tenant 100 (0.1%)"), (1000, "tenant 1000 (86 rows)")]
 SETTINGS = {
-    "proven": [("exact", [])] + [(f"recall={r}", [f"SET proven.recall = {r}"]) for r in (0.9, 0.99)],
+    "calipers": [("exact", [])] + [(f"recall={r}", [f"SET calipers.recall = {r}"]) for r in (0.9, 0.99)],
     "hnsw": [(f"ef_search={e},max_scan={m}", [f"SET hnsw.ef_search = {e}", "SET hnsw.iterative_scan = relaxed_order", f"SET hnsw.max_scan_tuples = {m}"])
              for e, m in ((40, 20000), (200, 20000))],
     "vchordrq": [(f"probes={p},prefilter", [f"SET vchordrq.probes = '{p}'", "SET vchordrq.epsilon = 1.9", "SET vchordrq.prefilter = on"]) for p in (20, 80)],
@@ -68,7 +68,7 @@ def run(ds, engines, nq=100):
                         c.execute(f"DROP INDEX {other}")
                 c.execute("CREATE EXTENSION IF NOT EXISTS pg_prewarm")
                 for name in S.READS[e]:
-                    c.execute(f"SELECT {'proven_prewarm' if e == 'proven' else 'pg_prewarm'}('{name}'::regclass)")
+                    c.execute(f"SELECT {'calipers_prewarm' if e == 'calipers' else 'pg_prewarm'}('{name}'::regclass)")
                 c.execute(f"SELECT pg_prewarm('{T}'::regclass)")
                 c.execute("CREATE TABLE rls_member (member name, tenant int)")
                 c.execute(f"ALTER TABLE {T} ENABLE ROW LEVEL SECURITY")
@@ -127,4 +127,4 @@ def run(ds, engines, nq=100):
 
 
 if __name__ == "__main__":
-    run(Dataset("cohere-1m"), sys.argv[1:] or ["proven", "hnsw", "vchordrq"])
+    run(Dataset("cohere-1m"), sys.argv[1:] or ["calipers", "hnsw", "vchordrq"])

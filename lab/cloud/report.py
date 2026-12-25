@@ -39,7 +39,7 @@ def table(head, rows):
 
 
 # ---------------------------------------------------------------- stage a
-FAMILY = {"proven": "proven", "proven_sqrt": "proven", "hnsw_16_64": "hnsw", "hnsw_16_200": "hnsw", "hnsw_32_400": "hnsw", "hnsw1_16_200": "hnsw"}
+FAMILY = {"calipers": "calipers", "calipers_sqrt": "calipers", "hnsw_16_64": "hnsw", "hnsw_16_200": "hnsw", "hnsw_32_400": "hnsw", "hnsw1_16_200": "hnsw"}
 
 
 def cells(rows):
@@ -93,12 +93,12 @@ def stage_a(rows):
 
             ok = lambda e: es.get(e, {}).get("capacity") and es[e]["capacity"]["recall"] >= t
             best = lambda fam: max((e for e in es if FAMILY.get(e) == fam and es[e].get("capacity")), key=lambda e: es[e]["capacity"]["qps"], default=None)
-            p, b, where = max((e for e in es if FAMILY.get(e) == "proven" and ok(e)), key=lambda e: es[e]["capacity"]["qps"], default=None), best("hnsw"), f"{h} {d} {m} at {t}"
+            p, b, where = max((e for e in es if FAMILY.get(e) == "calipers" and ok(e)), key=lambda e: es[e]["capacity"]["qps"], default=None), best("hnsw"), f"{h} {d} {m} at {t}"
             missed = [e for (hh, dd, e, tt), r in tuned.items() if (hh, dd, tt) == (h, d, t) and r["setting"] is None]
             if t in c["targets"]:
                 if not p:
-                    any_p = best("proven")
-                    check("a", f"proven reaches the recall, {where}", False if any_p or any(FAMILY.get(e) == "proven" for e in missed) else None, f"measured {es[any_p]['capacity']['recall']:.4f}" if any_p else "")
+                    any_p = best("calipers")
+                    check("a", f"calipers reaches the recall, {where}", False if any_p or any(FAMILY.get(e) == "calipers" for e in missed) else None, f"measured {es[any_p]['capacity']['recall']:.4f}" if any_p else "")
                 elif not b and not any(FAMILY.get(e) == "hnsw" for e in missed):
                     check("a", f"q/s against the best HNSW, {where}", None, "no HNSW result")
                 elif not b:
@@ -111,7 +111,7 @@ def stage_a(rows):
                         for f in c["latency_no_worse"]:
                             u, v = P.get(k, {}).get(f), B.get(k, {}).get(f)
                             check("a", f"{f[:3]} no worse, {k}, {where}", None if u is None or v is None else u <= v, f"{num(u)} against {num(v)} ms")
-            if p:  # every engine that beats the judged proven build at anything, HNSW and the other proven build too
+            if p:  # every engine that beats the judged calipers build at anything, HNSW and the other calipers build too
                 for e in es:
                     if e == p or not es[e].get("capacity"):
                         continue
@@ -127,11 +127,11 @@ def stage_a(rows):
                         notes.append(f"{where}, {e}, {k}: {x['unserved']} queries were not answered in time (their wait so far is in the percentiles)")
     for a in [r for r in rows if r["kind"] == "asked"]:
         if a["recall"] < a["target"]:
-            notes.append(f"{a['host']} {a['dataset']}: {a['engine']} with proven.recall = {a['target']} and no tuning found {a['recall']:.4f}")
+            notes.append(f"{a['host']} {a['dataset']}: {a['engine']} with calipers.recall = {a['target']} and no tuning found {a['recall']:.4f}")
     for a in [r for r in rows if r["kind"] == "official"]:
         if a["recall"] < a["target"]:
             notes.append(f"{a['host']} {a['dataset']}: {a['engine']} tuned for {a['target']} found {a['recall']:.4f} on the data set's own queries alone")
-    print("Stage a, losses of proven" + ("" if losses else ": none"))
+    print("Stage a, losses of calipers" + ("" if losses else ": none"))
     for where, p, e, lost, why in losses:
         print(f"  {where}: {p} loses to {e}{why}: " + "; ".join(lost))
     print()
@@ -204,22 +204,22 @@ def stage_c(rows):
     big = lambda ok: ok if ok is None or n is None or n >= c["min_rows"] else f"{n / 1e6:g}M rows"
     vm = any(r.get("size") == "vm" for r in rows)
     for t in c["targets"]:
-        x = [r for (w, e, tt, k), r in m.items() if (w, e, tt) == ("big", "proven", t)]
-        miss = any(r["kind"] == "tuned" and r["setting"] is None and r["where"] == "big" and r["engine"] == "proven" and r["target"] == t for r in rows)
+        x = [r for (w, e, tt, k), r in m.items() if (w, e, tt) == ("big", "calipers", t)]
+        miss = any(r["kind"] == "tuned" and r["setting"] is None and r["where"] == "big" and r["engine"] == "calipers" and r["target"] == t for r in rows)
         check("c", f"100M rows on one machine hold recall {t}", False if miss or x and min(r["recall"] for r in x) < t else big(True if x else None), f"least {min(r['recall'] for r in x):.4f}" if x else "")
     for k in c["p95_at"]:
-        r = m.get(("big", "proven", 0.95, k))
+        r = m.get(("big", "calipers", 0.95, k))
         check("c", f"p95 at 0.95, {k}", big(r["p95_ms"] < c["p95_ms_at_095"] if r else None), f"{num(r['p95_ms'])} ms, wants under {c['p95_ms_at_095']}" if r else "")
     for t in c["targets"]:
-        a, b = m.get(("four", "proven", t, "capacity")), m.get(("big", "proven", t, "capacity"))
+        a, b = m.get(("four", "calipers", t, "capacity")), m.get(("big", "calipers", t, "capacity"))
         ok = a and b and a["recall"] >= t and b["recall"] >= t
         check("c", f"four machines against one at {t}", (ONE if vm else big(ok and a["qps"] / b["qps"] >= c["min_shard_ratio"])) if a and b else None, ("the shards share its cores, so this shows no scaling: " if vm else "") + f"{num(a['qps'])} / {num(b['qps'])} = {a['qps'] / b['qps']:.2f}, wants {c['min_shard_ratio']}" if a and b else "")
     for (w, e, t, k), r in m.items():
-        p = m.get((w, "proven", t, k))
-        if e != "proven" and p:
+        p = m.get((w, "calipers", t, k))
+        if e != "calipers" and p:
             lost = [f"{f} {num(p[f])} against {num(r[f])}" for f in ("p50_ms", "p95_ms", "p99_ms") if p.get(f) and r.get(f) and p[f] > r[f]] + ([f"q/s {num(p['qps'])} against {num(r['qps'])}"] if k == "capacity" and p["qps"] < r["qps"] else [])
             if lost:
-                print(f"  loss: {w} at {t}, {k}: proven to {e}: " + "; ".join(lost))
+                print(f"  loss: {w} at {t}, {k}: calipers to {e}: " + "; ".join(lost))
     print()
 
 

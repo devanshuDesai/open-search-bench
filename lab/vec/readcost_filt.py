@@ -1,6 +1,6 @@
 """Read checks under filters: what checking the filter columns' values costs a filtered search.
 
-The same two indexes as readcost.py (<table>_proven_rc0 WITH (read_checks = false), and _rc1
+The same two indexes as readcost.py (<table>_calipers_rc0 WITH (read_checks = false), and _rc1
 with read checks; filter columns (id % 100) and (id % 10)), built by readcost.py's `build` if
 they are missing. Each query keeps one row in 100 or one in 10, by a value drawn at random for
 each query (seeded, the same for both indexes). A backend keeps the bits of its 8 latest sets of
@@ -26,8 +26,8 @@ import pgbench
 import readcost
 from common import Dataset, log, recall
 
-APPROX = ["SET LOCAL proven.probes = 0", "SET LOCAL proven.recall = 0.95"]
-EXACT = ["SET LOCAL proven.probes = 0", "SET LOCAL proven.recall = 1"]
+APPROX = ["SET LOCAL calipers.probes = 0", "SET LOCAL calipers.recall = 0.95"]
+EXACT = ["SET LOCAL calipers.probes = 0", "SET LOCAL calipers.recall = 1"]
 
 
 def truth(ds, Q, keep, values, k=10):
@@ -45,7 +45,7 @@ def run(c, ds, own, sql, settings, Q, values):
     with c.transaction(force_rollback=True):
         for other in readcost.others(c, ds, own):
             c.execute(f"DROP INDEX {other}")
-        c.execute(f"SELECT proven_prewarm('{own}'::regclass)")
+        c.execute(f"SELECT calipers_prewarm('{own}'::regclass)")
         c.execute("SET LOCAL enable_seqscan = off")
         for s in settings:
             c.execute(s)
@@ -70,7 +70,7 @@ def main():
     ap.add_argument("--pair", default="rc0,rc1", help="the two indexes; the first runs first in each block (A in A B B A)")
     a = ap.parse_args()
     pair = a.pair.split(",")
-    assert len(pair) == 2 and all(k in readcost.KINDS or k == "proven" for k in pair), a.pair
+    assert len(pair) == 2 and all(k in readcost.KINDS or k == "calipers" for k in pair), a.pair
     ds = Dataset(a.dataset)
     rng = np.random.default_rng(84)
     cases = []
@@ -80,9 +80,9 @@ def main():
         cases.append((keep, label, settings, Q, values, truth(ds, Q, keep, values)))
     with psycopg.connect(pgbench.DSN, autocommit=True) as c:
         register_vector(c)
-        names = {k: f"{pgbench.table(ds)}_proven" if k == "proven" else readcost.build(c, ds, k) for k in pair}
+        names = {k: f"{pgbench.table(ds)}_calipers" if k == "calipers" else readcost.build(c, ds, k) for k in pair}
         for k, name in names.items():
-            c.execute(f"SELECT proven_prewarm('{name}'::regclass)")
+            c.execute(f"SELECT calipers_prewarm('{name}'::regclass)")
             log("readcost_cache", ds.name, index=k, magic=readcost.magic(c, name))
         for keep, label, settings, Q, values, gt in cases:
             sql = f"SELECT id FROM {pgbench.table(ds)} WHERE {pgbench.col(keep).replace('%', '%%')} = %s ORDER BY embedding <=> %s LIMIT 10"

@@ -1,11 +1,11 @@
-"""What a rebuild costs the queries that run meanwhile: proven's automatic rebuild against a REINDEX by hand.
+"""What a rebuild costs the queries that run meanwhile: calipers's automatic rebuild against a REINDEX by hand.
 
-On writes.py's cluster (table base, Cohere's first 800,000 rows): table r holds the first FROM rows, its proven index is
-built, and the other rows are loaded with proven.reindex_growth = 0, so the index has outgrown its lists 800000/FROM
-times. Then CLIENTS sessions query it without a pause (proven.recall = RECALL, LIMIT 10), each query's time kept, while:
+On writes.py's cluster (table base, Cohere's first 800,000 rows): table r holds the first FROM rows, its calipers index is
+built, and the other rows are loaded with calipers.reindex_growth = 0, so the index has outgrown its lists 800000/FROM
+times. Then CLIENTS sessions query it without a pause (calipers.recall = RECALL, LIMIT 10), each query's time kept, while:
 
     before    QUIET seconds with nothing else running;
-    auto      proven.reindex_growth set to 4 and the index folded: the background worker's REINDEX CONCURRENTLY, until it ends;
+    auto      calipers.reindex_growth set to 4 and the index folded: the background worker's REINDEX CONCURRENTLY, until it ends;
     after     QUIET seconds;
     by hand   (the index built again on FROM rows first, then loaded) REINDEX INDEX CONCURRENTLY from a session, until it ends;
     after     QUIET seconds.
@@ -35,7 +35,7 @@ ds = W.Dataset(W.DS)
 def client(n, stop, out):
     """Queries without a pause until `stop`; (end time, ms) for each."""
     with W.connect() as c:
-        c.execute(f"SET proven.recall = {RECALL}")
+        c.execute(f"SET calipers.recall = {RECALL}")
         cur = c.cursor(binary=True)
         qs = ds.queries
         i = n * 997
@@ -58,13 +58,13 @@ def load(c):
     c.execute("ALTER TABLE r SET (autovacuum_enabled = off)")
     c.execute("INSERT INTO r SELECT * FROM base WHERE id < %s", (FROM,))
     c.execute("VACUUM ANALYZE r")
-    c.execute("CREATE INDEX r_ix ON r USING proven (embedding halfvec_cosine_ops)")
+    c.execute("CREATE INDEX r_ix ON r USING calipers (embedding halfvec_cosine_ops)")
     for s in range(FROM, W.BASE, 50_000):
         c.execute("INSERT INTO r SELECT * FROM base WHERE id >= %s AND id < %s", (s, min(s + 50_000, W.BASE)))
-    while busy(c, "proven fold"):
+    while busy(c, "calipers fold"):
         time.sleep(0.5)
     c.execute("VACUUM ANALYZE r")
-    c.execute("SELECT proven_fold('r_ix'::regclass)")
+    c.execute("SELECT calipers_fold('r_ix'::regclass)")
 
 
 def phase(name, marks, lat, extra):
@@ -96,14 +96,14 @@ def main():
     W.pg("pg_ctl", "-D", W.DIR, "-l", W.DIR / "log", "-w", "start")
     try:
         with W.connect() as c:
-            c.execute("ALTER SYSTEM SET proven.reindex_growth = 0")
+            c.execute("ALTER SYSTEM SET calipers.reindex_growth = 0")
             if THREADS is not None:
                 c.execute(f"ALTER SYSTEM SET max_parallel_maintenance_workers = {int(THREADS)}")
             else:
                 c.execute("ALTER SYSTEM RESET max_parallel_maintenance_workers")
             c.execute("SELECT pg_reload_conf()")
             load(c)
-            built0 = c.execute("SELECT built_rows FROM proven_index_info('r_ix'::regclass)").fetchone()[0]
+            built0 = c.execute("SELECT built_rows FROM calipers_index_info('r_ix'::regclass)").fetchone()[0]
             marks = {}
 
             def auto():
@@ -111,13 +111,13 @@ def main():
                 time.sleep(QUIET)
                 marks["before"] = (t, time.perf_counter())
                 t = time.perf_counter()
-                c.execute("ALTER SYSTEM SET proven.reindex_growth = 4")
+                c.execute("ALTER SYSTEM SET calipers.reindex_growth = 4")
                 c.execute("SELECT pg_reload_conf()")
                 time.sleep(1)
-                c.execute("SELECT proven_fold('r_ix'::regclass)")  # (asks for the rebuild: the index outgrew its lists)
-                while not busy(c, "proven reindex"):
+                c.execute("SELECT calipers_fold('r_ix'::regclass)")  # (asks for the rebuild: the index outgrew its lists)
+                while not busy(c, "calipers reindex"):
                     time.sleep(0.1)
-                while busy(c, "proven reindex"):
+                while busy(c, "calipers reindex"):
                     time.sleep(0.2)
                 marks["automatic rebuild"] = (t, time.perf_counter())
                 t = time.perf_counter()
@@ -125,11 +125,11 @@ def main():
                 marks["after the automatic rebuild"] = (t, time.perf_counter())
 
             lat = run_clients(auto)
-            built1 = c.execute("SELECT built_rows FROM proven_index_info('r_ix'::regclass)").fetchone()[0]
+            built1 = c.execute("SELECT built_rows FROM calipers_index_info('r_ix'::regclass)").fetchone()[0]
             for name in ("before", "automatic rebuild", "after the automatic rebuild"):
                 phase(name, marks[name], lat, dict(built_before=built0, built_after=built1))
 
-            c.execute("ALTER SYSTEM SET proven.reindex_growth = 0")
+            c.execute("ALTER SYSTEM SET calipers.reindex_growth = 0")
             c.execute("SELECT pg_reload_conf()")
             load(c)
             marks = {}
@@ -146,11 +146,11 @@ def main():
                 marks["after the REINDEX by hand"] = (t, time.perf_counter())
 
             lat = run_clients(by_hand)
-            built2 = c.execute("SELECT built_rows FROM proven_index_info('r_ix'::regclass)").fetchone()[0]
+            built2 = c.execute("SELECT built_rows FROM calipers_index_info('r_ix'::regclass)").fetchone()[0]
             for name in ("before (2)", "REINDEX CONCURRENTLY by hand", "after the REINDEX by hand"):
                 phase(name, marks[name], lat, dict(built_before=built0, built_after=built2))
             c.execute("DROP TABLE r")
-            c.execute("ALTER SYSTEM RESET proven.reindex_growth")
+            c.execute("ALTER SYSTEM RESET calipers.reindex_growth")
             c.execute("ALTER SYSTEM RESET max_parallel_maintenance_workers")
             c.execute("SELECT pg_reload_conf()")
             c.execute("CHECKPOINT")

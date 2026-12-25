@@ -1,13 +1,13 @@
 """Latency while another job reads many gigabytes of files: a nightly backup on the same server (round 18, objection 4).
 
-The objection: "proven's cache is a memory-mapped file outside shared_buffers, and nothing locks it in memory. Put it
+The objection: "calipers's cache is a memory-mapped file outside shared_buffers, and nothing locks it in memory. Put it
 on our OLTP server and the nightly pg_basebackup, or a big sequential scan, pushes it out of the page cache. HNSW's
 pages are in shared_buffers, where a backup's reads do not go."
 
 The table and indexes are contend.py's: `cohere_1m_s` (Cohere 1M as halfvec(768) in the row) on pg-fold, whose HNSW
-(m 16, ef_construction 200), VectorChord and proven indexes all fit in pg-fold's 4 GB of shared_buffers, the table in
+(m 16, ef_construction 200), VectorChord and calipers indexes all fit in pg-fold's 4 GB of shared_buffers, the table in
 the page cache. For each engine and setting, in turn: the other indexes are marked invalid (as contend.py does), the
-table is read into the page cache and the index prewarmed (pg_prewarm; proven_prewarm for proven's cache file), the
+table is read into the page cache and the index prewarmed (pg_prewarm; calipers_prewarm for calipers's cache file), the
 plan is checked, and recall is measured over 200 queries. Then CLIENTS client processes send queries one after
 another:
   1. alone, SECONDS;
@@ -17,9 +17,9 @@ another:
   3. after the read, with no prewarm: two windows of SECONDS.
 Logged per phase: median, p95, p99, p99.9, the slowest query, the queries over 100 ms, queries a second, and the
 major page faults of the client backends per query
-(from /proc/PID/stat). Also logged: the share of proven's cache file in the page cache before and after the read
+(from /proc/PID/stat). Also logged: the share of calipers's cache file in the page cache before and after the read
 (mincore), and the read's rate. Linux since 6.3 ignores the accessed bits of a map marked MADV_RANDOM when it frees
-pages (vma_has_recency), and pg_proven marks its deeper levels so: they are expected to leave memory first.
+pages (vma_has_recency), and pg_calipers marks its deeper levels so: they are expected to leave memory first.
 
     VECBENCH_PG=/root/vecbench/pg-fold python -I lab/vec/neighbor.py   (the server running on port 28900)
 """
@@ -44,10 +44,10 @@ READ_DIR = Path(os.environ.get("READ_DIR", "/root/vecbench/pg10m/base"))
 DSN = f"host=localhost port={PORT} user=bench dbname=postgres"
 SPAWN = mp.get_context("spawn")
 SETTINGS = [
-    ("proven", "proven.probes=512"),
+    ("calipers", "calipers.probes=512"),
     ("hnsw", "hnsw.ef_search=160"),
     ("vchordrq", "vchordrq.probes=160;vchordrq.epsilon=1.9"),
-    ("proven", "proven.probes=0;proven.recall=1"),
+    ("calipers", "calipers.probes=0;calipers.recall=1"),
 ]
 if os.environ.get("SETTINGS"):  # engine|setting pairs, comma-separated, as SETTINGS above
     SETTINGS = [tuple(x.split("|", 1)) for x in os.environ["SETTINGS"].split(",")]
@@ -212,7 +212,7 @@ def main():
           f"read: {len(files)} files, {total / 2**30:.1f} GB under {READ_DIR}", flush=True)
     idx = {text(am): text(name) for name, am in c.execute(
         "SELECT x.relname, a.amname FROM pg_index i JOIN pg_class x ON x.oid = i.indexrelid JOIN pg_am a ON a.oid = x.relam "
-        "WHERE i.indrelid = %s::regclass AND a.amname IN ('proven', 'hnsw', 'vchordrq')", (T,)).fetchall()}
+        "WHERE i.indrelid = %s::regclass AND a.amname IN ('calipers', 'hnsw', 'vchordrq')", (T,)).fetchall()}
     allidx = [text(r[0]) for r in c.execute("SELECT indexrelid::regclass::text FROM pg_index WHERE indrelid = %s::regclass", (T,)).fetchall()]
     flip = "UPDATE pg_index SET indisvalid = %s WHERE indexrelid = ANY(%s::regclass[])"
     try:
@@ -223,10 +223,10 @@ def main():
             c.execute(flip, (False, others))
             c.execute(f"SELECT pg_prewarm('{T}', 'read')")
             cache = None
-            if engine == "proven":
-                c.execute("SELECT proven_prewarm(%s::regclass::oid)", (own,))
-                name = text(c.execute("SELECT cache_file FROM proven_index_info(%s::regclass)", (own,)).fetchone()[0])
-                cache = next((p for p in [datadir / "pg_proven" / str(dboid) / name] if p.exists()), None)
+            if engine == "calipers":
+                c.execute("SELECT calipers_prewarm(%s::regclass::oid)", (own,))
+                name = text(c.execute("SELECT cache_file FROM calipers_index_info(%s::regclass)", (own,)).fetchone()[0])
+                cache = next((p for p in [datadir / "pg_calipers" / str(dboid) / name] if p.exists()), None)
             else:
                 c.execute("SELECT pg_prewarm(%s::regclass)", (own,))
             apply(c, setting)

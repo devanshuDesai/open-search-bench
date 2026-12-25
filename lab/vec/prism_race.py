@@ -25,8 +25,8 @@ import writes as W
 from pgvector import HalfVector
 
 INSERT = int(os.environ.get("RACE_INSERT", "60000"))
-ENGINE = os.environ.get("RACE_ENGINE", "prism")  # or proven, vchordrq, hnsw: the same test, each searched as fully as it can be
-FULL = {"prism": ["SET prism.nprobe = 10000"], "proven": [], "vchordrq": ["SET vchordrq.probes = '2000'"], "hnsw": ["SET hnsw.ef_search = 1000"]}
+ENGINE = os.environ.get("RACE_ENGINE", "prism")  # or calipers, vchordrq, hnsw: the same test, each searched as fully as it can be
+FULL = {"prism": ["SET prism.nprobe = 10000"], "calipers": [], "vchordrq": ["SET vchordrq.probes = '2000'"], "hnsw": ["SET hnsw.ef_search = 1000"]}
 
 
 def writer(w, n_writers, q):

@@ -1,10 +1,10 @@
-"""Cohere 10M inside Postgres: proven against the competitors on a table that does not fit in memory.
+"""Cohere 10M inside Postgres: calipers against the competitors on a table that does not fit in memory.
 
 The table is `items (id int, embedding halfvec(768))`: 10M rows of 16-bit floats, 16 GB. As
 float32 it would be 31 GB, which with an index does not fit this machine's disk allowance; every
 engine indexes the same halfvec column with its halfvec cosine class. The ground truth is the
 float32 one (data/vec/cohere-10m/gt.i32), so the rounding to 16 bits costs every engine the same:
-the recall of proven's exact search is the ceiling for all of them.
+the recall of calipers's exact search is the ceiling for all of them.
 
 One cluster (port 28950, ~/vecbench/pg10m), one engine's index at a time (the disk holds one):
 
@@ -13,10 +13,10 @@ One cluster (port 28950, ~/vecbench/pg10m), one engine's index at a time (the di
   build ENGINE       CREATE INDEX, timed; logs its size and the peak memory in use above idle
   run ENGINE         the sweep: per setting, one untimed pass and three timed (the middle logged),
                      then 4 clients for one pass each
-  check              proven's exact search against a sequential scan on a few queries
+  check              calipers's exact search against a sequential scan on a few queries
   drop ENGINE | stop
 
-Usage: python -I lab/vec/pg10m.py setup | build proven | run proven [--nq 300] | check | drop proven | stop
+Usage: python -I lab/vec/pg10m.py setup | build calipers | run calipers [--nq 300] | check | drop calipers | stop
 """
 import argparse, multiprocessing, os, subprocess, sys, threading, time
 from pathlib import Path
@@ -38,28 +38,28 @@ DS, N, D = "cohere-10m", 10_000_000, 768
 LABEL = DS + "/halfvec"
 
 ENGINES = {
-    "proven": ("proven (embedding halfvec_cosine_ops)",
-               [("exact", ["SET proven.probes = 0"])] + [(f"probes={p}", [f"SET proven.probes = {p}"]) for p in (64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768)]
-               # proven.tail: the share of an unread part's worst case a search of some lists allows for (default 0.5)
-               + [(f"probes={p},tail={t}", [f"SET proven.probes = {p}", f"SET proven.tail = {t}"]) for t in (0.75, 1) for p in (1024, 2048, 4096, 8192)]),
-    # proven with lists about 4 x sqrt(rows) (12,649) instead of one per 64 rows (156,250)
-    "proven_sqrt": ("proven (embedding halfvec_cosine_ops) WITH (lists = 12649)",
-                    [("exact", ["SET proven.probes = 0"])] + [(f"probes={p}", [f"SET proven.probes = {p}"]) for p in (16, 32, 64, 128, 256, 512, 1024, 2048, 4096)]
-                    + [(f"probes={p},tail=1", [f"SET proven.probes = {p}", "SET proven.tail = 1"]) for p in (128, 256, 512, 1024)]
-                    + [(f"probes={p},hedge={h}", [f"SET proven.probes = {p}", f"SET proven.hedge = {h}"]) for h in (0.25, 0.4, 0.5) for p in (256, 512, 768, 1024, 2048)]),
-    # proven_sqrt with every level int8 (pg_proven's four_bit_levels off): the row layout before 4-bit levels
-    "proven_sqrt_int8": ("proven (embedding halfvec_cosine_ops) WITH (lists = 12649, four_bit_levels = false)",
-                    [("exact", ["SET proven.probes = 0"])] + [(f"probes={p}", [f"SET proven.probes = {p}"]) for p in (16, 32, 64, 96, 128, 192, 256, 384, 512, 768, 1024, 2048, 4096)]
-                    + [(f"probes={p},hedge={h}", [f"SET proven.probes = {p}", f"SET proven.hedge = {h}"]) for h in (0.25, 0.4, 0.5) for p in (256, 512, 768, 1024, 2048)]
+    "calipers": ("calipers (embedding halfvec_cosine_ops)",
+               [("exact", ["SET calipers.probes = 0"])] + [(f"probes={p}", [f"SET calipers.probes = {p}"]) for p in (64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768)]
+               # calipers.tail: the share of an unread part's worst case a search of some lists allows for (default 0.5)
+               + [(f"probes={p},tail={t}", [f"SET calipers.probes = {p}", f"SET calipers.tail = {t}"]) for t in (0.75, 1) for p in (1024, 2048, 4096, 8192)]),
+    # calipers with lists about 4 x sqrt(rows) (12,649) instead of one per 64 rows (156,250)
+    "calipers_sqrt": ("calipers (embedding halfvec_cosine_ops) WITH (lists = 12649)",
+                    [("exact", ["SET calipers.probes = 0"])] + [(f"probes={p}", [f"SET calipers.probes = {p}"]) for p in (16, 32, 64, 128, 256, 512, 1024, 2048, 4096)]
+                    + [(f"probes={p},tail=1", [f"SET calipers.probes = {p}", "SET calipers.tail = 1"]) for p in (128, 256, 512, 1024)]
+                    + [(f"probes={p},hedge={h}", [f"SET calipers.probes = {p}", f"SET calipers.hedge = {h}"]) for h in (0.25, 0.4, 0.5) for p in (256, 512, 768, 1024, 2048)]),
+    # calipers_sqrt with every level int8 (pg_calipers's four_bit_levels off): the row layout before 4-bit levels
+    "calipers_sqrt_int8": ("calipers (embedding halfvec_cosine_ops) WITH (lists = 12649, four_bit_levels = false)",
+                    [("exact", ["SET calipers.probes = 0"])] + [(f"probes={p}", [f"SET calipers.probes = {p}"]) for p in (16, 32, 64, 96, 128, 192, 256, 384, 512, 768, 1024, 2048, 4096)]
+                    + [(f"probes={p},hedge={h}", [f"SET calipers.probes = {p}", f"SET calipers.hedge = {h}"]) for h in (0.25, 0.4, 0.5) for p in (256, 512, 768, 1024, 2048)]
                     # (a smaller share drops more rows a list: more lists for the same recall, a shorter tail)
-                    + [(f"probes={p},tail={t}", [f"SET proven.probes = {p}", f"SET proven.tail = {t}"]) for t in (0.25, 0.35) for p in (128, 192, 256, 384, 512, 768, 1024, 1536, 2048)]
+                    + [(f"probes={p},tail={t}", [f"SET calipers.probes = {p}", f"SET calipers.tail = {t}"]) for t in (0.25, 0.35) for p in (128, 192, 256, 384, 512, 768, 1024, 1536, 2048)]
                     # (a larger share for the top recall: with 384-bit sketches, 2,048 lists at 0.5 give 0.998)
-                    + [(f"probes={p},tail={t}", [f"SET proven.probes = {p}", f"SET proven.tail = {t}"]) for t in (0.6, 0.75) for p in (1024, 2048, 3072, 4096)]),
+                    + [(f"probes={p},tail={t}", [f"SET calipers.probes = {p}", f"SET calipers.tail = {t}"]) for t in (0.6, 0.75) for p in (1024, 2048, 3072, 4096)]),
     # the same with codes for the first 384 coordinates only (smaller index, more rows for the executor)
-    "proven_sqrt_c384": ("proven (embedding halfvec_cosine_ops) WITH (lists = 12649, coded_dims = 384)",
-                    [("exact", ["SET proven.probes = 0"])] + [(f"probes={p}", [f"SET proven.probes = {p}"]) for p in (16, 32, 64, 128, 256, 512, 1024, 2048, 4096)]
-                    + [(f"probes={p},tail=1", [f"SET proven.probes = {p}", "SET proven.tail = 1"]) for p in (128, 256, 512, 1024)]
-                    + [(f"probes={p},hedge={h}", [f"SET proven.probes = {p}", f"SET proven.hedge = {h}"]) for h in (0.25, 0.4, 0.5) for p in (256, 512, 768, 1024, 2048)]),
+    "calipers_sqrt_c384": ("calipers (embedding halfvec_cosine_ops) WITH (lists = 12649, coded_dims = 384)",
+                    [("exact", ["SET calipers.probes = 0"])] + [(f"probes={p}", [f"SET calipers.probes = {p}"]) for p in (16, 32, 64, 128, 256, 512, 1024, 2048, 4096)]
+                    + [(f"probes={p},tail=1", [f"SET calipers.probes = {p}", "SET calipers.tail = 1"]) for p in (128, 256, 512, 1024)]
+                    + [(f"probes={p},hedge={h}", [f"SET calipers.probes = {p}", f"SET calipers.hedge = {h}"]) for h in (0.25, 0.4, 0.5) for p in (256, 512, 768, 1024, 2048)]),
     # VectorChord: lists about 3 x sqrt(rows) (its 1M runs used 2,000, 2 x sqrt); rerank_in_table keeps
     # the full vectors out of the index (they are read from the table), which is what lets it fit here
     "vchordrq": ("vchordrq (embedding halfvec_cosine_ops) WITH (options = $$\nresidual_quantization = true\nrerank_in_table = true\n"
@@ -145,7 +145,7 @@ def setup():
                 "effective_cache_size = 10GB\nmax_connections = 40\nshared_preload_libraries = 'vchord'\n")
     start()
     with connect() as c:
-        for ext in ("vector", "pg_proven", "vchord", "pg_vectorsearch", "pg_prewarm"):
+        for ext in ("vector", "pg_calipers", "vchord", "pg_vectorsearch", "pg_prewarm"):
             c.execute(f"CREATE EXTENSION IF NOT EXISTS {ext} CASCADE")
     t0 = time.perf_counter()
     with connect(autocommit=False) as c:
@@ -241,7 +241,7 @@ def run(engine, nq, clients, only, build=""):
 
 def sweep(c, engine, nq, clients, only, Q, gt, build=""):
     if True:
-        c.execute(f"SELECT {'proven_prewarm' if engine.startswith('proven') else 'pg_prewarm'}('items_{engine}'::regclass)")
+        c.execute(f"SELECT {'calipers_prewarm' if engine.startswith('calipers') else 'pg_prewarm'}('items_{engine}'::regclass)")
         for label, settings, *own in ENGINES[engine][1]:
             sql = own[0] if own else SQL
             # --only: a setting's label contains it, or, given as a list (";" between labels, or "," for
@@ -250,8 +250,8 @@ def sweep(c, engine, nq, clients, only, Q, gt, build=""):
             if only and (label not in only.split(sep) if sep in only else only not in label):
                 continue
             n = min(nq, 50) if label == "exact" else nq
-            if engine.startswith("proven"):  # a setting must not carry over from the row before
-                for g in ("proven.tail", "proven.hedge", "proven.recall"):
+            if engine.startswith("calipers"):  # a setting must not carry over from the row before
+                for g in ("calipers.tail", "calipers.hedge", "calipers.recall"):
                     c.execute(f"RESET {g}")
             for s in settings:
                 c.execute(s)
@@ -288,27 +288,27 @@ def sweep(c, engine, nq, clients, only, Q, gt, build=""):
 
 
 def check(nq):
-    """proven's exact search against a scan of every row: for each query, both in one snapshot, both plans checked (the
-    first reads a proven index and no other scan, the second no index), the same distances at every rank, and the same
+    """calipers's exact search against a scan of every row: for each query, both in one snapshot, both plans checked (the
+    first reads a calipers index and no other scan, the second no index), the same distances at every rank, and the same
     rows but where distances tie at the last rank. Three workers help the scan of every row (logged)."""
     start()
     Q, _ = queries()
     sql = "SELECT id, embedding <=> %s FROM items ORDER BY embedding <=> %s LIMIT 10"
     bad, seq_ms = 0, []
     with connect() as c:
-        proven = {r[0] for r in c.execute("SELECT x.indexrelid::regclass::text FROM pg_index x JOIN pg_class i ON i.oid = x.indexrelid JOIN pg_am a ON a.oid = i.relam "
-                                          "WHERE x.indrelid = 'items'::regclass AND x.indisvalid AND a.amname = 'proven'").fetchall()}
+        calipers = {r[0] for r in c.execute("SELECT x.indexrelid::regclass::text FROM pg_index x JOIN pg_class i ON i.oid = x.indexrelid JOIN pg_am a ON a.oid = i.relam "
+                                          "WHERE x.indrelid = 'items'::regclass AND x.indisvalid AND a.amname = 'calipers'").fetchall()}
         plan = lambda q: "\n".join(r[0] for r in c.execute("EXPLAIN (COSTS OFF) " + sql, (q, q), prepare=False).fetchall())
         for i in range(nq):
             q = HalfVector(Q[i])
             with c.transaction():
                 c.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
-                c.execute("SET LOCAL proven.probes = 0")
-                c.execute("SET LOCAL proven.recall = 1")
+                c.execute("SET LOCAL calipers.probes = 0")
+                c.execute("SET LOCAL calipers.recall = 1")
                 c.execute("SET LOCAL enable_seqscan = off")
                 p = plan(q)
-                if not any(f"Index Scan using {x} on items" in p for x in proven):
-                    sys.exit(f"the search does not read a proven index:\n{p}")
+                if not any(f"Index Scan using {x} on items" in p for x in calipers):
+                    sys.exit(f"the search does not read a calipers index:\n{p}")
                 got = c.execute(sql, (q, q)).fetchall()
                 c.execute("SET LOCAL enable_seqscan = on")
                 c.execute("SET LOCAL enable_indexscan = off")
@@ -322,7 +322,7 @@ def check(nq):
                 seq_ms.append((time.perf_counter() - t) * 1e3)
             last = want[-1][1]
             bad += [r[1] for r in got] != [r[1] for r in want] or {r[0] for r in got if r[1] < last} != {r[0] for r in want if r[1] < last}
-    log("pg10m_check", LABEL, engine="proven", setting="exact", queries=nq, mismatched=bad, seqscan_workers=3, seqscan_ms_median=f"{np.median(seq_ms):.0f}")
+    log("pg10m_check", LABEL, engine="calipers", setting="exact", queries=nq, mismatched=bad, seqscan_workers=3, seqscan_ms_median=f"{np.median(seq_ms):.0f}")
 
 
 def drop(engine):

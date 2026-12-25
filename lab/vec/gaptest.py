@@ -4,27 +4,27 @@ A reviewer wrote: "After a failover, a restore, pg_upgrade or your own automatic
 queries become full scans for minutes." This script runs the test the reviewer asked for. Each
 argument is one variant:
 
-- default: pg_proven's defaults.
-- preload: proven.preload = on on both nodes.
-- wait30: proven.rebuild_wait = '30s' on both nodes.
+- default: pg_calipers's defaults.
+- preload: calipers.preload = on on both nodes.
+- wait30: calipers.rebuild_wait = '30s' on both nodes.
 - codes_in_pages: the index is made WITH (codes_in_pages = true), so its codes reach the standby
   by WAL.
-- restore_nocache: proven.cache_in_backups = off on the primary. A base backup is taken after the
+- restore_nocache: calipers.cache_in_backups = off on the primary. A base backup is taken after the
   automatic REINDEX. The primary is stopped, and the backup is started as the new primary.
-- steady: no REINDEX (proven.reindex_growth = 0). The standby has only replayed the inserts and
+- steady: no REINDEX (calipers.reindex_growth = 0). The standby has only replayed the inserts and
   their folds when it is promoted: a failover in normal running, with a standby that served no
   queries.
-- steady_preload: steady with proven.preload = on on both nodes.
+- steady_preload: steady with calipers.preload = on on both nodes.
 - steady_hnsw: steady with a pgvector HNSW index (m 16, ef_construction 64, ef_search 40, the
-  defaults) in place of proven's, for comparison.
+  defaults) in place of calipers's, for comparison.
 pg_upgrade is not tested.
 
 Each variant starts from nothing. A primary loads the first half of the rows (250,000 of Cohere
-1M as halfvec(768)) and builds a proven index (halfvec_cosine_ops). An async hot standby is made
+1M as halfvec(768)) and builds a calipers index (halfvec_cosine_ops). An async hot standby is made
 from it with pg_basebackup and streams through a slot. (restore_nocache makes no standby: nothing
 would use it.) The primary then inserts the other half (rows 250,000 to 499,999) in COPYs of
-10,000 rows and folds the index (proven_fold), so the worker's growth check sees every row.
-proven.reindex_growth is 2: pg_proven's default is 4, which would not rebuild an index at twice
+10,000 rows and folds the index (calipers_fold), so the worker's growth check sees every row.
+calipers.reindex_growth is 2: pg_calipers's default is 4, which would not rebuild an index at twice
 its build's rows. The script waits for "rebuilt it with REINDEX CONCURRENTLY" in the primary's
 log, and for the standby to replay the primary's WAL up to that point. The standby has no
 readers until then. Then the primary is stopped (fast) and the standby promoted.
@@ -66,7 +66,7 @@ team round 20, objection 4). Logged: the rows inserted, the COPYs' p50 and p99, 
 
 Knobs, for a smoke test: GAP_ROWS (500000; half built, half inserted), GAP_RATE (100 a second),
 GAP_SECONDS (300), GAP_AFTER (60), GAP_CLIENTS (as many as the rate, at least 8), GAP_TIMEOUT
-(500ms), GAP_LABEL (the build field; else RUN_LABEL, else the md5 of pg_proven.so).
+(500ms), GAP_LABEL (the build field; else RUN_LABEL, else the md5 of pg_calipers.so).
 
 Usage, as root:
   .venv/bin/python -I lab/vec/gaptest.py default preload wait30 codes_in_pages restore_nocache
@@ -101,7 +101,7 @@ WRITES = float(os.environ.get("GAP_WRITES", "0"))
 VARIANTS = ("default", "preload", "wait30", "codes_in_pages", "restore_nocache", "steady", "steady_preload", "steady_hnsw")
 SQL = f"SELECT id FROM {T} ORDER BY embedding <=> %s::halfvec LIMIT 10"
 REBUILT = re.compile(r"rebuilt it with REINDEX CONCURRENTLY in ([\d.]+) s")
-NOT_REBUILT = re.compile(r"proven: .*(: not rebuilt|stopped \(|is tried again in|was not rebuilt)|\bPANIC\b")
+NOT_REBUILT = re.compile(r"calipers: .*(: not rebuilt|stopped \(|is tried again in|was not rebuilt)|\bPANIC\b")
 STAMP = re.compile(r"^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\.\d{3}) UTC ")
 LABEL = ""
 
@@ -119,15 +119,15 @@ def ci(node):
 
 
 def conf(port, variant):
-    extra = {"preload": "proven.preload = on\n", "wait30": "proven.rebuild_wait = '30s'\n",
-             "restore_nocache": "proven.cache_in_backups = off\n", "steady_preload": "proven.preload = on\n"}.get(variant, "")
+    extra = {"preload": "calipers.preload = on\n", "wait30": "calipers.rebuild_wait = '30s'\n",
+             "restore_nocache": "calipers.cache_in_backups = off\n", "steady_preload": "calipers.preload = on\n"}.get(variant, "")
     if variant.startswith("steady"):
-        extra += "proven.reindex_growth = 0\n"  # (after the line that sets 2: the last one counts)
+        extra += "calipers.reindex_growth = 0\n"  # (after the line that sets 2: the last one counts)
     return (f"listen_addresses = '127.0.0.1'\nunix_socket_directories = ''\nport = {port}\nshared_buffers = 256MB\n"
             f"maintenance_work_mem = 1GB\nmax_connections = {CLIENTS + 30}\njit = off\nwal_level = replica\n"
             "max_wal_senders = 4\nmax_replication_slots = 4\nmax_wal_size = 256MB\nmin_wal_size = 64MB\n"
             "max_slot_wal_keep_size = 4GB\nhot_standby = on\nhot_standby_feedback = on\nmax_worker_processes = 16\n"
-            "shared_preload_libraries = 'pg_proven'\nproven.reindex_growth = 2\n"
+            "shared_preload_libraries = 'pg_calipers'\ncalipers.reindex_growth = 2\n"
             "log_line_prefix = '%m [%p] %b '\nlog_timezone = 'UTC'\nlog_min_error_statement = panic\n" + extra)
 
 
@@ -167,7 +167,7 @@ def issues(text):
 def wait_folds(c, limit_s=600):
     t, quiet = time.time(), 0.0
     while quiet < 2.0 and time.time() - t < limit_s:
-        busy = c.execute("SELECT count(*) FROM pg_stat_activity WHERE backend_type = 'proven fold'").fetchone()[0]
+        busy = c.execute("SELECT count(*) FROM pg_stat_activity WHERE backend_type = 'calipers fold'").fetchone()[0]
         quiet = 0.0 if busy else quiet + 0.5
         time.sleep(0.5)
 
@@ -307,15 +307,15 @@ def lsn_after_rebuild(variant, ds, f):
     start(P)
     with mn.connect(ci(P)) as c:
         c.execute("CREATE EXTENSION vector")
-        c.execute("CREATE EXTENSION pg_proven")
-        f["growth_default"] = c.execute("SELECT boot_val FROM pg_settings WHERE name = 'proven.reindex_growth'").fetchone()[0]
+        c.execute("CREATE EXTENSION pg_calipers")
+        f["growth_default"] = c.execute("SELECT boot_val FROM pg_settings WHERE name = 'calipers.reindex_growth'").fetchone()[0]
         c.execute(f"CREATE TABLE {T} (id int PRIMARY KEY, embedding halfvec({ds.d}))")
         c.execute(f"ALTER TABLE {T} ALTER COLUMN embedding SET STORAGE PLAIN")
         t0 = time.time()
         ops.copy_rows(c, np.arange(FIRST, dtype=np.int32), np.asarray(ds.base[:FIRST]), table=T, half=True)
         f["copy_s"] = f"{time.time() - t0:.1f}"
         opts = " WITH (codes_in_pages = true)" if variant == "codes_in_pages" else ""
-        am = "hnsw" if variant == "steady_hnsw" else "proven"
+        am = "hnsw" if variant == "steady_hnsw" else "calipers"
         t0 = time.time()
         c.execute(f"CREATE INDEX {IDX} ON {T} USING {am} (embedding halfvec_cosine_ops){opts}")
         f["build_s"] = f"{time.time() - t0:.1f}"
@@ -336,9 +336,9 @@ def lsn_after_rebuild(variant, ds, f):
             e = min(ROWS, s + batch)
             ops.copy_rows(c, np.arange(s, e, dtype=np.int32), np.asarray(ds.base[s:e]), table=T, half=True)
         f["insert_s"] = f"{time.time() - t0:.1f}"
-        if am == "proven":
+        if am == "calipers":
             wait_folds(c)
-            c.execute(f"SELECT proven_fold('{IDX}'::regclass)")
+            c.execute(f"SELECT calipers_fold('{IDX}'::regclass)")
     if variant.startswith("steady"):
         f["reindex_s"] = "-"
         say(f"[{variant}] inserted rows {FIRST} to {ROWS - 1} in {f['insert_s']} s; no REINDEX")
@@ -348,7 +348,7 @@ def lsn_after_rebuild(variant, ds, f):
         f["reindex_s"] = f"{wait_rebuilt(P, since):.1f}"
         say(f"[{variant}] automatic REINDEX done ({f['reindex_s']} s by its log line; waited {time.time() - t0:.1f} s)")
     with mn.connect(ci(P)) as c:
-        m = ops.info(c, IDX) if am == "proven" else {"format": "-", "built_rows": FIRST, "fold": "-"}
+        m = ops.info(c, IDX) if am == "calipers" else {"format": "-", "built_rows": FIRST, "fold": "-"}
         oid = c.execute(f"SELECT '{IDX}'::regclass::oid").fetchone()[0]
         lsn = ops.lsn_int(c.execute("SELECT pg_current_wal_lsn()::text").fetchone()[0])
     f["format"], f["index_rows"], f["fold"] = m["format"], m["built_rows"], m["fold"]
@@ -503,7 +503,7 @@ def run(variant, ds, lits):
         p = (ms(np.percentile(lat, 50)), ms(np.percentile(lat, 99))) if lat else ("-", "-")
         print(f"{s0:4d} {len(v):5d} {sum(k == 'ok' for _, k in v):5d} {sum(k == 'timeout' for _, k in v):8d} "
               f"{sum(k == 'error' for _, k in v):6d} {p[0]:>7} {p[1]:>7}", flush=True)
-    lines = [l for l in text.splitlines() if "proven:" in l]
+    lines = [l for l in text.splitlines() if "calipers:" in l]
     for l in lines[-8:]:
         print(f"  {node[0].name} log: {l[:240]}", flush=True)
     for l in (issues(plog) + issues(text))[:8]:
@@ -530,9 +530,9 @@ def main():
     variants = sys.argv[1:] or list(VARIANTS)
     if [v for v in variants if v not in VARIANTS]:
         sys.exit(f"usage: gaptest.py [{' | '.join(VARIANTS)}] ...")
-    lib = Path(subprocess.run([str(BIN / "pg_config"), "--pkglibdir"], capture_output=True, text=True).stdout.strip()) / "pg_proven.so"
+    lib = Path(subprocess.run([str(BIN / "pg_config"), "--pkglibdir"], capture_output=True, text=True).stdout.strip()) / "pg_calipers.so"
     md5 = subprocess.run(["md5sum", str(lib)], capture_output=True, text=True).stdout[:8]
-    LABEL = os.environ.get("GAP_LABEL") or os.environ.get("RUN_LABEL") or f"pg_proven library {md5}"
+    LABEL = os.environ.get("GAP_LABEL") or os.environ.get("RUN_LABEL") or f"pg_calipers library {md5}"
     ds = Dataset("cohere-1m")
     if ROWS > ds.n or FIRST < 1_000:
         sys.exit(f"GAP_ROWS must be 2,000 to {ds.n}")
@@ -555,12 +555,12 @@ def main():
                 DIR.mkdir(parents=True)
                 ops.own(DIR)
                 f = run(v, ds, lits)
-                log("gap", dataset, engine="hnsw" if v == "steady_hnsw" else "proven", build=LABEL, variant=v, rows=ROWS, built=FIRST, rate=f"{RATE:g}",
+                log("gap", dataset, engine="hnsw" if v == "steady_hnsw" else "calipers", build=LABEL, variant=v, rows=ROWS, built=FIRST, rate=f"{RATE:g}",
                     clients=CLIENTS, timeout=TIMEOUT, **f)
             except (SystemExit, Exception) as e:
                 msg = re.sub(r"\s+", " ", str(e.code if isinstance(e, SystemExit) else f"{type(e).__name__}: {e}")).strip()[:300]
                 say(f"[{v}] failed: {msg}")
-                log("gap", dataset, engine="hnsw" if v == "steady_hnsw" else "proven", build=LABEL, variant=v, rows=ROWS, built=FIRST, rate=f"{RATE:g}",
+                log("gap", dataset, engine="hnsw" if v == "steady_hnsw" else "calipers", build=LABEL, variant=v, rows=ROWS, built=FIRST, rate=f"{RATE:g}",
                     clients=CLIENTS, timeout=TIMEOUT, error=msg)
             finally:
                 clean()

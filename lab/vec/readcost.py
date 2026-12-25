@@ -1,8 +1,8 @@
-"""Read checks in Postgres: what it costs a search to check each cache unit it reads (pg_proven).
+"""Read checks in Postgres: what it costs a search to check each cache unit it reads (pg_calipers).
 
-Two proven indexes on one table, built by the same build with the same options but one:
-  <table>_proven_rc0  WITH (read_checks = false): a PROVEN06 cache, no checks
-  <table>_proven_rc1  the default: a PROVEN07 cache, every unit checked as it is read
+Two calipers indexes on one table, built by the same build with the same options but one:
+  <table>_calipers_rc0  WITH (read_checks = false): a PROVEN06 cache, no checks
+  <table>_calipers_rc1  the default: a PROVEN07 cache, every unit checked as it is read
 
 Each round runs both indexes, in the order A B B A in odd rounds and B A A B in even ones, so
 that drift in the machine falls on both alike. For each index and setting: the query set once
@@ -13,8 +13,8 @@ run, as pgbench.py does: a throwaway benchmark database only). Recall is against
 
   python -I lab/vec/readcost.py cohere-1m [--rounds 3] [--nq 200] [--clients 8] [--pair rc0,rc1]
 
---pair names the two indexes by their suffix: rc0 and rc1 are built if they are missing; `proven`
-is pgbench.py's own index, <table>_proven, which must exist. A pair of two caches in different
+--pair names the two indexes by their suffix: rc0 and rc1 are built if they are missing; `calipers`
+is pgbench.py's own index, <table>_calipers, which must exist. A pair of two caches in different
 layouts (a REINDEX by a newer build writes the newer layout; an index it has not rebuilt keeps
 the older one) measures what the layout costs. While an index runs, every other index on the
 table that is not a b-tree is dropped in a transaction that is rolled back.
@@ -32,25 +32,25 @@ sys.path.insert(0, __file__.rsplit("/", 1)[0])
 import pgbench
 from common import Dataset, log, recall
 
-SETTINGS = [("recall=0.95", ["SET proven.probes = 0", "SET proven.recall = 0.95"]),
-            ("probes=64", ["SET proven.probes = 64"]),
-            ("probes=256", ["SET proven.probes = 256"]),
-            ("exact", ["SET proven.probes = 0", "SET proven.recall = 1"])]
+SETTINGS = [("recall=0.95", ["SET calipers.probes = 0", "SET calipers.recall = 0.95"]),
+            ("probes=64", ["SET calipers.probes = 64"]),
+            ("probes=256", ["SET calipers.probes = 256"]),
+            ("exact", ["SET calipers.probes = 0", "SET calipers.recall = 1"])]
 KINDS = {"rc0": "WITH (read_checks = false)", "rc1": ""}
 
 
 def build(c, ds, kind):
-    """The index `kind` with pgbench.py's proven options, if it is missing; logs its build."""
-    name = f"{pgbench.table(ds)}_proven_{kind}"
+    """The index `kind` with pgbench.py's calipers options, if it is missing; logs its build."""
+    name = f"{pgbench.table(ds)}_calipers_{kind}"
     if c.execute("SELECT 1 FROM pg_class WHERE relname = %s", (name,)).fetchone():
         return name
-    c.execute("CREATE EXTENSION IF NOT EXISTS pg_proven CASCADE")
+    c.execute("CREATE EXTENSION IF NOT EXISTS pg_calipers CASCADE")
     c.execute("SET maintenance_work_mem = '6GB'")
     c.execute("SET max_parallel_maintenance_workers = 7")
     c.execute(f"ALTER TABLE {pgbench.table(ds)} SET (parallel_workers = 7)")
-    cols = ", ".join(pgbench.col(n) for n in pgbench.PROVEN_COLS)
+    cols = ", ".join(pgbench.col(n) for n in pgbench.CALIPERS_COLS)
     start = time.perf_counter()
-    c.execute(f"CREATE INDEX {name} ON {pgbench.table(ds)} USING proven (embedding vector_cosine_ops, {cols}) {KINDS[kind]}")
+    c.execute(f"CREATE INDEX {name} ON {pgbench.table(ds)} USING calipers (embedding vector_cosine_ops, {cols}) {KINDS[kind]}")
     seconds = time.perf_counter() - start
     files = c.execute("SELECT pg_relation_size(%s::regclass)", (name,)).fetchone()[0]
     log("readcost_build", ds.name, index=kind, seconds=f"{seconds:.1f}", index_mb=files >> 20)
@@ -63,7 +63,7 @@ def magic(c, name):
     own); read from the data directory, so this runs on the server's machine."""
     data = c.execute("SELECT current_setting('data_directory')").fetchone()[0]
     db, oid = c.execute("SELECT (SELECT oid FROM pg_database WHERE datname = current_database()), %s::regclass::oid", (name,)).fetchone()
-    files = sorted(Path(data if isinstance(data, str) else data.decode(), "pg_proven", str(db)).glob(f"{oid}-*"))
+    files = sorted(Path(data if isinstance(data, str) else data.decode(), "pg_calipers", str(db)).glob(f"{oid}-*"))
     if not files:
         return "none"
     with open(files[-1], "rb") as f:
@@ -85,7 +85,7 @@ def one_client(c, ds, own, Q, gt, rnd):
     with c.transaction(force_rollback=True):
         for other in others(c, ds, own):
             c.execute(f"DROP INDEX {other}")
-        c.execute(f"SELECT proven_prewarm('{own}'::regclass)")
+        c.execute(f"SELECT calipers_prewarm('{own}'::regclass)")
         c.execute("SET LOCAL enable_seqscan = off")
         for label, settings in SETTINGS:
             with c.transaction(force_rollback=True):
@@ -126,16 +126,16 @@ def main():
     ap.add_argument("--pair", default="rc0,rc1")
     a = ap.parse_args()
     pair = a.pair.split(",")
-    assert len(pair) == 2 and all(k in KINDS or k == "proven" for k in pair), a.pair
+    assert len(pair) == 2 and all(k in KINDS or k == "calipers" for k in pair), a.pair
     ds = Dataset(a.dataset)
     if ds.meta.get("metric", "cos") != "cos":
         sys.exit("readcost.py runs the cosine datasets")
     Q, gt = ds.queries[:a.nq], ds.gt
     with psycopg.connect(pgbench.DSN, autocommit=True) as c:
         register_vector(c)
-        names = {k: f"{pgbench.table(ds)}_proven" if k == "proven" else build(c, ds, k) for k in pair}
+        names = {k: f"{pgbench.table(ds)}_calipers" if k == "calipers" else build(c, ds, k) for k in pair}
         for k, name in names.items():
-            c.execute(f"SELECT proven_prewarm('{name}'::regclass)")  # (the cache file is made if it is missing)
+            c.execute(f"SELECT calipers_prewarm('{name}'::regclass)")  # (the cache file is made if it is missing)
             log("readcost_cache", ds.name, index=k, magic=magic(c, name))
         for rnd in range(1, a.rounds + 1):
             a_, b_ = pair

@@ -1,4 +1,4 @@
-"""The memory a proven build holds: CREATE INDEX on a dataset's table, with the building backend's
+"""The memory a calipers build holds: CREATE INDEX on a dataset's table, with the building backend's
 footprint (anonymous and compressed pages, swapped ones included: what Activity Monitor shows; a
 file's pages in the page cache are not in it) read every 0.2 s.
 
@@ -24,9 +24,9 @@ def watch():
         time.sleep(0.2)
 t = time.perf_counter()
 threading.Thread(target=watch, daemon=True).start()
-conn.execute(f"CREATE INDEX {table}_buildmem ON {table} USING proven (embedding vector_cosine_ops)")
+conn.execute(f"CREATE INDEX {table}_buildmem ON {table} USING calipers (embedding vector_cosine_ops)")
 took, done_at = time.perf_counter() - t, done.set()
 mb = conn.execute(f"SELECT pg_relation_size('{table}_buildmem') >> 20").fetchone()[0]
-recall = conn.execute(f"SELECT string_agg(lists || ':' || round(recall::numeric, 3), ' ') FROM proven_recall('{table}_buildmem'::regclass)").fetchone()[0]
+recall = conn.execute(f"SELECT string_agg(lists || ':' || round(recall::numeric, 3), ' ') FROM calipers_recall('{table}_buildmem'::regclass)").fetchone()[0]
 log("pg_buildmem", table, seconds=f"{took:.1f}", footprint_peak_mb=max(peak) >> 20, footprint_before_mb=peak[0] >> 20, index_mb=mb, recall=recall)
 conn.execute(f"DROP INDEX {table}_buildmem")

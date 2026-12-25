@@ -1,7 +1,7 @@
-"""Does pg_proven stay correct where a customer would push it: transactions, concurrent writes,
+"""Does pg_calipers stay correct where a customer would push it: transactions, concurrent writes,
 crashes, a streaming standby and its promotion, dump and restore, partitioned tables?
 
-pg_proven's default search is exact (README: the rows ORDER BY ... LIMIT returns without an
+pg_calipers's default search is exact (README: the rows ORDER BY ... LIMIT returns without an
 index), so every check here is strict: in one snapshot (REPEATABLE READ), the index scan's ten
 distances must equal a sequential scan's, position by position. A missing, stale or invisible row
 changes a distance and fails the check. No recall slack hides anything.
@@ -34,7 +34,7 @@ PRIMARY, STANDBY = (TEST / "primary", PORT), (TEST / "standby", PORT + 1)
 AS = ["runuser", "-u", "vecbench", "--"] if os.geteuid() == 0 else []
 DS = "cohere-100k"
 T = "items"
-CHECKSQL = Path(os.environ.get("ROBUST_CHECKSQL", "~/vecbench/src/pg_proven/sql/check.sql")).expanduser()
+CHECKSQL = Path(os.environ.get("ROBUST_CHECKSQL", "~/vecbench/src/pg_calipers/sql/check.sql")).expanduser()
 results = []
 
 
@@ -101,7 +101,7 @@ def sides(c, index):
 
 
 def check_sides(c, k=10, where=""):
-    """Exits unless, in this transaction, the index side plans a proven index scan and the other side a Seq Scan, in
+    """Exits unless, in this transaction, the index side plans a calipers index scan and the other side a Seq Scan, in
     the order the check runs them."""
     q = np.zeros(768, dtype=np.float32)
     q[0] = 1
@@ -112,8 +112,8 @@ def check_sides(c, k=10, where=""):
         # (by access method, not name: a partitioned index's partitions get names of their own)
         used = re.findall(r"Index Scan using (\S+)", plan)
         ams = {r[0] for r in c.execute("SELECT am.amname FROM pg_class i JOIN pg_am am ON am.oid = i.relam WHERE i.relname = ANY(%s)", (used,)).fetchall()}
-        proven_only = bool(used) and ams == {"proven"} and "Seq Scan" not in plan and "Disabled: true" not in plan
-        got.append("index" if proven_only else ("seq" if "Seq Scan" in plan and "Index" not in plan else plan))
+        calipers_only = bool(used) and ams == {"calipers"} and "Seq Scan" not in plan and "Disabled: true" not in plan
+        got.append("index" if calipers_only else ("seq" if "Seq Scan" in plan and "Index" not in plan else plan))
     if got != ["index", "seq", "index", "seq"]:
         sys.exit(f"the check's two sides do not plan as they should: {got}")
 
@@ -124,7 +124,7 @@ def uses_index(c, where=""):
     plan = "\n".join(r[0] for r in c.execute(f"EXPLAIN SELECT id FROM {T} {where} ORDER BY embedding <=> %s LIMIT 10", (q,)).fetchall())
     used = re.findall(r"Index Scan using (\S+)", plan)
     ams = {r[0] for r in c.execute("SELECT am.amname FROM pg_class i JOIN pg_am am ON am.oid = i.relam WHERE i.relname = ANY(%s)", (used,)).fetchall()}
-    return bool(used) and ams == {"proven"}, plan
+    return bool(used) and ams == {"calipers"}, plan
 
 
 def exact(node, queries, db="postgres", k=10, where=""):
@@ -172,7 +172,7 @@ def wait_replay(timeout=300):
 # ---------------------------------------------------------------- tests
 
 def t_setup(ds):
-    """A fresh primary with Cohere 100k and a proven index."""
+    """A fresh primary with Cohere 100k and a calipers index."""
     for node in (STANDBY, PRIMARY):
         if node[0].exists():
             stop(node, "immediate")
@@ -187,13 +187,13 @@ def t_setup(ds):
     start(PRIMARY)
     with connect(PRIMARY) as c:
         c.execute("CREATE EXTENSION vector")
-        c.execute("CREATE EXTENSION pg_proven")
+        c.execute("CREATE EXTENSION pg_calipers")
     with connect(PRIMARY) as c:
         c.execute(f"CREATE TABLE {T} (id int PRIMARY KEY, embedding vector({ds.d}))")
         c.execute(f"ALTER TABLE {T} ALTER COLUMN embedding SET STORAGE PLAIN")
         copy_rows(c, np.arange(ds.n, dtype=np.int32), np.asarray(ds.base))
         t0 = time.time()
-        c.execute(f"CREATE INDEX {T}_proven ON {T} USING proven (embedding vector_cosine_ops)")
+        c.execute(f"CREATE INDEX {T}_calipers ON {T} USING calipers (embedding vector_cosine_ops)")
         build = time.time() - t0
         c.execute(f"VACUUM ANALYZE {T}")
     record("setup", True, rows=ds.n, build_s=f"{build:.1f}")
@@ -353,9 +353,9 @@ def t_concurrent(ds):
 
 
 def approx_probes():
-    """The fewest lists that reached 0.98 recall when the index was built (proven_recall: measured on its own rows)."""
+    """The fewest lists that reached 0.98 recall when the index was built (calipers_recall: measured on its own rows)."""
     with connect(PRIMARY) as c:
-        table = c.execute(f"SELECT lists, recall FROM proven_recall('{T}_proven'::regclass) ORDER BY lists").fetchall()
+        table = c.execute(f"SELECT lists, recall FROM calipers_recall('{T}_calipers'::regclass) ORDER BY lists").fetchall()
     return next((l for l, r in table if r >= 0.98), table[-1][0])
 
 
@@ -363,7 +363,7 @@ def approx_check(c, q, probes, k=10):
     """One approximate search, checked in the caller's snapshot against a sequential scan: (valid, recall, why).
     Valid: k distinct rows in order of distance, each visible in the snapshot with its true distance there."""
     sides(c, True)
-    c.execute(f"SET LOCAL proven.probes = {probes}")
+    c.execute(f"SET LOCAL calipers.probes = {probes}")
     rows = c.execute(f"/* approx */ SELECT id, embedding <=> %s FROM {T} ORDER BY embedding <=> %s LIMIT {k}", (q, q)).fetchall()
     ids, da = [r[0] for r in rows], np.array([r[1] for r in rows])
     _, db = topk(c, q, k, False)
@@ -416,7 +416,7 @@ def approx_reader(seed, seconds, probes, out):
 
 
 def t_approx(ds):
-    """proven at the lists that reached 0.98 recall, while three writers insert, update and delete for 120 s (across
+    """calipers at the lists that reached 0.98 recall, while three writers insert, update and delete for 120 s (across
     fold lines): every answer valid in its snapshot, and recall as on the quiet table."""
     probes = approx_probes()
     with connect(PRIMARY, autocommit=False) as c:
@@ -440,7 +440,7 @@ def t_approx(ds):
         after = [approx_check(c, q, probes) for q in ds.queries[200:400]]
         c.rollback()
     with connect(PRIMARY) as c:
-        fold = c.execute(f"SELECT fold FROM proven_index_info('{T}_proven'::regclass)").fetchone()[0]
+        fold = c.execute(f"SELECT fold FROM calipers_index_info('{T}_calipers'::regclass)").fetchone()[0]
     rq, rd_, ra = np.mean([x[1] for x in quiet]), np.mean(during) if during else float("nan"), np.mean([x[1] for x in after])
     invalid = sum(g["invalid"] for g in rd) + sum(not x[0] for x in quiet + after)
     why = next((g["why"] for g in rd if g["why"]), "") or next((x[2] for x in quiet + after if x[2]), "")
@@ -464,7 +464,7 @@ def t_crash(ds):
 
 
 def cache_files(node):
-    return sorted(p for p in (node[0] / "pg_proven").rglob("*") if p.is_file()) if (node[0] / "pg_proven").exists() else []
+    return sorted(p for p in (node[0] / "pg_calipers").rglob("*") if p.is_file()) if (node[0] / "pg_calipers").exists() else []
 
 
 def rebuilt(node, timeout=300):
@@ -481,7 +481,7 @@ def rebuilt(node, timeout=300):
 
 def rebuild_worker(node):
     with connect(node) as c:
-        r = c.execute("SELECT pid FROM pg_stat_activity WHERE backend_type LIKE 'proven rebuild%'").fetchone()
+        r = c.execute("SELECT pid FROM pg_stat_activity WHERE backend_type LIKE 'calipers rebuild%'").fetchone()
     return r[0] if r else None
 
 
@@ -492,7 +492,7 @@ def t_cache(ds):
     qs = ds.queries[:100]
     stop(PRIMARY)
     files = cache_files(PRIMARY)
-    shutil.rmtree(PRIMARY[0] / "pg_proven", ignore_errors=True)
+    shutil.rmtree(PRIMARY[0] / "pg_calipers", ignore_errors=True)
     start(PRIMARY)
     with connect(PRIMARY) as c:
         first_plan = "index" if uses_index(c)[0] else "seq scan"
@@ -528,8 +528,8 @@ def t_cache(ds):
             still_damaged = f.read(65536) == bytes(65536)
     # a rebuild killed part way (its chunks slowed by the test hook) leaves no temporary file behind
     stop(PRIMARY)
-    shutil.rmtree(PRIMARY[0] / "pg_proven", ignore_errors=True)
-    slow = PRIMARY[0] / "proven_slow_chunks"
+    shutil.rmtree(PRIMARY[0] / "pg_calipers", ignore_errors=True)
+    slow = PRIMARY[0] / "calipers_slow_chunks"
     slow.write_text("")
     shutil.chown(slow, "vecbench") if os.geteuid() == 0 else None
     start(PRIMARY)
@@ -600,7 +600,7 @@ def t_replica(ds):
         c.execute(f"VACUUM {T}")
     wait_replay()
     bad2 = exact(STANDBY, ds.queries[:50])
-    # one proven index: the standby keeps its cache and at most the one file a fold replaced (proven.replaced_cache_keep,
+    # one calipers index: the standby keeps its cache and at most the one file a fold replaced (calipers.replaced_cache_keep,
     # so that a base backup taken meanwhile holds a cache), not one per fold it replayed (two or more here)
     files = cache_files(STANDBY)
     record("replica", not bad0 and not bad1 and not bad2 and not fails and 1 <= len(files) <= 2, before_mismatched=len(bad0), after_mismatched=len(bad1),
@@ -624,7 +624,7 @@ def t_promote(ds):
             fails.append("delete after promotion returned")
         c.rollback()
     with connect(STANDBY) as c:
-        folded = c.execute(f"SELECT proven_fold('{T}_proven'::regclass)").fetchone()[0]
+        folded = c.execute(f"SELECT calipers_fold('{T}_calipers'::regclass)").fetchone()[0]
     bad = exact(STANDBY, ds.queries[:100])
     stop(STANDBY)
     start(PRIMARY)
@@ -646,7 +646,7 @@ def t_dump(ds):
 
 
 def t_partition(ds):
-    """A hash-partitioned table (a stand-in for shards) with a proven index on the parent: ORDER BY ... LIMIT across partitions."""
+    """A hash-partitioned table (a stand-in for shards) with a calipers index on the parent: ORDER BY ... LIMIT across partitions."""
     global T
     with connect(PRIMARY) as c:
         c.execute("DROP TABLE IF EXISTS parts")
@@ -654,7 +654,7 @@ def t_partition(ds):
         for i in range(4):
             c.execute(f"CREATE TABLE parts_{i} PARTITION OF parts FOR VALUES WITH (MODULUS 4, REMAINDER {i})")
         copy_rows(c, np.arange(ds.n, dtype=np.int32), np.asarray(ds.base), table="parts")
-        c.execute("CREATE INDEX parts_proven ON parts USING proven (embedding vector_cosine_ops)")
+        c.execute("CREATE INDEX parts_calipers ON parts USING calipers (embedding vector_cosine_ops)")
         c.execute("VACUUM ANALYZE parts")
     saved, T = T, "parts"
     try:
@@ -688,7 +688,7 @@ def t_files(ds):
         c.execute("DROP TABLE IF EXISTS sweeper")
         c.execute(f"CREATE TABLE sweeper (id int, embedding vector({ds.d}))")
         copy_rows(c, np.arange(100, dtype=np.int32), np.asarray(ds.base[next(sweeps) * 100:][:100]), table="sweeper")
-        c.execute("CREATE INDEX ON sweeper USING proven (embedding vector_cosine_ops)")
+        c.execute("CREATE INDEX ON sweeper USING calipers (embedding vector_cosine_ops)")
 
     global T
     with connect(PRIMARY) as c:
@@ -697,9 +697,9 @@ def t_files(ds):
         c.execute(f"CREATE TABLESPACE robust_ts LOCATION '{ts}'")
         c.execute(f"CREATE TABLE spaced (id int PRIMARY KEY, embedding vector({ds.d})) TABLESPACE robust_ts")
         copy_rows(c, np.arange(n, dtype=np.int32), np.asarray(ds.base[:n]), table="spaced")
-        c.execute("CREATE INDEX spaced_proven ON spaced USING proven (embedding vector_cosine_ops) TABLESPACE robust_ts")
+        c.execute("CREATE INDEX spaced_calipers ON spaced USING calipers (embedding vector_cosine_ops) TABLESPACE robust_ts")
         c.execute("VACUUM ANALYZE spaced")
-        node = c.execute("SELECT pg_relation_filenode('spaced_proven')").fetchone()[0]
+        node = c.execute("SELECT pg_relation_filenode('spaced_calipers')").fetchone()[0]
         made = len(index_files(PRIMARY, node))
         sweep(c)
         kept = len(index_files(PRIMARY, node))
@@ -709,7 +709,7 @@ def t_files(ds):
     finally:
         T = saved
     with connect(PRIMARY) as c:
-        c.execute("DROP INDEX spaced_proven")
+        c.execute("DROP INDEX spaced_calipers")
         sweep(c)
         dropped_index = len(index_files(PRIMARY, node))
         c.execute("DROP TABLE spaced, sweeper")
@@ -719,22 +719,22 @@ def t_files(ds):
         db = c.execute("SELECT oid FROM pg_database WHERE datname = 'dropped'").fetchone()[0]
     with connect(PRIMARY, "dropped") as c:
         c.execute("CREATE EXTENSION vector")
-        c.execute("CREATE EXTENSION pg_proven")
+        c.execute("CREATE EXTENSION pg_calipers")
     with connect(PRIMARY, "dropped") as c:
         sweep(c)
-    made_db = (PRIMARY[0] / "pg_proven" / str(db)).exists()
+    made_db = (PRIMARY[0] / "pg_calipers" / str(db)).exists()
     with connect(PRIMARY) as c:
         c.execute("DROP DATABASE dropped")
         sweep(c)
         c.execute("DROP TABLE sweeper")
-    dropped_db = (PRIMARY[0] / "pg_proven" / str(db)).exists()
+    dropped_db = (PRIMARY[0] / "pg_calipers" / str(db)).exists()
     ok = made > 0 and kept == made and not bad and dropped_index == 0 and made_db and not dropped_db
     record("files", ok, tablespace_cache_files=f"{made}->{kept}", mismatched=len(bad), dropped_index_files=dropped_index,
            dropped_database_dir="left" if dropped_db else "removed")
 
 
 def t_checksql(ds):
-    """pg_proven's own check: index scans against sequential scans through a row's whole life."""
+    """pg_calipers's own check: index scans against sequential scans through a row's whole life."""
     with connect(PRIMARY) as c:
         c.execute("DROP DATABASE IF EXISTS checksql")
         c.execute("CREATE DATABASE checksql")

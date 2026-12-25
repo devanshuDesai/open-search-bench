@@ -1,9 +1,9 @@
-"""A primary and a streaming standby on two pg_proven builds, each way round.
+"""A primary and a streaming standby on two pg_calipers builds, each way round.
 
   MIXED_OLD_SO=... MIXED_NEW_SO=... MIXED_NEW_SQL=... python -I lab/vec/mixed.py
 
 Two copies of one Postgres 18 install (VECBENCH_PG, default ~/vecbench/pg-sb), the old build's
-pg_proven.so in one and the new build's in the other (as `compat.py` makes them). The new build
+pg_calipers.so in one and the new build's in the other (as `compat.py` makes them). The new build
 writes read checks (PROVEN07, a model of version 2) unless an index has `read_checks = false`;
 the old build reads neither.
 
@@ -19,7 +19,7 @@ the old build reads neither.
      and folds (a fold keeps the old layout); B3 after a REINDEX on the primary (now PROVEN07).
 
 A check, on the standby, for each table: for MIXED_NQ queries, with and without `WHERE t = 3`,
-the index's top 10 at proven.recall = 1 against a sequential scan's (in one snapshot), the
+the index's top 10 at calipers.recall = 1 against a sequential scan's (in one snapshot), the
 searches planned without the index, and any ERROR (its first line). The standby's log is
 searched for crashes after each step. One log.tsv row per table and step (`mixed`).
 """
@@ -60,25 +60,25 @@ def run(*args, check=True):
 def make_installs():
     for side, so in (("old", OLD_SO), ("new", NEW_SO)):
         shutil.copytree(SRC, INSTALL[side], symlinks=True)
-        lib = INSTALL[side] / "lib" / "postgresql" / "pg_proven.so"
+        lib = INSTALL[side] / "lib" / "postgresql" / "pg_calipers.so"
         lib.unlink()
         shutil.copyfile(so, lib)
         lib.chmod(0o755)
-    ext = Path("share") / "postgresql" / "extension" / "pg_proven--0.3.0.sql"
+    ext = Path("share") / "postgresql" / "extension" / "pg_calipers--0.3.0.sql"
     new_sql = NEW_SQL.read_text()
     (INSTALL["new"] / ext).write_text(new_sql)
     # the old install: the new SQL less each C function whose symbol the old library lacks
     syms = set(run("nm", "-D", "--defined-only", OLD_SO).stdout.split())
-    keep = [b for b in re.split(r"(?=^-- pg_proven::)", new_sql, flags=re.M)
-            if not ((m := re.search(r"AS 'MODULE_PATHNAME', '(\w+)'", b)) and m.group(1) not in syms and b.lstrip().startswith("-- pg_proven::"))]
+    keep = [b for b in re.split(r"(?=^-- pg_calipers::)", new_sql, flags=re.M)
+            if not ((m := re.search(r"AS 'MODULE_PATHNAME', '(\w+)'", b)) and m.group(1) not in syms and b.lstrip().startswith("-- pg_calipers::"))]
     (INSTALL["old"] / ext).write_text("".join(keep))
 
 
 def conf(d, role):
     with open(d / "postgresql.conf", "a") as f:
         f.write(f"listen_addresses = 'localhost'\nport = {PORTS[role]}\nunix_socket_directories = ''\nshared_buffers = 256MB\n"
-                "shared_preload_libraries = 'pg_proven'\njit = off\nmax_parallel_workers_per_gather = 0\n"
-                "wal_level = replica\nhot_standby = on\nmax_wal_senders = 4\nproven.preload = on\n")
+                "shared_preload_libraries = 'pg_calipers'\njit = off\nmax_parallel_workers_per_gather = 0\n"
+                "wal_level = replica\nhot_standby = on\nmax_wal_senders = 4\ncalipers.preload = on\n")
 
 
 def initdb(side, d):
@@ -132,7 +132,7 @@ def load(p, t, typ, opts):
         for i in range(ROWS):
             cp.write_row((i, vec(ds.base[i]), i % 10))
     p.execute(f"VACUUM ANALYZE {t}")
-    p.execute(f"CREATE INDEX {t}_proven ON {t} USING proven (embedding {typ}_cosine_ops, t){' WITH (' + opts + ')' if opts else ''}")
+    p.execute(f"CREATE INDEX {t}_calipers ON {t} USING calipers (embedding {typ}_cosine_ops, t){' WITH (' + opts + ')' if opts else ''}")
 
 
 def insert_and_fold(p, t, typ):
@@ -140,14 +140,14 @@ def insert_and_fold(p, t, typ):
     rows = [(i, vec(ds.base[i]), i % 10) for i in range(a, a + ADD)]
     with p.cursor() as cur:
         cur.executemany(f"INSERT INTO {t} (id, embedding, t) VALUES (%s, %s::{typ}, %s)", rows)
-    p.execute(f"SELECT proven_fold('{t}_proven'::regclass)")
+    p.execute(f"SELECT calipers_fold('{t}_calipers'::regclass)")
 
 
 def top(c, t, typ, q, where, index):
-    c.execute(f"SET enable_seqscan = {'off' if index else 'on'}; SET enable_indexscan = {'on' if index else 'off'}; SET enable_bitmapscan = off; SET proven.recall = 1")
+    c.execute(f"SET enable_seqscan = {'off' if index else 'on'}; SET enable_indexscan = {'on' if index else 'off'}; SET enable_bitmapscan = off; SET calipers.recall = 1")
     sql = f"SELECT id, embedding <=> %s::{typ} FROM {t} {where} ORDER BY embedding <=> %s::{typ} LIMIT 10"
     v = vec(q)
-    used = f"{t}_proven" in "\n".join(r[0] for r in c.execute("EXPLAIN " + sql, (v, v)).fetchall()) if index else None
+    used = f"{t}_calipers" in "\n".join(r[0] for r in c.execute("EXPLAIN " + sql, (v, v)).fetchall()) if index else None
     return c.execute(sql, (v, v)).fetchall(), used
 
 
@@ -206,7 +206,7 @@ def scenario_a():
     initdb("new", pdir)
     start("new", pdir)
     p = connect("primary")
-    p.execute("CREATE EXTENSION vector; CREATE EXTENSION pg_proven")
+    p.execute("CREATE EXTENSION vector; CREATE EXTENSION pg_calipers")
     for t, (typ, opts) in tables.items():
         load(p, t, typ, opts)
     standby_from("new", pdir, sdir)
@@ -238,7 +238,7 @@ def scenario_b():
     initdb("old", pdir)
     start("old", pdir)
     p = connect("primary")
-    p.execute("CREATE EXTENSION vector; CREATE EXTENSION pg_proven")
+    p.execute("CREATE EXTENSION vector; CREATE EXTENSION pg_calipers")
     for t, (typ, opts) in tables.items():
         load(p, t, typ, opts)
     standby_from("old", pdir, sdir)
@@ -258,7 +258,7 @@ def scenario_b():
     s.close()
     checks("B2", "new", sdir, tables, 0)
     for t in tables:
-        p.execute(f"REINDEX INDEX {t}_proven")
+        p.execute(f"REINDEX INDEX {t}_calipers")
     s = connect("standby")
     assert caught_up(p, s), "the standby did not catch up"
     s.close()

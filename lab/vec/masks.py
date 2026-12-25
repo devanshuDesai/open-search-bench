@@ -1,20 +1,20 @@
 """Searches over a mask: does a cache whose removed rows a mask clears search as fast as a whole cache
 of the same live rows?
 
-The objection: a vacuum that writes a mask (pg_proven 169348f) leaves the removed rows in the cache
+The objection: a vacuum that writes a mask (pg_calipers 169348f) leaves the removed rows in the cache
 file, and every search passes over them until a whole fold drops them, so searches slow down.
 
 One throwaway cluster of the benchmark's build ($VECBENCH_PG), on loopback port MASKS_PORT, in
 MASKS_DIR (removed at the start and the end). For each share s in SHARES (percent of the rows):
-two tables, m<s>a and m<s>b, each the first ROWS rows of Cohere 1M as halfvec, each with a proven
+two tables, m<s>a and m<s>b, each the first ROWS rows of Cohere 1M as halfvec, each with a calipers
 index. In both, the same rows are deleted (ids whose id mod 20 falls below s/5), then VACUUM: each
 vacuum writes a mask. Then one row (the data set's row ROWS, not in either table) goes into both,
-and proven_fold on m<s>b folds it: a fold that is not a vacuum's writes a whole cache, the live rows
+and calipers_fold on m<s>b folds it: a fold that is not a vacuum's writes a whole cache, the live rows
 of the masked file and the new row. m<s>a keeps its mask and holds the new row unfolded (a search
-reads it from the index pages). proven_fold folds nothing while no row waits, so without that row
+reads it from the index pages). calipers_fold folds nothing while no row waits, so without that row
 m<s>b would keep its mask too (the first run of this script, 2026-12-13 22:40, so compared a mask
-with a mask). Logged: each index's fold and cache file (proven_index_info) and the .mask files that
-name it. Checked: the exact search (proven.recall = 1) of each query gives the same ids on both
+with a mask). Logged: each index's fold and cache file (calipers_index_info) and the .mask files that
+name it. Checked: the exact search (calipers.recall = 1) of each query gives the same ids on both
 tables, and the same as a sequential scan for the first 20.
 
 Then ROUNDS rounds, in turn: in each round each table (a then b, b then a in the next round) runs
@@ -78,10 +78,10 @@ def setup():
         f.write(f"listen_addresses = 'localhost'\nport = {PORT}\nunix_socket_directories = ''\nshared_buffers = {SB}\n"
                 "maintenance_work_mem = 2GB\nmax_parallel_maintenance_workers = 3\nmax_parallel_workers_per_gather = 0\n"
                 "fsync = off\nsynchronous_commit = off\nfull_page_writes = off\njit = off\nmax_connections = 20\n"
-                "max_worker_processes = 16\nautovacuum = off\nproven.replaced_cache_keep = 0\n")
+                "max_worker_processes = 16\nautovacuum = off\ncalipers.replaced_cache_keep = 0\n")
     pg("pg_ctl", "-D", DIR, "-l", DIR / "log", "-w", "start")
     with connect() as c:
-        for ext in ("vector", "pg_proven"):
+        for ext in ("vector", "pg_calipers"):
             c.execute(f"CREATE EXTENSION IF NOT EXISTS {ext} CASCADE")
 
 
@@ -105,26 +105,26 @@ def load(c, ds, t):
         copy.write(b"\xff\xff")
     c.execute(f"VACUUM ANALYZE {t}")
     t0 = time.perf_counter()
-    c.execute(f"CREATE INDEX {t}_ix ON {t} USING proven (embedding halfvec_cosine_ops)")
+    c.execute(f"CREATE INDEX {t}_ix ON {t} USING calipers (embedding halfvec_cosine_ops)")
     return time.perf_counter() - t0
 
 
 def masks_of(t):
-    """The .mask files under pg_proven named for the index (its OID first, its relfilenode third)."""
+    """The .mask files under pg_calipers named for the index (its OID first, its relfilenode third)."""
     with connect() as c:
         oid, node = c.execute("SELECT %s::regclass::oid, pg_relation_filenode(%s::regclass)", (f"{t}_ix", f"{t}_ix")).fetchone()
-    return [f for f in (DIR / "pg_proven").rglob("*.mask") if f.name.split("-")[0] == str(oid) or f.name.split("-")[2] == str(node)]
+    return [f for f in (DIR / "pg_calipers").rglob("*.mask") if f.name.split("-")[0] == str(oid) or f.name.split("-")[2] == str(node)]
 
 
 def answers(c, t, setting, qs):
     cur = c.cursor(binary=True)
-    c.execute(f"SET proven.recall = {setting}")
+    c.execute(f"SET calipers.recall = {setting}")
     out, ms = [], []
     for v in qs:
         t0 = time.perf_counter()
         out.append([r[0] for r in cur.execute(SQL.format(t=t), (HalfVector(v),)).fetchall()])
         ms.append((time.perf_counter() - t0) * 1000)
-    c.execute("RESET proven.recall")
+    c.execute("RESET calipers.recall")
     return out, np.array(ms)
 
 
@@ -158,11 +158,11 @@ def main():
                 fold_s = ""
                 if side == "b":
                     t0 = time.perf_counter()
-                    c.execute("SELECT proven_fold(%s::regclass)", (f"{t}_ix",))
+                    c.execute("SELECT calipers_fold(%s::regclass)", (f"{t}_ix",))
                     fold_s = f"{time.perf_counter() - t0:.1f}"
                 live = c.execute(f"SELECT count(*) FROM {t}").fetchone()[0]
                 m = masks_of(t)
-                fold, cache = c.execute("SELECT fold, cache_file FROM proven_index_info(%s::regclass::oid)", (f"{t}_ix",)).fetchone()
+                fold, cache = c.execute("SELECT fold, cache_file FROM calipers_index_info(%s::regclass::oid)", (f"{t}_ix",)).fetchone()
                 exact, _ = answers(c, t, 1, qs)
                 truth[t] = exact
                 sc = scan(c, t, qs[:20])

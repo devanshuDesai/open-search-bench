@@ -1,8 +1,8 @@
 """Stage c: LAION 100M (768 dimensions, L2, 16-bit floats). Run it on the load generator:
 
-  stage_c.py big          loads and builds on one i7i.8xlarge; measures pg_proven, then PRISM, then HNSW if its build ends in time
+  stage_c.py big          loads and builds on one i7i.8xlarge; measures pg_calipers, then PRISM, then HNSW if its build ends in time
   stage_c.py four         the same rows as four shards of 25M on sh1..sh4 (rent them while HNSW builds), asked at once
-  stage_c.py big --engines proven prism        some engines only
+  stage_c.py big --engines calipers prism        some engines only
 
 Each machine fetches its own files from the source and loads them, so no row passes the load generator. The truth is the data set's
 own neighbors.parquet, checked against sequential scans. Of its 1,000 queries one half tunes and the other half is reported.
@@ -76,8 +76,8 @@ def hosts(where):
 def engine(name, rows):  # (rows: of one machine)
     """name -> (index SQL, statement timeout in hours, families: name, setting, least, most, other settings)."""
     lists = round(4 * rows ** 0.5)
-    probes = [("probes", "proven.probes", 1, 1 << 15, []), ("probes,tail=1", "proven.probes", 1, 1 << 15, ["SET proven.tail = 1"])]
-    return {"proven": (f"proven (embedding halfvec_l2_ops) WITH (lists = {lists})", 8, probes),
+    probes = [("probes", "calipers.probes", 1, 1 << 15, []), ("probes,tail=1", "calipers.probes", 1, 1 << 15, ["SET calipers.tail = 1"])]
+    return {"calipers": (f"calipers (embedding halfvec_l2_ops) WITH (lists = {lists})", 8, probes),
             "prism": ("prism (embedding vec16_l2_ops)", 8, [("nprobe", "prism.nprobe", 1, lists, [])]),
             "hnsw": ("hnsw (embedding halfvec_l2_ops) WITH (m = 16, ef_construction = 64)", float(CFG["C_HNSW_HOURS"]), [("ef", "hnsw.ef_search", 10, 1000, [])])}[name]
 
@@ -86,7 +86,7 @@ def load(h, port, a, b):
     if not LOCAL:
         h.node("serve", "main", "full")
     with connect(h.dsn(port)) as c:
-        for x in ("vector", "pg_prewarm", "pg_proven"):
+        for x in ("vector", "pg_prewarm", "pg_calipers"):
             c.execute(f"CREATE EXTENSION IF NOT EXISTS {x}")
         have = c.execute("SELECT to_regclass('laion')").fetchone()[0] and c.execute("SELECT count(*) FROM loaded").fetchone()[0]
     want = (b - a + 1) * PER_FILE
@@ -166,19 +166,19 @@ def build(h, port, name, rows):
         peak, written = (p.mb, p.written) if p else (0, 0)
         seconds = time.time() - t
         size = 0 if err else c.execute("SELECT pg_relation_size(%s)", (f"laion_{name}",)).fetchone()[0]
-        if name == "proven" and not LOCAL:
-            size += int(h.sh(f"du -sb {lab.NVME}/pg/main/pg_proven 2>/dev/null | cut -f1").strip() or 0)
+        if name == "calipers" and not LOCAL:
+            size += int(h.sh(f"du -sb {lab.NVME}/pg/main/pg_calipers 2>/dev/null | cut -f1").strip() or 0)
         R.emit("build", engine=name, where=h.name, using=using, rows=rows, seconds=round(seconds, 1), index_mb=round(size / 2**20), peak_mb=round(peak), written_mb=round(written / 2**20), temp_mb=round((tmp0() - a) / 2**20), **({"error": err} if err else {}))
     return not err
 
 
-def only(hs, name, others=("proven", "prism", "hnsw")):
+def only(hs, name, others=("calipers", "prism", "hnsw")):
     """Only this index can be used: the others are set invalid, so that the planner passes them by (and none is dropped)."""
     for h, port, *_ in hs:
         with connect(h.dsn(port)) as c:
             for o in others:
                 c.execute("UPDATE pg_index SET indisvalid = %s WHERE indexrelid = to_regclass(%s)", (o == name, f"laion_{o}"))
-            c.execute("LOAD %s" % {"proven": "'pg_proven'", "prism": "'pg_vectorsearch'", "hnsw": "'vector'"}[name])
+            c.execute("LOAD %s" % {"calipers": "'pg_calipers'", "prism": "'pg_vectorsearch'", "hnsw": "'vector'"}[name])
             q = np.fromfile(D / "tune.f32", np.float32, DIM)
             plan = "\n".join(r[0] for r in c.execute(f"EXPLAIN SELECT id FROM laion ORDER BY embedding {OP} '{lab.halfvec(q)}'::halfvec({DIM}) LIMIT 10").fetchall())
             assert f"laion_{name}" in plan, plan
@@ -235,7 +235,7 @@ def speed(where, hs, name, rows):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("where", choices=["big", "four"])
-    ap.add_argument("--engines", nargs="*", default=["proven", "prism", "hnsw"])
+    ap.add_argument("--engines", nargs="*", default=["calipers", "prism", "hnsw"])
     a = ap.parse_args()
     queries()
     hs, rows = hosts(a.where), FILES * PER_FILE
@@ -243,7 +243,7 @@ def main():
         list(ex.map(lambda h: load(*h), hs))
     truth(hs, a.where)
     # (the engine under test first, HNSW last: its build may take all the hours left)
-    for name in a.engines if a.where == "big" else ["proven"]:
+    for name in a.engines if a.where == "big" else ["calipers"]:
         with cf.ThreadPoolExecutor(4) as ex:
             ok = all(ex.map(lambda h: build(h[0], h[1], name, rows // len(hs)), hs))
         if not ok:

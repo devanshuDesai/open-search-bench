@@ -1,8 +1,8 @@
-"""Skewed tenants and array tags in one table: proven against HNSW and VectorChord.
+"""Skewed tenants and array tags in one table: calipers against HNSW and VectorChord.
 
   load:  python -I lab/vec/skewfilters.py load
-  index: python -I lab/vec/skewfilters.py index proven hnsw vchordrq support
-  run:   python -I lab/vec/skewfilters.py run proven hnsw vchordrq prefilter [--nq 100] [--only TEXT]
+  index: python -I lab/vec/skewfilters.py index calipers hnsw vchordrq support
+  run:   python -I lab/vec/skewfilters.py run calipers hnsw vchordrq prefilter [--nq 100] [--only TEXT]
 
 Cohere 1M as halfvec(768), cosine, in table `cohere_1m_s` (id, embedding, tenant, tags). Each row
 gets, from a fixed seed (so the exact answers can be computed here):
@@ -14,7 +14,7 @@ gets, from a fixed seed (so the exact answers can be computed here):
 Neither depends on the vector (as in VectorDBBench's filter cases).
 
 Each filter is scored against the exact 10 nearest rows that pass it. The engines:
-  proven     one index: (embedding halfvec_cosine_ops, tenant, tags); the filters are index conditions.
+  calipers     one index: (embedding halfvec_cosine_ops, tenant, tags); the filters are index conditions.
   hnsw       pgvector HNSW (m 16, ef_construction 200), iterative scan (relaxed order); its index
              alone, so the executor drops the rows that fail the filter as the scan goes.
   vchordrq   VectorChord (2,000 lists), with its prefilter; its index alone.
@@ -37,17 +37,17 @@ T = "cohere_1m_s"
 TENANTS, TAGS, SEED = 2000, 500, 20261208
 
 INDEXES = {
-    "proven": [f"CREATE INDEX {T}_proven ON {T} USING proven (embedding halfvec_cosine_ops, tenant, tags)"],
+    "calipers": [f"CREATE INDEX {T}_calipers ON {T} USING calipers (embedding halfvec_cosine_ops, tenant, tags)"],
     "hnsw": [f"CREATE INDEX {T}_hnsw ON {T} USING hnsw (embedding halfvec_cosine_ops) WITH (m = 16, ef_construction = 200)"],
     "vchordrq": [f"CREATE INDEX {T}_vchordrq ON {T} USING vchordrq (embedding halfvec_cosine_ops) WITH (options = $$\nresidual_quantization = true\n"
                  "[build.internal]\nlists = [2000]\nspherical_centroids = true\nbuild_threads = 4\n$$)"],
     "support": [f"CREATE INDEX {T}_tenant ON {T} (tenant)", f"CREATE INDEX {T}_tags ON {T} USING gin (tags)"],
 }
 # The indexes each engine reads; every other index of the table is hidden while it runs.
-READS = {"proven": [f"{T}_proven"], "hnsw": [f"{T}_hnsw"], "vchordrq": [f"{T}_vchordrq"], "prefilter": [f"{T}_tenant", f"{T}_tags"]}
+READS = {"calipers": [f"{T}_calipers"], "hnsw": [f"{T}_hnsw"], "vchordrq": [f"{T}_vchordrq"], "prefilter": [f"{T}_tenant", f"{T}_tags"]}
 
 SETTINGS = {
-    "proven": [("exact", [])] + [(f"recall={r}", [f"SET proven.recall = {r}"]) for r in (0.9, 0.95, 0.99)],
+    "calipers": [("exact", [])] + [(f"recall={r}", [f"SET calipers.recall = {r}"]) for r in (0.9, 0.95, 0.99)],
     "hnsw": [(f"ef_search={e},max_scan={m}", [f"SET hnsw.ef_search = {e}", "SET hnsw.iterative_scan = relaxed_order", f"SET hnsw.max_scan_tuples = {m}"])
              for e, m in ((40, 20000), (200, 20000), (200, 1000000))],
     "vchordrq": [(f"probes={p},prefilter", [f"SET vchordrq.probes = '{p}'", "SET vchordrq.epsilon = 1.9", "SET vchordrq.prefilter = on"]) for p in (20, 80, 320)],
@@ -189,7 +189,7 @@ def run(ds, engines, nq, only):
                         c.execute(f"DROP INDEX {other}")
                 c.execute("CREATE EXTENSION IF NOT EXISTS pg_prewarm")
                 for name in READS[e]:
-                    c.execute(f"SELECT {'proven_prewarm' if e == 'proven' else 'pg_prewarm'}('{name}'::regclass)")
+                    c.execute(f"SELECT {'calipers_prewarm' if e == 'calipers' else 'pg_prewarm'}('{name}'::regclass)")
                 c.execute(f"SELECT pg_prewarm('{T}'::regclass)")
                 c.execute("SET LOCAL enable_seqscan = off")
                 c.execute("SET LOCAL statement_timeout = '20s'")

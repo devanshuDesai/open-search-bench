@@ -8,7 +8,7 @@ Forms, each with LIMIT --limit (60: Supabase's `least(match_count, 30) * 2`):
   dist   the window, ordered by the distance: `... row_number() OVER (ORDER BY embedding <=> q) ... ORDER BY embedding <=> q`
   rank   the window, ordered by its rank, as Supabase writes it: `... ORDER BY rank_ix`
 
-  python -I lab/vec/window.py cohere-1m [--nq 50] [--engines proven,hnsw,vchordrq] [--forms plain,dist,rank]
+  python -I lab/vec/window.py cohere-1m [--nq 50] [--engines calipers,hnsw,vchordrq] [--forms plain,dist,rank]
                                         [--limit 60] [--cap 60]
 
 Uses the indexes pgbench.py built and builds none; each engine runs with the others' indexes dropped in a transaction
@@ -26,8 +26,8 @@ from common import Dataset, log
 from pgbench import DSN, index_name, index_names, table
 
 SETTINGS = {
-    "proven": [("exact", []), ("probes=1024", ["SET proven.probes = 1024"]),
-               ("exact,k=10", ["SET proven.k = 10"])],  # (k = 10: a first search that does not know the LIMIT)
+    "calipers": [("exact", []), ("probes=1024", ["SET calipers.probes = 1024"]),
+               ("exact,k=10", ["SET calipers.k = 10"])],  # (k = 10: a first search that does not know the LIMIT)
     "hnsw": [("ef_search=40", ["SET hnsw.ef_search = 40"]),
              ("ef_search=40,iterative", ["SET hnsw.ef_search = 40", "SET hnsw.iterative_scan = relaxed_order"])],
     "vchordrq": [("probes=40", ["SET vchordrq.probes = '40'", "SET vchordrq.epsilon = 1.9"])],
@@ -42,7 +42,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("dataset")
     ap.add_argument("--nq", type=int, default=50)
-    ap.add_argument("--engines", default="proven,hnsw,vchordrq")
+    ap.add_argument("--engines", default="calipers,hnsw,vchordrq")
     ap.add_argument("--forms", default="plain,dist,rank")
     ap.add_argument("--limit", type=int, default=60)
     ap.add_argument("--cap", type=float, default=60.0)

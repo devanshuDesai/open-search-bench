@@ -1,5 +1,5 @@
 #!/bin/bash
-# The proven kernel's unsafe code under AddressSanitizer and Miri (round 15, objection 7: "a search kernel with 80 unsafe
+# The calipers kernel's unsafe code under AddressSanitizer and Miri (round 15, objection 7: "a search kernel with 80 unsafe
 # blocks inside a database server").
 #   ASan  the whole test suite (nightly, -Zsanitizer=address), release code built for this CPU as the kernel's own
 #         .cargo/config.toml builds it (target-cpu=native: AVX-512 here), with debug assertions and overflow checks;

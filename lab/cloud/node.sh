@@ -7,7 +7,7 @@
 #   unserve               stops them
 #   stats UNIT            one JSON object: CPU seconds, memory, bytes written, of the service's cgroup
 #   patroni START|STOP    stage b (node name and peers from /lab/hosts)
-#   proven DEB            installs another pg_proven package (stage b's update)
+#   calipers DEB            installs another pg_calipers package (stage b's update)
 #   versions              one JSON object
 # With LAB_LOCAL=1 (parts b to d of the smoke stage) serve, unserve and stats use pg_ctl and /proc in place of systemd and cgroups.
 set -euo pipefail
@@ -86,9 +86,9 @@ postgres() {
   mkdir -p "$NV"; [ -d "$NV/pg" ] || install -d -o postgres -g postgres -m 700 "$NV/pg"
 }
 
-proven() {  # [DEB]: the pinned release, or the package given
+calipers() {  # [DEB]: the pinned release, or the package given
   local f=${1:-}
-  if [ -z "$f" ]; then f=/lab/dl/postgresql-$PGMAJOR-pg-proven_${PROVEN_VERSION}_$ARCH.deb; mkdir -p /lab/dl; get "$PROVEN_URL/$(basename "$f")" "$(sha_of PROVEN_SHA256)" "$f"; fi
+  if [ -z "$f" ]; then f=/lab/dl/postgresql-$PGMAJOR-pg-calipers_${CALIPERS_VERSION}_$ARCH.deb; mkdir -p /lab/dl; get "$CALIPERS_URL/$(basename "$f")" "$(sha_of CALIPERS_SHA256)" "$f"; fi
   dpkg -i "$f" >/dev/null
 }
 
@@ -140,8 +140,8 @@ setup() {
   say "setup $role: machine"; base; disk; kernel
   say "postgres"; postgres
   case $role in
-    db|all) say "extensions and engines"; pgvector; proven; competitors ;;
-    cluster|spare|sub) say "extensions"; pgvector; proven ;;
+    db|all) say "extensions and engines"; pgvector; calipers; competitors ;;
+    cluster|spare|sub) say "extensions"; pgvector; calipers ;;
   esac
   case $role in cluster|all) say "etcd, patroni"; ha ;; esac
   say "python, loadgen"; python; loadgen
@@ -180,7 +180,7 @@ checkpoint_timeout = 15min
 random_page_cost = 1.1
 jit = off
 log_line_prefix = '%m [%p] %b '
-shared_preload_libraries = '$([ "$unit" = v1 ] || echo "${PRELOAD:-pg_proven,vchord}")'
+shared_preload_libraries = '$([ "$unit" = v1 ] || echo "${PRELOAD:-pg_calipers,vchord}")'
 E
   # a tree of extensions beside the server's own (make install DESTDIR=...): v1's pgvector 1.0.0
   local root=${MAIN_ROOT:-}; [ "$unit" = v1 ] && root=${V1_ROOT:-/opt/pgvector1}
@@ -352,9 +352,9 @@ postgresql:
     logging_collector: 'on'
     log_directory: log
     log_filename: postgresql.log
-    shared_preload_libraries: pg_proven
-    proven.preload: 'on'
-    proven.rebuild_wait: 30s    # the README's advice for standbys that serve many queries
+    shared_preload_libraries: pg_calipers
+    calipers.preload: 'on'
+    calipers.rebuild_wait: 30s    # the README's advice for standbys that serve many queries
   pg_hba:
 $(hba | sed 's/^/  - /')
 E
@@ -368,9 +368,9 @@ cpu = next((l.split(":")[1].strip() for l in open("/proc/cpuinfo") if l.startswi
 sha = lambda p: hashlib.sha256(open(p, "rb").read()).hexdigest()[:16]
 print(json.dumps({"machine": platform.machine(), "cpu": cpu, "cpus": os.cpu_count(), "memory_mb": os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES") >> 20, "kernel": platform.release(),
   "postgres": subprocess.run([b + "/postgres", "--version"], capture_output=True, text=True).stdout.strip(),
-  "libraries": {n: sha(p) for n in ("pg_proven", "vector", "vchord", "pg_vectorsearch") for p in glob.glob(f"{lib}/{n}.so")}}))
+  "libraries": {n: sha(p) for n in ("pg_calipers", "vector", "vchord", "pg_vectorsearch") for p in glob.glob(f"{lib}/{n}.so")}}))
 E
 }
 
 cmd=${1:?step}; shift
-case $cmd in setup|initdb|serve|unserve|stats|patroni|proven|versions|disk|kernel|loadgen|python|patroni_yaml|hba) "$cmd" "$@" ;; *) echo "unknown step $cmd" >&2; exit 2 ;; esac
+case $cmd in setup|initdb|serve|unserve|stats|patroni|calipers|versions|disk|kernel|loadgen|python|patroni_yaml|hba) "$cmd" "$@" ;; *) echo "unknown step $cmd" >&2; exit 2 ;; esac

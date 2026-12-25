@@ -26,7 +26,7 @@
       "Resource": "arn:aws:ec2:us-east-1:*:instance/*",
       "Condition": {
         "StringEquals": {
-          "aws:RequestTag/Project": "proven-lab",
+          "aws:RequestTag/Project": "calipers-lab",
           "ec2:InstanceType": ["i7i.4xlarge", "i7i.8xlarge", "i8g.4xlarge", "c8i.4xlarge", "c8i.2xlarge", "c8g.2xlarge", "i8g.large", "i8g.xlarge", "c8i.large"],
           "ec2:MetadataHttpTokens": "required"
         }
@@ -37,14 +37,14 @@
       "Effect": "Allow",
       "Action": "ec2:RunInstances",
       "Resource": ["arn:aws:ec2:us-east-1:*:volume/*", "arn:aws:ec2:us-east-1:*:network-interface/*"],
-      "Condition": { "StringEquals": { "aws:RequestTag/Project": "proven-lab" } }
+      "Condition": { "StringEquals": { "aws:RequestTag/Project": "calipers-lab" } }
     },
     {
       "Sid": "FromTheseParts",
       "Effect": "Allow",
       "Action": "ec2:RunInstances",
       "Resource": [
-        "arn:aws:ec2:us-east-1::image/*", "arn:aws:ec2:us-east-1:*:subnet/*", "arn:aws:ec2:us-east-1:*:security-group/*", "arn:aws:ec2:us-east-1:*:key-pair/proven-lab-*"
+        "arn:aws:ec2:us-east-1::image/*", "arn:aws:ec2:us-east-1:*:subnet/*", "arn:aws:ec2:us-east-1:*:security-group/*", "arn:aws:ec2:us-east-1:*:key-pair/calipers-lab-*"
       ]
     },
     {
@@ -52,7 +52,7 @@
       "Effect": "Allow",
       "Action": ["ec2:ImportKeyPair", "ec2:CreateSecurityGroup"],
       "Resource": ["arn:aws:ec2:us-east-1:*:key-pair/*", "arn:aws:ec2:us-east-1:*:security-group/*"],
-      "Condition": { "StringEquals": { "aws:RequestTag/Project": "proven-lab" } }
+      "Condition": { "StringEquals": { "aws:RequestTag/Project": "calipers-lab" } }
     },
     {
       "Sid": "GroupsLiveInANetwork",
@@ -75,7 +75,7 @@
         "ec2:AuthorizeSecurityGroupIngress", "ec2:RevokeSecurityGroupEgress", "ec2:DeleteSecurityGroup"
       ],
       "Resource": "arn:aws:ec2:us-east-1:*:*/*",
-      "Condition": { "StringEquals": { "aws:ResourceTag/Project": "proven-lab" } }
+      "Condition": { "StringEquals": { "aws:ResourceTag/Project": "calipers-lab" } }
     },
     {
       "Sid": "StageD",
@@ -83,7 +83,7 @@
       "Action": [
         "rds:CreateDBInstance", "rds:DeleteDBInstance", "rds:CreateDBParameterGroup", "rds:ModifyDBParameterGroup", "rds:DeleteDBParameterGroup", "rds:AddTagsToResource"
       ],
-      "Resource": ["arn:aws:rds:us-east-1:*:db:proven-lab-*", "arn:aws:rds:us-east-1:*:pg:proven-lab-*", "arn:aws:rds:us-east-1:*:subgrp:default*"]
+      "Resource": ["arn:aws:rds:us-east-1:*:db:calipers-lab-*", "arn:aws:rds:us-east-1:*:pg:calipers-lab-*", "arn:aws:rds:us-east-1:*:subgrp:default*"]
     },
     {
       "Sid": "StageDFirstUseOfRds",

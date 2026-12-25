@@ -1,4 +1,4 @@
-"""The vector queries that Python frameworks send, run against proven on Cohere 1M (halfvec) with framework-style
+"""The vector queries that Python frameworks send, run against calipers on Cohere 1M (halfvec) with framework-style
 JSONB metadata. Each query is compared row for row with the same query planned without index scans (exact).
 
 The forms, as the frameworks' current releases write them (read from their PyPI source, 2026-12-11):
@@ -20,13 +20,13 @@ One table holds them all (int8 ids, halfvec(768) to fit in memory, jsonb metadat
 not in their tables. The rows' collections c0..c3 hold 90%, 9%, 0.9% and 0.1% of them. Six more rows have cat 5000,
 three of them with no embedding (a document Haystack stored before it was embedded).
 
-  python -I lab/vec/frameworks.py setup                      # load cohere-1m, build a GIN and a proven index
-  python -I lab/vec/frameworks.py run [--nq 20] [--cases lc1,li] [--index plain|coll] [--set "SET proven.recall = 0.95"]
+  python -I lab/vec/frameworks.py setup                      # load cohere-1m, build a GIN and a calipers index
+  python -I lab/vec/frameworks.py run [--nq 20] [--cases lc1,li] [--index plain|coll] [--set "SET calipers.recall = 0.95"]
   python -I lab/vec/frameworks.py stats | nostats            # make (or drop) statistics on the JSONB expressions the cases filter by
 
-`--index coll` builds a proven index with the collection as a filter column (`(embedding, collection_id)`) and
+`--index coll` builds a calipers index with the collection as a filter column (`(embedding, collection_id)`) and
 drops the plain one. Logged per case and mode (bind: psycopg's server-side binds; literal: values in the SQL text;
-generic: a prepared statement under plan_cache_mode = force_generic_plan): median and max ms with proven's plan,
+generic: a prepared statement under plan_cache_mode = force_generic_plan): median and max ms with calipers's plan,
 median ms of the reference plan (enable_indexscan off, which is exact), mean rows of each, the queries whose rows
 differ from the reference's, the mean recall against the reference (`recall`) with a 95% bootstrap interval over the
 queries (`recall_ci`), and both plans. `--set` runs a SET statement on the index's connections only; repeated, it runs
@@ -62,7 +62,7 @@ def setup(a):
     assert max(len(meta_of(i)) for i in range(200_000)) <= W
     with psycopg.connect(a.dsn, autocommit=True) as c:
         c.execute("CREATE EXTENSION IF NOT EXISTS vector")
-        c.execute("CREATE EXTENSION IF NOT EXISTS pg_proven")
+        c.execute("CREATE EXTENSION IF NOT EXISTS pg_calipers")
         t0 = time.perf_counter()
         with c.transaction():
             c.execute("DROP TABLE IF EXISTS docs, coll")
@@ -91,7 +91,7 @@ def setup(a):
         c.execute("ANALYZE coll")
         size = c.execute("SELECT pg_total_relation_size('docs')").fetchone()[0]
         log("fw_load", "cohere-1m/halfvec", rows=ds.n + 6, seconds=f"{time.perf_counter() - t0:.1f}", table_mb=size >> 20)
-        for name, using in [("docs_gin", "gin (meta jsonb_path_ops)"), ("docs_proven", "proven (embedding halfvec_cosine_ops)")]:
+        for name, using in [("docs_gin", "gin (meta jsonb_path_ops)"), ("docs_calipers", "calipers (embedding halfvec_cosine_ops)")]:
             build(c, name, using)
 
 
@@ -99,10 +99,10 @@ def setup(a):
 # creates it; VectorChord as lab/vec/pgbench.py builds it for 1M rows. Their search settings come with --set, such as
 # "SET hnsw.iterative_scan = relaxed_order; SET hnsw.ef_search = 200" (pgbench.py's filtered settings).
 INDEXES = {
-    "plain": ("docs_proven", "proven (embedding halfvec_cosine_ops)"),
-    "coll": ("docs_proven_coll", "proven (embedding halfvec_cosine_ops, collection_id)"),
-    # meta as a filter column (pg_proven's jsonb_ops, round 21): `meta @> '{...}'` answered in the index
-    "meta": ("docs_proven_meta", "proven (embedding halfvec_cosine_ops, meta)"),
+    "plain": ("docs_calipers", "calipers (embedding halfvec_cosine_ops)"),
+    "coll": ("docs_calipers_coll", "calipers (embedding halfvec_cosine_ops, collection_id)"),
+    # meta as a filter column (pg_calipers's jsonb_ops, round 21): `meta @> '{...}'` answered in the index
+    "meta": ("docs_calipers_meta", "calipers (embedding halfvec_cosine_ops, meta)"),
     "hnsw": ("docs_hnsw", "hnsw (embedding halfvec_cosine_ops) WITH (m = 16, ef_construction = 64)"),
     "vchord": ("docs_vchord", "vchordrq (embedding halfvec_cosine_ops) WITH (options = $$\nresidual_quantization = true\n[build.internal]\n"
                               "lists = [2000]\nspherical_centroids = true\nbuild_threads = 4\n$$)"),
@@ -308,7 +308,7 @@ def main():
     ap.add_argument("--cases", default="", help="comma-separated prefixes of case names")
     ap.add_argument("--index", default="plain", choices=list(INDEXES))
     ap.add_argument("--cap", type=float, default=90.0)
-    ap.add_argument("--set", action="append", default=[], help="a SET statement for the index's connections (not the reference's), e.g. 'SET proven.recall = 0.95'; "
+    ap.add_argument("--set", action="append", default=[], help="a SET statement for the index's connections (not the reference's), e.g. 'SET calipers.recall = 0.95'; "
                     "repeat it to run each case at each setting against one reference run")
     ap.add_argument("--refs", default="", help="a JSON file that keeps each case's reference rows (by case, mode and --nq), so that "
                     "runs on other indexes reuse them")

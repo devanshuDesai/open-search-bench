@@ -2,7 +2,7 @@
 because LLM embeddings put most of their variance in a few directions; on data with a flat spectrum they prune
 nothing").
 
-proven rotates the rows to their principal directions and bounds a row's distance from its first coordinates, then
+calipers rotates the rows to their principal directions and bounds a row's distance from its first coordinates, then
 from more of them. The fewer coordinates hold most of the variance, the sooner a bound rules a row out. Cohere's
 spectrum falls off: its first 64 of 768 principal directions hold about half its variance. This script takes the
 first ROWS rows of Cohere 1M and the first NQ queries, and transforms both, each mode in turn:
@@ -14,14 +14,14 @@ first ROWS rows of Cohere 1M and the first NQ queries, and transforms both, each
           square root: half-way to flat)
   white   centered and rotated, each direction divided by the square root of its variance: every direction has
           the same variance (flat). The smallest directions, mostly noise in the original, weigh as much as the
-          largest, so this is a worst case for proven and a hard case for any index.
+          largest, so this is a worst case for calipers and a hard case for any index.
 
 The principal directions come from a sample of 100,000 rows. Each transformed row is scaled to length 1 and stored
 as halfvec(768). The log gives each mode's spectrum: the share of the variance (of the stored rows) in their first
 32, 64, 128 and 256 principal directions. Truth: the exact 10 nearest by cosine over the stored (16-bit) values,
-by numpy. Indexes, one at a time (the other marked invalid, the plan checked): proven with defaults, and pgvector's
+by numpy. Indexes, one at a time (the other marked invalid, the plan checked): calipers with defaults, and pgvector's
 HNSW (m 16, ef_construction 200, scaling.py's). One client; per setting, NQ queries once untimed and three timed
-passes, the middle logged. Settings: proven.recall 1 (exact) and 0.85 to 0.995; HNSW ef_search 20 to 1,000. The table
+passes, the middle logged. Settings: calipers.recall 1 (exact) and 0.85 to 0.995; HNSW ef_search 20 to 1,000. The table
 is dropped after each mode.
 
     VECBENCH_PG=/root/vecbench/pg-sb python -I lab/vec/flat.py   (the server running on port 28900)
@@ -43,7 +43,7 @@ MODES = os.environ.get("MODES", "raw,center,half,white").split(",")
 POWER = {"center": 0.0, "half": 0.5, "white": 1.0}  # divide direction i by lambda_i ** (power / 2)
 T = "fl"
 SETTINGS = {
-    "proven": [f"proven.recall={r}" for r in (1, 0.85, 0.9, 0.95, 0.97, 0.98, 0.99, 0.995)],
+    "calipers": [f"calipers.recall={r}" for r in (1, 0.85, 0.9, 0.95, 0.97, 0.98, 0.99, 0.995)],
     "hnsw": [f"hnsw.ef_search={e}" for e in (20, 40, 80, 160, 320, 640, 1000)],
 }
 
@@ -125,7 +125,7 @@ def build(c):
     c.execute("SET maintenance_work_mem = '2GB'")
     c.execute("SET max_parallel_maintenance_workers = 3")
     out = {}
-    for engine, sql in (("proven", f"CREATE INDEX {T}_proven ON {T} USING proven (embedding halfvec_cosine_ops)"),
+    for engine, sql in (("calipers", f"CREATE INDEX {T}_calipers ON {T} USING calipers (embedding halfvec_cosine_ops)"),
                         ("hnsw", f"CREATE INDEX {T}_hnsw ON {T} USING hnsw (embedding halfvec_cosine_ops) WITH (m = 16, ef_construction = 200)")):
         t0 = time.perf_counter()
         c.execute(sql)
@@ -138,7 +138,7 @@ def build(c):
 
 def run(c, mode, gt, texts, built, spec):
     flip = "UPDATE pg_index SET indisvalid = %s WHERE indexrelid = ANY(%s::regclass[])"
-    allidx = [f"{T}_proven", f"{T}_hnsw"]
+    allidx = [f"{T}_calipers", f"{T}_hnsw"]
     sql = f"SELECT id FROM {T} ORDER BY embedding <=> %s::halfvec LIMIT 10"
     c.execute(f"SELECT pg_prewarm('{T}', 'read')")
     try:
@@ -146,7 +146,7 @@ def run(c, mode, gt, texts, built, spec):
             own = f"{T}_{engine}"
             c.execute(flip, (True, allidx))
             c.execute(flip, (False, [x for x in allidx if x != own]))
-            c.execute(f"SELECT {'proven_prewarm' if engine == 'proven' else 'pg_prewarm'}(%s::regclass)", (own,))
+            c.execute(f"SELECT {'calipers_prewarm' if engine == 'calipers' else 'pg_prewarm'}(%s::regclass)", (own,))
             size = c.execute("SELECT pg_relation_size(%s::regclass)", (own,)).fetchone()[0] >> 20
             for setting in settings:
                 k, v = setting.split("=")

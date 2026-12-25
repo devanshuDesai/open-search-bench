@@ -1,4 +1,4 @@
-"""What a table that keeps growing does to a proven index: inserts one at a time with a query after
+"""What a table that keeps growing does to a calipers index: inserts one at a time with a query after
 every `every` of them (an application that writes and reads), then eight clients inserting at once.
 
 The index is built on the first half of the rows asked for; the second half is inserted. Logged as
@@ -25,10 +25,10 @@ cur.execute("CREATE TABLE live (id int, embedding vector(%d))" % ds.d)
 cur.execute("ALTER TABLE live ALTER COLUMN embedding SET STORAGE PLAIN")
 cur.execute(f"INSERT INTO live SELECT id, embedding FROM {src} WHERE id < {base}")
 t = time.perf_counter()
-cur.execute("CREATE INDEX live_idx ON live USING proven (embedding vector_cosine_ops)")
+cur.execute("CREATE INDEX live_idx ON live USING calipers (embedding vector_cosine_ops)")
 log("pg_live", name, step="build", rows=base, seconds=f"{time.perf_counter() - t:.1f}")
 cur.execute("VACUUM (ANALYZE) live")
-cur.execute(f"SET proven.probes = {probes}")
+cur.execute(f"SET calipers.probes = {probes}")
 query = lambda q: cur.execute("SELECT id FROM live ORDER BY embedding <=> %s LIMIT 10", (q,), prepare=True).fetchall()
 
 # One client: insert, and every `every` inserts a query (a new one each time, from the query set).
@@ -78,8 +78,8 @@ for label in ("grown", "reindexed"):
         t = time.perf_counter()
         cur.execute("REINDEX INDEX live_idx")
         log("pg_live", name, step="reindex", seconds=f"{time.perf_counter() - t:.1f}")
-    truth, exact_ms = timed("SET proven.probes = 0")
+    truth, exact_ms = timed("SET calipers.probes = 0")
     for p in (probes // 2, probes, probes * 2):
-        found, ms = timed(f"SET proven.probes = {p}")
+        found, ms = timed(f"SET calipers.probes = {p}")
         log("pg_live", name, step=label, probes=p, recall=f"{recall(found, np.array(truth)):.4f}", ms_median=f"{ms:.3f}", exact_ms=f"{exact_ms:.3f}")
 cur.execute("DROP TABLE live")

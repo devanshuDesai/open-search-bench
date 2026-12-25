@@ -6,9 +6,9 @@ replay: a cache that drifts from the table, a standby that falls behind or answe
 that pile up, memory that grows.
 
 Two clusters on this machine: a primary (PORT) and a streaming standby of it (PORT + 1, made by
-pg_basebackup, hot_standby_feedback on), each with shared_buffers SB, pg_proven preloaded with
-proven.preload = on (the README's advice for standbys), autovacuum on with a 10 s naptime, and
-proven.replaced_cache_keep = 0. A table of ROWS rows of Cohere 1M and a proven index.
+pg_basebackup, hot_standby_feedback on), each with shared_buffers SB, pg_calipers preloaded with
+calipers.preload = on (the README's advice for standbys), autovacuum on with a 10 s naptime, and
+calipers.replaced_cache_keep = 0. A table of ROWS rows of Cohere 1M and a calipers index.
 
 For SOAK_S seconds:
   writers  WRITERS threads, each a transaction at a time: INSERT of BATCH new rows, DELETE of BATCH
@@ -18,14 +18,14 @@ For SOAK_S seconds:
            them all goes on with those rows again, each with its own noise added (a normal draw of
            standard deviation NOISE a coordinate, seeded by the new row's id; a coordinate of a unit
            vector here is about 0.036), so that no two rows are alike then either.
-  readers  one a node: the 10 nearest rows to a query at proven.recall = 0.95, one after another;
+  readers  one a node: the 10 nearest rows to a query at calipers.recall = 0.95, one after another;
            each latency kept.
   checker  every CHECK_S seconds, on each node in one REPEATABLE READ snapshot: 10 queries by the
-           index searching every list (proven.recall = 1) and by a sequential scan; a query
+           index searching every list (calipers.recall = 1) and by a sequential scan; a query
            differs if its 10 distances differ. Then the same 10 at 0.95, scored against the exact
            top 10. Logged with the readers' latencies since the last check, the rows changed, the
            standby's replay lag, the index's size, the cache files and mask files on each node,
-           the index's fold number (proven_index_info: each fold and each vacuum's mask moves it
+           the index's fold number (calipers_index_info: each fold and each vacuum's mask moves it
            on), the rebuilds and autovacuums the logs show, every ERROR, and each backend's memory.
 At the end, 100 queries on each node, the row counts of both, and invalid indexes left.
 
@@ -83,14 +83,14 @@ def setup():
         f.write(f"listen_addresses = 'localhost'\nport = {PORT}\nunix_socket_directories = ''\nshared_buffers = {SB}\n"
                 f"wal_level = replica\nmax_wal_senders = 4\nwal_keep_size = {WAL_KEEP}\nhot_standby = on\nhot_standby_feedback = on\n"
                 f"max_wal_size = {MAX_WAL}\nmax_connections = 40\nmax_worker_processes = 16\njit = off\n"
-                "shared_preload_libraries = 'pg_proven'\nproven.preload = on\nproven.replaced_cache_keep = 0\n"
+                "shared_preload_libraries = 'pg_calipers'\ncalipers.preload = on\ncalipers.replaced_cache_keep = 0\n"
                 "autovacuum_naptime = 10s\nlog_autovacuum_min_duration = 0\nlog_line_prefix = '%m [%p] %b '\n")
     with open(PDIR / "pg_hba.conf", "a") as f:
         f.write("host replication bench 127.0.0.1/32 trust\n")
     W.pg("pg_ctl", "-D", PDIR, "-l", PDIR / "log", "-w", "start")
     with connect("primary", vector=False) as c:
         c.execute("CREATE EXTENSION IF NOT EXISTS vector")
-        c.execute("CREATE EXTENSION IF NOT EXISTS pg_proven")
+        c.execute("CREATE EXTENSION IF NOT EXISTS pg_calipers")
         c.execute(f"CREATE TABLE s (id int PRIMARY KEY, embedding halfvec({ds.d}))")
         row = np.dtype([("n", ">i2"), ("l1", ">i4"), ("id", ">i4"), ("l2", ">i4"), ("dim", ">i2"), ("z", ">i2"), ("v", ">f2", ds.d)])
         with c.cursor().copy("COPY s (id, embedding) FROM STDIN WITH (FORMAT BINARY)") as copy:
@@ -103,7 +103,7 @@ def setup():
             copy.write(b"\xff\xff")
         c.execute("VACUUM ANALYZE s")
         t = time.perf_counter()
-        c.execute("CREATE INDEX s_ix ON s USING proven (embedding halfvec_cosine_ops)")
+        c.execute("CREATE INDEX s_ix ON s USING calipers (embedding halfvec_cosine_ops)")
         build_s = time.perf_counter() - t
         c.execute("CHECKPOINT")
     W.pg("pg_basebackup", "-h", "localhost", "-p", PORT, "-U", "bench", "-D", SDIR, "-X", "stream", "-c", "fast", "-R")
@@ -161,7 +161,7 @@ def writer(k, pool, stop, counts, errors):
 def reader(node, stop, lat, errors):
     qs = ds.queries.astype(np.float32)
     c = connect(node)
-    c.execute("SET proven.recall = 0.95")
+    c.execute("SET calipers.recall = 0.95")
     cur = c.cursor(binary=True)
     i = 0
     while not stop.is_set():
@@ -174,7 +174,7 @@ def reader(node, stop, lat, errors):
         except psycopg.Error as e:
             errors.append(f"{node} reader: {str(e).splitlines()[0][:120]}")
             c = connect(node)
-            c.execute("SET proven.recall = 0.95")
+            c.execute("SET calipers.recall = 0.95")
             cur = c.cursor(binary=True)
     c.close()
 
@@ -189,9 +189,9 @@ def check(node, queries):
         for q in queries:
             v = HalfVector(q)
             c.execute("SET LOCAL enable_seqscan = off")
-            c.execute("SET LOCAL proven.recall = 1")
+            c.execute("SET LOCAL calipers.recall = 1")
             a = cur.execute(SQL, (v, v)).fetchall()
-            c.execute("SET LOCAL proven.recall = 0.95")
+            c.execute("SET LOCAL calipers.recall = 0.95")
             approx = cur.execute(SQL, (v, v)).fetchall()
             c.execute("SET LOCAL enable_seqscan = on")
             c.execute("SET LOCAL enable_indexscan = off")
@@ -211,8 +211,8 @@ def check(node, queries):
 def node_state(node):
     d = NODES[node][0]
     text = (d / "log").read_text(errors="replace")
-    caches = [p for p in (d / "pg_proven").rglob("*.seg")] if (d / "pg_proven").exists() else []
-    masks = [p for p in (d / "pg_proven").rglob("*.mask")] if (d / "pg_proven").exists() else []
+    caches = [p for p in (d / "pg_calipers").rglob("*.seg")] if (d / "pg_calipers").exists() else []
+    masks = [p for p in (d / "pg_calipers").rglob("*.mask")] if (d / "pg_calipers").exists() else []
     return dict(text=text, caches=len(caches), cache_mb=sum(p.stat().st_size for p in caches) >> 20, masks=len(masks))
 
 
@@ -258,7 +258,7 @@ def main():
                 row.update(rows=c.execute("SELECT count(*) FROM s").fetchone()[0],
                            index_mb=c.execute("SELECT pg_relation_size('s_ix') >> 20").fetchone()[0],
                            table_mb=c.execute("SELECT pg_table_size('s') >> 20").fetchone()[0],
-                           fold=c.execute("SELECT fold FROM proven_index_info('s_ix'::regclass)").fetchone()[0])
+                           fold=c.execute("SELECT fold FROM calipers_index_info('s_ix'::regclass)").fetchone()[0])
             with connect("standby") as c:
                 row["lag_mb"] = c.execute("SELECT greatest(0, round((%s::pg_lsn - pg_last_wal_replay_lsn()) / 1048576, 1))", (lsn,)).fetchone()[0]
             changed = sum(counts)

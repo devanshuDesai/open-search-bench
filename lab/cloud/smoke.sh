@@ -38,7 +38,7 @@ min_wal_size = 5MB
 max_worker_processes = 16
 wal_level = logical
 jit = off
-shared_preload_libraries = 'pg_proven'
+shared_preload_libraries = 'pg_calipers'
 ${MAIN_ROOT:+extension_control_path = '$MAIN_ROOT$("$PGBIN/pg_config" --sharedir):\$system'}
 ${MAIN_ROOT:+dynamic_library_path = '$MAIN_ROOT$("$PGBIN/pg_config" --pkglibdir):\$libdir'}
 E
@@ -79,7 +79,7 @@ b() (
 c() (
   locals; local e=0 i; export C_FILES=4 C_PER_FILE=${C_PER_FILE:-2000}
   for i in 0 1 2 3 4; do small "s$i" $((PORT_MAIN + i)) start; done
-  $PY "$HERE/stage_c.py" big --engines proven ${C_OTHERS-prism hnsw} && $PY "$HERE/stage_c.py" four || e=1
+  $PY "$HERE/stage_c.py" big --engines calipers ${C_OTHERS-prism hnsw} && $PY "$HERE/stage_c.py" four || e=1
   for i in 0 1 2 3 4; do small "s$i" $((PORT_MAIN + i)) stop; done
   return $e
 )

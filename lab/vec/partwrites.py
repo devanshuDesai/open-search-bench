@@ -6,14 +6,14 @@ load, at max_worker_processes 8: time until every partition uses its index; memo
 connections; DSM errors with parallel queries."
 
 The table is P95's (lab/vec/partitions.py): Cohere 1M as halfvec(768), PARTITION BY LIST (tenant), the tenant being
-the row's id mod 100, so 10,000 rows a partition, and one proven index made on the partitioned table, so each
-partition has its own, with proven's defaults. One thing is added: a btree on id, so that the writers' deletes find
+the row's id mod 100, so 10,000 rows a partition, and one calipers index made on the partitioned table, so each
+partition has its own, with calipers's defaults. One thing is added: a btree on id, so that the writers' deletes find
 their rows without reading the partition.
 
 One throwaway cluster of $VECBENCH_PG (Postgres 18.7, default /root/vecbench/pg-sb) runs as the OS user vecbench on
 127.0.0.1:28940, with no Unix socket, under /root/vecbench/partw. Settings: max_worker_processes 8 (and 8 parallel
 workers), max_connections 100, shared_buffers 1GB, fsync on, autovacuum at its defaults with every run logged, and
-proven.reindex_growth 2 (the default is 4), so that writes of one build's worth of rows have the partitions rebuilt
+calipers.reindex_growth 2 (the default is 4), so that writes of one build's worth of rows have the partitions rebuilt
 by REINDEX CONCURRENTLY while the test runs. The cluster is stopped and its data directory removed at the end, also
 on an error. The server log stays at /root/vecbench/partw/server.log.
 
@@ -22,11 +22,11 @@ Phases, one log row each (experiment `partwrites`):
    that partition by id, for 600 s or until they have inserted as many rows as the table had. 4 readers meanwhile run
    `ORDER BY embedding <=> q LIMIT 10` on the parent table: half across all tenants, half in one tenant. A sampler
    reads pg_stat_activity every 0.25 s (fold, rebuild, reindex, parallel and autovacuum workers at once) and each
-   partition index's proven_index_info every 2 s: a step of its fold number counts as folds, a new build as a
+   partition index's calipers_index_info every 2 s: a step of its fold number counts as folds, a new build as a
    reindex. Logged: write and query p50 and p99, rows a second, errors by kind (from the clients and from the server
    log), folds, and the most fold workers at once. With the writers stopped, it waits until no fold or reindex
    worker runs (up to 300 s), then checks 10 queries: the index plan's ten distances against a sequential scan's,
-   in one REPEATABLE READ snapshot, and the plan must scan every partition it reads by its proven index.
+   in one REPEATABLE READ snapshot, and the plan must scan every partition it reads by its calipers index.
 2. restore. The server is stopped, every cache file removed, and the server started. At once 4 readers send 2
    queries a second each (as in phase 1, with statement_timeout 2 s). A sampler reads each partition index's
    idx_scan every 0.5 s. Logged: seconds until every partition's index has been scanned since the start, reader
@@ -35,7 +35,7 @@ Phases, one log row each (experiment `partwrites`):
 3. conns. 64 connections each run 3 queries across all tenants, then stay open while each backend's /proc/PID/status,
    smaps_rollup and maps are read: RSS, its anonymous part (the backend's own memory), PSS, page tables, and the
    cache files mapped. Logged: mean and largest per backend, the sums, and four backends in full.
-4. parallel. Twice: the server is restarted (so pg_proven makes its shared tables in the DSM registry again), with
+4. parallel. Twice: the server is restarted (so pg_calipers makes its shared tables in the DSM registry again), with
    3 partitions' caches removed. At once 16 clients run parallel queries on another table (a parallel hash join and
    a parallel aggregate, max_parallel_workers_per_gather 4, parallel_setup_cost and parallel_tuple_cost 0), while 4
    clients each run one query across all tenants in one fresh connection after another, and one inserts into
@@ -52,7 +52,7 @@ for each row inserted, 1), PARTW_GROWTH (2), PARTW_SETTLE (300), PARTW_RATE (que
 2), PARTW_RESTORE_MAX (900), PARTW_CONNS (64), PARTW_CONN_QUERIES (3), PARTW_P4_CLIENTS (16), PARTW_P4_SECONDS (60),
 PARTW_P4_ROUNDS (2), PARTW_P4_DROP (3), PARTW_FILLER (rows of the other table, 1000000), PARTW_SB (1GB), PARTW_CONF
 (more server settings, ";" between them), PARTW_PHASES (1234), PARTW_NQ (10), PARTW_MIN_FREE_GB (1.5: the writers
-stop when the disk has less free), PARTW_LABEL (the build logged; default "library <md5 of pg_proven.so>"),
+stop when the disk has less free), PARTW_LABEL (the build logged; default "library <md5 of pg_calipers.so>"),
 VECBENCH_LOG (another log file, for a smoke test).
 """
 import os, random, re, shutil, signal, subprocess, sys, threading, time
@@ -97,9 +97,9 @@ ALL = "SELECT id FROM parts ORDER BY embedding <=> '{q}' LIMIT 10"
 ONE = "SELECT id FROM parts WHERE tenant = {t} ORDER BY embedding <=> '{q}' LIMIT 10"
 IDXNAME = r"^parts_[0-9]+_embedding_idx$"
 INFO = ("SELECT x.indrelid::regclass::text, p.generation, p.fold FROM pg_index x JOIN pg_class i ON i.oid = x.indexrelid "
-        f"CROSS JOIN LATERAL proven_index_info(x.indexrelid) p WHERE x.indisvalid AND i.relname ~ '{IDXNAME}'")
+        f"CROSS JOIN LATERAL calipers_index_info(x.indexrelid) p WHERE x.indisvalid AND i.relname ~ '{IDXNAME}'")
 IDX = f"SELECT relname, idx_scan FROM pg_stat_user_indexes WHERE indexrelname ~ '{IDXNAME}'"
-WATCH = ("proven fold", "proven rebuild", "proven reindex", "parallel worker", "autovacuum worker")
+WATCH = ("calipers fold", "calipers rebuild", "calipers reindex", "parallel worker", "autovacuum worker")
 PAR_SET = ("SET max_parallel_workers_per_gather = 4", "SET parallel_setup_cost = 0", "SET parallel_tuple_cost = 0",
            "SET min_parallel_table_scan_size = 0")
 PAR_Q = ("SELECT count(*), sum(a.k) FROM filler a JOIN filler b ON b.id = a.id WHERE b.id % 10 = 0",  # parallel hash join
@@ -142,7 +142,7 @@ def text(q):
 def label():
     if E("PARTW_LABEL") or E("RUN_LABEL"):
         return E("PARTW_LABEL") or E("RUN_LABEL")
-    so = PGROOT / "18.7" / "lib" / "postgresql" / "pg_proven.so"
+    so = PGROOT / "18.7" / "lib" / "postgresql" / "pg_calipers.so"
     return "library " + subprocess.run(["md5sum", str(so)], capture_output=True, text=True).stdout[:8]
 
 
@@ -184,11 +184,11 @@ def init():
         f.write(f"listen_addresses = '127.0.0.1'\nport = {PORT}\nunix_socket_directories = ''\nmax_connections = 100\n"
                 f"shared_buffers = {SB}\nmaintenance_work_mem = 512MB\nmax_worker_processes = 8\nmax_parallel_workers = 8\n"
                 "fsync = on\njit = off\nmax_wal_size = 1GB\nlog_line_prefix = '%m [%p] %b '\n"
-                f"log_autovacuum_min_duration = 0\nproven.reindex_growth = {GROWTH}\n{extra}")
+                f"log_autovacuum_min_duration = 0\ncalipers.reindex_growth = {GROWTH}\n{extra}")
     start()
     with connect() as c:
         c.execute("CREATE EXTENSION vector")
-        c.execute("CREATE EXTENSION pg_proven")
+        c.execute("CREATE EXTENSION pg_calipers")
 
 
 def teardown():
@@ -213,11 +213,11 @@ def postmaster_pid():
 
 
 def cache_roots(c):
-    """The directories that hold this cluster's cache files: proven.cache_dir's own subdirectory, then $PGDATA/pg_proven."""
-    c.execute("LOAD 'pg_proven'")
-    roots = [DATA.resolve() / "pg_proven"]
-    d = c.execute("SELECT current_setting('proven.cache_dir', true)").fetchone()[0]
-    if d:  # (pg_proven's cluster_name: the system identifier, and an FNV-1a hash of the data directory)
+    """The directories that hold this cluster's cache files: calipers.cache_dir's own subdirectory, then $PGDATA/pg_calipers."""
+    c.execute("LOAD 'pg_calipers'")
+    roots = [DATA.resolve() / "pg_calipers"]
+    d = c.execute("SELECT current_setting('calipers.cache_dir', true)").fetchone()[0]
+    if d:  # (pg_calipers's cluster_name: the system identifier, and an FNV-1a hash of the data directory)
         sysid = int(c.execute("SELECT system_identifier FROM pg_control_system()").fetchone()[0]) & (2**64 - 1)
         h = 0xCBF29CE484222325
         for b in c.execute("SHOW data_directory").fetchone()[0].encode():
@@ -240,7 +240,7 @@ def log_offset():
 
 
 def scan_log(since):
-    """The server log from byte `since`: errors by kind, and pg_proven's lines about workers. (counts, longest
+    """The server log from byte `since`: errors by kind, and pg_calipers's lines about workers. (counts, longest
     run of rebuild failures, first line of each kind)"""
     out, first, streak = Counter(), {}, 0
     if not SLOG.exists():
@@ -360,7 +360,7 @@ def setup(ds):
         load = time.time() - t0
         c.execute("SET maintenance_work_mem = '512MB'")
         t0 = time.time()
-        c.execute("CREATE INDEX parts_proven ON parts USING proven (embedding halfvec_cosine_ops)")
+        c.execute("CREATE INDEX parts_calipers ON parts USING calipers (embedding halfvec_cosine_ops)")
         build = time.time() - t0
         n = c.execute(f"SELECT count(*) FROM pg_class WHERE relname ~ '{IDXNAME}'").fetchone()[0]
         if n != PARTS:
@@ -553,7 +553,7 @@ def exact_check(qs):
 
 
 def index_scans_now(q):
-    """Partitions the planner reads by their proven index in a query across all tenants, now."""
+    """Partitions the planner reads by their calipers index in a query across all tenants, now."""
     with connect(timeout_ms=60_000) as c:
         return sum(1 for (l,) in c.execute("EXPLAIN (COSTS OFF) " + ALL.format(q=q)) if re.search(r"Index Scan using parts_\d+_embedding_idx", l))
 
@@ -582,7 +582,7 @@ def phase_writes(qs, pool, lab, load, build):
     # The folds and the reindex asked for by the last writes: until no such worker has run for 5 s.
     t1 = last_busy = time.time()
     while time.time() - t1 < SETTLE and time.time() - last_busy < 5:
-        if busy_workers(("proven fold", "proven reindex")):
+        if busy_workers(("calipers fold", "calipers reindex")):
             last_busy = time.time()
         time.sleep(0.5)
     settle = last_busy - t1
@@ -596,21 +596,21 @@ def phase_writes(qs, pool, lab, load, build):
     rq = [x for o in rout for x in o]
     rerr = Counter("r:" + x[3] for x in rq if x[3])
     qa, q1 = [x[2] for x in rq if x[1] == "all" and not x[3]], [x[2] for x in rq if x[1] == "one" and not x[3]]
-    log("partwrites", DS, engine="proven", build=lab, phase="writes", parts=PARTS, rows_per=ROWS, seconds=f"{secs:.0f}",
+    log("partwrites", DS, engine="calipers", build=lab, phase="writes", parts=PARTS, rows_per=ROWS, seconds=f"{secs:.0f}",
         writers=WRITERS, readers=READERS, batch=BATCH, delete=DELETE, growth=GROWTH, load_s=f"{load:.1f}", build_s=f"{build:.1f}",
         inserted=tally["ins"], deleted=tally["del"], rows_s=f"{tally['ins'] / secs:.0f}", writes=len(wl),
         write_p50_ms=pct(wl, 50), write_p99_ms=pct(wl, 99), write_max_ms=f"{max(wl):.0f}" if wl else "-",
         q_all=len(qa), q_all_p50_ms=pct(qa, 50), q_all_p99_ms=pct(qa, 99), q_one=len(q1), q_one_p50_ms=pct(q1, 50), q_one_p99_ms=pct(q1, 99),
         folds=smp.folds, parts_folded=len(smp.folded), reindexes=smp.reindexes, parts_reindexed=len(smp.reindexed),
-        fold_workers_most=smp.most["proven fold"], fold_workers_seen=len(smp.pids["proven fold"]),
-        reindex_workers_most=smp.most["proven reindex"], rebuild_workers_most=smp.most["proven rebuild"],
+        fold_workers_most=smp.most["calipers fold"], fold_workers_seen=len(smp.pids["calipers fold"]),
+        reindex_workers_most=smp.most["calipers reindex"], rebuild_workers_most=smp.most["calipers rebuild"],
         parallel_workers_most=smp.most["parallel worker"], autovacuum_workers_most=smp.most["autovacuum worker"],
         parallel_launched=f"{pw[1]}/{pw[0]}", settle_s=f"{settle:.1f}", errors=counts(werr + rerr), server_log=counts(lg),
         exact_checked=checked, exact_bad=bad, plan_bad=plan_bad, low_disk=int(smp.low_disk.is_set()),
         free_gb_min=f"{smp.free_min / 2**30:.1f}", data_mb=data_mb())
     return (f"writes: {tally['ins']} rows in {secs:.0f} s ({tally['ins'] / secs:.0f}/s), write p50 {pct(wl, 50)} p99 {pct(wl, 99)} ms; "
             f"all tenants p50 {pct(qa, 50)} p99 {pct(qa, 99)} ms, one p50 {pct(q1, 50)} p99 {pct(q1, 99)} ms; {smp.folds} folds in "
-            f"{len(smp.folded)} partitions, at most {smp.most['proven fold']} fold workers, {smp.reindexes} reindexes; "
+            f"{len(smp.folded)} partitions, at most {smp.most['calipers fold']} fold workers, {smp.reindexes} reindexes; "
             f"errors {counts(werr + rerr)}; exact {checked - bad}/{checked} (plans off {plan_bad}); settle {settle:.0f} s"), first
 
 
@@ -652,15 +652,15 @@ def phase_restore(qs, lab):
     err = Counter(x[3] for x in q if x[3] and x[3] != "timeout")
     used = sorted(t - t0 for t in smp.used_at.values())
     secs = f"{t_all - t0:.1f}" if done else f">{RESTORE_MAX:.0f}"
-    log("partwrites", DS, engine="proven", build=lab, phase="restore", parts=PARTS, cache_files_removed=len(files),
+    log("partwrites", DS, engine="calipers", build=lab, phase="restore", parts=PARTS, cache_files_removed=len(files),
         cache_mb_removed=f"{mb:.0f}", readers=READERS, rate=RATE, secs_all_used=secs, parts_used=f"{len(used)}/{len(base)}",
         first_used_s=f"{used[0]:.1f}" if used else "-", median_used_s=f"{used[len(used) // 2]:.1f}" if used else "-",
         queries=len(q), p50_ms=pct(lat, 50), p99_ms=pct(lat, 99), timeouts=tmo, errors=counts(err),
-        rebuild_workers_most=smp.most["proven rebuild"], parallel_workers_most=smp.most["parallel worker"],
+        rebuild_workers_most=smp.most["calipers rebuild"], parallel_workers_most=smp.most["parallel worker"],
         parallel_launched=f"{pw[1]}/{pw[0]}", rebuild_fail_streak=streak, plan_index_scans_after=scans, server_log=counts(lg),
         data_mb=data_mb())
     return (f"restore: every partition's index used after {secs} s ({len(used)}/{len(base)}); readers p50 {pct(lat, 50)} "
-            f"p99 {pct(lat, 99)} ms, {tmo} timeouts of {len(q)}, errors {counts(err)}; at most {smp.most['proven rebuild']} "
+            f"p99 {pct(lat, 99)} ms, {tmo} timeouts of {len(q)}, errors {counts(err)}; at most {smp.most['calipers rebuild']} "
             f"rebuild workers; log {counts(lg)}"), first
 
 
@@ -715,7 +715,7 @@ def phase_conns(qs, lab):
     top = lambda xs: f"{max(xs):.1f}" if xs else "-"
     sample = ";".join(f"{pid}/rss{m[0].get('VmRSS', 0) >> 10}/anon{m[0].get('Anonymous', 0) >> 10}/pss{m[0].get('Pss', 0) >> 10}"
                       f"/pte{m[0].get('VmPTE', 0)}k/maps{m[1]}/files{m[2]}" for pid, m in list(mem.items())[:4])
-    log("partwrites", DS, engine="proven", build=lab, phase="conns", parts=PARTS, conns=CONNS, opened=len(done),
+    log("partwrites", DS, engine="calipers", build=lab, phase="conns", parts=PARTS, conns=CONNS, opened=len(done),
         measured=len(mem), queries=len(lat), q_p50_ms=pct(lat, 50), q_p99_ms=pct(lat, 99), errors=counts(err),
         rss_mb_mean=mean(rss), rss_mb_max=top(rss), anon_mb_mean=mean(anon), anon_mb_max=top(anon), pss_mb_mean=mean(pss),
         pte_mb_mean=mean(pte), rss_mb_sum=f"{sum(rss):.0f}", anon_mb_sum=f"{sum(anon):.0f}", pss_mb_sum=f"{sum(pss):.0f}",
@@ -735,13 +735,13 @@ def fold_writer(stop_evt, pool, rnd, out):
     out.extend([0, False, Counter()])
     try:
         with connect(timeout_ms=120_000) as c:
-            fold0 = c.execute("SELECT fold FROM proven_index_info('parts_0_embedding_idx'::regclass)").fetchone()[0]
+            fold0 = c.execute("SELECT fold FROM calipers_index_info('parts_0_embedding_idx'::regclass)").fetchone()[0]
             while not stop_evt.is_set() and out[0] < 30_000:
                 ids = 2 * NEWBASE + rnd * 100_000 + out[0] + np.arange(500, dtype=np.int64)
                 with c.transaction():
                     copy_rows(c, [(ids, np.zeros(500, dtype=np.int64), new_vectors(rng, pool, 500))])
                 out[0] += 500
-                if c.execute("SELECT fold FROM proven_index_info('parts_0_embedding_idx'::regclass)").fetchone()[0] != fold0:
+                if c.execute("SELECT fold FROM calipers_index_info('parts_0_embedding_idx'::regclass)").fetchone()[0] != fold0:
                     out[1] = True
                     break
     except psycopg.Error as e:
@@ -768,8 +768,8 @@ def par_client(i, stop_evt, out):
         c.close()
 
 
-def proven_client(i, stop_evt, qs, out):
-    """One query a fresh connection (each backend's first use of pg_proven), under the parallel settings."""
+def calipers_client(i, stop_evt, qs, out):
+    """One query a fresh connection (each backend's first use of pg_calipers), under the parallel settings."""
     rng = random.Random(400 + i)
     while not stop_evt.is_set():
         q = qs[rng.randrange(len(qs))]
@@ -818,8 +818,8 @@ def phase_parallel(qs, pool, lab):
         ts = [threading.Thread(target=par_client, args=(i, stop_evt, pout[i]), daemon=True) for i in range(P4_CLIENTS)]
         for t in ts:
             t.start()
-        time.sleep(0.3)  # (the parallel queries under way when pg_proven is first used)
-        more = [threading.Thread(target=proven_client, args=(i, stop_evt, qs, vout[i]), daemon=True) for i in range(4)]
+        time.sleep(0.3)  # (the parallel queries under way when pg_calipers is first used)
+        more = [threading.Thread(target=calipers_client, args=(i, stop_evt, qs, vout[i]), daemon=True) for i in range(4)]
         more.append(threading.Thread(target=fold_writer, args=(stop_evt, pool, rnd, fout), daemon=True))
         for t in more:
             t.start()
@@ -852,12 +852,12 @@ def phase_parallel(qs, pool, lab):
         dsm_most = max(dsm_most, smp.dsm_most)
         for k in WATCH:
             most[k] = max(most[k], smp.most[k])
-    log("partwrites", DS, engine="proven", build=lab, phase="parallel", parts=PARTS, rounds=P4_ROUNDS, seconds=P4_SECONDS,
+    log("partwrites", DS, engine="calipers", build=lab, phase="parallel", parts=PARTS, rounds=P4_ROUNDS, seconds=P4_SECONDS,
         clients=P4_CLIENTS, par_queries=nq_par, par_p50_ms=pct(par_lat, 50), par_p99_ms=pct(par_lat, 99), par_errors=counts(par_err),
-        proven_queries=nq_prov, proven_p50_ms=pct(prov_lat, 50), proven_p99_ms=pct(prov_lat, 99), proven_errors=counts(prov_err),
+        calipers_queries=nq_prov, calipers_p50_ms=pct(prov_lat, 50), calipers_p99_ms=pct(prov_lat, 99), calipers_errors=counts(prov_err),
         cache_files_removed=dropped, inserted=rows, folds_started=f"{folds}/{P4_ROUNDS}", dsm_most=dsm_most, dsm_slots=slots,
         parallel_launched=f"{pw_all[1]}/{pw_all[0]}", parallel_workers_most=most["parallel worker"],
-        rebuild_workers_most=most["proven rebuild"], fold_workers_most=most["proven fold"], rebuild_fail_streak=streak,
+        rebuild_workers_most=most["calipers rebuild"], fold_workers_most=most["calipers fold"], rebuild_fail_streak=streak,
         server_log=counts(lg), data_mb=data_mb())
     return (f"parallel: {nq_par} parallel queries (errors {counts(par_err)}), {nq_prov} first-use queries (errors {counts(prov_err)}); "
             f"at most {dsm_most} DSM segments of {slots} slots; parallel workers launched {pw_all[1]} of {pw_all[0]}; "
@@ -881,7 +881,7 @@ def main():
     try:
         init()
         load, build = setup(ds)
-        print(f"setup: {TOTAL} rows in {PARTS} partitions loaded in {load:.0f} s, proven indexes built in {build:.0f} s", flush=True)
+        print(f"setup: {TOTAL} rows in {PARTS} partitions loaded in {load:.0f} s, calipers indexes built in {build:.0f} s", flush=True)
         for ph, fn in (("1", lambda: phase_writes(qs, pool, lab, load, build)), ("2", lambda: phase_restore(qs, lab)),
                        ("3", lambda: phase_conns(qs, lab)), ("4", lambda: phase_parallel(qs, pool, lab))):
             if ph in PHASES:

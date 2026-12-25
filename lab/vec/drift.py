@@ -12,22 +12,22 @@ For each engine, three sweeps of its search settings:
 Side A is loaded in id order (random along the main direction), so no engine builds from sorted rows.
 2. "built on side A, side B loaded": side B loaded by INSERT, CHUNK rows a transaction, in rank order
    (data drift). The index was trained on side A only. Truth: the exact top 10 among all BASE rows.
-   Since pg_proven 347dfe5, proven rebuilds its index in the background when the rows a fold adds
+   Since pg_calipers 347dfe5, calipers rebuilds its index in the background when the rows a fold adds
    went to lists several times as long as the build's: here twice, at about 590k and 800k rows
    held (the second as the load ends), so after it the index is the one a build on all rows
    makes (calsplits.py turns that off to study an index that keeps its side-A lists). With
    CALIBRATE_WITH=1 (the default) the index's calibrate_with option names a table of the NQ timing
    queries before the load, so that each rebuild measures its recall table again on them
-   (pg_proven 1dc1296); this phase then reads that table.
+   (pg_calipers 1dc1296); this phase then reads that table.
 3. "built on both sides": the index dropped and made again on every row (what a REINDEX gives).
-For proven, after each sweep, the recall table is measured again on the NQ timing queries (none of the
-recall queries) with proven_calibrate, and its proven.recall settings are swept again (phase "..., calibrated";
+For calipers, after each sweep, the recall table is measured again on the NQ timing queries (none of the
+recall queries) with calipers_calibrate, and its calipers.recall settings are swept again (phase "..., calibrated";
 CALIBRATE=0 skips this).
 
 Recall is reported for the queries on each side (NQ queries, split by side), and times for NQ other
 queries, also split by side; one client. One row to results/log.tsv for each engine, phase and setting.
 
-    VECBENCH_PG=~/vecbench/pg-fold python -I lab/vec/drift.py [engine ...]   (default: proven hnsw vchordrq)
+    VECBENCH_PG=~/vecbench/pg-fold python -I lab/vec/drift.py [engine ...]   (default: calipers hnsw vchordrq)
 """
 import os, sys, time
 from pathlib import Path
@@ -42,7 +42,7 @@ FROM = int(os.environ.get("FROM", str(W.BASE // 2)))
 NQ = int(os.environ.get("NQ", "500"))
 CALIBRATE = os.environ.get("CALIBRATE", "1") == "1"
 CALIBRATE_WITH = os.environ.get("CALIBRATE_WITH", "1") == "1"
-SWEEP = dict(G.SWEEP, proven=G.SWEEP["proven"][:-2] + [["SET proven.recall = %s" % r] for r in ("0.9", "0.95", "0.99")],
+SWEEP = dict(G.SWEEP, calipers=G.SWEEP["calipers"][:-2] + [["SET calipers.recall = %s" % r] for r in ("0.9", "0.95", "0.99")],
              hnsw=[["SET hnsw.ef_search = %d" % e] for e in (40, 80, 160, 320, 640)])
 # HNSW as in the scorecard (pgbench.py), not writes.py's ef_construction 64
 ENGINES = dict(W.ENGINES, hnsw=("hnsw (embedding halfvec_cosine_ops) WITH (m = 16, ef_construction = 200)",))
@@ -70,7 +70,7 @@ def sides():
 
 
 def busy_cpu_s():
-    """Busy CPU seconds of the whole machine so far (every core: counts proven's fold workers too)."""
+    """Busy CPU seconds of the whole machine so far (every core: counts calipers's fold workers too)."""
     f = [int(x) for x in Path("/proc/stat").read_text().split("\n", 1)[0].split()[1:]]
     return (f[0] + f[1] + f[2] + f[5] + f[6] + f[7]) / os.sysconf("SC_CLK_TCK")
 
@@ -120,18 +120,18 @@ def sweep(c, engine, phase, rows, gt, on_b, extra, settings_list=None):
 
 
 def calibrated(c, engine, phase, rows, gt, on_b, extra):
-    """proven: the recall table measured on the NQ timing queries (none of those whose recall is reported), stored
-    with proven_calibrate; then the proven.recall settings swept again. The table is cleared after."""
-    if engine != "proven" or not CALIBRATE:
+    """calipers: the recall table measured on the NQ timing queries (none of those whose recall is reported), stored
+    with calipers_calibrate; then the calipers.recall settings swept again. The table is cleared after."""
+    if engine != "calipers" or not CALIBRATE:
         return
     sample = [HalfVector(v) for v in ds.queries[NQ:2 * NQ]]
     c.execute("RESET ALL")
     # (a table already stored: one the rebuild measured on the calibrate_with query, the same queries)
-    stored = dict(c.execute("SELECT lists, recall FROM proven_calibration('g_ix'::regclass)").fetchall())
+    stored = dict(c.execute("SELECT lists, recall FROM calipers_calibration('g_ix'::regclass)").fetchall())
     t = time.perf_counter()
-    table = c.execute("SELECT lists, recall, mean FROM proven_calibrate('g_ix', %s::halfvec[])", (sample,)).fetchall()
+    table = c.execute("SELECT lists, recall, mean FROM calipers_calibrate('g_ix', %s::halfvec[])", (sample,)).fetchall()
     calibrate_s = time.perf_counter() - t
-    built = dict(c.execute("SELECT lists, recall FROM proven_recall('g_ix'::regclass)").fetchall())
+    built = dict(c.execute("SELECT lists, recall FROM calipers_recall('g_ix'::regclass)").fetchall())
     print(phase, "calibrated in %.1f s (lists: stored/mean/build's):" % calibrate_s,
           " ".join(f"{p}:{r:.3f}/{m:.3f}/{built[p]:.3f}" for p, r, m in table), flush=True)
     sweep(c, engine, phase + ", calibrated", rows, gt, on_b,
@@ -139,8 +139,8 @@ def calibrated(c, engine, phase, rows, gt, on_b, extra):
                calibrated=" ".join(f"{p}:{r:.3f}" for p, r, _ in table), calibrated_mean=" ".join(f"{p}:{m:.3f}" for p, _, m in table),
                built_table=" ".join(f"{p}:{r:.3f}" for p, r in sorted(built.items())),
                **({"stored_before_max_diff": f"{max(abs(stored.get(p, -1) - r) for p, r, _ in table):.2e}"} if stored else {})),
-          [s for s in SWEEP[engine] if "proven.recall" in s[0]])
-    c.execute("SELECT proven_calibrate('g_ix', '{}'::halfvec[])")
+          [s for s in SWEEP[engine] if "calipers.recall" in s[0]])
+    c.execute("SELECT calipers_calibrate('g_ix', '{}'::halfvec[])")
 
 
 LOG0 = 0  # the server log's size when this engine's run began
@@ -157,16 +157,16 @@ def log_since(offset):
 
 def info(c, engine):
     size = c.execute("SELECT pg_relation_size('g_ix')").fetchone()[0]
-    if engine != "proven":
+    if engine != "calipers":
         return dict(index_mb=size >> 20)
-    built, name = c.execute("SELECT built_rows, cache_file FROM proven_index_info('g_ix'::regclass)").fetchone()
-    cache = c.execute("SELECT (pg_stat_file('pg_proven/' || (SELECT oid FROM pg_database WHERE datname = current_database()) || '/' || %s)).size",
+    built, name = c.execute("SELECT built_rows, cache_file FROM calipers_index_info('g_ix'::regclass)").fetchone()
+    cache = c.execute("SELECT (pg_stat_file('pg_calipers/' || (SELECT oid FROM pg_database WHERE datname = current_database()) || '/' || %s)).size",
                       (name,)).fetchone()[0]
     log_text = log_since(LOG0)
     return dict(index_mb=size >> 20, cache_mb=cache >> 20, built_rows=built,
-                recall_table_lists_max=c.execute("SELECT max(lists) FROM proven_recall('g_ix'::regclass)").fetchone()[0],
-                reindex_growth=c.execute("SELECT current_setting('proven.reindex_growth')").fetchone()[0],
-                calibrated_on=c.execute("SELECT coalesce(min(queries), 0) FROM proven_calibration('g_ix'::regclass)").fetchone()[0],
+                recall_table_lists_max=c.execute("SELECT max(lists) FROM calipers_recall('g_ix'::regclass)").fetchone()[0],
+                reindex_growth=c.execute("SELECT current_setting('calipers.reindex_growth')").fetchone()[0],
+                calibrated_on=c.execute("SELECT coalesce(min(queries), 0) FROM calipers_calibration('g_ix'::regclass)").fetchone()[0],
                 rebuilds_logged=log_text.count("rebuilt it with REINDEX CONCURRENTLY"),
                 remeasured_logged=log_text.count("measured the recall table of index"))
 
@@ -186,7 +186,7 @@ def run(engine, on_b, gt_a, gt_all):
         create_s = time.perf_counter() - t
         sweep(c, engine, "side A only", FROM, gt_a, on_b, dict(create_s=f"{create_s:.1f}", **info(c, engine)))
         calibrated(c, engine, "side A only", FROM, gt_a, on_b, info(c, engine))
-        if engine == "proven" and CALIBRATE_WITH:
+        if engine == "calipers" and CALIBRATE_WITH:
             # (the NQ timing queries, as calibrated() uses: each rebuild during the load measures the table again on them)
             c.execute("DROP TABLE IF EXISTS drift_cal")
             c.execute(f"CREATE TABLE drift_cal (i int, q halfvec({ds.d}))")
@@ -197,13 +197,13 @@ def run(engine, on_b, gt_a, gt_all):
             c.execute("INSERT INTO g SELECT b.* FROM base b JOIN drift_rank d USING (id) WHERE d.r >= %s AND d.r < %s ORDER BY d.r",
                       (s, min(s + G.CHUNK, W.BASE)))
         load_s = time.perf_counter() - t
-        fold_wait_s = G.wait_for_folds(c) if engine == "proven" else 0.0
+        fold_wait_s = G.wait_for_folds(c) if engine == "calipers" else 0.0
         load_cpu_s = busy_cpu_s() - cpu0
         cpu0, t = busy_cpu_s(), time.perf_counter()
         c.execute("VACUUM (PARALLEL 0) g")
         c.execute("ANALYZE g")
         vacuum_s = time.perf_counter() - t
-        if engine == "proven":
+        if engine == "calipers":
             fold_wait_s += G.wait_for_folds(c)
         sweep(c, engine, "built on side A, side B loaded", W.BASE, gt_all, on_b,
               dict(load_s=f"{load_s:.1f}", load_cpu_s=f"{load_cpu_s:.1f}", vacuum_s=f"{vacuum_s:.1f}",
@@ -237,7 +237,7 @@ if __name__ == "__main__":
                     cp.write_row((i, int(rank[i])))
             c.execute("CREATE INDEX ON drift_rank (r)")
             c.execute("VACUUM ANALYZE drift_rank")
-        for engine in sys.argv[1:] or ["proven", "hnsw", "vchordrq"]:
+        for engine in sys.argv[1:] or ["calipers", "hnsw", "vchordrq"]:
             run(engine, on_b, gt_a, gt_all)
     finally:
         W.pg("pg_ctl", "-D", W.DIR, "-m", "fast", "stop", check=False)

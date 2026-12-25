@@ -1,8 +1,8 @@
-"""Does pg_proven stay correct, and how fast is it, when its nodes are on different machines: a synchronous standby
+"""Does pg_calipers stay correct, and how fast is it, when its nodes are on different machines: a synchronous standby
 read right after each commit, a failover under writes and the old primary brought back with pg_rewind, a standby (and
 its cascading standby) cut off while the primary folds and REINDEXes, and shards behind a coordinator? Also: a failover
 while the standby makes its cache from the table (rebuildfo), what a standby does with a dropped or REINDEXed index's
-cache files (dropfiles, dropleak), proven.preload while a CREATE INDEX CONCURRENTLY waits (preloadcic), and recovery
+cache files (dropfiles, dropleak), calipers.preload while a CREATE INDEX CONCURRENTLY waits (preloadcic), and recovery
 conflicts without hot_standby_feedback (conflicts).
 
 The "machines" are clusters on loopback; every link between them (replication, pg_basebackup, pg_rewind, postgres_fdw,
@@ -10,17 +10,17 @@ and the clients' connections) goes through a TCP proxy written here (asyncio, in
 one-way delay to each direction, can cap bandwidth, and can cut a link (close its connections and refuse new ones) and
 heal it. Postgres listens on 127.0.0.1 only; no namespaces, veth pairs or tc rules.
 
-The checks are ops.py's and robust.py's: pg_proven's default search is exact, so in one REPEATABLE READ snapshot an
+The checks are ops.py's and robust.py's: pg_calipers's default search is exact, so in one REPEATABLE READ snapshot an
 index scan's ten distances must equal a sequential scan's, position by position (to 1e-6), each side with its own settings
 (enable_indexscan, enable_bitmapscan, enable_seqscan) and its own SQL text, and the snapshot counts only if EXPLAIN in
-it shows a proven index scan on one side and a Seq Scan on the other. Here each check is one simple-protocol round
+it shows a calipers index scan on one side and a Seq Scan on the other. Here each check is one simple-protocol round
 trip (BEGIN ... ROLLBACK with the vector inline: nothing is ever prepared). A node is also checked row by row: its
 table must hold exactly the rows of the writers' committed transactions (the new primary's commit log decides the
 transactions whose commit the writer did not see), with the vectors written.
 
 Clusters of the benchmark's Postgres build ($VECBENCH_PG) run as the OS user vecbench on 127.0.0.1 ports 28960-28979
 (nodes 28960-28962 and 28970-28973, proxies the others) under /root/vecbench/multinode (MULTINODE_DIR), fsync on,
-shared_buffers 128MB, pg_proven in shared_preload_libraries with proven.preload = on (the README's advice for
+shared_buffers 128MB, pg_calipers in shared_preload_libraries with calipers.preload = on (the README's advice for
 standbys), and are stopped and removed at the end. Data: Cohere 100k (768 d, cosine). Results go to the log as
 `multinode` rows; a run's details (file listings, log lines) to stdout.
 
@@ -41,7 +41,7 @@ from ops import AS, BIN, SPAWN, cache_files, copy_rows, du, lsn_int, own, pg, ru
 
 DIR = Path(os.environ.get("MULTINODE_DIR", "/root/vecbench/multinode")).resolve()
 DS = "cohere-100k"
-T, IDX = "items", "items_proven"
+T, IDX = "items", "items_calipers"
 # nodes: (data directory, port)
 A, B, C = (DIR / "a", 28960), (DIR / "b", 28961), (DIR / "c", 28962)
 SH = [(DIR / f"shard{s}", 28970 + s) for s in range(3)]
@@ -73,7 +73,7 @@ def connect(conninfo, autocommit=True):
 
 def record(test, ok, **fields):
     results.append((test, ok))
-    log("multinode", DS, test=test, result="pass" if ok else "FAIL", build=os.environ.get("MULTINODE_LABEL", "pg_proven 3b33f4e"), **fields)
+    log("multinode", DS, test=test, result="pass" if ok else "FAIL", build=os.environ.get("MULTINODE_LABEL", "pg_calipers 3b33f4e"), **fields)
 
 
 def say(*a):
@@ -283,8 +283,8 @@ def conf(port, extra=""):
             "maintenance_work_mem = 256MB\nfsync = on\nmax_connections = 40\njit = off\nwal_level = replica\n"
             "max_wal_senders = 8\nmax_replication_slots = 8\nmax_wal_size = 256MB\nmin_wal_size = 32MB\n"
             "wal_keep_size = 768MB\nhot_standby = on\nhot_standby_feedback = on\nwal_log_hints = on\n"
-            "wal_retrieve_retry_interval = 1s\nmax_worker_processes = 16\nshared_preload_libraries = 'pg_proven'\n"
-            "proven.preload = on\nlog_line_prefix = '%m [%p] %b '\n" + extra)
+            "wal_retrieve_retry_interval = 1s\nmax_worker_processes = 16\nshared_preload_libraries = 'pg_calipers'\n"
+            "calipers.preload = on\nlog_line_prefix = '%m [%p] %b '\n" + extra)
 
 
 def start(node):
@@ -313,7 +313,7 @@ def init(node, extra=""):
     start(node)
     with connect(ci(node[1])) as c:
         c.execute("CREATE EXTENSION vector")
-        c.execute("CREATE EXTENSION pg_proven")
+        c.execute("CREATE EXTENSION pg_calipers")
 
 
 def auto_conf(node, text):
@@ -376,7 +376,7 @@ def load(node, ds):
         c.execute(f"ALTER TABLE {T} ALTER COLUMN embedding SET STORAGE PLAIN")
         copy_rows(c, np.arange(ds.n, dtype=np.int32), np.asarray(ds.base))
         t0 = time.time()
-        c.execute(f"CREATE INDEX {IDX} ON {T} USING proven (embedding vector_cosine_ops)")
+        c.execute(f"CREATE INDEX {IDX} ON {T} USING calipers (embedding vector_cosine_ops)")
         build = time.time() - t0
         c.execute(f"VACUUM ANALYZE {T}")
     return build
@@ -387,7 +387,7 @@ def meta(conninfo):
         return ops.info(c)
 
 
-def node_log(node, since=0, pat=r"proven|\b(ERROR|FATAL|PANIC|WARNING)\b"):
+def node_log(node, since=0, pat=r"calipers|\b(ERROR|FATAL|PANIC|WARNING)\b"):
     p = node[0] / "server.log"
     if not p.exists():
         return []
@@ -402,7 +402,7 @@ def log_pos(node):
 
 
 def interesting(lines):
-    """Log lines that would worry an operator: errors, warnings, crashes; and pg_proven's own (not its routine
+    """Log lines that would worry an operator: errors, warnings, crashes; and pg_calipers's own (not its routine
     'folded the cache forward')."""
     return [l for l in lines if re.search(r"\b(ERROR|PANIC|WARNING)\b|terminated by signal|server process|checksum", l)
             and "canceling statement due to user request" not in l]
@@ -430,7 +430,7 @@ def sets(cur):
 
 def plan_kind(rows):
     plan = "\n".join(r[0] for r in rows)
-    if re.search(r"Index Scan using \S*proven", plan) and "Disabled: true" not in plan and "Seq Scan" not in plan:
+    if re.search(r"Index Scan using \S*calipers", plan) and "Disabled: true" not in plan and "Seq Scan" not in plan:
         return "index"
     if "Seq Scan" in plan and "Index" not in plan:
         return "seq"
@@ -526,7 +526,7 @@ def checker(conninfo, seconds, seed, out, stop_evt):
 def ryw_writer(primary, standby, seconds, seed, out, stop_evt, maint=(3.0, 11.0)):
     """Test 1: one session writes on the primary (synchronous_commit = remote_apply), each write its own
     transaction: inserts 60%, updates 20% (a new vector), deletes 20%; after each commit, the standby must give the
-    write back through a proven index scan: the row first at distance ~0 for the vector written, a deleted row not
+    write back through a calipers index scan: the row first at distance ~0 for the vector written, a deleted row not
     among the ten nearest its last vector. A failed read is read again (50 ms, 0.5 s, 2 s later) to tell lag from
     loss. Also folds every maint[0] s and VACUUMs every maint[1] s."""
     ds = Dataset(DS)
@@ -617,7 +617,7 @@ def ryw_writer(primary, standby, seconds, seed, out, stop_evt, maint=(3.0, 11.0)
                 st["vacuums"] += 1
                 last_vac = last_fold = now
             elif now - last_fold > maint[0]:
-                p.execute(f"SELECT proven_fold('{IDX}'::regclass)")
+                p.execute(f"SELECT calipers_fold('{IDX}'::regclass)")
                 st["folds"] += 1
                 last_fold = now
         except psycopg.Error as e:
@@ -705,7 +705,7 @@ def logged_writer(targets, cur, wid, nw, rate, seconds, out_path, stop_evt, sync
                     c.execute(f"VACUUM {T}")
                     last_v = last_f = now
                 elif now - last_f > maint[0]:
-                    c.execute(f"SELECT proven_fold('{IDX}'::regclass)")
+                    c.execute(f"SELECT calipers_fold('{IDX}'::regclass)")
                     last_f = now
             except psycopg.Error as e:
                 errors.append(f"{time.time() - t0:.1f}s maintenance on {node}: {str(e).splitlines()[0][:120]}")
@@ -794,7 +794,7 @@ def same_rows(ci1, ci2):
 
 
 def files_note(node):
-    """pg_proven's files under a data directory: (relative name, MiB, fold, nonce, temporary?)."""
+    """pg_calipers's files under a data directory: (relative name, MiB, fold, nonce, temporary?)."""
     return cache_files(node[0])
 
 
@@ -802,7 +802,7 @@ def files_note(node):
 
 def t_sync(ds):
     """A primary (A) and a synchronous standby (B, remote_apply) through 2 ms, then 20 ms, proxies; a writer on A
-    reads each write back on B through a proven index scan; a checker runs the exactness check on B meanwhile."""
+    reads each write back on B through a calipers index scan; a checker runs the exactness check on B meanwhile."""
     for n in (C, B, A):
         drop(n)
     for name in ("a_cli", "b_cli", "c_cli", "to_a", "to_b", "c_up"):
@@ -879,9 +879,9 @@ def failover(ds, old, new, old_cli, new_cli, to_old, to_new, old_app, new_app, l
         c.execute(f"WITH x AS (SELECT id FROM {T} WHERE id = ANY(%s) FOR UPDATE SKIP LOCKED) DELETE FROM {T} USING x WHERE {T}.id = x.id", (gone,))
         copy_rows(c, np.arange(50_000_000, 50_000_100, dtype=np.int32), np.asarray(ds.queries[100:200]))
         c.execute(f"VACUUM {T}")
-        c.execute(f"SELECT proven_fold('{IDX}'::regclass)")
+        c.execute(f"SELECT calipers_fold('{IDX}'::regclass)")
         copy_rows(c, np.arange(50_000_100, 50_000_200, dtype=np.int32), np.asarray(ds.queries[200:300]))
-        c.execute(f"SELECT proven_fold('{IDX}'::regclass)")
+        c.execute(f"SELECT calipers_fold('{IDX}'::regclass)")
         m_div = ops.info(c)
     files_old_div = files_note(old)
     diverged = {f[3] for f in files_old_div if f[3] and f[2] is not None and f[2] > m_before["fold"]}
@@ -946,12 +946,12 @@ def failover(ds, old, new, old_cli, new_cli, to_old, to_new, old_app, new_app, l
     rw = pg("pg_rewind", "-D", old[0], f"--source-server={link_ci(to_new)}", "-R", "--progress", "--debug", check=False)
     rewind_s = time.time() - t0
     rewind_out = (rw.stdout + rw.stderr).strip().splitlines()
-    rewind_proven = [l for l in rewind_out if "pg_proven" in l and "received chunk" not in l]
+    rewind_calipers = [l for l in rewind_out if "pg_calipers" in l and "received chunk" not in l]
     need = [re.search(r"need to copy (\d+) MB \(total source directory size is (\d+) MB\)", l) for l in rewind_out]
     need = [m for m in need if m]
     rewind_out = [l for l in rewind_out if "debug" not in l] or rewind_out
     files_after_rewind = files_note(old)
-    copied_cache_mib = round(sum(f[1] for f in files_after_rewind if any(f[0] in l and "(COPY)" in l for l in rewind_proven)), 1)
+    copied_cache_mib = round(sum(f[1] for f in files_after_rewind if any(f[0] in l and "(COPY)" in l for l in rewind_calipers)), 1)
     if rw.returncode:
         say(f"[{label}] pg_rewind failed: {rewind_out[-10:]}")
         record(f"rewind_{label}", False, variant=variant, error=rewind_out[-1][:200] if rewind_out else "")
@@ -983,14 +983,14 @@ def failover(ds, old, new, old_cli, new_cli, to_old, to_new, old_app, new_app, l
     with connect(nc) as c:
         m_end = ops.info(c)
     say(f"[{label}] pg_rewind {rewind_s:.1f} s: {rewind_out[-3:]}\n    files before rewind {files_before_rewind}\n    after rewind {files_after_rewind}\n"
-        f"    pg_rewind's actions on pg_proven: {rewind_proven[:12]}\n    after start {files_after_start}\n    at the end {files_end}\n    rewound metapage fold {m_old['fold']} nonce {m_old['nonce']} "
+        f"    pg_rewind's actions on pg_calipers: {rewind_calipers[:12]}\n    after start {files_after_start}\n    at the end {files_end}\n    rewound metapage fold {m_old['fold']} nonce {m_old['nonce']} "
         f"(new primary then {m_end['fold']}); first plan {first_plan}; exact {ex_old[:3] if ex_old else None} after {ex_old[3] if ex_old else None} s; "
         f"rows same {same1} ({n_old}/{n_new}); after more writes exact {ex_old2[:3] if ex_old2 else None}, same {same2}\n    log:\n      "
         + "\n      ".join(lines[-25:]))
     ok = (ex_old is not None and ex_old[1] == 0 and ex_old2 is not None and ex_old2[1] == 0 and same1 and same2 and not issues)
     record(f"rewind_{label}", ok, variant=variant, rewind_s=f"{rewind_s:.1f}", rewind_copy_mib=need[0][1] if need else "?",
            source_dir_mib=need[0][2] if need else "?", cache_files_copied_mib=copied_cache_mib,
-           cache_files_removed=len([l for l in rewind_proven if "(REMOVE)" in l and l.rstrip().endswith(".seg (REMOVE)")]), catch_up_s=f"{caught:.1f}" if caught is not None else "never",
+           cache_files_removed=len([l for l in rewind_calipers if "(REMOVE)" in l and l.rstrip().endswith(".seg (REMOVE)")]), catch_up_s=f"{caught:.1f}" if caught is not None else "never",
            files_before=len(files_before_rewind), files_after_rewind=len(files_after_rewind), files_end=len(files_end),
            diverged_files_kept=len([f for f in files_after_rewind if f[3] in diverged]), diverged_files_at_end=len([f for f in files_end if f[3] in diverged]),
            first_plan=first_plan, exact_checked=ex_old[0] if ex_old else "no index", exact_mismatched=ex_old[1] if ex_old else "no index",
@@ -1003,27 +1003,27 @@ def failover(ds, old, new, old_cli, new_cli, to_old, to_new, old_app, new_app, l
 
 
 def t_failover(ds):
-    """Round 1: A (primary) fails over to B; A is rewound and follows B. Round 2, with proven.cache_in_backups = off
-    on both (cache files in pg_proven/pgsql_tmp, which pg_rewind skips, so the rewound node keeps its own): B fails
+    """Round 1: A (primary) fails over to B; A is rewound and follows B. Round 2, with calipers.cache_in_backups = off
+    on both (cache files in pg_calipers/pgsql_tmp, which pg_rewind skips, so the rewound node keeps its own): B fails
     back to A, and B is rewound."""
     if not (running(A) and running(B)):
         t_sync_setup_only(ds)
-    failover(ds, A, B, "a_cli", "b_cli", "to_a", "to_b", "nodea", "nodeb", "a_to_b", "pg_proven in PGDATA (copied by pg_rewind)", 1)
+    failover(ds, A, B, "a_cli", "b_cli", "to_a", "to_b", "nodea", "nodeb", "a_to_b", "pg_calipers in PGDATA (copied by pg_rewind)", 1)
     # A now streams from B; make it synchronous, and move new cache files where pg_rewind does not look
     with connect(ci(B[1])) as c:
         c.execute("ALTER SYSTEM SET synchronous_standby_names = 'nodea'")
-        c.execute("ALTER SYSTEM SET proven.cache_in_backups = off")
+        c.execute("ALTER SYSTEM SET calipers.cache_in_backups = off")
         c.execute("SELECT pg_reload_conf()")
-    auto_conf(A, "proven.cache_in_backups = off\n")
+    auto_conf(A, "calipers.cache_in_backups = off\n")
     reload(A)
     time.sleep(2)
     with connect(ci(B[1])) as c:
         copy_rows(c, np.arange(51_000_000, 51_000_050, dtype=np.int32), np.asarray(ds.queries[300:350]))
-        c.execute(f"SELECT proven_fold('{IDX}'::regclass)")
+        c.execute(f"SELECT calipers_fold('{IDX}'::regclass)")
     wait_replay(link_ci("a_cli"), current_lsn(ci(B[1])))
     exact_on(link_ci("a_cli"), ds.queries[:5])  # (A folds its cache forward, into pgsql_tmp)
     say(f"round 2 setup: B files {files_note(B)}; A files {files_note(A)}")
-    failover(ds, B, A, "b_cli", "a_cli", "to_b", "to_a", "nodeb", "nodea", "b_to_a", "cache_in_backups = off (files in pg_proven/pgsql_tmp)", 3)
+    failover(ds, B, A, "b_cli", "a_cli", "to_b", "to_a", "nodeb", "nodea", "b_to_a", "cache_in_backups = off (files in pg_calipers/pgsql_tmp)", 3)
 
 
 def t_sync_setup_only(ds):
@@ -1044,7 +1044,7 @@ def t_sync_setup_only(ds):
 
 def t_rebuildfo(ds):
     """A REINDEX CONCURRENTLY on the primary gives the standby a build it has no cache of, which it makes from the
-    table (proven.preload starts that; the test hook file proven_slow_chunks makes each chunk hold 1.5 s longer).
+    table (calipers.preload starts that; the test hook file calipers_slow_chunks makes each chunk hold 1.5 s longer).
     While that rebuild runs, the standby's link is cut and it is promoted, and at once (through its client proxy)
     the true nearest rows of queries 0-49 are deleted and VACUUMed (vacuum's verdict without a cache, ctids freed),
     copies of queries 50-99 inserted (into the freed ctids, as like as not), a fold forced, and again. When the
@@ -1061,7 +1061,7 @@ def t_rebuildfo(ds):
     with connect(ci(P[1])) as c:
         c.execute("ALTER SYSTEM SET synchronous_standby_names = ''")
         c.execute("SELECT pg_reload_conf()")
-    slow = S[0] / "proven_slow_chunks"
+    slow = S[0] / "calipers_slow_chunks"
     slow.write_text("")
     own(slow)
     pos = log_pos(S)
@@ -1073,7 +1073,7 @@ def t_rebuildfo(ds):
     with connect(link_ci(s_cli)) as c:
         while time.time() - t0 < 60:
             c.execute(f"EXPLAIN SELECT id FROM {T} ORDER BY embedding <=> %s LIMIT 10", (ds.queries[0],))  # (starts it, should preload not have)
-            state = c.execute("SELECT state, phase, rows_done, rows_total FROM proven_rebuilds").fetchall()
+            state = c.execute("SELECT state, phase, rows_done, rows_total FROM calipers_rebuilds").fetchall()
             if any(r[2] and r[2] > 0 for r in state if r[0] not in ("done", "failed")) or any(r[1] not in (None, "", "starting") and r[0] == "running" for r in state):
                 break
             time.sleep(0.2)
@@ -1084,33 +1084,33 @@ def t_rebuildfo(ds):
     steps = []
     gone = sorted({int(ds.gt[i][0]) for i in range(50)})
     with connect(link_ci(s_cli)) as c:
-        steps.append(("promoted", c.execute("SELECT state, phase, rows_done FROM proven_rebuilds").fetchall()))
+        steps.append(("promoted", c.execute("SELECT state, phase, rows_done FROM calipers_rebuilds").fetchall()))
         c.execute(f"DELETE FROM {T} WHERE id = ANY(%s)", (gone,))
         c.execute(f"VACUUM {T}")
-        steps.append(("deleted+vacuum", c.execute("SELECT state, phase, rows_done FROM proven_rebuilds").fetchall(), ops.info(c)["fold"]))
+        steps.append(("deleted+vacuum", c.execute("SELECT state, phase, rows_done FROM calipers_rebuilds").fetchall(), ops.info(c)["fold"]))
         copy_rows(c, np.arange(52_000_000, 52_000_050, dtype=np.int32), np.asarray(ds.queries[50:100]))
-        c.execute(f"SELECT proven_fold('{IDX}'::regclass)")
-        steps.append(("inserted+fold", c.execute("SELECT state, phase, rows_done FROM proven_rebuilds").fetchall(), ops.info(c)["fold"]))
+        c.execute(f"SELECT calipers_fold('{IDX}'::regclass)")
+        steps.append(("inserted+fold", c.execute("SELECT state, phase, rows_done FROM calipers_rebuilds").fetchall(), ops.info(c)["fold"]))
         gone2 = [int(x) for x in range(52_000_000, 52_000_010)]
         c.execute(f"DELETE FROM {T} WHERE id = ANY(%s)", (gone2,))
         c.execute(f"VACUUM {T}")
         copy_rows(c, np.arange(52_000_100, 52_000_110, dtype=np.int32), np.asarray(ds.queries[50:60]) * np.float32(1.0001))
-        steps.append(("again", c.execute("SELECT state, phase, rows_done FROM proven_rebuilds").fetchall(), ops.info(c)["fold"]))
+        steps.append(("again", c.execute("SELECT state, phase, rows_done FROM calipers_rebuilds").fetchall(), ops.info(c)["fold"]))
         # and on while the rebuild reads: a true nearest row deleted and VACUUMed, a query's copy inserted, every third
         # round a fold, every 0.25 s
         extra_gone, extra_new, r = [], [], 0
-        while r < 60 and any(x[0] == "running" for x in c.execute("SELECT state FROM proven_rebuilds").fetchall()):
+        while r < 60 and any(x[0] == "running" for x in c.execute("SELECT state FROM calipers_rebuilds").fetchall()):
             g = int(ds.gt[100 + r][0])
             c.execute(f"DELETE FROM {T} WHERE id = %s", (g,))
             c.execute(f"VACUUM {T}")
             copy_rows(c, np.array([52_001_000 + r], dtype=np.int32), np.asarray(ds.queries[160 + r:161 + r]))
             if r % 3 == 2:
-                c.execute(f"SELECT proven_fold('{IDX}'::regclass)")
+                c.execute(f"SELECT calipers_fold('{IDX}'::regclass)")
             extra_gone.append((100 + r, g))
             extra_new.append((160 + r, 52_001_000 + r))
             r += 1
             time.sleep(0.25)
-        steps.append(("rounds during the rebuild", r, c.execute("SELECT state, phase, rows_done FROM proven_rebuilds").fetchall(), ops.info(c)["fold"]))
+        steps.append(("rounds during the rebuild", r, c.execute("SELECT state, phase, rows_done FROM calipers_rebuilds").fetchall(), ops.info(c)["fold"]))
     writes_s = time.time() - t_prom
     slow.unlink()
     ex = exact_on(link_ci(s_cli), ds.queries[:200], wait_index=600)
@@ -1136,7 +1136,7 @@ def t_rebuildfo(ds):
             st, ia, *_ = one_check(c, ds.queries[qi])
             if st != "ok" or ia[0] != nid:
                 fails.append(f"copy {nid} of query {qi} inserted during the rebuild: {st} {ia[:2]}")
-        final = c.execute("SELECT state, phase, rows_done, rows_total, failures FROM proven_rebuilds").fetchall()
+        final = c.execute("SELECT state, phase, rows_done, rows_total, failures FROM calipers_rebuilds").fetchall()
         m = ops.info(c)
     lines = node_log(S, pos)
     issues = interesting(lines)
@@ -1269,7 +1269,7 @@ def t_partition(ds):
 def t_dropfiles(ds):
     """A primary (A) and a streaming standby (B, through the 2 ms link). On B a session maps the index's cache and
     stays open; on A, REINDEX INDEX CONCURRENTLY, then (later) DROP INDEX. After each, B's open session runs more
-    transactions, a new session queries, and 35 s pass (proven.preload's window): are the dropped index's cache files
+    transactions, a new session queries, and 35 s pass (calipers.preload's window): are the dropped index's cache files
     gone from B, as they are from A? Also counts the ERRORs the preload checks log on A and B while the REINDEX runs
     (an index whose file is still empty: created, not yet built)."""
     for n in (C, B, A):
@@ -1325,7 +1325,7 @@ def t_dropfiles(ds):
     held.close()
     # does a reconnect, a new index and a rebuild on B clean them up?
     with connect(ci(A[1])) as c:
-        c.execute(f"CREATE INDEX {IDX} ON {T} USING proven (embedding vector_cosine_ops)")
+        c.execute(f"CREATE INDEX {IDX} ON {T} USING calipers (embedding vector_cosine_ops)")
     wait_replay(link_ci("b_cli"), current_lsn(ci(A[1])))
     ex3 = exact_on(link_ci("b_cli"), ds.queries[:10])
     time.sleep(5)
@@ -1365,7 +1365,7 @@ def t_dropleak(ds):
     transaction after the drop? On B one session maps the cache and runs only transactions that end in ROLLBACK (the
     shape of the exactness check: BEGIN ISOLATION LEVEL REPEATABLE READ ... ROLLBACK); A runs REINDEX INDEX
     CONCURRENTLY; the session disconnects and B restarts (fast). Then new sessions on B query in autocommit for 35 s
-    (proven.preload checks at startup), and A deletes rows, VACUUMs and folds, which B folds forward."""
+    (calipers.preload checks at startup), and A deletes rows, VACUUMs and folds, which B folds forward."""
     _two_nodes(ds)
     held = connect(link_ci("b_cli"))
     assert one_check(held, ds.queries[0])[0] == "ok"
@@ -1389,7 +1389,7 @@ def t_dropleak(ds):
         c.execute(f"DELETE FROM {T} WHERE id < 50")
         copy_rows(c, np.arange(53_000_000, 53_000_200, dtype=np.int32), np.asarray(ds.queries[100:300]))
         c.execute(f"VACUUM {T}")
-        c.execute(f"SELECT proven_fold('{IDX}'::regclass)")
+        c.execute(f"SELECT calipers_fold('{IDX}'::regclass)")
         fold = ops.info(c)["fold"]
     wait_replay(link_ci("b_cli"), current_lsn(ci(A[1])))
     ex2 = exact_on(link_ci("b_cli"), ds.queries[40:60])
@@ -1401,10 +1401,10 @@ def t_dropleak(ds):
     # a build in the database on A (another table's index), which B makes from the table
     with connect(ci(A[1])) as c:
         c.execute(f"CREATE TABLE {T}3 AS SELECT * FROM {T} WHERE id < 3000")
-        c.execute(f"CREATE INDEX {T}3_proven ON {T}3 USING proven (embedding vector_cosine_ops)")
+        c.execute(f"CREATE INDEX {T}3_calipers ON {T}3 USING calipers (embedding vector_cosine_ops)")
     wait_replay(link_ci("b_cli"), current_lsn(ci(A[1])))
     with connect(link_ci("b_cli")) as c:
-        oid3 = c.execute(f"SELECT '{T}3_proven'::regclass::oid").fetchone()[0]
+        oid3 = c.execute(f"SELECT '{T}3_calipers'::regclass::oid").fetchone()[0]
         for _ in range(60):
             c.execute(f"SELECT id FROM {T}3 ORDER BY embedding <=> {lit(ds.queries[0])} LIMIT 10").fetchall()
             if any(f[0].split("/")[-1].startswith(f"{oid3}-") for f in files_note(B)):
@@ -1425,12 +1425,12 @@ def t_dropleak(ds):
 
 
 def t_preloadcic(ds):
-    """proven.preload's check of a database is one transaction over every proven index in it; an index whose file is
+    """calipers.preload's check of a database is one transaction over every calipers index in it; an index whose file is
     still empty (CREATE INDEX CONCURRENTLY, catalog entry committed, waiting for an older writer before its build)
     raises an ERROR there. Does that stop the standby from starting the rebuild of another index? A: items (100k)
-    and items2 (2000 rows); B its standby. Control: a plain REINDEX of items_proven on A, and the seconds until B has a
+    and items2 (2000 rows); B its standby. Control: a plain REINDEX of items_calipers on A, and the seconds until B has a
     cache file for the new relfilenode without any query to B. Then: a transaction on A holds a write on items2,
-    CREATE INDEX CONCURRENTLY on items2 waits for it, and A REINDEXes items_proven again: does B make that cache
+    CREATE INDEX CONCURRENTLY on items2 waits for it, and A REINDEXes items_calipers again: does B make that cache
     within 60 s? Then B's first query, and the writer commits."""
     import threading
     _two_nodes(ds)
@@ -1464,7 +1464,7 @@ def t_preloadcic(ds):
     def cic():
         try:
             with connect(ci(A[1])) as c:
-                c.execute(f"CREATE INDEX CONCURRENTLY {T}2_proven ON {T}2 USING proven (embedding vector_cosine_ops)")
+                c.execute(f"CREATE INDEX CONCURRENTLY {T}2_calipers ON {T}2 USING calipers (embedding vector_cosine_ops)")
         except Exception as e:  # noqa: BLE001
             cic_err.append(repr(e))
     th = threading.Thread(target=cic)
@@ -1503,7 +1503,7 @@ def t_preloadcic(ds):
 def t_conflicts(ds, seconds=120):
     """Recovery conflicts on a standby without hot_standby_feedback (max_standby_streaming_delay 1 s): A deletes and
     inserts rows, VACUUMs and folds (one writer thread); on B one thread alternates REPEATABLE READ transactions of
-    about 3 s (a query, then pg_sleep, five times) that use the proven index and ones that use a sequential scan.
+    about 3 s (a query, then pg_sleep, five times) that use the calipers index and ones that use a sequential scan.
     Are index transactions cancelled more often, or for other reasons (pg_stat_database_conflicts), than seq ones?"""
     import threading
     _two_nodes(ds)
@@ -1527,7 +1527,7 @@ def t_conflicts(ds, seconds=120):
                     if wst["rounds"] % 4 == 0:
                         c.execute(f"VACUUM {T}")
                         wst["vacuums"] += 1
-                        c.execute(f"SELECT proven_fold('{IDX}'::regclass)")
+                        c.execute(f"SELECT calipers_fold('{IDX}'::regclass)")
                         wst["folds"] += 1
                 except Exception as e:  # noqa: BLE001
                     wst["errors"].append(repr(e)[:120])
@@ -1607,7 +1607,7 @@ def t_shards(ds, nq=200):
     """Cohere 100k split by id % 3 over three shard clusters, a postgres_fdw coordinator; every link (coordinator to
     shards, client to coordinator, client to shards) through a proxy with 2 ms one way. Recall against the global exact
     top 10, median and p95 latency of nearest(q, 10) on the coordinator and of a client's scatter-gather (one client
-    thread, the three shards queried at once), proven at its default (exact) and pgvector HNSW (m 16,
+    thread, the three shards queried at once), calipers at its default (exact) and pgvector HNSW (m 16,
     ef_construction 64, ef_search 40 and 100)."""
     for n in SH + [COORD]:
         drop(n)
@@ -1627,7 +1627,7 @@ def t_shards(ds, nq=200):
             c.execute(f"ALTER TABLE {T} ALTER COLUMN embedding SET STORAGE PLAIN")
             ids = np.arange(s, ds.n, 3, dtype=np.int32)
             copy_rows(c, ids, np.asarray(ds.base[s::3]))
-            c.execute(f"CREATE INDEX {IDX} ON {T} USING proven (embedding vector_cosine_ops)")
+            c.execute(f"CREATE INDEX {IDX} ON {T} USING calipers (embedding vector_cosine_ops)")
             c.execute(f"VACUUM ANALYZE {T}")
     init(COORD)
     with connect(ci(COORD[1])) as c:
@@ -1691,17 +1691,17 @@ def t_shards(ds, nq=200):
             ids = [[r[0] for r in f] for f in found]
             rec = float(np.mean([len(set(a) & set(map(int, g))) / 10 for a, g in zip(ids, gt)]))
             differ = sum(not np.allclose(np.array([r[1] for r in f]), gt_d[i], atol=1e-5) for i, f in enumerate(found))
-            record(f"shards_{engine}_{way}", engine != "proven" or differ == 0, engine=engine, setting=" ".join(setting) or "default",
+            record(f"shards_{engine}_{way}", engine != "calipers" or differ == 0, engine=engine, setting=" ".join(setting) or "default",
                    way=way, shards=3, one_way_ms=2, queries=nq, recall=f"{rec:.4f}", differing_from_exact=differ,
                    ms_median=f"{np.median(ms):.2f}", ms_p95=f"{np.percentile(ms, 95):.2f}", rtt_ms=f"{rtt_coord if way == 'fdw' else rtt_shard:.2f}")
-    # the shards plan a proven index scan
+    # the shards plan a calipers index scan
     for s in range(3):
         with connect(link_ci(f"s{s}")) as c:
             p = "\n".join(r[0] for r in c.execute(f"EXPLAIN SELECT id FROM {T} ORDER BY embedding <=> {lit(qs[0])} LIMIT 10").fetchall())
-            if "items_proven" not in p:
-                say(f"shard {s} does not plan the proven index:\n{p}")
-    measure("proven", [])
-    # pgvector HNSW on the same shards (the proven index dropped)
+            if "items_calipers" not in p:
+                say(f"shard {s} does not plan the calipers index:\n{p}")
+    measure("calipers", [])
+    # pgvector HNSW on the same shards (the calipers index dropped)
     for s, node in enumerate(SH):
         with connect(ci(node[1])) as c:
             c.execute("SET max_parallel_maintenance_workers = 1")

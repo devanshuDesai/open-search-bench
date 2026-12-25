@@ -1,19 +1,19 @@
-"""MaxSim (late interaction, ColBERT-style) search on the synthetic corpus of maxsim_data.py: pg_proven's `<<=>>`,
+"""MaxSim (late interaction, ColBERT-style) search on the synthetic corpus of maxsim_data.py: pg_calipers's `<<=>>`,
 VectorChord's `@#` and Qdrant's multivectors (comparator max_sim), on the same documents and queries.
 
 Each document is a set of token vectors (halfvec(128)[] in Postgres, a float16 multivector in Qdrant). A query is
 a set of 32 token vectors; the score of a document is the sum, over the query's vectors, of the largest similarity
-to one of its vectors. pg_proven and Qdrant score by cosine; VectorChord by dot product (its only MaxSim), so its
+to one of its vectors. pg_calipers and Qdrant score by cosine; VectorChord by dot product (its only MaxSim), so its
 recall is counted against the truth by dot products (gt_dot), the others against the truth by cosines (gt). On these
 vectors (unit length before rounding to half precision) the two truths share 99% or more of their top 10.
 
   python -I lab/vec/maxsim.py load-pg maxsim-25k [--lists N] [--vchord-lists N]
-  python -I lab/vec/maxsim.py run-pg maxsim-25k --engine proven|vchord [--settings "a=1,b=2;a=3"] [--nq 500] [--clients 4]
+  python -I lab/vec/maxsim.py run-pg maxsim-25k --engine calipers|vchord [--settings "a=1,b=2;a=3"] [--nq 500] [--clients 4]
   python -I lab/vec/maxsim.py load-qdrant maxsim-25k [--m 16 --ef-construct 100]
   python -I lab/vec/maxsim.py run-qdrant maxsim-25k [--efs 16,32,...] [--nq 500] [--clients 4]
 
 load-pg: database maxsim on pg-fold (port 28900): table docs (id int, emb halfvec(128)[]), loaded by binary COPY;
-then a proven index (halfvec_set_cosine_ops) and a VectorChord index (vchordrq, halfvec_maxsim_ops), each built
+then a calipers index (halfvec_set_cosine_ops) and a VectorChord index (vchordrq, halfvec_maxsim_ops), each built
 alone and timed, with its size logged.
 run-pg: for each setting (GUCs, comma-separated; settings separated by ';'), the queries once untimed and three
 timed passes from one connection (a prepared statement; the query's vectors sent as binary halfvec[]); the row
@@ -34,7 +34,7 @@ from common import ROOT, log, recall
 
 DSN = "host=localhost port=28900 user=bench dbname=maxsim"
 HOST, GRPC = "127.0.0.1", 6334
-SQL = {"proven": "SELECT id FROM docs ORDER BY emb <<=>> %s LIMIT 10", "vchord": "SELECT id FROM docs ORDER BY emb @# %s LIMIT 10"}
+SQL = {"calipers": "SELECT id FROM docs ORDER BY emb <<=>> %s LIMIT 10", "vchord": "SELECT id FROM docs ORDER BY emb @# %s LIMIT 10"}
 
 
 class Data:
@@ -101,7 +101,7 @@ def load_pg(ds, lists, vlists):
             sys.exit("database maxsim exists; drop it first")
         c.execute("CREATE DATABASE maxsim")
     with psycopg.connect(DSN, autocommit=True) as c:
-        for e in ("vector", "vchord", "pg_proven"):
+        for e in ("vector", "vchord", "pg_calipers"):
             c.execute(f"CREATE EXTENSION {e}")
         elem = register_half(c)
         c.execute(f"CREATE TABLE docs (id int PRIMARY KEY, emb halfvec({ds.d})[] NOT NULL)")
@@ -123,9 +123,9 @@ def load_pg(ds, lists, vlists):
         c.execute("SET maintenance_work_mem = '2GB'")
         with_lists = f" WITH (lists = {lists})" if lists else ""
         t0 = time.time()
-        c.execute(f"CREATE INDEX docs_proven ON docs USING proven (emb halfvec_set_cosine_ops){with_lists}")
-        log("maxsim_build", ds.name, engine="proven", version=ver.get("pg_proven"), options=with_lists.strip() or "default",
-            build_s=f"{time.time() - t0:.1f}", index_mb=f"{size_mb(c, 'docs_proven'):.0f}")
+        c.execute(f"CREATE INDEX docs_calipers ON docs USING calipers (emb halfvec_set_cosine_ops){with_lists}")
+        log("maxsim_build", ds.name, engine="calipers", version=ver.get("pg_calipers"), options=with_lists.strip() or "default",
+            build_s=f"{time.time() - t0:.1f}", index_mb=f"{size_mb(c, 'docs_calipers'):.0f}")
         opts = f"build.internal.lists = [{vlists}]\nbuild.internal.build_threads = 4"
         t0 = time.time()
         c.execute(f"CREATE INDEX docs_vchord ON docs USING vchordrq (emb halfvec_maxsim_ops) WITH (options = $${opts}$$)")
@@ -175,7 +175,7 @@ def settings_list(text):
 
 def run_pg(ds, engine, settings, nq, clients):
     sql = SQL[engine]
-    gt = ds.gt if engine == "proven" else ds.gt_dot
+    gt = ds.gt if engine == "calipers" else ds.gt_dot
     with psycopg.connect(DSN, autocommit=True) as c:
         elem = register_half(c)
         ver = versions(c)
@@ -185,7 +185,7 @@ def run_pg(ds, engine, settings, nq, clients):
             for s in sets:
                 c.execute(s)
             plan = "\n".join(text(r[0]) for r in c.execute("EXPLAIN " + sql, (Half(payloads[0]),)).fetchall())
-            index = "docs_proven" if "docs_proven" in plan else "docs_vchord" if "docs_vchord" in plan else "none"
+            index = "docs_calipers" if "docs_calipers" in plan else "docs_vchord" if "docs_vchord" in plan else "none"
             if index == "none":
                 print(plan)
                 sys.exit("the plan uses no MaxSim index")
@@ -206,8 +206,8 @@ def run_pg(ds, engine, settings, nq, clients):
             passes.sort(key=lambda p: np.median(p[0]))
             ms, cpu, ids = passes[1]
             label = ",".join(s[4:].replace(" = ", "=").replace("'", "") for s in sets) or "default"
-            log("maxsim_run", ds.name, engine=engine, version=ver.get("pg_proven" if engine == "proven" else "vchord"), index=index, setting=label,
-                k=10, recall=f"{recall(ids, gt[:nq], 10):.4f}", recall_other=f"{recall(ids, (ds.gt_dot if engine == 'proven' else ds.gt)[:nq], 10):.4f}",
+            log("maxsim_run", ds.name, engine=engine, version=ver.get("pg_calipers" if engine == "calipers" else "vchord"), index=index, setting=label,
+                k=10, recall=f"{recall(ids, gt[:nq], 10):.4f}", recall_other=f"{recall(ids, (ds.gt_dot if engine == 'calipers' else ds.gt)[:nq], 10):.4f}",
                 ms_median=f"{np.median(ms):.3f}", ms_mean=f"{ms.mean():.3f}", ms_p95=f"{np.quantile(ms, .95):.3f}", ms_p99=f"{np.quantile(ms, .99):.3f}",
                 srv_cpu_ms=f"{cpu:.3f}", pass_medians="/".join(f"{np.median(p[0]):.2f}" for p in passes), nq=nq)
             if clients > 1:
@@ -333,7 +333,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("what", choices=["load-pg", "run-pg", "load-qdrant", "run-qdrant"])
     ap.add_argument("dataset")
-    ap.add_argument("--engine", choices=["proven", "vchord"])
+    ap.add_argument("--engine", choices=["calipers", "vchord"])
     ap.add_argument("--settings", default="")
     ap.add_argument("--nq", type=int, default=500)
     ap.add_argument("--clients", type=int, default=0)

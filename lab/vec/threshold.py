@@ -3,7 +3,7 @@
 (gt.f64), so that 0, 3, 10 or 50 rows pass. A scan that does not know the bound keeps searching for the rows the LIMIT
 wants and that no row past the bound gives.
 
-  python -I lab/vec/threshold.py cohere-1m [--nq 50] [--engines proven,hnsw,vchordrq] [--forms lt,sim,fn]
+  python -I lab/vec/threshold.py cohere-1m [--nq 50] [--engines calipers,hnsw,vchordrq] [--forms lt,sim,fn]
                                            [--passing 0,3,10,50] [--cap 120]
 
 Forms: lt, `embedding <=> q < t`; sim, `1 - (embedding <=> q) > s` (a similarity); fn, a SQL function as Supabase's
@@ -23,7 +23,7 @@ from common import Dataset, log
 from pgbench import DSN, index_name, index_names, table
 
 SETTINGS = {
-    "proven": [("exact", []), ("probes=1024", ["SET proven.probes = 1024"])],
+    "calipers": [("exact", []), ("probes=1024", ["SET calipers.probes = 1024"])],
     "hnsw": [("ef_search=40", ["SET hnsw.ef_search = 40"]),
              ("ef_search=40,iterative", ["SET hnsw.ef_search = 40", "SET hnsw.iterative_scan = relaxed_order"])],
     "vchordrq": [("probes=40", ["SET vchordrq.probes = '40'", "SET vchordrq.epsilon = 1.9"])],
@@ -34,7 +34,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("dataset")
     ap.add_argument("--nq", type=int, default=50)
-    ap.add_argument("--engines", default="proven,hnsw,vchordrq")
+    ap.add_argument("--engines", default="calipers,hnsw,vchordrq")
     ap.add_argument("--forms", default="lt,sim,fn")
     ap.add_argument("--passing", default="0,3,10,50")
     ap.add_argument("--cap", type=float, default=120.0)

@@ -1,8 +1,8 @@
 """The pages a query reads, per engine: Postgres's buffers are emptied (pg_buffercache_evict_all),
 one query runs, and the buffers it filled are listed by relation (index, table, TOAST table, TOAST
 index). The page sets go to a file, a line a query, for lab/vec/pagemodel.py to model a cache of
-any size over. proven's own index is a mapped file, not a relation: its pages come from the
-kernel (provenlab --pages); here only its table and TOAST pages are counted.
+any size over. calipers's own index is a mapped file, not a relation: its pages come from the
+kernel (caliperslab --pages); here only its table and TOAST pages are counted.
 
 Only main-fork pages of the four relations are listed (not the visibility or free space maps, not
 the catalogs). Buffers the eviction could not evict (pinned) are counted and logged as `skipped`;
@@ -21,7 +21,7 @@ from pgbench import DSN, ENGINES, ensure_index, index_name, index_names, table
 
 # The settings measured: about recall 0.90 to 0.995 for each, from the scorecard's sweeps.
 SETTINGS = {
-    "proven": ["probes=64", "probes=128", "probes=256", "probes=512", "probes=1024"],
+    "calipers": ["probes=64", "probes=128", "probes=256", "probes=512", "probes=1024"],
     "hnsw": ["ef_search=40", "ef_search=80", "ef_search=160", "ef_search=320", "ef_search=640"],
     "vchordrq": ["probes=10,epsilon=1.9", "probes=20,epsilon=1.9", "probes=40,epsilon=1.9", "probes=80,epsilon=1.9", "probes=160,epsilon=1.9", "probes=320,epsilon=1.9"],
     "prism": ["nprobe=10", "nprobe=20", "nprobe=40", "nprobe=80", "nprobe=160"],

@@ -61,7 +61,7 @@ run up d; is "stage d without a price for RDS is refused" '[ $RC != 0 ]'
 PRICE_RDS_HOUR=0.35 BUDGET_USD=600 run up d; is "stage d with one" '[ $RC = 0 ] && [ -s "$T/cloud/.state/rds-host" ]'
 is "the database is not public, and tagged" '[ "$(aws rds describe-db-instances --query "DBInstances[].PubliclyAccessible" --output text)" = False ] && aws rds describe-db-instances --query "DBInstances[].TagList[]" --output text | grep -q "$R"'
 run push d; is "push gives stage d's load generator the database's address and password" 'grep -q "rds-password .*:/lab/" "$T/calls"'
-v=$(aws ec2 create-volume --availability-zone us-east-1a --size 1 --tag-specifications "ResourceType=volume,Tags=[{Key=Project,Value=proven-lab},{Key=Run,Value=$R}]" --query VolumeId --output text)
+v=$(aws ec2 create-volume --availability-zone us-east-1a --size 1 --tag-specifications "ResourceType=volume,Tags=[{Key=Project,Value=calipers-lab},{Key=Run,Value=$R}]" --query VolumeId --output text)
 run down; is "down with a volume left over: listed, exit 1" '[ $RC = 1 ]'
 is "every machine is terminated" '[ -z "$(q describe-instances --filters Name=instance-state-name,Values=pending,running,stopping,stopped --query "Reservations[].Instances[].InstanceId")" ]'
 aws ec2 delete-volume --volume-id "$v"

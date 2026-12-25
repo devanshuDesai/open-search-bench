@@ -7,8 +7,8 @@ srvonly/qclient (Rust, Qdrant's gRPC client crate). Each reads the server's CPU 
 starts and stops its clock (SRV_PID), so connection setup and warm-up queries are left out.
 
     python -I lab/vec/srvonly.py prep               query file and truths in $SRVONLY_DIR
-    python -I lab/vec/srvonly.py pgcheck            proven's plans only (each setting reads the index), no timing
-    python -I lab/vec/srvonly.py pg SERVER_PID      proven on pg-fold (port 28900), its settings
+    python -I lab/vec/srvonly.py pgcheck            calipers's plans only (each setting reads the index), no timing
+    python -I lab/vec/srvonly.py pg SERVER_PID      calipers on pg-fold (port 28900), its settings
     python -I lab/vec/srvonly.py qd SERVER_PID      Qdrant (127.0.0.1:6334), collection $QD_COLLECTION
 
 Per setting and filter: one untimed pass of the NQ queries from 1 client (the pages and vectors each reads are then
@@ -36,8 +36,8 @@ QD_URL = os.environ.get("QD_URL", "http://127.0.0.1:6334")
 QD_COLLECTION = os.environ.get("QD_COLLECTION", "cohere_1m_int8_m32")
 LABEL = os.environ.get("RUN_LABEL", "")
 KEEPS = [int(x) for x in os.environ.get("SRVONLY_KEEPS", "0,100").split(",")]
-PG_SETTINGS = {0: [256, 512, 1024, 2048], 100: [2048, 4096, 6144, 8192], 1000: [0]}  # proven.probes (0: exact)
-# (hnsw_ef, oversampling): taken on until Qdrant's recall reaches proven's highest (0.999 at keep 0, 1.000 at keep 100)
+PG_SETTINGS = {0: [256, 512, 1024, 2048], 100: [2048, 4096, 6144, 8192], 1000: [0]}  # calipers.probes (0: exact)
+# (hnsw_ef, oversampling): taken on until Qdrant's recall reaches calipers's highest (0.999 at keep 0, 1.000 at keep 100)
 QD_SETTINGS = {0: [(16, 0), (64, 2.0), (128, 2.0), (256, 2.0), (512, 2.0), (512, 3.0)], 100: [(16, 0), (64, 2.0), (128, 2.0), (256, 2.0), (512, 2.0)]}
 
 
@@ -83,7 +83,7 @@ def text(v):
 def pg(pid, check_only=False):
     import psycopg
     ds = Dataset(DS)
-    t, own = pgbench.table(ds), pgbench.index_name(ds, "proven")
+    t, own = pgbench.table(ds), pgbench.index_name(ds, "calipers")
     conninfo = pgbench.DSN
     with psycopg.connect(conninfo, autocommit=True) as c:
         others = [n for n in pgbench.index_names(c, ds) if n != own]
@@ -92,13 +92,13 @@ def pg(pid, check_only=False):
         c.execute(flip, (False, others))
         try:
             if not check_only:
-                c.execute(f"SELECT proven_prewarm('{own}'::regclass)")
+                c.execute(f"SELECT calipers_prewarm('{own}'::regclass)")
             for keep in KEEPS:
                 where = f"WHERE (id % {keep}) = {pgbench.residue(keep)} " if keep else ""
                 sql = f"SELECT id FROM {t} {where}ORDER BY embedding <=> $1 LIMIT 10"
                 gt = truth(ds, keep)
                 for probes in PG_SETTINGS[keep]:
-                    sets = ["SET enable_seqscan = off", f"SET proven.probes = {probes}"]
+                    sets = ["SET enable_seqscan = off", f"SET calipers.probes = {probes}"]
                     with c.transaction(force_rollback=True):
                         for s in sets:
                             c.execute(s.replace("SET ", "SET LOCAL ", 1))
@@ -113,7 +113,7 @@ def pg(pid, check_only=False):
                     taskset([PGCLIENT, conninfo, DIR / "q.f32", ds.d, NQ, 1, sql, "-", *sets], pid)  # (untimed: the pages it reads in memory)
                     one = taskset([PGCLIENT, conninfo, DIR / "q.f32", ds.d, NQ, 1, sql, ids, *sets], pid)
                     many = taskset([PGCLIENT, conninfo, DIR / "q.f32", ds.d, NQ, CLIENTS, sql, "-", *sets], pid)
-                    log("srv_pg", DS, engine="proven", setting=f"probes={probes}", keep_one_in=keep or 1, recall=f"{recall(ids, gt):.4f}",
+                    log("srv_pg", DS, engine="calipers", setting=f"probes={probes}", keep_one_in=keep or 1, recall=f"{recall(ids, gt):.4f}",
                         ms_median=one["ms_median"], ms_p95=one["ms_p95"], srv_cpu_ms_1=one["srv_cpu_ms"], clients=CLIENTS, qps=many["qps"],
                         cli_cpu_ms=many["cli_cpu_ms"], srv_cpu_ms=many["srv_cpu_ms"], nq=NQ, client_core=CLIENT_CORE, build=LABEL)
         finally:
@@ -126,7 +126,7 @@ def qd(pid):
         gt = truth(ds, keep)
         for ef, os_ in QD_SETTINGS[keep]:
             ids = DIR / f"ids-qd-{keep}-{ef}-{os_}.txt"
-            taskset([QCLIENT, QD_URL, QD_COLLECTION, DIR / "q.f32", ds.d, NQ, 1, ef, os_, keep, "-"], pid)  # (untimed, as for proven)
+            taskset([QCLIENT, QD_URL, QD_COLLECTION, DIR / "q.f32", ds.d, NQ, 1, ef, os_, keep, "-"], pid)  # (untimed, as for calipers)
             one = taskset([QCLIENT, QD_URL, QD_COLLECTION, DIR / "q.f32", ds.d, NQ, 1, ef, os_, keep, ids], pid)
             many = taskset([QCLIENT, QD_URL, QD_COLLECTION, DIR / "q.f32", ds.d, NQ, CLIENTS, ef, os_, keep, "-"], pid)
             log("srv_qd", DS, collection=QD_COLLECTION, setting=f"hnsw_ef={ef}" + (f",oversampling={os_}" if os_ else ""), keep_one_in=keep or 1,

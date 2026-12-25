@@ -2,7 +2,7 @@
 
 A table holds the first BASE rows of a dataset (Cohere 1M by default), indexed; WRITERS clients
 then insert the rest, one row per transaction, and one reader runs queries all the while. Every
-insert's and every query's latency is kept. For proven, a background thread notes each fold (the
+insert's and every query's latency is kept. For calipers, a background thread notes each fold (the
 metapage's fold number), so the slow inserts can be lined up with the folds: at 800k rows a fold
 comes every 50k or so inserts, about four in the run. After the inserts, recall is measured on
 the full table (the dataset's truth).
@@ -12,8 +12,8 @@ under ~/vecbench/writes, durable as a production server is: fsync, synchronous_c
 full_page_writes on, wal_level replica. It is stopped at the end.
 
 Engines (each on its own copy of the base table, dropped afterwards):
-  proven         proven, folds in a background worker (pg_proven's default since the fold worker)
-  proven_inline  the same build with proven.background_fold = off: the insert that reaches the
+  calipers         calipers, folds in a background worker (pg_calipers's default since the fold worker)
+  calipers_inline  the same build with calipers.background_fold = off: the insert that reaches the
                  fold line folds itself, as every earlier build did
   hnsw           pgvector HNSW, m 16, ef_construction 64 (pgvector's default)
   vchordrq       VectorChord, 2,000 lists, residual quantization, vectors reranked from the table
@@ -47,8 +47,8 @@ SQL = "SELECT id FROM w ORDER BY embedding <=> %s LIMIT 10"
 AS = ["runuser", "-u", "vecbench", "--"] if os.geteuid() == 0 else []
 
 ENGINES = {
-    "proven": ("proven (embedding halfvec_cosine_ops)", [], ["SET proven.probes = 256"]),
-    "proven_inline": ("proven (embedding halfvec_cosine_ops)", ["SET proven.background_fold = off"], ["SET proven.probes = 256"]),
+    "calipers": ("calipers (embedding halfvec_cosine_ops)", [], ["SET calipers.probes = 256"]),
+    "calipers_inline": ("calipers (embedding halfvec_cosine_ops)", ["SET calipers.background_fold = off"], ["SET calipers.probes = 256"]),
     "hnsw": ("hnsw (embedding halfvec_cosine_ops) WITH (m = 16, ef_construction = 64)", [], ["SET hnsw.ef_search = 160"]),
     "vchordrq": ("vchordrq (embedding halfvec_cosine_ops) WITH (options = $$\nresidual_quantization = true\nrerank_in_table = true\n"
                  "[build.internal]\nlists = [2000]\nspherical_centroids = true\nbuild_threads = 4\n$$)", [],
@@ -87,10 +87,10 @@ def setup(ds):
                 "wal_level = replica\nmax_wal_size = " + MAX_WAL + "\nfsync = on\nsynchronous_commit = on\nfull_page_writes = on\njit = off\n"
                 "max_connections = 40\nmax_worker_processes = 16\nshared_preload_libraries = 'vchord'\nlog_autovacuum_min_duration = 0\n"
                 # (a fold's replaced file goes at once: the disk here cannot hold two of every cache)
-                "proven.replaced_cache_keep = 0\n")
+                "calipers.replaced_cache_keep = 0\n")
     pg("pg_ctl", "-D", DIR, "-l", DIR / "log", "-w", "start")
     with connect() as c:
-        for ext in ("vector", "pg_proven", "vchord", "pg_vectorsearch"):
+        for ext in ("vector", "pg_calipers", "vchord", "pg_vectorsearch"):
             c.execute(f"CREATE EXTENSION IF NOT EXISTS {ext} CASCADE")
     d = ds.d
     with connect(autocommit=False) as c:
@@ -163,16 +163,16 @@ def run(engine, ds):
         c.execute("CHECKPOINT")
     folds, done = [], threading.Event()
 
-    def watch():  # proven's folds: (time the fold number moved, fold)
+    def watch():  # calipers's folds: (time the fold number moved, fold)
         with connect() as c:
             last = None
             while not done.wait(0.2):
-                f = c.execute("SELECT fold FROM proven_index_info('w_ix'::regclass)").fetchone()[0]
+                f = c.execute("SELECT fold FROM calipers_index_info('w_ix'::regclass)").fetchone()[0]
                 if f != last:
                     if last is not None:
                         folds.append((time.time(), f))
                     last = f
-    if engine.startswith("proven"):
+    if engine.startswith("calipers"):
         th = threading.Thread(target=watch, daemon=True)
         th.start()
     waits = []  # with WRITES_SAMPLE: (time, wait event type, wait event, query start) of each insert in progress, every 10 ms

@@ -3,7 +3,7 @@ and its rebuilds have no cost limit").
 
 pgbench's TPC-B-like load (scale 20, in a database of its own, `oltp`) runs with 4 clients on the 4 cores of the
 server that holds the vector tables. 60 s into the run, one index is rebuilt with REINDEX INDEX CONCURRENTLY, as
-pg_proven's automatic rebuild does: proven's index on Cohere 1M (cohere_1m_proven, vector(768)), or pgvector's HNSW
+pg_calipers's automatic rebuild does: calipers's index on Cohere 1M (cohere_1m_calipers, vector(768)), or pgvector's HNSW
 on the same rows (cohere_1m_s, halfvec(768), m 16, ef_construction 200). The load runs on for 60 s after the
 rebuild ends. A control run has no rebuild. Logged per run: the rebuild's seconds, and pgbench's transactions a
 second and latency (5 s progress reports) before the rebuild (from 10 s, after the warm-up), during it, and after it.
@@ -81,7 +81,7 @@ def runs_(c):
     if not c.execute("SELECT 1 FROM pg_database WHERE datname = 'oltp'").fetchone():
         c.execute("CREATE DATABASE oltp")
         subprocess.run([f"{BIN}/pgbench", "-h", "localhost", "-p", str(PORT), "-U", "bench", "-i", "-s", "20", "-q", "oltp"], check=True)
-    runs = [("none", None), ("proven", "cohere_1m_proven"), ("hnsw", ("cohere_1m_s", "hnsw"))]  # (cohere_1m has other proven indexes)
+    runs = [("none", None), ("calipers", "cohere_1m_calipers"), ("hnsw", ("cohere_1m_s", "hnsw"))]  # (cohere_1m has other calipers indexes)
     only = os.environ.get("ONLY")
     for name, target in runs:
         if only and name not in only.split(","):

@@ -5,30 +5,30 @@ size and inode as they were. What do searches return, and when is the damage fou
   VECBENCH_PG=~/vecbench/pg-sb python -I lab/vec/below.py
 
 An ext4 image (BELOW_IMG_MB) on a loop device is mounted at /root/vecbench/below-mnt. One cluster
-(data directory on the ordinary disk, port 28961, loopback only) keeps `proven.cache_dir` and a
+(data directory on the ordinary disk, port 28961, loopback only) keeps `calipers.cache_dir` and a
 tablespace there. Tables of BELOW_ROWS rows of Cohere 100k (768 d, cosine), each with one index:
-  p5  proven, format 5 (its cache file on the loop device)
-  p4  proven, format 4 (`codes_in_pages = true`; its cache file there too)
+  p5  calipers, format 5 (its cache file on the loop device)
+  p4  calipers, format 4 (`codes_in_pages = true`; its cache file there too)
   h   HNSW, in the tablespace on the loop device (its pages there; Postgres 18 has data checksums
       on by default, and the test reads `data_checksums`)
 
-To damage an index: find the file (a proven index's cache file, as `proven_check_cache` names it,
+To damage an index: find the file (a calipers index's cache file, as `calipers_check_cache` names it,
 or the HNSW index's relation file), its extents (`filefrag`), and invert DAMAGE_KB in the middle of
 the file through /dev/loopN, then fsync the device. Before and after, `stat` the file: the test
 checks that its times, size and inode did not change. The server and every search see the damage
 only once the file's pages leave the page cache:
-  live      (proven) the server runs; every client disconnects, so no backend maps the file; the
+  live      (calipers) the server runs; every client disconnects, so no backend maps the file; the
             page cache is dropped (/proc/sys/vm/drop_caches). A process that still maps the file
             keeps its pages; the test lists them.
   restart   the server stops, the file system is unmounted and mounted again, the server starts.
 
 Checks, each against a sequential scan in the same snapshot (top 10 by distance):
   exact     NQ dataset queries and NROW rows' own vectors (a row is its own nearest, so a damaged
-            code of the row can lose it), at `proven.recall = 1` or, for HNSW, `hnsw.ef_search` =
+            code of the row can lose it), at `calipers.recall = 1` or, for HNSW, `hnsw.ef_search` =
             EF; a query that raises an error counts as an error, not as a difference; a search
             whose plan does not use the index (a format 5 index is left out of plans while its
             cache is made again) counts as "not by index"
-  verify    `proven_verify(index)` (proven only), then the same searches again
+  verify    `calipers_verify(index)` (calipers only), then the same searches again
 
 One log.tsv row per index and step (`below`).
 """
@@ -134,12 +134,12 @@ def setup():
     pg("initdb", "-D", DIR, "-U", "bench")
     with open(DIR / "postgresql.conf", "a") as f:
         f.write(f"listen_addresses = 'localhost'\nport = {PORT}\nunix_socket_directories = ''\nshared_buffers = 256MB\n"
-                f"shared_preload_libraries = 'pg_proven'\nproven.cache_dir = '{MNT / 'cache'}'\njit = off\n"
+                f"shared_preload_libraries = 'pg_calipers'\ncalipers.cache_dir = '{MNT / 'cache'}'\njit = off\n"
                 "max_parallel_workers_per_gather = 0\nmax_wal_size = 2GB\n")
     start()
     with connect(register=False) as c:
         c.execute("CREATE EXTENSION vector")
-        c.execute("CREATE EXTENSION pg_proven")
+        c.execute("CREATE EXTENSION pg_calipers")
         c.execute(f"CREATE TABLESPACE below LOCATION '{MNT / 'ts'}'")
         c.execute(f"CREATE TABLE p5 (id int PRIMARY KEY, embedding vector({ds.d}))")
         with c.cursor().copy("COPY p5 (id, embedding) FROM STDIN") as cp:
@@ -151,8 +151,8 @@ def setup():
             c.execute(f"ALTER TABLE {t} ADD PRIMARY KEY (id)")
         c.execute("VACUUM ANALYZE")
         c.execute("SET maintenance_work_mem = '1GB'")
-        c.execute("CREATE INDEX p5_ix ON p5 USING proven (embedding vector_cosine_ops)")
-        c.execute("CREATE INDEX p4_ix ON p4 USING proven (embedding vector_cosine_ops) WITH (codes_in_pages = true)")
+        c.execute("CREATE INDEX p5_ix ON p5 USING calipers (embedding vector_cosine_ops)")
+        c.execute("CREATE INDEX p4_ix ON p4 USING calipers (embedding vector_cosine_ops) WITH (codes_in_pages = true)")
         c.execute("CREATE INDEX h_ix ON h USING hnsw (embedding vector_cosine_ops) WITH (m = 16, ef_construction = 64) TABLESPACE below")
         sums = c.execute("SHOW data_checksums").fetchone()[0]
     say(f"set up: {ROWS} rows a table, loop {loop}, data_checksums {sums}")
@@ -170,7 +170,7 @@ def check(t):
     searches whose plan did not use the index)"""
     bad, errs, first, seq = 0, 0, "", 0
     with connect() as c:
-        c.execute("SET proven.recall = 1")
+        c.execute("SET calipers.recall = 1")
         c.execute(f"SET hnsw.ef_search = {EF}")
         c.execute("SET enable_bitmapscan = off")
         for q in queries():
@@ -197,14 +197,14 @@ def check(t):
 
 
 def index_file(t):
-    """The file of an index's bytes on the loop device: a proven index's cache file, HNSW's relation file."""
+    """The file of an index's bytes on the loop device: a calipers index's cache file, HNSW's relation file."""
     with connect() as c:
         if t == "h":
             rel = c.execute("SELECT pg_relation_filepath(%s)", (f"{t}_ix",)).fetchone()[0]
             return (DIR / rel).resolve()
-        rows = c.execute("SELECT cache_file, bytes, sound FROM proven_check_cache(%s::regclass)", (f"{t}_ix",)).fetchall()
+        rows = c.execute("SELECT cache_file, bytes, sound FROM calipers_check_cache(%s::regclass)", (f"{t}_ix",)).fetchall()
     if len(rows) != 1 or not rows[0][2]:
-        raise RuntimeError(f"{t}_ix: proven_check_cache gave {rows}")
+        raise RuntimeError(f"{t}_ix: calipers_check_cache gave {rows}")
     p = Path(rows[0][0])
     if not p.is_absolute():  # a bare name: the file is under cache_dir/<system id>/<database oid>/
         found = [f for f in (MNT / "cache").rglob(p.name) if f.is_file()]
@@ -273,7 +273,7 @@ def row(t, case, step, res, **kw):
     bad, errs, first, seq = res
     say(f"  {t} {case} {step}: {bad} of {NQ + NROW} differ, {errs} errors, {seq} not by index"
         f"{(' (' + first + ')') if first else ''} {kw or ''}")
-    log("below", f"cohere-100k/{ROWS // 1000}k", engine="hnsw" if t == "h" else "proven", index=t, case=case, step=step,
+    log("below", f"cohere-100k/{ROWS // 1000}k", engine="hnsw" if t == "h" else "calipers", index=t, case=case, step=step,
         queries=NQ + NROW, differ=bad, errors=errs, not_by_index=seq, first_error=first or "-", **kw)
 
 
@@ -289,7 +289,7 @@ def recover(t, case, step, limit=240, **kw):
 
 
 def live(t):
-    """Damage under a running server (proven): visible once no backend maps the file and the page cache is dropped."""
+    """Damage under a running server (calipers): visible once no backend maps the file and the page cache is dropped."""
     p = index_file(t)
     m0 = meta(p)
     with open(p, "rb") as f:
@@ -312,10 +312,10 @@ def live(t):
     row(t, "live", "after damage", check(t), visible=seen, metadata_same=same, mapped_by=len(held))
     t0 = time.time()
     with connect() as c:
-        ver = c.execute(f"SELECT string_agg(replace(\"check\", ' ', '_') || ':' || coalesce(ok::text, 'null'), ';') FROM proven_verify('{t}_ix'::regclass, 100)").fetchone()[0]
-    say(f"  {t} proven_verify: {ver} ({time.time() - t0:.1f} s)")
+        ver = c.execute(f"SELECT string_agg(replace(\"check\", ' ', '_') || ':' || coalesce(ok::text, 'null'), ';') FROM calipers_verify('{t}_ix'::regclass, 100)").fetchone()[0]
+    say(f"  {t} calipers_verify: {ver} ({time.time() - t0:.1f} s)")
     # the next search maps the file again, finds it damaged and removes it; a worker makes it again
-    recover(t, "live", "after proven_verify", verify=ver)
+    recover(t, "live", "after calipers_verify", verify=ver)
 
 
 def restart(t):

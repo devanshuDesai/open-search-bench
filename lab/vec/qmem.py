@@ -1,10 +1,10 @@
-"""Memory per vector: proven against Qdrant with its vectors on disk and binary quantization, each server in a
+"""Memory per vector: calipers against Qdrant with its vectors on disk and binary quantization, each server in a
 memory cgroup of the same size (round 16, objection 2: "your index wants about 0.9 GB of RAM per million vectors;
 Qdrant with binary quantization keeps a tenth").
 
 Rows and queries: Cohere 1M (768 d), LIMIT 10, recall against the data set's true 10 (float32 truth for both).
 
-Postgres: pg-fold, table cohere_1m_s (Cohere 1M as halfvec(768) in the row; skewfilters.py made it) and its proven
+Postgres: pg-fold, table cohere_1m_s (Cohere 1M as halfvec(768) in the row; skewfilters.py made it) and its calipers
 index. The table's other indexes are marked invalid for the run, and the plan is checked. shared_buffers is 128 MB
 for the run (QMEM_SB; huge_pages off, so the cgroup counts it), so most of what Postgres reads sits in the page
 cache, which the cgroup also counts.
@@ -54,7 +54,7 @@ logged as failed.
 
     python -I lab/vec/qmem.py load KIND                  (Qdrant, no limit: create and load the collection)
     python -I lab/vec/qmem.py run qdrant KIND[:uring] 2048 1024 512 256
-    python -I lab/vec/qmem.py run proven - 2048 1024 512 256
+    python -I lab/vec/qmem.py run calipers - 2048 1024 512 256
     python -I lab/vec/qmem.py drop KIND
 
 QMEM_SMOKE=1 prints the rows and logs nothing (with a small NQ, a check of the harness).
@@ -84,16 +84,16 @@ ONLY = [x for x in os.environ.get("QMEM_ONLY", "").split(";") if x]
 DEV = os.environ.get("QMEM_DEV", "vda")
 PG = Path(os.environ.get("VECBENCH_PG", "/root/vecbench/pg-fold"))
 SB = os.environ.get("QMEM_SB", "128MB")
-T, IX = os.environ.get("TABLE", "cohere_1m_s"), os.environ.get("INDEX", "cohere_1m_s_proven")
+T, IX = os.environ.get("TABLE", "cohere_1m_s"), os.environ.get("INDEX", "cohere_1m_s_calipers")
 DSN = "host=localhost port=28900 user=bench dbname=postgres"
 QENV = {"QDRANT_BIN": os.environ.get("QDRANT_BIN", "/root/vecbench/qdrant-v1.20.3/qdrant"),
         "QDRANT_CONF": os.environ.get("QDRANT_CONF", "/home/user/qdrant/qdrant"),
         "QDRANT_STORAGE": os.environ.get("QDRANT_STORAGE", "/root/vecbench/qdrant-qmem")}
 URING = {"QDRANT__STORAGE__PERFORMANCE__ASYNC_SCORER": "true", "QDRANT__STORAGE__PERFORMANCE__IO_URING": "auto"}
 KINDS = ("one_bit", "one_bit_s8", "two_bits_s8", "two_bits_s8_inline", "int8", "int8_disk")
-PROVEN = [("recall=0.9", "SET proven.recall = 0.9"), ("recall=0.95", "SET proven.recall = 0.95"),
-          ("recall=0.99", "SET proven.recall = 0.99"), ("probes=2048", "SET proven.probes = 2048"),
-          ("exact", "SET proven.probes = 0")]
+CALIPERS = [("recall=0.9", "SET calipers.recall = 0.9"), ("recall=0.95", "SET calipers.recall = 0.95"),
+          ("recall=0.99", "SET calipers.recall = 0.99"), ("probes=2048", "SET calipers.probes = 2048"),
+          ("exact", "SET calipers.probes = 0")]
 QDRANT = [(f"hnsw_ef={ef},oversampling={o:g}", dict(ef=ef, oversampling=o))
           for ef, o in ((64, 2.0), (128, 4.0), (128, 8.0), (256, 8.0), (256, 16.0), (512, 16.0))]
 QDRANT_INT8 = [(f"hnsw_ef={ef},oversampling={o:g}", dict(ef=ef, oversampling=o))
@@ -373,7 +373,7 @@ def _client(k):
     s = _SHARED
     conn = None
     try:
-        if s["engine"] == "proven":
+        if s["engine"] == "calipers":
             conn = pg_connect()
             cur = conn.cursor(binary=True)
             conn.execute(s["setting"])
@@ -428,7 +428,7 @@ def run_one(engine, kind, uring, budget, label, setting, Q, texts, gt, n):
     c = qc = None
     try:
         n0 = NQ
-        if engine == "proven":
+        if engine == "calipers":
             started = pg_start()
             if started.returncode != 0:
                 raise Failed((started.stdout + started.stderr).strip().replace("\n", " ")[-200:])
@@ -462,7 +462,7 @@ def run_one(engine, kind, uring, budget, label, setting, Q, texts, gt, n):
                 if conn is not None:
                     conn.close()
             c = qc = None
-            got = concurrent(engine, None if engine == "proven" else name, setting, Q, texts, n0)
+            got = concurrent(engine, None if engine == "calipers" else name, setting, Q, texts, n0)
             rb1, sec1, mf1 = counters()
             st = cg_stat()
             done = len(got)
@@ -508,7 +508,7 @@ def run_one(engine, kind, uring, budget, label, setting, Q, texts, gt, n):
                     conn.close()
                 except Exception:
                     pass
-        pg_stop() if engine == "proven" else q_stop()
+        pg_stop() if engine == "calipers" else q_stop()
         if not wait_empty():
             for pid in procs():  # (only the processes this run started are in the cgroup)
                 subprocess.run(["kill", "-9", str(pid)])
@@ -522,11 +522,11 @@ def run(engine, arm, budgets):
     gt = np.asarray(ds.gt)[:, :10]
     kind, _, io = arm.partition(":")
     uring = io == "uring"
-    settings = PROVEN if engine == "proven" else QDRANT_INT8 if kind.startswith("int8") else QDRANT
+    settings = CALIPERS if engine == "calipers" else QDRANT_INT8 if kind.startswith("int8") else QDRANT
     settings = [(label, setting) for label, setting in settings if not ONLY or label in ONLY]
     flipped = False
     prepare(0)
-    if engine == "proven":
+    if engine == "calipers":
         if pg_start().returncode != 0:
             sys.exit("Postgres did not start")
         try:
@@ -534,8 +534,8 @@ def run(engine, arm, budgets):
             flipped = True
             with pg_connect() as c:
                 db = c.execute("SELECT oid FROM pg_database WHERE datname = current_database()").fetchone()[0]
-                info = c.execute(f"SELECT built_rows, cache_file FROM proven_index_info('{IX}'::regclass)").fetchone()
-                cache = PG / "data-18" / "pg_proven" / str(db) / text(info[1])
+                info = c.execute(f"SELECT built_rows, cache_file FROM calipers_index_info('{IX}'::regclass)").fetchone()
+                cache = PG / "data-18" / "pg_calipers" / str(db) / text(info[1])
                 extra = dict(index=IX, cache_file_mib=f"{cache.stat().st_size / 2**20:.0f}",
                              index_pages_mib=c.execute("SELECT pg_relation_size(%s::regclass) >> 20", (IX,)).fetchone()[0],
                              table_mib=c.execute("SELECT pg_relation_size(%s::regclass) >> 20", (T,)).fetchone()[0],

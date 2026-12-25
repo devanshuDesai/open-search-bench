@@ -2,14 +2,14 @@
 still give its recall and speed when every query goes to all shards and the answers are merged?
 
 Four shard clusters (ports 28941-28944) each hold the rows with id % 4 = s, vectors stored inline,
-and one engine's index at a time: proven, or pgvector HNSW (m 16, ef_construction 200). A run
+and one engine's index at a time: calipers, or pgvector HNSW (m 16, ef_construction 200). A run
 builds the index it needs and drops the other. Two ways to query them:
 
   scatter    the client sends the query to the four shards at once (one connection each, in
              threads) and merges their top 10 by distance: what Citus's coordinator, or an
              application that shards by itself, does.
   fdw        a coordinator (port 28940) with postgres_fdw: a table partitioned by id % 4 whose
-             partitions are the shards' tables. Checked for exactness (proven's default search is
+             partitions are the shards' tables. Checked for exactness (calipers's default search is
              exact, so the merged answer must equal the exact global top 10) and timed, both as a
              plain query on the partitioned table and through nearest(q, k), which sends the
              LIMIT to every shard (see NEAREST), and through nearest_par(q, k), which sends the
@@ -47,7 +47,7 @@ DS = "cohere-1m"
 SHARD_BUFFERS = "256MB" if str(DIR).startswith("/dev/shm") else "1GB"
 # settings swept, per engine: (label, SET statements on each shard)
 SETTINGS = {
-    "proven": [(f"probes={p}", [f"SET proven.probes = {p}"]) for p in (16, 32, 64, 128, 256)] + [("exact", ["SET proven.probes = 0"])],
+    "calipers": [(f"probes={p}", [f"SET calipers.probes = {p}"]) for p in (16, 32, 64, 128, 256)] + [("exact", ["SET calipers.probes = 0"])],
     "hnsw": [(f"ef_search={e}", [f"SET hnsw.ef_search = {e}"]) for e in (20, 40, 80, 160, 320)],
 }
 
@@ -111,7 +111,7 @@ def setup(ds):
         initdb(node, SHARD_BUFFERS)
         with connect(node) as c:
             c.execute("CREATE EXTENSION vector")
-            c.execute("CREATE EXTENSION pg_proven")
+            c.execute("CREATE EXTENSION pg_calipers")
         with connect(node) as c:
             c.execute(f"CREATE TABLE items (id int PRIMARY KEY, embedding vector({ds.d}))")
             c.execute("ALTER TABLE items ALTER COLUMN embedding SET STORAGE PLAIN")
@@ -132,7 +132,7 @@ def setup(ds):
             c.execute(f"CREATE FOREIGN TABLE items_{s} PARTITION OF items FOR VALUES IN ({s}) SERVER shard{s} OPTIONS (table_name 'items')")
 
 
-USING = {"proven": "proven (embedding vector_cosine_ops)", "hnsw": "hnsw (embedding vector_cosine_ops) WITH (m = 16, ef_construction = 200)"}
+USING = {"calipers": "calipers (embedding vector_cosine_ops)", "hnsw": "hnsw (embedding vector_cosine_ops) WITH (m = 16, ef_construction = 200)"}
 
 
 def use(engine):
@@ -284,7 +284,7 @@ def text(v):
 
 def shard_plan(q):
     """The plan shard 0 runs for the dblink functions' prepared statement, as Postgres plans it and forced generic:
-    each must read the proven index."""
+    each must read the calipers index."""
     lit = "'[" + ",".join(f"{float(x):.9g}" for x in q) + "]'"
     with connect(SHARDS[0]) as c:
         for cache in ("auto", "force_generic_plan"):
@@ -293,16 +293,16 @@ def shard_plan(q):
             for _ in range(6):
                 c.execute(f"EXECUTE nn_{cache}({lit}, 10)").fetchall()
             plan = "\n".join(text(r[0]) for r in c.execute(f"EXPLAIN EXECUTE nn_{cache}({lit}, 10)").fetchall())
-            if "items_proven" not in plan:
-                sys.exit(f"shard 0 does not read items_proven for the dblink statement ({cache}):\n{plan}")
+            if "items_calipers" not in plan:
+                sys.exit(f"shard 0 does not read items_calipers for the dblink statement ({cache}):\n{plan}")
 
 
 def fdw(ds, nq=100):
-    """Through the coordinator, proven at its default (exact) setting: the merged answer must equal
+    """Through the coordinator, calipers at its default (exact) setting: the merged answer must equal
     the global exact top 10. Both ways: the plain query on the partitioned table, and nearest()."""
     for node in SHARDS + [COORD]:
         start(node)
-    use("proven")
+    use("calipers")
     with connect(COORD) as c:
         branches = "\n    UNION ALL ".join(f"(SELECT id, embedding <=> q AS distance FROM items_{s} ORDER BY embedding <=> q LIMIT k)" for s in range(len(SHARDS)))
         c.execute(NEAREST.format(branches=branches))

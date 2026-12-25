@@ -1,9 +1,9 @@
 #!/bin/bash
-# Builds of pg_proven against each other on one host: the same table, each build's own index, srvonly.py's compiled
+# Builds of pg_calipers against each other on one host: the same table, each build's own index, srvonly.py's compiled
 # client (servers on cores 0-2, client on core 3), in the order given. For JOURNAL P158: is a build slower, or the host?
 # A throwaway cluster: the table (Cohere 1M, vectors in TOAST) in /dev/shm, the index, its cache, temporary files and the
 # WAL on disk (about 5 GB free there), Postgres copied from pg-fold.
-# usage: builds.sh NAME=DIR[@OPTIONS] ...     DIR holds pg_proven.so and its share files somewhere below it; OPTIONS
+# usage: builds.sh NAME=DIR[@OPTIONS] ...     DIR holds pg_calipers.so and its share files somewhere below it; OPTIONS
 # are the index's, such as int16_basis=true
 cd "$(dirname "$0")/../.." || exit 1
 PY=".venv/bin/python -I -B"
@@ -22,7 +22,7 @@ cleanup() {
   say "cleaned up"
 }
 trap cleanup EXIT
-mkdir -p $AB $DISK/ts $DISK/wal && cp -a /root/vecbench/pg-fold/18.7 $AB/18.7 && rm -f -- $AB/18.7/lib/postgresql/pg_proven.so $AB/18.7/share/postgresql/extension/pg_proven*
+mkdir -p $AB $DISK/ts $DISK/wal && cp -a /root/vecbench/pg-fold/18.7 $AB/18.7 && rm -f -- $AB/18.7/lib/postgresql/pg_calipers.so $AB/18.7/share/postgresql/extension/pg_calipers*
 chown vecbench $DISK/ts $DISK/wal; chmod o+x $DISK
 lab/vec/pg.sh init >> "$L" 2>&1 || { say "initdb failed"; exit 1; }
 cp -a $AB/data-18/pg_wal/. $DISK/wal/ && rm -rf -- /dev/shm/ab/data-18/pg_wal && runuser -u vecbench -- ln -s $DISK/wal $AB/data-18/pg_wal
@@ -38,13 +38,13 @@ lab/vec/pg.sh stop >> "$L" 2>&1
 for b in "$@"; do
   name=${b%%=*} dir=${b#*=} with=""
   case $dir in *@*) with="WITH (${dir#*@})" dir=${dir%%@*} ;; esac
-  so=$(find "$dir" -name pg_proven.so | head -1); share=$(dirname "$(find "$dir" -name pg_proven.control | head -1)")
-  rm -f -- $AB/18.7/lib/postgresql/pg_proven.so $AB/18.7/share/postgresql/extension/pg_proven*
-  install -m 755 "$so" $AB/18.7/lib/postgresql/pg_proven.so && install -m 644 "$share"/pg_proven* $AB/18.7/share/postgresql/extension/ || { say "$name: install failed"; exit 1; }
+  so=$(find "$dir" -name pg_calipers.so | head -1); share=$(dirname "$(find "$dir" -name pg_calipers.control | head -1)")
+  rm -f -- $AB/18.7/lib/postgresql/pg_calipers.so $AB/18.7/share/postgresql/extension/pg_calipers*
+  install -m 755 "$so" $AB/18.7/lib/postgresql/pg_calipers.so && install -m 644 "$share"/pg_calipers* $AB/18.7/share/postgresql/extension/ || { say "$name: install failed"; exit 1; }
   md5=$(md5sum < "$so" | cut -c1-8)
   $NOPX lab/vec/pg.sh start >> "$L" 2>&1 9>&- || { say "$name: start failed"; exit 1; }
   t=$SECONDS
-  sql "DROP EXTENSION IF EXISTS pg_proven CASCADE" && sql "CREATE EXTENSION pg_proven" && sql "CREATE INDEX cohere_1m_proven ON cohere_1m USING proven (embedding vector_cosine_ops, ((id % 10000)), ((id % 1000)), ((id % 100)), ((id % 10))) $with TABLESPACE disk" || { say "$name: index failed"; exit 1; }
+  sql "DROP EXTENSION IF EXISTS pg_calipers CASCADE" && sql "CREATE EXTENSION pg_calipers" && sql "CREATE INDEX cohere_1m_calipers ON cohere_1m USING calipers (embedding vector_cosine_ops, ((id % 10000)), ((id % 1000)), ((id % 100)), ((id % 10))) $with TABLESPACE disk" || { say "$name: index failed"; exit 1; }
   say "$name ($md5): index built in $((SECONDS - t)) s"
   sql "VACUUM ANALYZE cohere_1m"; lab/vec/pg.sh stop >> "$L" 2>&1
   $NOPX taskset -c 0-2 lab/vec/pg.sh start >> "$L" 2>&1 9>&- || { say "$name: start failed"; exit 1; }

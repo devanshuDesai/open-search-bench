@@ -1,18 +1,18 @@
-"""Quantized IVF with refine, and ScaNN, against proven's kernel at matched recall: one process, one core.
+"""Quantized IVF with refine, and ScaNN, against calipers's kernel at matched recall: one process, one core.
 
 A reviewer wrote: "You beat Faiss HNSWFlat; Milvus runs quantized IVF with refine, and you never ran
 Milvus." This script runs those indexes from the Faiss and ScaNN wheels, in the same session as the
-kernel, by the protocol of JOURNAL P70 (baselines.py --passes 7 and provenlab --passes 7):
+kernel, by the protocol of JOURNAL P70 (baselines.py --passes 7 and caliperslab --passes 7):
 
 - one thread, pinned to one core (IVFBENCH_CORE; by default the last core this process may use);
 - the dataset's first 200 queries, one query a call, k = 10;
 - one untimed pass over all queries, then seven timed passes; each query keeps its best time;
-- the median and p95 of those best times, picked from the sorted list as provenlab picks them;
+- the median and p95 of those best times, picked from the sorted list as caliperslab picks them;
 - recall@10 against the dataset's ground truth (gt.i32).
 
 Engines (IVFBENCH_ENGINES picks some):
 
-- kernel: provenlab at P70's settings, tail 0.5 (pg_proven's default) at probes 64 to 2048, and
+- kernel: caliperslab at P70's settings, tail 0.5 (pg_calipers's default) at probes 64 to 2048, and
   tail 1 at probes 128 to 2048. It is a Rust binary with no Python binding, so it runs as a child of
   this script, on the same core. It runs first, and at tail 0.5 again last, so drift shows.
 - sq8: IVF{nlist},SQ8 with no refine (Milvus's IVF_SQ8).
@@ -31,7 +31,7 @@ refined index the flat copy too. rss_mb is how much this process's anonymous res
 while the index was built; for a refined index it adds the flat copy (raw_mb). For the kernel it is
 its child's anonymous memory just after its build. The memory map of the dataset counts for none.
 
-The kernel's times are taken inside provenlab and leave out the host's exact scoring of the 15 or so
+The kernel's times are taken inside caliperslab and leave out the host's exact scoring of the 15 or so
 rows it returns. The Faiss and ScaNN times are taken around each Python call, so they include the
 call. P70 compared the same way.
 
@@ -53,7 +53,7 @@ Knobs (environment):
     IVFBENCH_SCANN_REORDER  ScaNN reorder list (50,100,200,400)
     IVFBENCH_KERNEL         kernel runs at the start, "tail:probes,...;tail:probes,..." ("" skips)
     IVFBENCH_KERNEL_LAST    kernel runs at the end, same form ("" skips)
-    PROVENLAB               kernel binary (/root/vecbench/provenlab-a5c93ca wrote P70's rows)
+    CALIPERSLAB               kernel binary (/root/vecbench/provenlab-a5c93ca wrote P70's rows)
     IVFBENCH_TMP            where to write the cut dataset the kernel reads when IVFBENCH_ROWS is set
 """
 import os, sys
@@ -83,7 +83,7 @@ NQ = int(os.environ.get("IVFBENCH_NQ", "200"))
 ROWS = int(os.environ.get("IVFBENCH_ROWS", "0"))
 ALL = ["kernel", "sq8", "sq8-refine", "pqfs-refine", "rabitq-refine", "rabitqfs-refine", "scann"]
 ENGINES = [e for e in os.environ.get("IVFBENCH_ENGINES", ",".join(ALL)).split(",") if e]
-PROVENLAB = os.environ.get("PROVENLAB", "/root/vecbench/provenlab-a5c93ca")
+CALIPERSLAB = os.environ.get("CALIPERSLAB", "/root/vecbench/provenlab-a5c93ca")
 P70_T05 = "0.5:64,128,256,512,1024,2048"
 KERNEL = os.environ.get("IVFBENCH_KERNEL", P70_T05 + ";1:128,256,512,1024,2048")
 KERNEL_LAST = os.environ.get("IVFBENCH_KERNEL_LAST", P70_T05)
@@ -136,7 +136,7 @@ class Run:
         if self.n == ds.n:
             self.gt, self.kdir = ds.gt[: self.nq], ROOT / name
             return
-        # A cut: exact neighbours among the first n rows, written out as a dataset for provenlab.
+        # A cut: exact neighbours among the first n rows, written out as a dataset for caliperslab.
         flat = faiss.IndexFlatL2(self.d)
         flat.add(self.X)
         _, gt = flat.search(self.Q, 100)
@@ -182,10 +182,10 @@ def measure(run, label, engine, setting, search, build_s, rss_mb, **extra):
 
 
 def kernel(run, specs, when):
-    """provenlab as in P70: one build and one sweep of probes per "tail:probes" spec."""
+    """caliperslab as in P70: one build and one sweep of probes per "tail:probes" spec."""
     for spec in [s for s in specs.split(";") if s.strip()]:
         tail, probes = spec.split(":")
-        cmd = [PROVENLAB, str(run.kdir), "--nq", str(run.nq), "--probes", probes, "--passes", str(PASSES),
+        cmd = [CALIPERSLAB, str(run.kdir), "--nq", str(run.nq), "--probes", probes, "--passes", str(PASSES),
                "--tail", tail, "--hedge", "0.4"]
         print("#", " ".join(cmd), flush=True)
         p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
@@ -200,13 +200,13 @@ def kernel(run, specs, when):
                 print("#", line.rstrip(), f"rss_anon_mb={rss:.0f}", flush=True)
             elif line.startswith("k="):
                 label = f"kernel t{tail}" + (" (last)" if when == "last" else "")
-                record(run, label, "proven-kernel", f"tail={tail},probes={f['probes']}", float(f["recall"]),
-                       float(f["ms_median"]), float(f["ms_p95"]), build_s, rss, bin=Path(PROVENLAB).name, lists=lists,
+                record(run, label, "calipers-kernel", f"tail={tail},probes={f['probes']}", float(f["recall"]),
+                       float(f["ms_median"]), float(f["ms_p95"]), build_s, rss, bin=Path(CALIPERSLAB).name, lists=lists,
                        seg_mb=f"{seg_mb:.0f}", when=when)
             elif not line.startswith("rotation_"):
-                print("# provenlab:", line.rstrip(), flush=True)
+                print("# caliperslab:", line.rstrip(), flush=True)
         if p.wait():
-            raise RuntimeError(f"provenlab exited with {p.returncode}")
+            raise RuntimeError(f"caliperslab exited with {p.returncode}")
 
 
 def faiss_part(run):
@@ -328,12 +328,12 @@ def summary():
 
 
 def main():
-    ap = argparse.ArgumentParser(description="Quantized IVF with refine and ScaNN against proven's kernel, one core.")
+    ap = argparse.ArgumentParser(description="Quantized IVF with refine and ScaNN against calipers's kernel, one core.")
     ap.add_argument("datasets", nargs="*", default=["cohere-1m", "glove-1m"])
     a = ap.parse_args()
     faiss.omp_set_num_threads(1)
     print(f"# core {CORE}, passes {PASSES}, nq {NQ}, rows {ROWS or 'all'}, engines {','.join(ENGINES)}")
-    print(f"# faiss {faiss.__version__}, scann {lib_version('scann')}, numpy {np.__version__}, kernel {PROVENLAB}",
+    print(f"# faiss {faiss.__version__}, scann {lib_version('scann')}, numpy {np.__version__}, kernel {CALIPERSLAB}",
           flush=True)
     with tempfile.TemporaryDirectory(dir=os.environ.get("IVFBENCH_TMP")) as tmp:
         for name in a.datasets:

@@ -2,7 +2,7 @@
 run falls on each of them alike (a cloud host here was 20% to 30% faster for some minutes).
 
     python -I lab/vec/turns.py openai3072-200k --nq 300 --rounds 5 \
-        'proven 32|openai3072_200k_proven|SET proven.probes = 32' \
+        'calipers 32|openai3072_200k_calipers|SET calipers.probes = 32' \
         'prism 5|openai3072_200k_prism|SET prism.nprobe = 5'
 
 Each spec is LABEL|INDEX|SETTINGS (settings separated by ';'). With --where (e.g. 'WHERE id % 1000 = 7')

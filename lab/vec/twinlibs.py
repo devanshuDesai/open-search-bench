@@ -1,4 +1,4 @@
-"""Two libraries side by side, default options: one cluster with 200,000 Cohere rows (halfvec(768)) and a proven index
+"""Two libraries side by side, default options: one cluster with 200,000 Cohere rows (halfvec(768)) and a calipers index
 is built under library A (once-pgprev, the session build) and copied; then server 1 runs one library and server 2 the
 other, query by query in turn, over PAIRS fresh pairs of connections; then the libraries are swapped, so that what
 belongs to a copy (its place in memory) falls on both. CPU of each backend from schedstat. Prints B/A by cell.
@@ -31,20 +31,20 @@ try:
         f.write(f"listen_addresses = 'localhost'\nunix_socket_directories = ''\nshared_buffers = 1GB\njit = off\nautovacuum = off\nmax_wal_size = 1GB\nwal_level = minimal\nmax_wal_senders = 0\nmaintenance_work_mem = 1GB\n")
     start(1, A)
     with con(1) as c:
-        c.execute("CREATE EXTENSION vector"); c.execute("CREATE EXTENSION pg_proven"); c.execute("CREATE EXTENSION pg_prewarm"); register_vector(c)
+        c.execute("CREATE EXTENSION vector"); c.execute("CREATE EXTENSION pg_calipers"); c.execute("CREATE EXTENSION pg_prewarm"); register_vector(c)
         c.execute("CREATE TABLE t (id int, embedding halfvec(768))")
         base = np.memmap("/home/user/open-search-bench/data/vec/cohere-1m/base.f32", dtype=np.float32, mode="r", shape=(1_000_000, 768))
         with c.cursor().copy("COPY t FROM STDIN WITH (FORMAT BINARY)") as cp:
             cp.set_types(["int4", "halfvec"])
             for i in range(200_000): cp.write_row((i, HalfVector(base[i])))
-        c.execute("CREATE INDEX t_ix ON t USING proven (embedding halfvec_cosine_ops, (id % 200), (id % 2000))"); c.execute("VACUUM ANALYZE t"); c.execute("CHECKPOINT")
+        c.execute("CREATE INDEX t_ix ON t USING calipers (embedding halfvec_cosine_ops, (id % 200), (id % 2000))"); c.execute("VACUUM ANALYZE t"); c.execute("CHECKPOINT")
     stop(1); d[2].rmdir(); subprocess.run(["cp", "-a", str(d[1]), str(d[2])], check=True)
     cells = {"1/2000": ("WHERE id %% 2000 = 7", 1), "1/200": ("WHERE id %% 200 = 7", 1), "r0.99": ("", 0.99), "all": ("", 1)}
     logs, us, same, asked = {n: [] for n in cells}, {n: [] for n in cells}, 0, 0
     for half, libs in enumerate(((A, B), (B, A))):
         for k in (1, 2): start(k, libs[k - 1])
         for k in (1, 2):
-            with con(k) as c: c.execute("SELECT pg_prewarm('t'), pg_prewarm('t_ix')"); c.execute("SELECT proven_prewarm('t_ix'::regclass::oid)")
+            with con(k) as c: c.execute("SELECT pg_prewarm('t'), pg_prewarm('t_ix')"); c.execute("SELECT calipers_prewarm('t_ix'::regclass::oid)")
         for p in range(PAIRS):
             cs = {k: con(k) for k in ((1, 2) if p % 2 == 0 else (2, 1))}
             for n, (where, recall) in cells.items():
@@ -52,7 +52,7 @@ try:
                 sql = f"SELECT id FROM t {where} ORDER BY embedding <=> %s LIMIT 10"
                 tot = {1: 0.0, 2: 0.0}
                 for k, c in cs.items():
-                    c.execute("SET enable_seqscan = off"); c.execute("SET enable_bitmapscan = off"); c.execute(f"SET proven.recall = {recall}")
+                    c.execute("SET enable_seqscan = off"); c.execute("SET enable_bitmapscan = off"); c.execute(f"SET calipers.recall = {recall}")
                     for q in Q[:10]: c.execute(sql, (q,), binary=True, prepare=True).fetchall()
                 for r in range(ROUNDS):
                     qs = [Q[(p * 997 + r * turn + i) % len(Q)] for i in range(turn)]; got = {}

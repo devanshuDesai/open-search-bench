@@ -1,4 +1,4 @@
-"""A flat spectrum from Cohere (round 15, objection: "proven is fast only because embeddings put most of their
+"""A flat spectrum from Cohere (round 15, objection: "calipers is fast only because embeddings put most of their
 variance in a few directions; on vectors whose variance is spread evenly it loses to a graph").
 
 From the first N rows of a cosine dataset (the raw rows are pre-shuffled, so a prefix is a fair sample):

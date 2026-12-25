@@ -1,4 +1,4 @@
-"""Stage d: a managed Postgres that cannot load pg_proven, and one machine of ours that copies its table by logical replication and serves
+"""Stage d: a managed Postgres that cannot load pg_calipers, and one machine of ours that copies its table by logical replication and serves
 the searches. Run it on the load generator:  stage_d.py
 
   copy     the table goes to RDS; the subscription copies it; the index is built on the copy
@@ -116,7 +116,7 @@ def main():
             if not one(PUB, "SELECT count(*) FROM pg_publication WHERE pubname = 'lab_pub'"):
                 c.execute("CREATE PUBLICATION lab_pub FOR TABLE docs, marks")
         with connect(SUB) as c:
-            for x in ("vector", "pg_proven"):
+            for x in ("vector", "pg_calipers"):
                 c.execute(f"CREATE EXTENSION IF NOT EXISTS {x}")
             c.execute("CREATE TABLE IF NOT EXISTS " + ROW.format(dim=m["dim"]))
             c.execute("CREATE TABLE IF NOT EXISTS marks (id bigint PRIMARY KEY, at timestamptz)")
@@ -127,14 +127,14 @@ def main():
                 time.sleep(0.2)
             copy_s, rows = time.time() - t, c.execute("SELECT count(*) FROM docs").fetchone()[0]
             t = time.time()
-            c.execute("CREATE INDEX IF NOT EXISTS docs_proven ON docs USING proven (embedding halfvec_cosine_ops)")
+            c.execute("CREATE INDEX IF NOT EXISTS docs_calipers ON docs USING calipers (embedding halfvec_cosine_ops)")
         R.emit("copy", rows=rows, copy_s=round(copy_s, 1), build_s=round(time.time() - t, 1))
 
     w = Writer(base)
     w.start()
     if not R.done("lag"):
         seconds, lags = float(CFG["D_LAG_S"]), []
-        lg = subprocess.Popen([str(HERE / "loadgen"), "-d", SUB, "-q", str(DATA / DS / "report.f32"), "-D", str(m["dim"]), "-s", "1:10:SELECT id FROM docs ORDER BY embedding <=> $1 LIMIT 10", "-S", "SET proven.recall = 0.95",
+        lg = subprocess.Popen([str(HERE / "loadgen"), "-d", SUB, "-q", str(DATA / DS / "report.f32"), "-D", str(m["dim"]), "-s", "1:10:SELECT id FROM docs ORDER BY embedding <=> $1 LIMIT 10", "-S", "SET calipers.recall = 0.95",
                                "-n", "16" if not LOCAL else "3", "-t", str(int(seconds)), "-w", "0", "-r", CFG["D_SEARCH_S"], "--keep"], stdout=subprocess.PIPE, text=True)
         with connect(SUB) as c:
             end = time.time() + seconds
@@ -179,10 +179,10 @@ def main():
             got = []
             for index in (True, False):
                 with c.transaction():
-                    for s in ("proven.recall = 1", f"enable_seqscan = {'off' if index else 'on'}", f"enable_indexscan = {'on' if index else 'off'}", "max_parallel_workers_per_gather = 4"):
+                    for s in ("calipers.recall = 1", f"enable_seqscan = {'off' if index else 'on'}", f"enable_indexscan = {'on' if index else 'off'}", "max_parallel_workers_per_gather = 4"):
                         c.execute("SET LOCAL " + s)
                     plan = "\n".join(r[0] for r in c.execute("EXPLAIN " + sql).fetchall())
-                    assert ("docs_proven" in plan) == index, plan
+                    assert ("docs_calipers" in plan) == index, plan
                     got.append(c.execute(sql).fetchall())
             n += 1
             bad += any(abs(a[1] - b[1]) > 1e-6 for a, b in zip(*got)) or len(got[0]) != len(got[1])

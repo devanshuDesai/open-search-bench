@@ -1,5 +1,5 @@
 #!/bin/bash
-# Starts proven's Postgres and Qdrant together and runs paired.py's parts: each round measures every setting of both, so
+# Starts calipers's Postgres and Qdrant together and runs paired.py's parts: each round measures every setting of both, so
 # a change of the machine's speed meets both. Servers on cores 0 to 2, compiled clients (srvonly/) on core 3.
 #   usage: paired.sh PART...      (served, t1000, t10000, t100; no other server or job running; about 5 GB of /dev/shm)
 #   PAIRED_LOG: the script's own log; VECBENCH_LOG: where the rows go; ROUNDS: 12

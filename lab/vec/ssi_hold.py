@@ -5,9 +5,9 @@ ampredlocks to false) for the SIRead locks of other transactions in index_insert
 access method stores the new entry (src/backend/access/index/indexam.c: CheckForSerializableConflictIn,
 then aminsert). A search that starts between the two neither sees the entry (so it records no conflict
 out) nor is seen by the check (so the INSERT records no conflict in). pgvector's HNSW and IVFFlat and
-VectorChord's vchordrq set ampredlocks to false. pg_proven takes its own predicate locks and checks
+VectorChord's vchordrq set ampredlocks to false. pg_calipers takes its own predicate locks and checks
 them after it files the row: a search that locked before the check is found by it, and one that
-locks after it read the row or reads again the rows filed since it began (pg_proven tests/once.py Z2).
+locks after it read the row or reads again the rows filed since it began (pg_calipers tests/once.py Z2).
 
 Each trial, for one item (a vector of Cohere 1M not in the table):
   T1 and T2 SERIALIZABLE. T1 searches for the item (the 10 nearest rows): none is nearer than EPS.
@@ -16,8 +16,8 @@ Each trial, for one item (a vector of Cohere 1M not in the table):
     any index without predicate locks (generic): past the INSERT's third conflict check (the heap's,
       the primary key's, then Postgres's own for the index), at the next buffer read, inside the
       index's insert;
-    proven: at its aminsert (before it files the row), or at the INSERT's third conflict check
-      (proven's own, after it filed the row);
+    calipers: at its aminsert (before it files the row), or at the INSERT's third conflict check
+      (calipers's own, after it filed the row);
     control (hnsw, ivfflat, vchordrq): at the INSERT's second index_insert (the index's, after the
       primary key's), BEFORE Postgres's check: then T2's lock is there when T1 checks, and one of
       the two must fail with 40001. If it does, the window between the check and the store is the cause.
@@ -33,7 +33,7 @@ Needs gdb and the right to trace the backends (root). Uses serial.py's cluster, 
 uses IVFFlat on a small table; ENGINES).
 
 Usage: VECBENCH_PG=/root/vecbench/pg-sb ROWS=20000 MODE=absent IVF_PROBES=1 \
-       ENGINES=proven,hnsw,ivfflat,vchordrq python -I lab/vec/ssi_hold.py
+       ENGINES=calipers,hnsw,ivfflat,vchordrq python -I lab/vec/ssi_hold.py
 """
 import os, re, subprocess, sys, tempfile, threading, time
 from pathlib import Path
@@ -55,15 +55,15 @@ HOLDS = {  # engine: [(name, gdb breakpoints, number of the breakpoint that hold
     "hnsw_part": [("hnswinsert", "break hnswinsert", 1)],
     "ivfflat": [("generic", GENERIC, 2), CONTROL],
     "vchordrq": [("generic", GENERIC, 2), CONTROL],
-    "proven": [("aminsert", None, 1), ("own check", "break CheckForSerializableConflictIn\nignore 1 2", 1)],
+    "calipers": [("aminsert", None, 1), ("own check", "break CheckForSerializableConflictIn\nignore 1 2", 1)],
 }
 
 
-def proven_aminsert():
-    """The symbol of pg_proven's aminsert (a Rust name, mangled) in the installed library."""
-    so = Path(os.environ.get("VECBENCH_PG", "")) / "18.7" / "lib" / "postgresql" / "pg_proven.so"
+def calipers_aminsert():
+    """The symbol of pg_calipers's aminsert (a Rust name, mangled) in the installed library."""
+    so = Path(os.environ.get("VECBENCH_PG", "")) / "18.7" / "lib" / "postgresql" / "pg_calipers.so"
     names = [l.split()[-1] for l in subprocess.run(["nm", str(so)], capture_output=True, text=True).stdout.splitlines()]
-    return next(n for n in names if n.endswith("9pg_proven2am8aminsert"))
+    return next(n for n in names if n.endswith("9pg_calipers2am8aminsert"))
 
 
 def tx(engine):
@@ -164,7 +164,7 @@ def main():
                 scan = re.sub(r"\s*\(cost.*", "", plan[1].strip().lstrip("-> ").strip()) if len(plan) > 1 else plan[0]
                 print(f"{engine}: {scan}", flush=True)
                 for name, breaks, hold_no in HOLDS[engine]:
-                    breaks = breaks or f"break {proven_aminsert()}"
+                    breaks = breaks or f"break {calipers_aminsert()}"
                     for while_held in (False, True):
                         res = []
                         for _ in range(TRIALS):

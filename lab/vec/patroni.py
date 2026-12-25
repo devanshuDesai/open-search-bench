@@ -1,9 +1,9 @@
-"""pg_proven under Patroni, the HA manager most self-hosted Postgres clusters run on (round 22, objections 1 and 9:
+"""pg_calipers under Patroni, the HA manager most self-hosted Postgres clusters run on (round 22, objections 1 and 9:
 "show it in a reference HA deployment"; "time a failback").
 
 One etcd member and two Patroni nodes on loopback (synchronous_mode on, use_pg_rewind on, replication slots),
-each Postgres from $VECBENCH_PG with pg_proven in shared_preload_libraries and proven.preload = on. Cohere 100k in a
-table with a proven index, made on the first leader; Patroni makes the replica (pg_basebackup). Then four events,
+each Postgres from $VECBENCH_PG with pg_calipers in shared_preload_libraries and calipers.preload = on. Cohere 100k in a
+table with a calipers index, made on the first leader; Patroni makes the replica (pg_basebackup). Then four events,
 each with two writers (inserts, updates and deletes, one a transaction, 25 a second each, a fold every 3 s and a
 VACUUM every 10 s, as multinode.py's), an exactness checker on the leader and one on the replica (multinode.py's
 checks: in one snapshot, an index scan's ten distances equal a sequential scan's), and a client that runs the
@@ -105,7 +105,7 @@ def wait_for(pred, timeout, step=0.1):
 def config(name):
     d, port, rport = NODES[name]
     a = ADDR[name]
-    return f"""scope: proven
+    return f"""scope: calipers
 namespace: /service/
 name: {name}
 restapi:
@@ -134,8 +134,8 @@ bootstrap:
         max_wal_size: 256MB
         max_worker_processes: 16
         max_connections: 60
-        shared_preload_libraries: pg_proven
-        proven.preload: 'on'
+        shared_preload_libraries: pg_calipers
+        calipers.preload: 'on'
   initdb:
   - data-checksums
   - encoding: UTF8
@@ -232,7 +232,7 @@ def server_log(name, since=0):
     with open(p, errors="replace") as f:
         f.seek(since)
         text = f.read()
-    return [l for l in text.splitlines() if re.search(r"proven|\b(ERROR|FATAL|PANIC|WARNING)\b|terminated by signal", l)], since + len(text.encode())
+    return [l for l in text.splitlines() if re.search(r"calipers|\b(ERROR|FATAL|PANIC|WARNING)\b|terminated by signal", l)], since + len(text.encode())
 
 
 def log_size(name):
@@ -296,7 +296,7 @@ def t_setup(ds):
         sys.exit("p1 did not become the leader:\n" + "\n".join((DIR / "patroni-p1.out").read_text(errors="replace").splitlines()[-30:]))
     with M.connect(ci("p1")) as c:
         c.execute("CREATE EXTENSION vector")
-        c.execute("CREATE EXTENSION pg_proven")
+        c.execute("CREATE EXTENSION pg_calipers")
     build = M.load(node("p1"), ds)
     say(f"p1 leader after {took:.1f} s; table and index made (build {build:.1f} s); starting p2")
     t0 = time.time()
@@ -470,7 +470,7 @@ def t_rejoin(ds):
     say(f"[rejoin] {name}: Patroni's rewind lines {rewound[-4:]}; files before {files_before}; after {M.cache_files(NODES[name][0])}")
     # (whether Patroni ran pg_rewind is recorded, not judged: in synchronous mode the lost leader often has no WAL
     # the new leader lacks, and Patroni then rejoins it without a rewind. The rejoin passes if the node follows
-    # with the same rows and exact answers; once.py F2 runs pg_rewind with proven caches itself)
+    # with the same rows and exact answers; once.py F2 runs pg_rewind with calipers caches itself)
     record("rejoin_rewind", ok, node=name, rewound=any("pg_rewind" in l or "rewind" in l.lower() for l in rewound),
            rewind_lines=len(rewound), took_s=f"{time.time() - t0:.1f}", last_rewind_line=(rewound[-1][-150:] if rewound else ""))
     return ok

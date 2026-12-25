@@ -6,7 +6,7 @@ others dropped in the transaction, then rolled back), at several settings each, 
 distribution of recall@10 over the queries: the mean, the share of queries at or below 0.5 and
 0.8, the share below 1, and the 1st, 5th and 10th percentiles.
 
-proven runs at `proven.recall` targets (and its default); HNSW at `hnsw.ef_search` values;
+calipers runs at `calipers.recall` targets (and its default); HNSW at `hnsw.ef_search` values;
 VectorChord at `vchordrq.probes` values, if those indexes exist. Compare engines at equal mean.
 
 Usage (the benchmark cluster on 127.0.0.1:28900 must be running; no timing, so any slot does):
@@ -23,7 +23,7 @@ from common import Dataset, log
 
 DSN = "host=127.0.0.1 port=28900 user=bench dbname=postgres"
 SETTINGS = {
-    "proven": [None] + [f"proven.recall = {t}" for t in ("0.85", "0.9", "0.95", "0.97", "0.99", "0.995")],
+    "calipers": [None] + [f"calipers.recall = {t}" for t in ("0.85", "0.9", "0.95", "0.97", "0.99", "0.995")],
     "hnsw": [f"hnsw.ef_search = {e}" for e in (10, 20, 40, 64, 100, 160, 256, 400, 640)],
     "vchordrq": [f"vchordrq.probes = {p}" for p in (5, 10, 20, 40, 80, 160, 320)],
 }
@@ -54,7 +54,7 @@ def main():
         register_vector(c0)
         indexes = [(text(i), text(am)) for i, am in c0.execute(
             "SELECT i.indexrelid::regclass::text, a.amname FROM pg_index i JOIN pg_class r ON r.oid = i.indexrelid "
-            "JOIN pg_am a ON a.oid = r.relam WHERE i.indrelid = %s::regclass AND a.amname IN ('proven', 'hnsw', 'vchordrq') "
+            "JOIN pg_am a ON a.oid = r.relam WHERE i.indrelid = %s::regclass AND a.amname IN ('calipers', 'hnsw', 'vchordrq') "
             "AND i.indisvalid AND i.indpred IS NULL ORDER BY 1", (table,)).fetchall()]
     print(f"{table}: {nq} queries; indexes {indexes}", flush=True)
     for index, am in indexes:

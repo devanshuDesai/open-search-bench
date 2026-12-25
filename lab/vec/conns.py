@@ -6,10 +6,10 @@ own pgbench client (C, JOBS threads) holds CLIENTS connections, each sending one
 another for SECONDS: the 10 nearest rows to one of the dataset's 1,000 queries, picked at random,
 through one engine's index (the others are marked invalid for the run, as pgbench.py --clients
 does). Each engine starts warm: the table read into the page cache, the index into shared_buffers
-(proven's cache file into the page cache), then 10 s of 8 clients, untimed. Every 2 s each
+(calipers's cache file into the page cache), then 10 s of 8 clients, untimed. Every 2 s each
 backend's memory is read from /proc/<pid>/smaps_rollup: Anonymous (its own heap and working
 memory: what each further connection costs) and its proportional shares (Pss: a page shared by n
-processes counts 1/n to each) of shared memory (shared_buffers) and of mapped files (proven's
+processes counts 1/n to each) of shared memory (shared_buffers) and of mapped files (calipers's
 cache file), its page tables (VmPTE in /proc/<pid>/status: a backend that touches a large mapped
 file needs page-table entries for each page it touched, which smaps does not count), and the
 machine's MemAvailable. Private_Clean and Private_Dirty are not used: they also count shared pages
@@ -19,7 +19,7 @@ Then one connection runs the 1,000 queries and its anonymous memory is read agai
 backend keeps between queries. Their recall of the true 10 is logged with it, so that each engine's
 queries a second can be read beside what its setting finds on this table.
 
-    python -I lab/vec/conns.py [engine ...]   (default: proven hnsw vchordrq; the scorecard cluster, table cohere_1m)
+    python -I lab/vec/conns.py [engine ...]   (default: calipers hnsw vchordrq; the scorecard cluster, table cohere_1m)
     TABLE=cohere_1m_s python -I lab/vec/conns.py   (skewfilters.py's table, halfvec, which has all three indexes)
 """
 import os, re, subprocess, sys, tempfile, threading, time
@@ -39,13 +39,13 @@ SECONDS = int(os.environ.get("SECONDS", "30"))
 JOBS = int(os.environ.get("JOBS", "4"))
 # name -> (access method, session settings): each at about 0.95 recall on Cohere 1M (scorecard)
 ENGINES = {
-    "proven": ("proven", ["proven.recall=0.95"]),
+    "calipers": ("calipers", ["calipers.recall=0.95"]),
     "hnsw": ("hnsw", ["hnsw.ef_search=80"]),
     "vchordrq": ("vchordrq", ["vchordrq.probes=40", "vchordrq.epsilon=1.9"]),
-    # near 0.99, and proven's default (exact), for round 21's objections 1 and 4 ("no numbers on the build you would
-    # ship"; "exact does not scale"): named on the command line, as `proven_exact hnsw_99`
-    "proven_exact": ("proven", ["proven.recall=1"]),
-    "proven_99": ("proven", ["proven.recall=0.99"]),
+    # near 0.99, and calipers's default (exact), for round 21's objections 1 and 4 ("no numbers on the build you would
+    # ship"; "exact does not scale"): named on the command line, as `calipers_exact hnsw_99`
+    "calipers_exact": ("calipers", ["calipers.recall=1"]),
+    "calipers_99": ("calipers", ["calipers.recall=0.99"]),
     "hnsw_99": ("hnsw", ["hnsw.ef_search=300"]),
     "vchordrq_99": ("vchordrq", ["vchordrq.probes=120", "vchordrq.epsilon=1.9"]),
 }
@@ -55,7 +55,7 @@ ds = Dataset("cohere-1m")
 def mem_kb(pid):
     """A backend's memory from smaps_rollup, in kB: Anonymous (its own heap: what it alone costs;
     Private_* would also count shared_buffers and cache-file pages that only it has touched),
-    and its proportional shares of shared memory (shared_buffers) and of mapped files (proven's
+    and its proportional shares of shared memory (shared_buffers) and of mapped files (calipers's
     cache). None if the file cannot be read."""
     try:
         text = Path(f"/proc/{pid}/smaps_rollup").read_text()
@@ -116,9 +116,9 @@ def run(c, engine):
         assert own.split(".")[-1] in plan, plan
         c.execute("RESET ALL")
         # Every engine starts warm: the table's pages read into the page cache, the index into
-        # shared_buffers (proven's cache file into the page cache), then 10 s of 8 clients untimed.
+        # shared_buffers (calipers's cache file into the page cache), then 10 s of 8 clients untimed.
         c.execute(f"SELECT pg_prewarm('{T}', 'read')")
-        c.execute("SELECT proven_prewarm(%s::regclass::oid)" if am == "proven" else "SELECT pg_prewarm(%s::regclass)", (own,))
+        c.execute("SELECT calipers_prewarm(%s::regclass::oid)" if am == "calipers" else "SELECT pg_prewarm(%s::regclass)", (own,))
         bench = lambda clients, seconds, extra: subprocess.run(
             [PG / "bin" / "pgbench", "-n", "-h", "localhost", "-p", str(PORT), "-U", "bench", "-c", str(clients), "-j", str(min(JOBS, clients)),
              "-T", str(seconds), "-M", "prepared", "-f", script, *extra, "postgres"], env=env, capture_output=True, text=True, cwd=script.parent)
@@ -193,7 +193,7 @@ if __name__ == "__main__":
             c.execute(f"ALTER TABLE conns_q ALTER COLUMN q TYPE {TYP}")
         c.execute("ANALYZE conns_q")
         try:
-            for engine in sys.argv[1:] or ["proven", "hnsw", "vchordrq"]:
+            for engine in sys.argv[1:] or ["calipers", "hnsw", "vchordrq"]:
                 run(c, engine)
         finally:
             c.execute("DROP TABLE conns_q")

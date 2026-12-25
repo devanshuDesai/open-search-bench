@@ -1,9 +1,9 @@
-"""Binary upgrade, downgrade and pg_upgrade across two pg_proven commits.
+"""Binary upgrade, downgrade and pg_upgrade across two pg_calipers commits.
 
   COMPAT_OLD_SO=... COMPAT_NEW_SO=... COMPAT_NEW_SQL=... python -I lab/vec/compat.py
 
 Two copies of one Postgres 18 install (VECBENCH_PG, default ~/vecbench/pg-sb), the old commit's
-pg_proven.so in one and the new commit's in the other, run one cluster in turn:
+pg_calipers.so in one and the new commit's in the other, run one cluster in turn:
 
   P0 old  CREATE EXTENSION with the old SQL (COMPAT_OLD_SQL, or the new SQL less the C functions
           the old library lacks); tables a5 and a4 indexed, rows inserted, folded
@@ -14,15 +14,15 @@ pg_proven.so in one and the new commit's in the other, run one cluster in turn:
           library, then the same checks
   P3 new  pg_upgrade --link from P2r's cluster (old library) to a new cluster (new library)
 
-Tables (COMPAT_ROWS rows of the dataset, id, embedding, t = id % 10), one proven index each:
+Tables (COMPAT_ROWS rows of the dataset, id, embedding, t = id % 10), one calipers index each:
   a5, b5  vector, format 5 (the default)          a4, b4  halfvec, format 4 (codes_in_pages = true)
 The a tables' indexes are built by the old library, the b tables' by the new one.
 
 Checks for each table, in each phase, after its inserts and fold:
   exact     for COMPAT_NQ queries, with and without `WHERE t = 3`: the index's top 10 at
-            proven.recall = 1 against a sequential scan's, by distance (a row missed or out of
+            calipers.recall = 1 against a sequential scan's, by distance (a row missed or out of
             order counts once a query)
-  recall    the index's top 10 at proven.recall = 0.95 against the sequential scan's
+  recall    the index's top 10 at calipers.recall = 0.95 against the sequential scan's
   plan      how many of the index's searches were planned without it (a format 5 index whose cache
             file is lost is left out of plans until a background worker makes the file again)
   errors    any error a step raised (it is logged, and the test goes on)
@@ -72,22 +72,22 @@ def run(*args, cwd=None, check=True):
 def make_installs():
     for side, so in (("old", OLD_SO), ("new", NEW_SO)):
         shutil.copytree(SRC, INSTALL[side], symlinks=True)
-        lib = INSTALL[side] / "lib" / "postgresql" / "pg_proven.so"
+        lib = INSTALL[side] / "lib" / "postgresql" / "pg_calipers.so"
         lib.unlink()
         shutil.copyfile(so, lib)
         lib.chmod(0o755)
-    ext = Path("share") / "postgresql" / "extension" / "pg_proven--0.3.0.sql"
+    ext = Path("share") / "postgresql" / "extension" / "pg_calipers--0.3.0.sql"
     new_sql = NEW_SQL.read_text()
     (INSTALL["new"] / ext).write_text(new_sql)
     if OLD_SQL:
         old_sql = Path(OLD_SQL).read_text()
     else:  # the new SQL less each C function whose symbol the old library does not have
         syms = set(run("nm", "-D", "--defined-only", OLD_SO).stdout.split())
-        blocks = re.split(r"(?=^-- pg_proven::)", new_sql, flags=re.M)
+        blocks = re.split(r"(?=^-- pg_calipers::)", new_sql, flags=re.M)
         keep = []
         for b in blocks:
             m = re.search(r"AS 'MODULE_PATHNAME', '(\w+)'", b)
-            if m and m.group(1) not in syms and b.lstrip().startswith("-- pg_proven::"):
+            if m and m.group(1) not in syms and b.lstrip().startswith("-- pg_calipers::"):
                 say(f"old SQL: leaves out {m.group(1)} (not in the old library)")
                 continue
             keep.append(b)
@@ -104,7 +104,7 @@ def initdb(side, d):
     run(INSTALL[side] / "bin" / "initdb", "-D", d, "-U", "bench")
     with open(d / "postgresql.conf", "a") as f:
         f.write(f"listen_addresses = 'localhost'\nport = {PORT}\nunix_socket_directories = ''\nshared_buffers = 512MB\n"
-                "shared_preload_libraries = 'pg_proven'\njit = off\nmax_parallel_workers_per_gather = 0\nmax_wal_size = 2GB\n")
+                "shared_preload_libraries = 'pg_calipers'\njit = off\nmax_parallel_workers_per_gather = 0\nmax_wal_size = 2GB\n")
 
 
 def start(side, d):
@@ -142,7 +142,7 @@ def load(c, t):
 def build(c, t):
     typ, opts = TABLES[t]
     c.execute("SET maintenance_work_mem = '1GB'")
-    c.execute(f"CREATE INDEX {t}_proven ON {t} USING proven (embedding {typ}_cosine_ops, t){opts}")
+    c.execute(f"CREATE INDEX {t}_calipers ON {t} USING calipers (embedding {typ}_cosine_ops, t){opts}")
 
 
 def insert_and_fold(c, t):
@@ -153,7 +153,7 @@ def insert_and_fold(c, t):
         with c.cursor() as cur:
             cur.executemany(f"INSERT INTO {t} (id, embedding, t) VALUES (%s, %s::{typ}, %s)", rows)
     next_id[t] = a + ADD
-    c.execute(f"SELECT proven_fold('{t}_proven'::regclass)")
+    c.execute(f"SELECT calipers_fold('{t}_calipers'::regclass)")
 
 
 def top(c, t, q, where, index, recall):
@@ -162,12 +162,12 @@ def top(c, t, q, where, index, recall):
     c.execute("SET enable_indexscan = %s" % ("on" if index else "off"))
     c.execute("SET enable_bitmapscan = off")
     if index:
-        c.execute(f"SET proven.recall = {recall}")
+        c.execute(f"SET calipers.recall = {recall}")
     sql = f"SELECT id, embedding <=> %s::{typ} FROM {t} {where} ORDER BY embedding <=> %s::{typ} LIMIT 10"
     v = vec(typ, q)
     used = None
     if index:  # (a format 5 index whose cache file is lost is left out of plans until a worker makes it again)
-        used = f"{t}_proven" in "\n".join(r[0] for r in c.execute("EXPLAIN " + sql, (v, v)).fetchall())
+        used = f"{t}_calipers" in "\n".join(r[0] for r in c.execute("EXPLAIN " + sql, (v, v)).fetchall())
     return c.execute(sql, (v, v)).fetchall(), used
 
 
@@ -212,7 +212,7 @@ def phase(name, side, d, tables, build_tables=(), insert=True, verify=False, rei
         if reindex:
             try:
                 t0 = time.perf_counter()
-                c.execute(f"REINDEX INDEX {t}_proven")
+                c.execute(f"REINDEX INDEX {t}_calipers")
                 say(f"  {t}: REINDEX in {time.perf_counter() - t0:.1f} s")
             except Exception as e:
                 err.append(f"reindex: {e}".splitlines()[0])
@@ -237,11 +237,11 @@ def phase(name, side, d, tables, build_tables=(), insert=True, verify=False, rei
         ver = ""
         if verify:
             try:
-                rows = c.execute(f"SELECT \"check\", ok FROM proven_verify('{t}_proven'::regclass, 50)").fetchall()
+                rows = c.execute(f"SELECT \"check\", ok FROM calipers_verify('{t}_calipers'::regclass, 50)").fetchall()
                 ver = ";".join(f"{a}={b}" for a, b in rows)
             except Exception as e:
                 ver = "error"
-                err.append(f"proven_verify: {e}".splitlines()[0])
+                err.append(f"calipers_verify: {e}".splitlines()[0])
         rows = c.execute(f"SELECT count(*) FROM {t}").fetchone()[0]
         say(f"  {t}: exact before {bad0}/{n0} differ, recall {rec0}, planned without the index {tp0}; after {ADD} inserts and a fold "
             f"{bad}/{n} differ, recall {rec}, without the index {tp}; rows {rows}; verify {ver or '-'}; errors {err or '-'}")
@@ -279,7 +279,7 @@ def main():
     start("old", a)
     with connect(register=False) as c:
         c.execute("CREATE EXTENSION vector")
-        c.execute("CREATE EXTENSION pg_proven")
+        c.execute("CREATE EXTENSION pg_calipers")
         for t in TABLES:
             load(c, t)
         say(f"loaded {len(TABLES)} tables of {ROWS} rows")

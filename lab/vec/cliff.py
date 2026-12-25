@@ -1,10 +1,10 @@
-"""The cost of pg_proven's table pass against reading on through the index, by where the one row that passes lies.
+"""The cost of pg_calipers's table pass against reading on through the index, by where the one row that passes lies.
 
 A filter the index does not hold (`id + 0 = x`, which no index serves) keeps exactly one row; that row is the r-th
 nearest to the query. An ordered scan with LIMIT 1 hands out rows in distance order until the row passes: r rows.
 Once it has handed out max(1000, reltuples/32) rows and found none, it reads the table once instead (P94). For each
 rank this prints the scan's time, whether the pass ran (from its DEBUG1 line), and the time of the same query
-planned with no index scans. Runs against the frameworks.py cluster (table docs, index docs_proven).
+planned with no index scans. Runs against the frameworks.py cluster (table docs, index docs_calipers).
 
     python cliff.py [--nq 3] [--reps 3] [--ranks 5000,20000,...]
 """
@@ -31,7 +31,7 @@ def main():
         c.execute("SET client_encoding = 'UTF8'")
         c.add_notice_handler(lambda d: notes.append(d.message_primary or ""))
         idx = [r[0] for r in c.execute("SELECT indexrelid::regclass::text FROM pg_index WHERE indrelid = 'docs'::regclass")]
-        assert "docs_proven" in idx, idx
+        assert "docs_calipers" in idx, idx
         rows = {}
         for qi in range(a.nq):
             q = text(ds.queries[qi])
@@ -42,7 +42,7 @@ def main():
             for r in ranks:
                 sql = f"SELECT id FROM docs WHERE id + 0 = {ids[r]} ORDER BY embedding <=> '{q}'::halfvec LIMIT 1"
                 plan = "\n".join(p[0] for p in c.execute("EXPLAIN (COSTS OFF) " + sql))
-                assert "docs_proven" in plan, plan
+                assert "docs_calipers" in plan, plan
                 ms, passes = [], 0
                 for _ in range(a.reps):
                     c.execute("SET client_min_messages = debug1")
@@ -60,7 +60,7 @@ def main():
                 c.execute("RESET enable_indexscan")
                 assert ref == [(ids[r],)], (r, ref)
                 rows.setdefault(r, []).append((statistics.median(ms), passes, a.reps, ref_ms))
-    print(f"{'rank':>8} {'proven ms':>10} {'pass ran':>9} {'ms/rank us':>11} {'seq scan ms':>12}")
+    print(f"{'rank':>8} {'calipers ms':>10} {'pass ran':>9} {'ms/rank us':>11} {'seq scan ms':>12}")
     for r in ranks:
         cell = rows[r]
         med = statistics.median(x[0] for x in cell)
@@ -68,7 +68,7 @@ def main():
         reps = sum(x[2] for x in cell)
         ref = statistics.median(x[3] for x in cell)
         print(f"{r:>8} {med:>10.1f} {ran:>4}/{reps:<4} {med * 1000 / r:>11.2f} {ref:>12.1f}")
-        log("cliff", "cohere-1m/halfvec", index="docs_proven", rank=r, proven_ms=round(med, 2), passes=f"{ran}/{reps}", seq_ms=round(ref, 2), nq=a.nq)
+        log("cliff", "cohere-1m/halfvec", index="docs_calipers", rank=r, calipers_ms=round(med, 2), passes=f"{ran}/{reps}", seq_ms=round(ref, 2), nq=a.nq)
 
 
 if __name__ == "__main__":

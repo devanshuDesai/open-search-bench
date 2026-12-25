@@ -4,7 +4,7 @@ A copy of the dataset's table less its last rows is indexed; the last rows are t
 by one, and the same queries are timed before and after (recall against the full table's truth,
 so it is low before the inserts by construction).
 
-Usage: python -I lab/vec/inserts.py <proven|hnsw> <rows to insert> [dataset]"""
+Usage: python -I lab/vec/inserts.py <calipers|hnsw> <rows to insert> [dataset]"""
 import sys, time
 import numpy as np, psycopg
 from pgvector.psycopg import register_vector
@@ -27,10 +27,10 @@ if engine == "hnsw":
     cur.execute("SET max_parallel_maintenance_workers = 7")
     cur.execute("ALTER TABLE ins_test SET (parallel_workers = 7)")
 t = time.perf_counter()
-cur.execute({"proven": "CREATE INDEX ON ins_test USING proven (embedding vector_cosine_ops)", "hnsw": "CREATE INDEX ON ins_test USING hnsw (embedding vector_cosine_ops) WITH (m = 16, ef_construction = 200)"}[engine])
+cur.execute({"calipers": "CREATE INDEX ON ins_test USING calipers (embedding vector_cosine_ops)", "hnsw": "CREATE INDEX ON ins_test USING hnsw (embedding vector_cosine_ops) WITH (m = 16, ef_construction = 200)"}[engine])
 build = time.perf_counter() - t
 cur.execute("ANALYZE ins_test")
-setting = {"proven": "SET proven.probes = 256", "hnsw": "SET hnsw.ef_search = 160"}[engine]
+setting = {"calipers": "SET calipers.probes = 256", "hnsw": "SET hnsw.ef_search = 160"}[engine]
 cur.execute(setting)
 def queries(label):
     found, ms = [], []

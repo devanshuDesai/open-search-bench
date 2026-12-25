@@ -2,35 +2,35 @@
 
 The critic wrote: "We filter on `status`, so it is in your index. Every status change is a non-HOT update, so a new
 entry in your index. Your worker ran REINDEX CONCURRENTLY every few hours, and each time our read replicas rebuilt
-the cache from the table." pg_proven rebuilds a format 5 index once vacuum has removed as many rows since its build
+the cache from the table." pg_calipers rebuilds a format 5 index once vacuum has removed as many rows since its build
 as the build had, and every non-HOT update leaves one dead version for vacuum to remove.
 
 Each argument is one variant, each from nothing:
-- proven_in: one proven index on (embedding, tenant, status).
-- proven_out: one proven index on (embedding, tenant); `status` is in no index.
+- calipers_in: one calipers index on (embedding, tenant, status).
+- calipers_out: one calipers index on (embedding, tenant); `status` is in no index.
 - hnsw: a pgvector HNSW index on embedding (m 16, ef_construction 64) and a B-tree on (tenant, status).
 
 A primary loads the first UPD_ROWS rows (200,000) of Cohere 1M as halfvec(768) into
 docs(id int PRIMARY KEY, tenant int, status int, embedding halfvec(768)) (tenant = id % 1000, status = id % 5;
 fillfactor UPD_FILL, 100 by default), builds the variant's indexes, and has a streaming hot standby (gaptest.py's
-setup: hot_standby_feedback on, autovacuum on, proven.reindex_growth 2) that has answered one query.
+setup: hot_standby_feedback on, autovacuum on, calipers.reindex_growth 2) that has answered one query.
 
 Then for UPD_SECONDS (600): UPD_CLIENTS (4) clients on the primary run, closed-loop,
   UPDATE docs SET status = (status + 1) % 5 WHERE id = <random>
 one a transaction, while 100 clients query the standby, 100 queries a second, 500 ms statement_timeout (gaptest.py's
 Load: SELECT id FROM docs ORDER BY embedding <=> $1::halfvec LIMIT 10). A sampler reads every 2 s: the table's
-n_tup_upd and n_tup_hot_upd, its autovacuum count, the primary's WAL position, each node's pg_proven directory size,
-and (proven) proven_reindexes on the primary and proven_table_reads on the standby. After the run: updates a second,
+n_tup_upd and n_tup_hot_upd, its autovacuum count, the primary's WAL position, each node's pg_calipers directory size,
+and (calipers) calipers_reindexes on the primary and calipers_table_reads on the standby. After the run: updates a second,
 the HOT share, autovacuum runs, the automatic REINDEXes the primary's log names (and their seconds), WAL bytes a
-update, the largest pg_proven directory on each node, the standby's seconds with an index listed by
-proven_table_reads, its bad seconds (a timeout or a p99 over 50 ms) and p50/p99, and the index's size at the end.
+update, the largest pg_calipers directory on each node, the standby's seconds with an index listed by
+calipers_table_reads, its bad seconds (a timeout or a p99 over 50 ms) and p50/p99, and the index's size at the end.
 
 Servers: as gaptest.py (VECBENCH_PG, OS user vecbench, 127.0.0.1 ports 28950-28951, data under /root/vecbench/gap,
 stopped and removed at the end). Knobs: UPD_ROWS, UPD_SECONDS, UPD_CLIENTS, UPD_FILL; UPD_RATE (updates a second in all,
-paced across the clients; 0, the default, runs them closed-loop) and UPD_RECALL (proven.recall for the standby's queries,
+paced across the clients; 0, the default, runs them closed-loop) and UPD_RECALL (calipers.recall for the standby's queries,
 set on the database; HNSW keeps ef_search 40).
 
-Usage, as root: .venv/bin/python -I lab/vec/updates.py proven_in proven_out hnsw
+Usage, as root: .venv/bin/python -I lab/vec/updates.py calipers_in calipers_out hnsw
 """
 import os, random, re, sys, threading, time
 from pathlib import Path
@@ -49,8 +49,8 @@ SECONDS = float(os.environ.get("UPD_SECONDS", "600"))
 CLIENTS = int(os.environ.get("UPD_CLIENTS", "4"))
 FILL = int(os.environ.get("UPD_FILL", "100"))
 RATE = float(os.environ.get("UPD_RATE", "0"))  # updates a second in all, paced (0: closed loop)
-RECALL = os.environ.get("UPD_RECALL", "")  # proven.recall for the standby's queries ('' leaves exact search)
-VARIANTS = ("proven_in", "proven_out", "hnsw")
+RECALL = os.environ.get("UPD_RECALL", "")  # calipers.recall for the standby's queries ('' leaves exact search)
+VARIANTS = ("calipers_in", "calipers_out", "hnsw")
 P, S = g.P, g.S
 T = "docs"
 g.SQL = f"SELECT id FROM {T} ORDER BY embedding <=> %s::halfvec LIMIT 10"
@@ -64,22 +64,22 @@ def setup(variant, ds):
     g.start(P)
     with mn.connect(g.ci(P)) as c:
         c.execute("CREATE EXTENSION vector")
-        c.execute("CREATE EXTENSION pg_proven")
+        c.execute("CREATE EXTENSION pg_calipers")
         c.execute(f"CREATE TABLE {T} (id int PRIMARY KEY, embedding halfvec({ds.d}), tenant int, status int) WITH (fillfactor = {FILL})")
         ops.copy_rows(c, np.arange(ROWS, dtype=np.int32), np.asarray(ds.base[:ROWS]), table=T, half=True)
         c.execute(f"UPDATE {T} SET tenant = id % 1000, status = id % 5")
         c.execute(f"VACUUM FULL {T}")
         t0 = time.time()
-        if variant == "proven_in":
-            c.execute(f"CREATE INDEX docs_ix ON {T} USING proven (embedding halfvec_cosine_ops, tenant, status)")
-        elif variant == "proven_out":
-            c.execute(f"CREATE INDEX docs_ix ON {T} USING proven (embedding halfvec_cosine_ops, tenant)")
+        if variant == "calipers_in":
+            c.execute(f"CREATE INDEX docs_ix ON {T} USING calipers (embedding halfvec_cosine_ops, tenant, status)")
+        elif variant == "calipers_out":
+            c.execute(f"CREATE INDEX docs_ix ON {T} USING calipers (embedding halfvec_cosine_ops, tenant)")
         else:
             c.execute(f"CREATE INDEX docs_ix ON {T} USING hnsw (embedding halfvec_cosine_ops)")
             c.execute(f"CREATE INDEX docs_ts ON {T} (tenant, status)")
         build_s = time.time() - t0
         if RECALL and variant != "hnsw":
-            c.execute(f"ALTER DATABASE postgres SET proven.recall = {float(RECALL)}")  # (in the catalog: the standby has it)
+            c.execute(f"ALTER DATABASE postgres SET calipers.recall = {float(RECALL)}")  # (in the catalog: the standby has it)
         c.execute(f"VACUUM ANALYZE {T}")
         c.execute("CHECKPOINT")
     g.pg("pg_basebackup", "-h", "127.0.0.1", "-p", P[1], "-U", "bench", "-D", S[0], "-X", "stream", "-c", "fast",
@@ -93,7 +93,7 @@ def setup(variant, ds):
     with mn.connect(g.ci(S)) as c:
         c.execute(g.SQL, (LITS[0],)).fetchall()
     g.say(f"[{variant}] {ROWS} rows, fillfactor {FILL}, indexes built in {build_s:.1f} s; standby streaming; "
-          f"updates {'%g a second' % RATE if RATE else 'closed loop'}; standby queries {'proven.recall ' + RECALL if RECALL and variant != 'hnsw' else 'as set'}")
+          f"updates {'%g a second' % RATE if RATE else 'closed loop'}; standby queries {'calipers.recall ' + RECALL if RECALL and variant != 'hnsw' else 'as set'}")
 
 
 def updater(stop_at, counts, i):
@@ -116,13 +116,13 @@ def sampler(variant, stop_at, out):
             upd, hot, av = pc.execute(f"SELECT n_tup_upd, n_tup_hot_upd, autovacuum_count FROM pg_stat_user_tables WHERE relname = '{T}'").fetchone()
             lsn = ops.lsn_int(pc.execute("SELECT pg_current_wal_lsn()::text").fetchone()[0])
             rq = tr = None
-            if variant.startswith("proven"):
+            if variant.startswith("calipers"):
                 try:
-                    rq = [tuple(r) for r in pc.execute("SELECT * FROM proven_reindexes").fetchall()]
-                    tr = sc.execute("SELECT count(*) FROM proven_table_reads").fetchone()[0]
+                    rq = [tuple(r) for r in pc.execute("SELECT * FROM calipers_reindexes").fetchall()]
+                    tr = sc.execute("SELECT count(*) FROM calipers_table_reads").fetchone()[0]
                 except psycopg.Error:
                     pass
-            out.append((now, upd, hot, av, lsn, ops.du(P[0] / "pg_proven"), ops.du(S[0] / "pg_proven"), rq, tr))
+            out.append((now, upd, hot, av, lsn, ops.du(P[0] / "pg_calipers"), ops.du(S[0] / "pg_calipers"), rq, tr))
             time.sleep(max(0.0, 2.0 - (time.time() - now)))
     finally:
         pc.close()
@@ -167,7 +167,7 @@ def run(variant, ds):
     g.say(f"[{variant}] {sum(counts)} updates in {SECONDS:.0f} s ({sum(counts) / SECONDS:.0f}/s); HOT {hot} of {upd} "
           f"({100 * hot / max(upd, 1):.0f}%); autovacuums {last[3] - first[3]}; automatic REINDEXes {len(rebuilds)} "
           f"({', '.join(f'{x:.0f} s' for x in rebuilds) or '-'}); WAL {wal / max(upd, 1):.0f} bytes an update; "
-          f"pg_proven at most {max(s[5] for s in samples)} MB primary, {max(s[6] for s in samples)} MB standby; "
+          f"pg_calipers at most {max(s[5] for s in samples)} MB primary, {max(s[6] for s in samples)} MB standby; "
           f"standby: {reads_s} s with an index reading the table, {bad} bad seconds, {n} queries p50 {p50} p99 {p99} ms, "
           f"{tos} timeouts, errors {dict(list(load.errors.items())[:3])}; index size at the end {size}; issues {issues[:3]}")
     g.clean()

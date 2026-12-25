@@ -79,7 +79,7 @@ for i, d in enumerate(targets):
     queries[i] = context(np.concatenate([own, topical]), doc_topic[d], unit(rng.standard_normal(D).astype(np.float32)), 0.5)
 
 # The vectors as the databases keep them (half precision), and exact MaxSim over all documents: the sum over
-# query tokens of the largest similarity to a document token. By cosine (pg_proven's <<=>>, Qdrant's Cosine
+# query tokens of the largest similarity to a document token. By cosine (pg_calipers's <<=>>, Qdrant's Cosine
 # multivectors) and by dot product (VectorChord's @#), which differ where half precision moved a norm off 1.
 tokens = tokens.astype(np.float16).astype(np.float32)
 queries = queries.astype(np.float16).astype(np.float32)
