@@ -15098,3 +15098,116 @@ pg_proven c098915, library 525e1d68 on Postgres 18.7 and ea1e7e82 on 17.12, pgve
 - The build does not search slower than 0.3.0 (P158).
 
 Not run: the whole suite with pgvector 1.0.0. The last whole run with it was on 0.3.1.
+
+## P161. Less server CPU under narrow filters (2026-12-25)
+
+P158 showed that Qdrant, set up for tenants, uses much less of the server's CPU than proven under a narrow filter. There is no mathematical limit behind that: both systems compare the query with the tenant's rows, and
+the rest is overhead. This entry removes overhead. The code is pg_proven 0.4.0 (kernel `search_rows`, pg_proven `src/toast.rs`, `src/store.rs`, `src/am.rs`).
+
+**Where the time went** (Cohere 1M, vectors in TOAST, exact search for a tenant of 1,000 rows, 8 clients): a quarter in reading some 15 vectors from TOAST through its B-tree, about a tenth in passes over one bit for each of
+the million rows, much of the rest in waits for address translation while the search reads rows from all over a file of 772 MB, and the rotation of the query.
+
+**Four changes.** Each was measured alone, side by side on this machine: server CPU a query with 8 clients, as a ratio to the build or setting without it.
+
+| change | 1 in 1,000 | 1 in 10,000 | 1 in 100, recall 0.989 |
+|---|---|---|---|
+| a tenant's rows kept as a list, not as one bit a row of the table | 0.92 | | |
+| the cache file in pages of 2 MB (`MADV_HUGEPAGE`) | 0.92 | 0.98 | 0.95 |
+| the scan computes the exact distances itself and orders its rows; it reads their vectors from TOAST by a guess of the page, not through the TOAST index | 0.88 | 0.78 | |
+| the int16 copy of the basis (`int16_basis`), now on by default | 0.94 | 0.79 | 0.90 to 0.95 |
+
+- *The guess of the page.* Value ids come from one counter, so in a table that was loaded or grows at its end the page follows from the id. A search under 1 in 1,000 read 39 of Postgres's buffers, not 76. The value is taken
+  only if all its chunks are there, committed, not deleted, and of the right id, order and length. If not, Postgres reads it. A backend gives up on a table after 12 pages read in vain.
+- *2 MB pages* also shorten the first search after a cold start: 1.17 s, not 1.76. A fold of 420,000 rows writes 4% to 9% more bytes to the disk than before, and a build the same.
+- *The distance at each rank is the same* as with the executor's order: 100 queries in each of 5 shapes, and 3,800 more against 0.3.2 (below). Rows at an equal distance can come in another order than before, and at the LIMIT's end
+  another of two equal rows can be the last one. SQL leaves that order open.
+
+**A review found two faults before the merge.** A sub-agent read the whole change. Its report had 10 findings; the first two could change the results of a search of some lists:
+- The scan measured as many rows as the LIMIT before it looked at how many were dead. So a search whose nearest rows had been deleted, and not yet vacuumed, did not go to more lists: with the 5 nearest rows deleted it found 0.455 of
+  the next 10, where the executor's order found 0.53.
+- It did not look for rows that the plan drops above it (`FOR UPDATE SKIP LOCKED`): 0.952 against 0.985 of the next 50 rows with the 25 nearest locked.
+
+The scan now measures one row at a time, as the plan asks for rows, and makes both checks before each row. Now both tests give the same share as the executor's order (`tests/once.py` X93 j and k; both fail on the code before).
+It also no longer reads its whole LIMIT where a plan stops early (33 pages, not 2,591), and it keeps one set-up a scan, not one a row, below a MergeAppend.
+
+**Memory limits.** The server in a memory cgroup (page cache included), 4 clients, queries a second, 0.3.2 and the new build:
+
+| limit | 1 in 1,000, alone | 128 lists, alone | 1 in 1,000, beside a reader of the whole table | 128 lists, beside it |
+|---|---|---|---|---|
+| 1.8 GB | 6,836 / 10,867 | 4,126 / 4,694 | 4,466 / 7,321 | 243 / 254 |
+| 1.6 GB | 6,956 / 9,748 | 3,960 / 5,019 | 2,880 / 4,278 | 273 / 245 |
+| 1.1 GB (no 2 MB pages: the cache is more than half of it) | 7,271 / 8,831 | 3,930 / 4,792 | 4,618 / 6,881 | 241 / 214 |
+
+One run for each cell, the median of 3 passes. The last column differs by 10% either way, with and without the 2 MB pages: noise.
+
+**Side by side with Qdrant again** (`lab/vec/paired.sh`, as in P158: both servers up, compiled clients, 12 rounds; Qdrant 1.20.3 in production mode, int8 with rescoring). pg_proven is library 974c93d3 with an index that has the int16 copy.
+The column "ratio before" is library f552b506, run in the same way on this host some hours earlier. This host is not P158's (an Intel Xeon at 2.30 GHz, not an Ice Lake at 2.60), so compare the two ratio columns with each other, not with P158's.
+Each cell is the median of the rounds and their range, proven's first and then Qdrant's. A ratio is proven's CPU over Qdrant's in the same round, with the middle half of the rounds.
+
+| Qdrant's setup, filter | recall | server CPU ms a query, 8 clients | ratio | ratio before (0.3.x) | one client's median, ms | queries a second, 8 clients |
+|---|---|---|---|---|---|---|
+| m 32, none | 0.986 / 0.982 | 0.79 (0.71 to 0.89) / 1.32 (1.09 to 1.50) | 0.59 (0.55 to 0.65) | not run | 0.89 (0.82 to 0.98) / 1.92 (1.63 to 2.05) | 3,742 (3,315 to 4,222) / 2,024 (1,774 to 2,617) |
+| m 32, none | 0.995 / 0.992 | 1.03 (0.96 to 1.11) / 2.36 (2.13 to 2.54) | 0.45 (0.42 to 0.46) | not run | 1.09 (0.93 to 1.16) / 2.94 (2.64 to 3.12) | 2,855 (2,610 to 3,071) / 1,148 (1,043 to 1,316) |
+| m 32, none | 0.995 / 0.995 | 1.03 (0.96 to 1.11) / 4.42 (4.25 to 4.93) | 0.23 (0.22 to 0.25) | not run | 1.09 (0.93 to 1.16) / 5.05 (4.64 to 5.24) | 2,855 (2,610 to 3,071) / 620 (563 to 652) |
+| m 32, 1 in 100 | 0.995 / 0.992 | 0.81 (0.76 to 0.89) / 0.87 (0.76 to 0.97) | 0.93 (0.90 to 1.00) | not run | 0.95 (0.81 to 1.01) / 1.52 (1.33 to 1.76) | 3,602 (3,297 to 3,851) / 3,083 (2,611 to 3,668) |
+| m 32, 1 in 100 | 1.000 / 0.996 | 0.77 (0.74 to 0.84) / 1.36 (1.19 to 1.59) | 0.56 (0.54 to 0.59) | not run | 0.89 (0.77 to 0.99) / 2.11 (1.77 to 2.50) | 3,836 (3,405 to 3,956) / 1,956 (1,635 to 2,356) |
+| tenants, 1 in 100 | 0.975 / 0.984 | 0.63 (0.60 to 0.74) / 0.48 (0.46 to 0.51) | 1.35 (1.29 to 1.38) | 1.72 (1.65 to 1.75) | 0.76 (0.66 to 0.88) / 0.93 (0.85 to 0.99) | 4,618 (4,039 to 4,918) / 5,496 (5,173 to 5,859) |
+| tenants, 1 in 100 | 0.989 / 0.990 | 0.75 (0.69 to 0.86) / 0.66 (0.61 to 0.69) | 1.15 (1.11 to 1.18) | 1.39 (1.35 to 1.41) | 0.85 (0.79 to 0.92) / 1.10 (1.00 to 1.12) | 3,869 (3,399 to 4,283) / 4,008 (3,755 to 4,353) |
+| tenants, 1 in 100 | 0.995 / 0.994 | 0.80 (0.77 to 0.83) / 0.93 (0.90 to 0.95) | 0.86 (0.84 to 0.87) | 1.05 (1.03 to 1.09) | 0.91 (0.74 to 1.05) / 1.31 (1.23 to 1.42) | 3,664 (3,499 to 3,875) / 2,769 (2,723 to 2,939) |
+| tenants, 1 in 1,000 | 1.000 / 1.000 | 0.27 (0.24 to 0.30) / 0.24 (0.21 to 0.26) | 1.10 (1.06 to 1.15) | 1.85 (1.79 to 1.94) | 0.33 (0.27 to 0.38) / 0.54 (0.36 to 0.57) | 10,514 (9,605 to 11,364) / 11,452 (10,964 to 12,995) |
+| tenants, 1 in 10,000 | 1.000 / 1.000 | 0.16 (0.15 to 0.18) / 0.18 (0.16 to 0.19) | 0.92 (0.87 to 0.99) | 1.61 (1.56 to 1.73) | 0.16 (0.15 to 0.18) / 0.46 (0.32 to 0.55) | 16,294 (15,050 to 17,789) / 15,261 (14,510 to 17,516) |
+
+- *1 in 1,000:* proven's CPU went from 1.85 times Qdrant's to 1.10 times. proven gives 9% fewer queries a second (middle half: 5% to 12% fewer).
+- *1 in 10,000:* from 1.61 times to 0.92 times. The queries a second are even.
+- *1 in 100, Qdrant set up for tenants:* 1.35 times near 0.98 (and there proven's recall is the lower one, 0.975 against 0.984), 1.15 times near 0.99, 0.86 times near 0.994. So Qdrant still costs less up to about 0.99. The next costs
+  in proven's profile there are the ranking of the lists' centers and the collection of each list's kept rows.
+- *One client* waits less with proven in every row: 18% to 66% less with a filter, 52% to 78% less without.
+- *No filter:* proven costs 0.59 times as much near 0.98, where the two were even on P158's host. We did not run the old library without a filter here, so we cannot say how much of that is the host. Against 0.3.2 the new build costs 0.88 to 0.95 times as much
+  without a filter (next table).
+
+**What else changed: 0.3.2 against the new build.** `lab/vec/builds.sh`: the same table, an index built by each, in the order old, new, old, new (the machine slowed down in the last block). Server CPU a query, 8 clients:
+
+| filter, lists | recall, both | 0.3.2 | new | ratio of the means |
+|---|---|---|---|---|
+| none, 256 | 0.970 | 0.83, 0.82 | 0.72, 0.81 | 0.92 |
+| none, 512 | 0.986 | 1.14, 0.93 | 0.85, 0.96 | 0.88 |
+| none, 1,024 | 0.995 | 1.31, 1.13 | 1.09, 1.19 | 0.93 |
+| none, 2,048 | 0.998 | 1.85, 1.82 | 1.57, 1.90 | 0.95 |
+| 1 in 100, 2,048 | 0.975 | 0.94, 0.80 | 0.77, 0.86 | 0.94 |
+| 1 in 100, 4,096 | 0.995 | 1.07, 0.98 | 0.85, 1.13 | 0.97 |
+| 1 in 100, 6,144 | 1.000 | 1.12, 1.07 | 0.88, 1.09 | 0.90 |
+| 1 in 100, 8,192 | 1.000 | 1.10, 1.11 | 0.91, 1.34 | 1.02 |
+| 1 in 1,000, exact | 1.000 | 0.48, 0.44 | 0.33, 0.35 | 0.74 |
+
+The index took 67 and 67 s to build with 0.3.2, and 64 and 63 s with the new build.
+
+Other shapes (`lab/vec/shapes.py`), both libraries on one index with the int16 copy, in the order old, new, new, old (two passes each; the mean CPU of a query):
+
+| shape | clients | 0.3.2, ms | new, ms | ratio |
+|---|---|---|---|---|
+| no filter, 512 lists, LIMIT 100 | 8 | 3.87 | 3.10 | 0.80 |
+| no filter, 1,024 lists, LIMIT 1000 | 8 | 23.3 | 17.4 | 0.75 |
+| 1 in 1,000, exact, LIMIT 100 | 8 | 1.37 | 0.88 | 0.64 |
+| no filter, 512 lists, OFFSET 50 LIMIT 10 | 8 | 2.90 | 2.49 | 0.86 |
+| 1 in 10, 1,024 lists | 8 | 1.68 | 1.62 | 0.96 |
+| the distance in the result, 512 lists | 8 | 1.10 | 1.01 | 0.92 |
+| `WITH TIES`, 512 lists (6 turns) | 8 | 1.23 | 1.20 | 0.97 |
+| exact, no filter (7 and 8 turns) | 1 | 25.0 | 25.8 | 1.03 |
+| a filter that the index does not hold, recall 0.95 (7 and 8 turns) | 1 | 26.5 | 25.1 | 0.95 |
+
+- The last three rows are medians of more turns, since the first ones pointed both ways. Exact search with no filter is the same within the spread (21 to 27 ms for each build).
+- In the row 1 in 1,000 with LIMIT 100 one pass is left out: the CPU of the clients of the pass before it was counted in it.
+- Of 3,800 queries, 73 gave their rows in another order. In each of them every rank has the same distance.
+- 3,000 single-row inserts into an index of 50,000 rows: 3,229 and 3,413 a second with 0.3.2, 3,177 and 3,376 with the new build.
+
+**Tests of 0.4.0.**
+- `tests/once.py`, whole: 187 tests on Postgres 18.7 (366 checks passed, none failed) and on 17.12 (360 passed, none failed; P3/P4 and X68 skipped, as before). pgvector 0.8.7.
+- `sql/check.sql` with the damage tests: passed on 18, on 17, and on a build of Postgres 18.7 with assertions. On that build 8 tests of once.py too, X93 and W2 among them.
+- The fuzzer: 15 minutes, and 15 more with every table's vectors in TOAST: 19,449 checks, no wrong exact row, no unexpected error. The 17 short results of approximate searches are the classes that the README allows (K1, K4, K5).
+  We replayed 9 of them on 0.3.2: the same row counts.
+- *Going back:* an index built by the new build, then read, written to, folded and vacuumed by a build of 0.3.0, by 0.3.2 and by the new build again: 560 exact answers, none wrong.
+- `docs/switch.md`'s SQL on 18 and 17 (29 checks each), and the migration tool from Qdrant, from the Pinecone stand-in and from the OpenSearch stand-in.
+- W2 of once.py kills workers inside their folds. Folds now end in some 130 ms, so its kills came too late and the test failed ("0 stopped in their folds"). It now kills within 25 ms of the start.
+- The kernel's own tests: 147 passed; Miri and AddressSanitizer passed on GitHub.
+
+Not run: the whole suite with pgvector 1.0.0; the soak and the power cuts (P107) on this build; the 2 MB pages on another file system than ext4 or another kernel than 6.18; and none of this on ARM.
