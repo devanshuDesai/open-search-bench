@@ -15317,7 +15317,7 @@ bound LIMIT. `lab/vec/genplan.py` measures both, with `price < $2` that keeps 0.
 **Power cuts: a small fault found and repaired.** `lab/vec/powercut.py` (P116) on the published library failed in its second cycle: the log held "ERROR: invalid page in block 225". All answers were right and no committed
 change was lost. The cut had hit a `REINDEX INDEX CONCURRENTLY`. That leaves an index whose build never committed (`pg_index.indisready` false), and its pages may be torn, as for every index type. Nothing uses such an index. But
 after the restart our preload check had its cache made too, and the rebuild worker read a torn page. This needs `calipers.preload = on`. The check now lists only indexes whose build has committed (pg_calipers b1cfdbb, not yet in a release).
-once.py X94 tears the pages of such an index: 8 errors with the published library, none with the fix, and the other index's cache is made. The other tests that use the preload pass (14 checks).
+once.py X94 tears the pages of such an index: 8 errors with the published library, none with the fix, and the other index's cache is made. The other tests that use the preload pass (14 checks). The whole suite passes with the fix on Postgres 18.7: 188 tests, 362 checks, 0 failures; `check.sql` ends with no false line.
 
 Then 40 power cuts on a build with the fix (fc1caf10, built without link-time optimization):
 
