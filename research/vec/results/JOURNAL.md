@@ -15339,4 +15339,20 @@ The first try of this test was not valid: with the install under a symbolic link
 one killed 7 to 17 processes a cycle.
 
 The soak (`lab/vec/soak.py`) on the published library stopped after 47 minutes: the disk had less than 1.5 GB free. Until then the writers changed 421,500 rows, and 23 checks on the primary and on the standby found no wrong answer and no
-error. It runs again for four hours, with the standby on a memory disk (`SOAK_SROOT`).
+error. The second run had the standby on a memory disk (`SOAK_SROOT`) and ran for its four hours:
+
+| | Primary | Standby |
+|---|---|---|
+| checks with a wrong exact answer (10 queries a check) | 0 of 117 | 0 of 117 |
+| wrong exact answers at the end | 0 of 100 | 0 of 100 |
+| errors and panics in the log | 0 | 0 |
+| timed queries (not compared) | 13.8 million | 11.4 million |
+| recall at target 0.95, last 100 queries | 0.970 | 0.970 |
+| median query time, mean of the first ten checks; of the last ten | 0.86 ms; 0.89 ms | 1.07 ms; 1.12 ms |
+| highest p99 of a check | 4.75 ms | 5.42 ms |
+| most memory of one backend | 155 MB (during the second rebuild) | 30 MB |
+
+The writers changed 2,174,500 rows, about 150 a second, and the table grew from 200,000 to 632,373 rows. The standby had no replay lag at any check. Autovacuum ran 12 times. The index was rebuilt twice with no step by hand
+(20.9 s and 49.4 s). There was one cache file on each node and no invalid index at the end. Of the 117 checks at target 0.95, 13 on the primary and 12 on the standby were below 0.95 (lowest 0.88; 10 queries a check).
+
+Limits: one machine with 4 cores, four hours, not days. The standby's files were in memory, so its times are not those of a disk.
