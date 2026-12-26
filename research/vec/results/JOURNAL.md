@@ -15258,6 +15258,10 @@ ten files. The nine sums in `SHA256SUMS` match, the library in each x86-64 Debia
 With the libraries from the x86-64 packages (8c2614ea for 18, b7abb00f for 17), on Postgres 18.7 and 17.12:
 - `lab/vec/from_proven.py`, from the published pg_proven 0.4.0: 16 checks on each, all passed.
 - `sql/check.sql` with the damage tests: passed on both.
-- `tests/once.py`, whole: the run is not done yet.
+- `tests/once.py`, whole (187 tests, three at a time): 360 checks passed on each. X68 is skipped on 17, as before. One check, A11, failed on 18 and passed when it ran alone.
+
+**Why A11 failed.** It checks that the rebuild worker lets go of its slot before it measures recall: index `t` must be rebuilt while the measurement of `s` still runs, which stopped at
+6 s. The rebuild takes 4 to 6 s here, and that time it ended 0.43 s too late. The fault is in the test. With three copies of it beside three busy loops, it fails 3 of 3 times; with
+20 s in place of 6 s it passes 3 of 3, and `t` is rebuilt 11 to 13 s into `s`'s measurement. So the worker did let go of its slot. The test now has 20 s.
 
 `lab/cloud/config.env` now holds the sums of the two packages for 18. Its download step takes both files and refuses one with the wrong sum.
