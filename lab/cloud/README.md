@@ -5,7 +5,6 @@ judge the results against criteria that were fixed before the run.
 
 The subject is [pg_calipers](https://github.com/devanshuDesai/pg_proven) 0.5.0, a vector index for Postgres 17 and 18 (named pg_proven up
 to 0.4.0). The tests use Postgres 18 and the released packages, with checksums.
-Before the run, put the checksums of the 0.5.0 packages in `config.env`. They are empty until that release is out.
 
 **State on 2026-12-24: no way has run in full, and nothing here has run on real AWS or on Fedora.** See "What has run, and what has not".
 

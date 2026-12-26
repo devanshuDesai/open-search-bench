@@ -15247,5 +15247,17 @@ once.py that depend on the version or on an install (15 checks each on 18 and 17
 
 Not run: the timings of this journal under the new name. The two libraries build the same files and gave the same fuzzer results, so we expect the same times.
 
-`lab/cloud` now names 0.5.0, with its checksums left empty until that release is out: a machine's setup stops there. `lab/vec/cloud/setup.sh` pins the first commits with the new names.
+`lab/cloud` now names 0.5.0, with its checksums left empty until that release is out: a machine's setup stops there. (P163 fills them in.) `lab/vec/cloud/setup.sh` pins the first commits with the new names.
 The kernel's lab did not build on x86 since the f16 and int16 bases came in (three binaries lacked their fields); it does again, without `veclab`, which uses ARM instructions.
+
+## P163. The published packages of pg_calipers 0.5.0 (2026-12-26)
+
+The release v0.5.0 is commit cbe0501, whose files equal those of 466fb58 (P162). GitHub built the packages, installed each on Debian 12 and 13 (x86-64 and ARM) and attached
+ten files. The nine sums in `SHA256SUMS` match, the library in each x86-64 Debian package equals the one in the tar file, and `calipers_migrate.py` equals the tag's.
+
+With the libraries from the x86-64 packages (8c2614ea for 18, b7abb00f for 17), on Postgres 18.7 and 17.12:
+- `lab/vec/from_proven.py`, from the published pg_proven 0.4.0: 16 checks on each, all passed.
+- `sql/check.sql` with the damage tests: passed on both.
+- `tests/once.py`, whole: the run is not done yet.
+
+`lab/cloud/config.env` now holds the sums of the two packages for 18. Its download step takes both files and refuses one with the wrong sum.
