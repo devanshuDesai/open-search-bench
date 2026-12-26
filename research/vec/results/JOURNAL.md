@@ -15265,3 +15265,77 @@ With the libraries from the x86-64 packages (8c2614ea for 18, b7abb00f for 17), 
 20 s in place of 6 s it passes 3 of 3, and `t` is rebuilt 11 to 13 s into `s`'s measurement. So the worker did let go of its slot. The test now has 20 s.
 
 `lab/cloud/config.env` now holds the sums of the two packages for 18. Its download step takes both files and refuses one with the wrong sum.
+
+## P164. Speed, pgvector 1.0.0, older CPUs, prepared statements and power cuts on 0.5.0 (2026-12-26)
+
+These tests use the published library for Postgres 18 (8c2614ea), except where the text names another.
+
+**The speed did not change with the name.** `lab/vec/twinnames.py` puts the published pg_proven 0.4.0 and pg_calipers 0.5.0 on one server, each with its own index on the same 200,000 Cohere rows
+(halfvec(768)). It runs the same queries on both in turn, 16 pairs, and compares the server's CPU time per query. The ratio is calipers to proven, with its 95% interval.
+
+| | pg_proven 0.4.0 | pg_calipers 0.5.0 | ratio |
+|---|---|---|---|
+| filter keeps 1 row in 2,000, exact | 132 µs | 130 µs | 1.002 (0.978 to 1.026) |
+| filter keeps 1 row in 200, exact | 223 µs | 221 µs | 0.998 (0.979 to 1.017) |
+| all rows, recall 0.95 | 480 µs | 475 µs | 0.996 (0.971 to 1.022) |
+| all rows, recall 0.99 | 529 µs | 537 µs | 1.006 (0.990 to 1.023) |
+| all rows, exact | 3,336 µs | 3,452 µs | 1.013 (0.988 to 1.040) |
+| build, two each | 27.4 and 26.9 s | 27.6 and 26.8 s | |
+
+All 20,160 answers were the same. This closes P162's "Not run".
+
+**pgvector 1.0.0.** The whole `tests/once.py` on 18.7 with pgvector 1.0.0: 187 tests, 361 checks, all pass. (X63 measures the cores a build uses. It failed beside other work of ours, and passed alone.)
+`sql/check.sql` with the damage tests passes too. This closes P161's "Not run".
+
+**Other x86 CPUs: the README was wrong.** It said, from the code alone, that one build of the library makes the same cache bytes on every x86 CPU, because a fused multiply-add (FMA) is chosen when
+the library is compiled. The matrix library that the kernel uses chooses it when it runs. We tested it in two ways:
+- `lab/vec/cpuid_mask.c` makes the CPUID instruction fault and answers it with features taken out. The server then runs at full speed as if the CPU had no AVX-512 (as Haswell, 2013), or no AVX, F16C and FMA
+  either (as Nehalem, 2008).
+- qemu emulates those two CPUs, 10 to 100 times slower.
+
+The kernel alone, one segment made again from its rows with features hidden:
+
+| | no AVX-512 | no AVX, F16C, FMA |
+|---|---|---|
+| 400,000 Cohere rows, 768 dimensions | the same bytes | 1 row differs, in one code |
+| 400,000 GloVe rows, 200 dimensions | the same bytes | 185 rows differ, in one code each |
+| exact searches, 40 each | right | right |
+
+In Postgres (`lab/vec/cpus.py`, 50,000 rows of halfvec(768)) an index built on this CPU was used on each of the others, one built there was used here, and a standby of each kind followed a primary through inserts, deletes,
+a VACUUM and a fold. Each time the cache was also made again on the other side. All 39 checks passed for each kind. Exact answers were those of a sequential scan on the same CPU. A standby without FMA gave the same rows, with
+distances up to 7e-7 apart: pgvector computes those, with other code there. The README now says this.
+
+With qemu, 33 checks passed on Nehalem, and an earlier version of the script passed on Haswell (120 of 120 answers). But qemu itself crashes Postgres now and then with signal 11. A control without pg_calipers
+crashed once in 116 sequential scans on Haswell and 8 times in 1,307 on Nehalem, and a standby's startup process crashed in a stream of WAL. So the later Haswell run, which lost its connection in a sequential scan, says nothing.
+
+**Prepared statements: no change needed.** P147 found that Postgres can keep a generic plan that is up to 1.3 times slower, on a table of 8,000 rows, and did not measure a large one. Round 30 (A4) feared the same for a
+bound LIMIT. `lab/vec/genplan.py` measures both, with `price < $2` that keeps 0.1%, 1%, 10%, 33% or all of the rows, LIMIT 10 and 100, 40 queries a cell:
+- 8,000, 50,000 and 200,000 rows, at recall 0.95, at recall 1, and at 0.95 with the LIMIT as `$3`; and 1,000,000 rows at 0.95: 100 cells.
+- In 98, Postgres kept the plans made for the values. In the other two (8,000 rows), both plans were the same sequential scan. The times were 0.92 to 1.06 times those of plans for the values.
+- So we left the price as it is.
+
+**Power cuts: a small fault found and repaired.** `lab/vec/powercut.py` (P116) on the published library failed in its second cycle: the log held "ERROR: invalid page in block 225". All answers were right and no committed
+change was lost. The cut had hit a `REINDEX INDEX CONCURRENTLY`. That leaves an index whose build never committed (`pg_index.indisready` false), and its pages may be torn, as for every index type. Nothing uses such an index. But
+after the restart our preload check had its cache made too, and the rebuild worker read a torn page. This needs `calipers.preload = on`. The check now lists only indexes whose build has committed (pg_calipers b1cfdbb, not yet in a release).
+once.py X94 tears the pages of such an index: 8 errors with the published library, none with the fix, and the other index's cache is made. The other tests that use the preload pass (14 checks).
+
+Then 40 power cuts on a build with the fix (fc1caf10, built without link-time optimization):
+
+| | 40 cycles, fsync on |
+|---|---|
+| transactions committed; rows changed | 35,790; 1,789,500 |
+| server processes killed | 619 |
+| pages dropped at the cuts (of them, cache and mask pages) | 1,092,584 (297,913, in all 40 cycles) |
+| committed changes lost; rows back that never committed | 0; 0 |
+| exact queries after recovery that differ (30 a cycle) | 0 |
+| `calipers_verify` (cache file sound, exact answers right) | 40 of 40 |
+| PANIC or ERROR in the log after the restart | 0 |
+| cycles that left an invalid index of a REINDEX | 16 |
+| recovery time, median; most | 4.3 s; 9.4 s |
+
+With fsync off, the control cycle lost 33,454 WAL pages and Postgres did not start again, as in P116.
+
+The first try of this test was not valid: with the install under a symbolic link, the script found no server to kill, and it did not say so. It now resolves the path, and stops if it kills nothing. The runs before this
+one killed 7 to 17 processes a cycle.
+
+Still running: a soak of four hours on the published library.

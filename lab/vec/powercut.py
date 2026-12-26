@@ -43,7 +43,7 @@ from common import Dataset, log
 
 REPO = Path(__file__).resolve().parents[2]
 PG = Path(os.environ.get("VECBENCH_PG", "~/vecbench/pg-sb")).expanduser().resolve()
-BIN = PG / "18.7" / "bin"
+BIN = (PG / "18.7" / "bin").resolve()  # as the server's own command line names it
 ROOT = Path(os.environ.get("CUT_ROOT", "~/vecbench/cut")).expanduser()
 BACK, MNT, LOGS = ROOT / "back", ROOT / "mnt", ROOT / "logs"
 DATA_B, DATA = BACK / "data", MNT / "data"
@@ -401,6 +401,8 @@ def cycle(n, known, keep, strict, fsync):
     run_s = round(rng.uniform(2, 20), 1)
     time.sleep(run_s)
     killed = kill_server()
+    if not killed:
+        sys.exit("the script found no server to kill: these cycles would test nothing")
     LAYER[0].cut()
     stop.set()
     for th in threads:
