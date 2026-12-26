@@ -1531,8 +1531,8 @@ the other engines was stopped three times by the guard while other work grew the
 ## P27. proven and pg_proven move to their own repositories (2026-12-02)
 
 The kernel (`engine/`) and its lab (`lab/vec/kernel/`) are now
-[devanshuDesai/proven](https://github.com/devanshuDesai/proven) (`lab/` there), and the Postgres
-extension (`engine/pg/`) is [devanshuDesai/pg_proven](https://github.com/devanshuDesai/pg_proven),
+[devanshuDesai/calipers](https://github.com/devanshuDesai/calipers) (`lab/` there), and the Postgres
+extension (`engine/pg/`) is [devanshuDesai/pg_calipers](https://github.com/devanshuDesai/pg_calipers),
 which takes the kernel as a Git dependency pinned to a revision. Both public, both with their
 files' history (git filter-repo). This repository keeps the benchmarks against other indexes, the
 datasets' preparation, the research and the cloud setup, which now clones both at pinned commits.
@@ -14036,7 +14036,7 @@ engine), and this entry with the log rows.
 floats (1.5 MB) read once a search, for every exact search and every approximate search at 1,024 dimensions
 or fewer. A copy in 16-bit integers is half the bytes. The user asked for it as an experiment on separate
 branches, and to watch for regressions in other metrics. Branches: `claude/int16-basis-experiment` in
-devanshuDesai/proven (from `54c43ec`) and in devanshuDesai/pg_proven (from `c2bc9ce`). Nothing of it is in the
+devanshuDesai/calipers (from `54c43ec`) and in devanshuDesai/pg_calipers (from `c2bc9ce`). Nothing of it is in the
 session branches.
 
 **The copy and its proof.** Each row of the basis gets one f32 scale, s = next_up(max |B_i| / 32767), and
@@ -14178,8 +14178,8 @@ throughput at 8 to 64 clients on this host. With private copies it loses 5% to 1
 next step, if wanted, is the cache-file version above; until then the experiment stays off the session
 branches.
 
-**Commits.** proven `7c424ab` and `a33dc3a` on `claude/int16-basis-experiment` (draft PR devanshuDesai/proven#3);
-pg_proven `7ad3cbb` on `claude/int16-basis-experiment` (draft PR devanshuDesai/pg_proven#3). The session branches
+**Commits.** proven `7c424ab` and `a33dc3a` on `claude/int16-basis-experiment` (draft PR devanshuDesai/calipers#3);
+pg_proven `7ad3cbb` on `claude/int16-basis-experiment` (draft PR devanshuDesai/pg_calipers#3). The session branches
 are unchanged, and the session library (9e0845da) is installed again. Scripts in the session's scratch space:
 abi16.py (blocks), abi16p.py (paired), abi16t.py and abi16s.py (pgbench); their rows are in log.tsv
 (`int16_*`).
@@ -14335,8 +14335,8 @@ second, and the copy won all 8 of those pairs. It costs a new format (REINDEX to
 memory a backend for each 768-dimension index, and possibly a few percent on exact searches of every list. It
 stays on the experiment branches; whether to merge it is the user's decision.
 
-**Commits.** proven `303a74c` on `claude/int16-basis-experiment` (draft PR devanshuDesai/proven#3); pg_proven
-`2c693d0` on `claude/int16-basis-experiment` (draft PR devanshuDesai/pg_proven#3). The session branches are
+**Commits.** proven `303a74c` on `claude/int16-basis-experiment` (draft PR devanshuDesai/calipers#3); pg_proven
+`2c693d0` on `claude/int16-basis-experiment` (draft PR devanshuDesai/pg_calipers#3). The session branches are
 unchanged. Scripts in the session's scratch space: abi16p.py (paired), abi16c.py (pgbench), abi16f.py (first
 search), abi16.py (blocks and answers), pf146.sh (REINDEX and runs), rs146.sh (going back). Rows in log.tsv:
 `int16_block`, `int16_check`, `int16_paired`, `int16_clients3`, `int16_first` and `int16_reindex` with

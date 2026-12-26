@@ -6,8 +6,8 @@ and pg_calipers since version 0.5.0. This report uses the new names, also for th
 
 Status: a working kernel and Postgres extension with a benchmark harness, November 2026. On `main`
 since 2026-11-29. Since 2026-12-02 the kernel (was `engine/`, with its lab, was `lab/vec/kernel/`)
-is [devanshuDesai/proven](https://github.com/devanshuDesai/proven) and the extension (was
-`engine/pg/`) is [devanshuDesai/pg_proven](https://github.com/devanshuDesai/pg_proven); paths in
+is [devanshuDesai/calipers](https://github.com/devanshuDesai/calipers) and the extension (was
+`engine/pg/`) is [devanshuDesai/pg_calipers](https://github.com/devanshuDesai/pg_calipers); paths in
 this report and in the notes, critics and journal from before then are as they were. Rounds 1 and
 2 were measured on one shared laptop (Apple M4, 16 GB); round 3 on one x86 cloud machine (Intel
 Xeon, 4 cores, 15 GB). See "What these numbers are worth".
@@ -35,7 +35,7 @@ x86 kernel table below was taken while builds ran, and so were a few later build
 says so where it stands).
 
 The builds:
-- **pg_calipers** [04b7266](https://github.com/devanshuDesai/pg_proven/pull/1) (merged to main) has the durability
+- **pg_calipers** [04b7266](https://github.com/devanshuDesai/pg_calipers/pull/1) (merged to main) has the durability
   fixes, the new SQL features, the fixes from their reviews, faster filter bitmaps, Postgres 17
   support, `calipers.hedge`, approximate recall that keeps rising with the lists read,
   `calipers.cache_dir`, `coded_dims`, and a cache checksum read once per server run. The 1M
@@ -43,17 +43,17 @@ The builds:
   on 2b958f4; the 10M side-by-side table on f92b95c; the tail-latency tables on 5d022b8 and e4ddfba.
   The correctness suite passes on e4ddfba; `check.sql` passes on 04b7266, which only moves calipers
   to 67029a5.
-- **calipers** [67029a5](https://github.com/devanshuDesai/proven/commit/67029a5acbb14f4a2504e40568b24511861595e5) (on main) has x86 kernels that it
+- **calipers** [67029a5](https://github.com/devanshuDesai/calipers/commit/67029a5acbb14f4a2504e40568b24511861595e5) (on main) has x86 kernels that it
   chooses at run time, so the default build uses AVX-512 VNNI or AVX2 where the CPU has them,
   two-term int8 query weights for data with one dominant direction (see "Cohere 10M"), the recall
   fix, and a bounded share of rows past the sketches (see "Tail latency, storage and cold
   connections"), and, for rows of 128 dimensions or fewer, a guess that follows how far a list's
   centre leans toward the query (see "Approximate recall that rises toward exact as lists are read"). On rows of more
   dimensions, such as every Cohere table here, 67029a5 returns f7d1000's results bit for bit.
-- **pg_calipers** [44ae8bd](https://github.com/devanshuDesai/pg_proven/pull/2) (draft) stores the
+- **pg_calipers** [44ae8bd](https://github.com/devanshuDesai/pg_calipers/pull/2) (draft) stores the
   index once (format 5), maps caches under `calipers.preload`, answers a scan planned before a cache
   was lost from the table, and adds `four_bit_levels`, on
-  **calipers** [acd5560](https://github.com/devanshuDesai/proven/pull/2) (draft). The 10M tables in
+  **calipers** [acd5560](https://github.com/devanshuDesai/calipers/pull/2) (draft). The 10M tables in
   "Storing the index once" were measured on cf0b5e8, whose search code is 44ae8bd's when the node
   has a cache (cf0b5e8 had 4-bit levels on by default; the int8 index was built with them off).
   The same drafts, now at pg_calipers 3a7d34b and calipers 1ecf4d9, add a table pass as fast as a
@@ -2376,7 +2376,7 @@ The objection: "calipers stores its index twice: 14.4 GB at 10M, six times PRISM
 true until this change. The pages held every code, and the cache file held them again in the one
 contiguous segment the kernel reads.
 
-**The design** (pg_calipers `docs/storage-once.md`, draft [pg_calipers#2](https://github.com/devanshuDesai/pg_proven/pull/2)).
+**The design** (pg_calipers `docs/storage-once.md`, draft [pg_calipers#2](https://github.com/devanshuDesai/pg_calipers/pull/2)).
 New indexes are format 5. The codes live only in the cache file. The pages keep what it takes to
 make the codes again, and they are logged, replicated and backed up like any index:
 - the model (mean, basis, steps, the lists' centres and sizes: about 4 MB at 10M);
@@ -4167,9 +4167,9 @@ against the sequential scan, and filtered search.
 uv sync && uv pip install faiss-cpu hnswlib h5py pgvector
 lab/vec/fetch.sh https://assets.zilliz.com/benchmark/cohere_medium_1m/shuffle_train.parquet data/vec/raw/cohere_medium_1m/shuffle_train.parquet
 python -I lab/vec/prepare.py cohere_medium_1m --out cohere-1m     # flat files and exact ground truth
-git clone https://github.com/devanshuDesai/proven ../calipers && (cd ../calipers && cargo test --release)   # the kernel against brute force
+git clone https://github.com/devanshuDesai/calipers ../calipers && (cd ../calipers && cargo test --release)   # the kernel against brute force
 lab/vec/pg.sh init && lab/vec/pg.sh start                         # a release Postgres 18 on port 28900
-git clone https://github.com/devanshuDesai/pg_proven ../pg_calipers
+git clone https://github.com/devanshuDesai/pg_calipers ../pg_calipers
 (cd ../pg_calipers && cargo pgrx install --release --pg-config <pg_config>)
 lab/vec/pg.sh psql -f ../pg_calipers/sql/check.sql                  # index scans against sequential scans
 python -I lab/vec/pgbench.py load cohere-1m

@@ -21,7 +21,7 @@ It runs these steps in order; any one can be rerun alone (`lab/vec/cloud/setup.s
 | `postgres` | Postgres 18.7 from source, a release build, under `~/vecbench/pg-bench/18.7`; a data directory on loopback port 28900, user `bench` (`lab/vec/pg.sh init`), with VectorChord preloaded |
 | `rust` | rustup with Rust 1.100.1 (the toolchain the measured builds used), cargo-pgrx 0.20.1 (pg_calipers) and 0.16.1 (pgvectorscale, installed apart) |
 | `extensions` | pgvector 0.8.7, VectorChord, pg_vectorsearch (PRISM) and pgvectorscale, each at the commit measured |
-| `calipers` | [pg_calipers](https://github.com/devanshuDesai/pg_proven) and [calipers](https://github.com/devanshuDesai/proven) at pinned commits: the extension installed, the kernel's tests, and its lab harness `caliperslab` as `~/vecbench/caliperslab-plain` and, with the `pages` feature, `~/vecbench/caliperslab-pages` |
+| `calipers` | [pg_calipers](https://github.com/devanshuDesai/pg_calipers) and [calipers](https://github.com/devanshuDesai/calipers) at pinned commits: the extension installed, the kernel's tests, and its lab harness `caliperslab` as `~/vecbench/caliperslab-plain` and, with the `pages` feature, `~/vecbench/caliperslab-pages` |
 | `python` | `.venv` with numpy, psycopg, pgvector and pyarrow at the versions used |
 | `data` | VectorDBBench's Cohere 1M from `assets.zilliz.com` (about 3.2 GB), prepared into `data/vec/cohere-1m` and `data/vec/cohere-100k` |
 | `load` | starts Postgres if it is not running, creates the extensions, loads both tables, stops Postgres |

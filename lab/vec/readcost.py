@@ -1,8 +1,8 @@
 """Read checks in Postgres: what it costs a search to check each cache unit it reads (pg_calipers).
 
 Two calipers indexes on one table, built by the same build with the same options but one:
-  <table>_calipers_rc0  WITH (read_checks = false): a PROVEN06 cache, no checks
-  <table>_calipers_rc1  the default: a PROVEN07 cache, every unit checked as it is read
+  <table>_calipers_rc0  WITH (read_checks = false): a CALIPR08 cache, no checks
+  <table>_calipers_rc1  the default: a CALIPR10 cache (CALIPR09 without the basis's int16 copy), every unit checked as it is read
 
 Each round runs both indexes, in the order A B B A in odd rounds and B A A B in even ones, so
 that drift in the machine falls on both alike. For each index and setting: the query set once
@@ -58,9 +58,8 @@ def build(c, ds, kind):
 
 
 def magic(c, name):
-    """The first 8 bytes of the index's cache file, which name its layout (PROVEN06 and PROVEN08: no read checks;
-    PROVEN07 and PROVEN09: read checks; 08 and 09 keep each row's first level a second time, in sections of its
-    own); read from the data directory, so this runs on the server's machine."""
+    """The first 8 bytes of the index's cache file, which name its layout (CALIPR08: no read checks; CALIPR09 and
+    CALIPR10: read checks; before 0.6.0, PROVEN06 to PROVEN10, as in the journal); read from the data directory, so this runs on the server's machine."""
     data = c.execute("SELECT current_setting('data_directory')").fetchone()[0]
     db, oid = c.execute("SELECT (SELECT oid FROM pg_database WHERE datname = current_database()), %s::regclass::oid", (name,)).fetchone()
     files = sorted(Path(data if isinstance(data, str) else data.decode(), "pg_calipers", str(db)).glob(f"{oid}-*"))
