@@ -15338,4 +15338,5 @@ With fsync off, the control cycle lost 33,454 WAL pages and Postgres did not sta
 The first try of this test was not valid: with the install under a symbolic link, the script found no server to kill, and it did not say so. It now resolves the path, and stops if it kills nothing. The runs before this
 one killed 7 to 17 processes a cycle.
 
-Still running: a soak of four hours on the published library.
+The soak (`lab/vec/soak.py`) on the published library stopped after 47 minutes: the disk had less than 1.5 GB free. Until then the writers changed 421,500 rows, and 23 checks on the primary and on the standby found no wrong answer and no
+error. It runs again for four hours, with the standby on a memory disk (`SOAK_SROOT`).
