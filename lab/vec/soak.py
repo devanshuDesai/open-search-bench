@@ -43,7 +43,7 @@ import psycopg
 
 ds = W.Dataset(W.DS)
 ROOT = Path(os.environ.get("SOAK_ROOT", "~/vecbench")).expanduser()
-PDIR, SDIR = ROOT / "soak-p", ROOT / "soak-s"
+PDIR, SDIR = ROOT / "soak-p", Path(os.environ.get("SOAK_SROOT", ROOT)).expanduser() / "soak-s"  # (SOAK_SROOT: the standby on another disk)
 PORT = int(os.environ.get("SOAK_PORT", "28982"))
 ROWS = int(os.environ.get("ROWS", "200000"))
 SOAK_S = float(os.environ.get("SOAK_S", "3600"))
