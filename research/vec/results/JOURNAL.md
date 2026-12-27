@@ -15356,3 +15356,22 @@ The writers changed 2,174,500 rows, about 150 a second, and the table grew from 
 (20.9 s and 49.4 s). There was one cache file on each node and no invalid index at the end. Of the 117 checks at target 0.95, 13 on the primary and 12 on the standby were below 0.95 (lowest 0.88; 10 queries a check).
 
 Limits: one machine with 4 cores, four hours, not days. The standby's files were in memory, so its times are not those of a disk.
+
+## P165. pg_calipers 0.6.0: the marks on disk have the new name (2026-12-27)
+
+The repositories are now `calipers` and `pg_calipers`. The marks in index pages and cache files still had the old name; they now have the new one (pg_calipers 49e927c, calipers b37bc09). PROVEN10
+is CALIPR10, and PGPROVN4 is PGCALIP4. The numbers stay. The entries before this one keep the old marks.
+
+This breaks the format. An index of 0.5.0 must be built again, and there is no update script. The code that read older formats is gone: the segments 06 and 07, short metapages, and filter columns without sums.
+
+| Check | Result |
+|---|---|
+| Bytes of 18 kernel builds, old against new (4,000 rows; 64, 192 and 768 dimensions; six sets of options) | the same but for the marks and the header's checksum, which covers the mark |
+| Exact searches of those builds | the same rows and bounds |
+| The whole `tests/once.py`, Postgres 18.7 | 187 tests, 361 checks pass, 0 fail |
+| `sql/check.sql`, Postgres 18.7 | ends, no false line |
+| An index of the published 0.5.0 under 0.6.0 (once.py V14; Postgres 17 and 18) | a search by distance and an insert give an ERROR that says to REINDEX; other reads work; REINDEX makes the index sound |
+
+`check.sql` first stopped with "different segments". That was the check's own fault: it still looked for the old mark at the end of a file.
+
+As the bytes and the search code are the same, the speed was not measured again.
