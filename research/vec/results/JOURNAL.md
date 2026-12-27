@@ -15359,7 +15359,7 @@ Limits: one machine with 4 cores, four hours, not days. The standby's files were
 
 ## P165. pg_calipers 0.6.0: the marks on disk have the new name (2026-12-27)
 
-The repositories are now `calipers` and `pg_calipers`. The marks in index pages and cache files still had the old name; they now have the new one (pg_calipers 49e927c, calipers b37bc09). PROVEN10
+The repositories are now `calipers` and `pg_calipers`. The marks in index pages and cache files still had the old name; they now have the new one (pg_calipers 867a9cb, calipers b37bc09). PROVEN10
 is CALIPR10, and PGPROVN4 is PGCALIP4. The numbers stay. The entries before this one keep the old marks.
 
 This breaks the format. An index of 0.5.0 must be built again, and there is no update script. The code that read older formats is gone: the segments 06 and 07, short metapages, and filter columns without sums.
@@ -15368,10 +15368,15 @@ This breaks the format. An index of 0.5.0 must be built again, and there is no u
 |---|---|
 | Bytes of 18 kernel builds, old against new (4,000 rows; 64, 192 and 768 dimensions; six sets of options) | the same but for the marks and the header's checksum, which covers the mark |
 | Exact searches of those builds | the same rows and bounds |
-| The whole `tests/once.py`, Postgres 18.7 | 187 tests, 361 checks pass, 0 fail |
+| The whole `tests/once.py`, Postgres 18.7 | 187 tests, 362 checks pass, 0 fail |
+| The whole `tests/once.py`, Postgres 17 | 187 tests, 361 checks pass, 0 fail; X68 skipped (a hook that only 18 has) |
 | `sql/check.sql`, Postgres 18.7 | ends, no false line |
 | An index of the published 0.5.0 under 0.6.0 (once.py V14; Postgres 17 and 18) | a search by distance and an insert give an ERROR that says to REINDEX; other reads work; REINDEX makes the index sound |
 
 `check.sql` first stopped with "different segments". That was the check's own fault: it still looked for the old mark at the end of a file.
+
+The first whole run on Postgres 17 failed one check, T10, and the fault was real. A server that preloads the library goes on with the old one until it restarts. Postgres 17 does not tell a library's
+version, so the migration tool took a running 0.5.0 for 0.6.0, and built an index that 0.6.0 refuses after the restart (an ERROR, not wrong rows). The read-only setting `calipers.version` now tells the
+version that runs, on both Postgres versions, and the tool stops if it is older than the catalog's. The results above are from the build with this fix.
 
 As the bytes and the search code are the same, the speed was not measured again.
