@@ -154,7 +154,8 @@ def setup():
     if not R.done("load_rate"):
         w = Writers(60)  # (the capacity is measured with the writes running)
         best = max((lab.loadgen(["-d", RW, *search_args(), "-n", n, "-t", 10 if not LOCAL else 3, "-w", 3])["qps"], n) for n in ([16, 32, 64, 128] if not LOCAL else [4]))
-        w.stop()
+        if bad := w.stop():
+            raise RuntimeError("; ".join(bad))
         R.emit("load_rate", capacity=best[0], clients=best[1], searches_s=round(best[0] * float(CFG["B_LOAD"]), 1), writes_s=float(CFG["B_WRITES_S"]))
 
 
@@ -252,15 +253,19 @@ def writer(w, until, rate):
             c, ok = None, False
             if sent:  # the answer to the COMMIT was lost: read the rows back; all of the transaction is there, or none
                 unsure += 1
-                while time.time() < until + 120 and os.getppid() == parent:
+                got = None
+                while got is None and time.time() < until + 120 and os.getppid() == parent:
                     try:
                         c = psycopg.connect(RW, autocommit=False, prepare_threshold=None)
                         got = dict(c.execute("SELECT id, ver FROM items WHERE id = ANY(%s)", ([o[2] for o in ops],)).fetchall())
                         c.rollback()
-                        break
                     except psycopg.Error:
                         c = None
                         time.sleep(0.2)
+                if got is None:  # (no row check can be right after this: the run fails)
+                    log.write(f"{time.time():.3f} UNSETTLED {ops}\n"), log.flush()
+                    save("ended")
+                    sys.exit(f"writer {w}: no primary for 120 s after the end, so the last commit is not settled")
                 there = [(i not in got) if k == "d" else got.get(i) == v for k, _, i, v in ops]
                 if any(there) and not all(there):
                     log.write(f"{time.time():.3f} TORN {ops} {got}\n"), log.flush()
@@ -291,6 +296,7 @@ class Writers:
         (RUNDIR / "stop").touch()
         for p in self.p:
             p.join(180)
+        return [f"writer {w}: {'still runs' if p.exitcode is None else f'exit {p.exitcode}'}" for w, p in enumerate(self.p) if p.exitcode != 0]
 
 
 def frozen(then):
@@ -687,7 +693,7 @@ def soak():
                     do(name, *EVENTS[name])
         time.sleep(max(0, until - time.time()))
     finally:
-        ws.stop()
+        bad = ws.stop()
         for p in searches:
             p.wait(120)
         ck.join(300)
@@ -698,7 +704,9 @@ def soak():
     for name in ("primary", "standby"):
         last = (RUNDIR / f"search-{name}.out").read_text().strip().splitlines()
         R.emit("search", where=name, **(json.loads(last[-1]) if last and last[-1].startswith("{") else {"error": " ".join(last)[-300:]}))
-    wait(healthy, 1800, "a healthy cluster")
+    if bad:
+        raise RuntimeError("; ".join(bad))
+    wait(healthy, 1800 if not LOCAL else 120, "a healthy cluster")
     with connect(RW) as c:
         R.emit("rows", why="end", **compare(c, held, 20_000 if not LOCAL else 4000))
     R.emit("exact", node="end", **exact_once(RW, np.fromfile(DATA / DS / "tune.f32", np.float32).reshape(-1, meta()["dim"])[:20], 99))
@@ -728,7 +736,7 @@ def finish(kind, node):
         if kind == "lose":  # the drive came back blank: a file system on it, and Patroni copies the primary
             H[node].node("disk")
             H[node].node("patroni", "START")
-        wait(healthy, 3600, f"{node} to follow again")
+        wait(healthy, 3600 if not LOCAL else 300, f"{node} to follow again")
         detail = f"{node} back {time.time() - b['t0']:.0f} s after the event began ({time.time() - t:.0f} s after the machine or network did); {leader()} leads"
     except Exception as e:
         err, detail = e, ""

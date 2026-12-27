@@ -40,6 +40,7 @@ checkout() {  # checkout URL COMMIT DIR
 # ---------------------------------------------------------------- the machine
 disk() {  # the NVMe drives of the instance (blank after each stop), as one file system
   mkdir -p "$NV"
+  [ -z "$LOCAL" ] || return 0   # (the nodes of a local cluster share one drive that is mounted already: a second mount on $NV would hide all of them)
   if ! mountpoint -q "$NV"; then
     local d; d=$(lsblk -dpno NAME,MODEL | awk '/Instance Storage/{print $1}')
     if [ -z "$d" ]; then say "no instance storage: $NV is on the root disk"
@@ -80,9 +81,11 @@ postgres() {
   if ! [ -x "$PGBIN/postgres" ]; then
     apt-get install -y -q postgresql-common >/dev/null
     /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y >/dev/null
-    mkdir -p /etc/postgresql-common/createcluster.conf.d; echo "create_main_cluster = false" > /etc/postgresql-common/createcluster.conf.d/lab.conf
+    mkdir -p /etc/postgresql-common/createcluster.d; echo "create_main_cluster = false" > /etc/postgresql-common/createcluster.d/lab.conf
     apt-get install -y -q "postgresql-$PGMAJOR" "postgresql-server-dev-$PGMAJOR" libpq-dev >/dev/null
   fi
+  # (the package's own server would hold port 5432 on 127.0.0.1, and ours could then not listen on any IPv4 address)
+  [ ! -d "/etc/postgresql/$PGMAJOR/main" ] || pg_dropcluster --stop "$PGMAJOR" main
   mkdir -p "$NV"; [ -d "$NV/pg" ] || install -d -o postgres -g postgres -m 700 "$NV/pg"
 }
 
