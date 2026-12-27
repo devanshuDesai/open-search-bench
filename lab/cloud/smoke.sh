@@ -58,7 +58,6 @@ b() (
   "${ETCD_BIN:-/usr/local/bin/etcd}" --name e1 --data-dir "$LAB/etcd" --listen-client-urls http://127.0.0.20:15442 --advertise-client-urls http://127.0.0.20:15442 --listen-peer-urls http://127.0.0.20:15443 \
     --initial-advertise-peer-urls http://127.0.0.20:15443 --initial-cluster e1=http://127.0.0.20:15443 --log-level warn > "$LAB/etcd.log" 2>&1 9>&- & pid=$!
   sleep 2
-  export B_EVENTS=${B_EVENTS:-switchover kill9 reindex pitr}
   if $PY "$HERE/stage_b.py" setup; then
     $PY "$HERE/stage_b.py" soak & soak=$!
     # the loss of a machine, by the two commands that run.sh uses: here Patroni and Postgres of the primary die at once and come back later

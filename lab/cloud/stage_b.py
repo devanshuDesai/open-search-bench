@@ -469,6 +469,18 @@ def round_of(kind):
     return 1 + sum(r["kind"] == "event" and r["event"] == kind for r in Results("b").rows)
 
 
+def recovered(rows, t0, start, limit):
+    """Seconds from start to the first half minute at or under the limit, with answers and no errors, or None. An outage can begin some
+    seconds after its cause (a full drive): what was normal before the event's last gap or error is not a recovery."""
+    w = [r for r in rows if r["what"] == "window"]
+    after = max([start] + [r["to"] for r in rows if r["what"] == "gap" and r["from"] >= t0 - 1] + [r["t"] for r in w if r["errors"] and r["t"] >= t0])
+    tail, need = [r for r in w if r["t"] > after], round((30 if not LOCAL else 4) / WINDOW)
+    for i in range(len(tail) - need + 1):
+        if all(r["queries"] and r["p99_ms"] <= limit for r in tail[i:i + need]):
+            return max(0.0, tail[i]["t"] - tail[i]["seconds"] - start)
+    return None
+
+
 def judge(kind, before, t0, t1, detail, error=None, watch=True):
     """The event's line: started at t0, the last act ended at t1. The gap counts from t0; the time to a normal p99 from t0 for a failure, from t1 for work."""
     limit, start = lab.CRITERIA["b"]["p99_within"] * before, t0 if kind in lab.CRITERIA["b"]["unplanned"] else t1
@@ -478,14 +490,13 @@ def judge(kind, before, t0, t1, detail, error=None, watch=True):
             wait(healthy, 1800, "a healthy cluster after the event")
         except RuntimeError as e:
             error = error or str(e)
+        # (the queue of an outage takes time to drain: the next event must not start in it. No new window: the soak is over)
+        while recovered(windows(t0 - 0.5), t0, start, limit) is None and time.time() < start + lab.CRITERIA["b"]["p99_within_s"] and windows(time.time() - 4 * WINDOW - 5):
+            time.sleep(WINDOW)
     all_ = windows(t0 - 0.5)
     gap = max([g["gap_s"] for g in all_ if g["what"] == "gap" and g["from"] >= t0 - 1] or [0.0])
     w = [r for r in all_ if r["what"] == "window"]
-    tail, need, back = [r for r in w if r["t"] >= start], round((30 if not LOCAL else 4) / WINDOW), None
-    for i in range(len(tail) - need + 1):  # (half a minute at or under the limit, with answers and no errors)
-        if all(r["queries"] and r["p99_ms"] <= limit for r in tail[i:i + need]):
-            back = max(0.0, tail[i]["t"] - tail[i]["seconds"] - start)
-            break
+    back = recovered(all_, t0, start, limit)
     rows = rows_check(kind)
     ex = [r for r in Results("b").rows if r["kind"] == "exact" and r["at"] >= t0]
     R.emit("event", event=kind, round=round_of(kind), started=round(t0, 1), seconds=round(t1 - t0, 1), gap_s=round(gap, 2), p99_before_ms=round(before, 2), p99_worst_ms=max([r["p99_ms"] for r in w] or [0]),

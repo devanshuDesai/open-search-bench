@@ -15395,3 +15395,38 @@ The nine sums in the release's `SHA256SUMS` match the files. The library in each
 checks the sums of its packages.
 
 Not done here: the ARM packages did not run on this machine (the release's own job installed them on ARM, on Debian 12 and 13). The speed was not measured again, for the reason in P165.
+
+## P167. The cluster test's smoke stage passes on a real Fedora computer (2026-12-27)
+
+This is the first run of `lab/cloud/vm.sh` with KVM, on Fedora 41 with SELinux and btrfs (Ryzen 5 7600, 31 GB). One virtual machine had 8 threads and 12 GB; the software was pg_calipers 0.6.0 from the published package and Postgres 18.7
+from apt.postgresql.org. The stage is small: 98,000 rows or fewer, and times of seconds. It shows that the scripts work. **Its speeds are not results.**
+
+**The first try hung.** It found three faults in our scripts, none in pg_calipers:
+
+| Fault | Effect | Now |
+|---|---|---|
+| Ubuntu's package started its own server on 127.0.0.1:5432. The setting that forbids it was in a directory that the package does not read | Stage a could not connect | The right directory; a server that is there is removed |
+| When the lost node came back, `node.sh disk` mounted the drive a second time, over the directory of all three nodes | No node saw its data; Patroni waited without end | A local cluster leaves the drive alone |
+| A writer that could not settle its last commit stopped with a Python error, and the soak went on | The run said nothing | The soak fails and says why |
+
+**The second try passed:** 730 result lines, 0 with an error, a lost row or a wrong answer. 564 exact checks in stage b, 0 wrong.
+
+| Event (one each) | Longest search gap | Rows lost |
+|---|---|---|
+| Switchover | 1.4 s | 0 |
+| SIGKILL of the primary | 1.3 s | 0 |
+| REINDEX CONCURRENTLY | 0 s | 0 |
+| Restore to a point in time | 0 s | 0 |
+| Patroni and Postgres of the primary killed together | 18.5 s (the leader key lives 20 s) | 0 |
+| Full disk, 60 s | 57.3 s | 0 |
+
+`report.py` gives one `FAIL`: the gap at the full disk (the limit is 30 s). The three nodes of this stage share one drive, so all of them were full and none could take over. The event was not meant to run in this stage; the settings did
+not leave it out, and now they do. Stage b tests it with a drive for each node. In the first try the same event gave no gap, as the primary stayed up.
+
+**Two faults of the measure, seen in that event.** The report gave 1.5 s until the p99 was normal again. The true time is 73.5 s: the searches were still normal for 5 s after the drive was full, and the script took those for the
+recovery. The next event then took its normal p99 (4,036 ms) from the queue of the outage. The script now counts from the end of the last gap or error, and waits for the queue to drain before the next event.
+
+**A PANIC in Postgres, not in pg_calipers.** After the full disk, the startup process of both standbys stopped: `could not open file "pg_wal/00000004000000000000000F"`. A WAL record was cut in two at the end of a segment when the primary
+fell, and the standbys followed the new primary at that point. That is Postgres's own code, and pg_calipers has none in the startup process. Patroni started both standbys again within 2 s, and the later checks found no lost row.
+
+Not run: stage b at full length, stage a at 2M and 10M rows, and stage c with real files.
