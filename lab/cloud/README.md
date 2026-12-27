@@ -3,7 +3,7 @@
 This directory holds a test plan and its scripts. You supply the machines. The scripts load the data, run the load, cause failures, and
 judge the results against criteria that were fixed before the run.
 
-The subject is [pg_calipers](https://github.com/devanshuDesai/pg_proven) 0.5.0, a vector index for Postgres 17 and 18 (named pg_proven up
+The subject is [pg_calipers](https://github.com/devanshuDesai/pg_calipers) 0.5.0, a vector index for Postgres 17 and 18 (named pg_proven up
 to 0.4.0). The tests use Postgres 18 and the released packages, with checksums.
 
 **State on 2026-12-24: no way has run in full, and nothing here has run on real AWS or on Fedora.** See "What has run, and what has not".

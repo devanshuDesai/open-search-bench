@@ -1531,8 +1531,8 @@ the other engines was stopped three times by the guard while other work grew the
 ## P27. proven and pg_proven move to their own repositories (2026-12-02)
 
 The kernel (`engine/`) and its lab (`lab/vec/kernel/`) are now
-[devanshuDesai/proven](https://github.com/devanshuDesai/proven) (`lab/` there), and the Postgres
-extension (`engine/pg/`) is [devanshuDesai/pg_proven](https://github.com/devanshuDesai/pg_proven),
+[devanshuDesai/calipers](https://github.com/devanshuDesai/calipers) (`lab/` there), and the Postgres
+extension (`engine/pg/`) is [devanshuDesai/pg_calipers](https://github.com/devanshuDesai/pg_calipers),
 which takes the kernel as a Git dependency pinned to a revision. Both public, both with their
 files' history (git filter-repo). This repository keeps the benchmarks against other indexes, the
 datasets' preparation, the research and the cloud setup, which now clones both at pinned commits.
@@ -14036,7 +14036,7 @@ engine), and this entry with the log rows.
 floats (1.5 MB) read once a search, for every exact search and every approximate search at 1,024 dimensions
 or fewer. A copy in 16-bit integers is half the bytes. The user asked for it as an experiment on separate
 branches, and to watch for regressions in other metrics. Branches: `claude/int16-basis-experiment` in
-devanshuDesai/proven (from `54c43ec`) and in devanshuDesai/pg_proven (from `c2bc9ce`). Nothing of it is in the
+devanshuDesai/calipers (from `54c43ec`) and in devanshuDesai/pg_calipers (from `c2bc9ce`). Nothing of it is in the
 session branches.
 
 **The copy and its proof.** Each row of the basis gets one f32 scale, s = next_up(max |B_i| / 32767), and
@@ -14178,8 +14178,8 @@ throughput at 8 to 64 clients on this host. With private copies it loses 5% to 1
 next step, if wanted, is the cache-file version above; until then the experiment stays off the session
 branches.
 
-**Commits.** proven `7c424ab` and `a33dc3a` on `claude/int16-basis-experiment` (draft PR devanshuDesai/proven#3);
-pg_proven `7ad3cbb` on `claude/int16-basis-experiment` (draft PR devanshuDesai/pg_proven#3). The session branches
+**Commits.** proven `7c424ab` and `a33dc3a` on `claude/int16-basis-experiment` (draft PR devanshuDesai/calipers#3);
+pg_proven `7ad3cbb` on `claude/int16-basis-experiment` (draft PR devanshuDesai/pg_calipers#3). The session branches
 are unchanged, and the session library (9e0845da) is installed again. Scripts in the session's scratch space:
 abi16.py (blocks), abi16p.py (paired), abi16t.py and abi16s.py (pgbench); their rows are in log.tsv
 (`int16_*`).
@@ -14335,8 +14335,8 @@ second, and the copy won all 8 of those pairs. It costs a new format (REINDEX to
 memory a backend for each 768-dimension index, and possibly a few percent on exact searches of every list. It
 stays on the experiment branches; whether to merge it is the user's decision.
 
-**Commits.** proven `303a74c` on `claude/int16-basis-experiment` (draft PR devanshuDesai/proven#3); pg_proven
-`2c693d0` on `claude/int16-basis-experiment` (draft PR devanshuDesai/pg_proven#3). The session branches are
+**Commits.** proven `303a74c` on `claude/int16-basis-experiment` (draft PR devanshuDesai/calipers#3); pg_proven
+`2c693d0` on `claude/int16-basis-experiment` (draft PR devanshuDesai/pg_calipers#3). The session branches are
 unchanged. Scripts in the session's scratch space: abi16p.py (paired), abi16c.py (pgbench), abi16f.py (first
 search), abi16.py (blocks and answers), pf146.sh (REINDEX and runs), rs146.sh (going back). Rows in log.tsv:
 `int16_block`, `int16_check`, `int16_paired`, `int16_clients3`, `int16_first` and `int16_reindex` with
@@ -15356,3 +15356,27 @@ The writers changed 2,174,500 rows, about 150 a second, and the table grew from 
 (20.9 s and 49.4 s). There was one cache file on each node and no invalid index at the end. Of the 117 checks at target 0.95, 13 on the primary and 12 on the standby were below 0.95 (lowest 0.88; 10 queries a check).
 
 Limits: one machine with 4 cores, four hours, not days. The standby's files were in memory, so its times are not those of a disk.
+
+## P165. pg_calipers 0.6.0: the marks on disk have the new name (2026-12-27)
+
+The repositories are now `calipers` and `pg_calipers`. The marks in index pages and cache files still had the old name; they now have the new one (pg_calipers 867a9cb, calipers b37bc09). PROVEN10
+is CALIPR10, and PGPROVN4 is PGCALIP4. The numbers stay. The entries before this one keep the old marks.
+
+This breaks the format. An index of 0.5.0 must be built again, and there is no update script. The code that read older formats is gone: the segments 06 and 07, short metapages, and filter columns without sums.
+
+| Check | Result |
+|---|---|
+| Bytes of 18 kernel builds, old against new (4,000 rows; 64, 192 and 768 dimensions; six sets of options) | the same but for the marks and the header's checksum, which covers the mark |
+| Exact searches of those builds | the same rows and bounds |
+| The whole `tests/once.py`, Postgres 18.7 | 187 tests, 362 checks pass, 0 fail |
+| The whole `tests/once.py`, Postgres 17 | 187 tests, 361 checks pass, 0 fail; X68 skipped (a hook that only 18 has) |
+| `sql/check.sql`, Postgres 18.7 | ends, no false line |
+| An index of the published 0.5.0 under 0.6.0 (once.py V14; Postgres 17 and 18) | a search by distance and an insert give an ERROR that says to REINDEX; other reads work; REINDEX makes the index sound |
+
+`check.sql` first stopped with "different segments". That was the check's own fault: it still looked for the old mark at the end of a file.
+
+The first whole run on Postgres 17 failed one check, T10, and the fault was real. A server that preloads the library goes on with the old one until it restarts. Postgres 17 does not tell a library's
+version, so the migration tool took a running 0.5.0 for 0.6.0, and built an index that 0.6.0 refuses after the restart (an ERROR, not wrong rows). The read-only setting `calipers.version` now tells the
+version that runs, on both Postgres versions, and the tool stops if it is older than the catalog's. The results above are from the build with this fix.
+
+As the bytes and the search code are the same, the speed was not measured again.

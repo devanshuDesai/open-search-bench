@@ -68,9 +68,9 @@ experimental index this benchmark exists to evaluate.
 
 ## Vector search
 
-The same method, pointed at embeddings: [`calipers`](https://github.com/devanshuDesai/proven) is a
+The same method, pointed at embeddings: [`calipers`](https://github.com/devanshuDesai/calipers) is a
 nearest-neighbour kernel whose results come with bounds, and
-[`pg_calipers`](https://github.com/devanshuDesai/pg_proven) hosts it in Postgres as an index for
+[`pg_calipers`](https://github.com/devanshuDesai/pg_calipers) hosts it in Postgres as an index for
 pgvector columns that returns exactly what a sequential scan would. (They were named `proven` and pg_proven until
 December 2026.) Both live in their own
 repositories; `lab/vec/` here prepares the datasets (exact ground truth first) and runs them
