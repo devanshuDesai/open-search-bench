@@ -15380,3 +15380,18 @@ version, so the migration tool took a running 0.5.0 for 0.6.0, and built an inde
 version that runs, on both Postgres versions, and the tool stops if it is older than the catalog's. The results above are from the build with this fix.
 
 As the bytes and the search code are the same, the speed was not measured again.
+
+## P166. The published pg_calipers 0.6.0 packages pass every test (2026-12-27)
+
+The release v0.6.0 is commit 80088c0. Its files are the same as those of the commit that P165 tested. But the packages are other builds (optimized across all crates at link time), so they got a whole run of their own. The libraries begin
+with SHA-256 8c91a9e6 (Postgres 18) and 045eec73 (Postgres 17).
+
+| Check on the published x86-64 packages | Postgres 18.7 | Postgres 17.12 |
+|---|---|---|
+| The whole `tests/once.py`: 187 tests | 362 checks pass, 0 fail | 361 checks pass, 0 fail; X68 skipped (a hook that only 18 has) |
+| `sql/check.sql` | ends, no false line | ends, no false line |
+
+The nine sums in the release's `SHA256SUMS` match the files. The library in each x86-64 Debian package equals the one in the tar file, and the migration tool equals the one at the tag. `lab/cloud` now installs 0.6.0 and
+checks the sums of its packages.
+
+Not done here: the ARM packages did not run on this machine (the release's own job installed them on ARM, on Debian 12 and 13). The speed was not measured again, for the reason in P165.
