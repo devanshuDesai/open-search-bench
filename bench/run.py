@@ -106,10 +106,10 @@ def run_workload(engine, mode, kind, qs, warmup, clients=1, docs=None):
             raise  # unsupported, not an error (also when there is no warmup to find it)
         except Exception as e:  # timeouts, engine errors: count them, keep going
             return None, repr(e)[:200]
-        return (time.perf_counter_ns() - t0) / 1e6, correctness(mode, q, got, docs)
+        return (time.perf_counter_ns() - t0) / 1e6, got
 
     # Threads only add throughput for engines that release the GIL while searching.
-    t0 = time.perf_counter()
+    cpu, t0 = time.process_time(), time.perf_counter()
     try:
         if pool:
             res = list(pool.map(timed, qs))
@@ -118,8 +118,10 @@ def run_workload(engine, mode, kind, qs, warmup, clients=1, docs=None):
     except NotImplementedError as e:
         return {"status": "unsupported", "note": str(e)}
     wall = time.perf_counter() - t0
-    done = [(ms, ok) for ms, ok in res if ms is not None]
-    errors = [ok for ms, ok in res if ms is None]
+    cpu = time.process_time() - cpu
+    # checked after the clock stops: a phrase's check reads documents
+    done = [(ms, correctness(mode, q, got, docs)) for q, (ms, got) in zip(qs, res) if ms is not None]
+    errors = [note for ms, note in res if ms is None]
     if not done:
         return {"status": "error", "errors": len(errors), "note": errors[-1]}
     a = np.array([ms for ms, _ in done])
@@ -130,6 +132,8 @@ def run_workload(engine, mode, kind, qs, warmup, clients=1, docs=None):
         "errors": len(errors),
         "clients": clients,
         "qps": len(done) / wall,
+        # this process's CPU seconds a second: near 1 (the GIL), a server's engine was not the limit
+        "client_cpu": cpu / wall,
         "p50_ms": float(np.percentile(a, 50)),
         "p95_ms": float(np.percentile(a, 95)),
         "p99_ms": float(np.percentile(a, 99)),
@@ -145,6 +149,12 @@ def churn(engine, name, fraction):
     return engine.churn(fraction)
 
 
+def order(names, n):
+    """The engines in round `n`: each round starts one further on, so none always runs first or last."""
+    n %= len(names)
+    return names[n:] + names[:n]
+
+
 def run(args):
     docs = corpus.load(args.dataset)
     qs = [json.loads(line) for line in open(corpus.DATA / args.dataset / "queries.jsonl")]
@@ -153,6 +163,7 @@ def run(args):
     out = RESULTS / f"{stamp}-{args.dataset}.jsonl"
     env = {"machine": platform.platform(), "python": platform.python_version(), "docs": len(docs)}
     rows = []
+    built = {}
     for name in args.engines.split(","):
         workdir = INDEXES / args.dataset / name
         shutil.rmtree(workdir, ignore_errors=True)
@@ -160,22 +171,32 @@ def run(args):
         e = engines.get(name)
         print(f"[{name}] building index on {len(docs):,} docs ...", flush=True)
         build_s = e.build(docs, workdir)
-        base = {"engine": name, "version": e.version(), "dataset": args.dataset, **env}
+        built[name] = e, {"engine": name, "version": e.version(), "dataset": args.dataset, **env}
         size = e.size_bytes()
-        rows.append({**base, "workload": "build", "build_s": build_s, "size_mb": size and size / 2**20})
-        if args.churn:
-            print(f"[{name}] updating {args.churn:.0%} of the rows, then VACUUM ...", flush=True)
-            took, size = churn(e, name, args.churn), e.size_bytes()
-            base["churn"] = args.churn
-            rows.append({**base, "workload": "churn", "build_s": took, "size_mb": size and size / 2**20})
-            print(f"  churn took {took:.1f} s; the index is now {size / 2**20:.1f} MB", flush=True)
-        for clients in map(int, str(args.clients).split(",")):
-            for mode in ("top10", "count"):
-                for kind in ("or", "and", "phrase"):
-                    subset = [q for q in qs if q["kind"] == kind]
-                    r = run_workload(e, mode, kind, subset, args.warmup, clients, docs)
-                    rows.append({**base, "workload": f"{mode}:{kind}", **r})
-                    print(f"  c={clients} {mode}:{kind:<6} {_fmt(r)}", flush=True)
+        rows.append({**built[name][1], "workload": "build", "build_s": build_s, "size_mb": size and size / 2**20})
+    for fraction in map(float, str(args.churn).split(",")):
+        if fraction:
+            for name, (e, base) in built.items():
+                print(f"[{name}] updating {fraction:.0%} of the rows, then VACUUM ...", flush=True)
+                took, size = churn(e, name, fraction), e.size_bytes()
+                base["churn"] = fraction
+                rows.append({**base, "workload": "churn", "build_s": took, "size_mb": size and size / 2**20})
+                print(f"  churn took {took:.1f} s; the index is now {size / 2**20:.1f} MB", flush=True)
+        for n in range(args.rounds):
+            for name in order(list(built), n):
+                e, base = built[name]
+                print(f"[{name}] round {n + 1} of {args.rounds}", flush=True)
+                for clients in map(int, str(args.clients).split(",")):
+                    for mode in ("top10", "count"):
+                        for kind in ("or", "and", "phrase"):
+                            subset = [q for q in qs if q["kind"] == kind]
+                            r = run_workload(e, mode, kind, subset, args.warmup, clients, docs)
+                            rows.append({**base, "workload": f"{mode}:{kind}", "round": n + 1, **r})
+                            print(f"  c={clients} {mode}:{kind:<6} {_fmt(r)}", flush=True)
+                with open(out, "w") as f:  # each round, so that a run that stops keeps what it measured
+                    for r in rows:
+                        f.write(json.dumps(r) + "\n")
+    for e, _ in built.values():
         e.close()
     with open(out, "w") as f:
         for r in rows:
@@ -199,18 +220,23 @@ def report(rows):
         if r["workload"] in ("build", "churn"):
             size = "n/a" if r["size_mb"] is None else f"{r['size_mb']:.1f}"
             lines.append(f"| {r['engine']} | {r['workload']} | {r['build_s']:.1f} | {size} | {r['version']} |")
-    lines += ["", "| engine | clients | workload | qps | p50 ms | p99 ms | correct |", "|---|---:|---|---:|---:|---:|---:|"]
+    lines += ["", "| engine | churn | clients | workload | rounds | qps (range) | p50 ms | p99 ms | correct | client CPU |", "|---|---:|---:|---|---:|---:|---:|---:|---:|---:|"]
+    groups = {}
     for r in rows:
-        if r["workload"] in ("build", "churn"):
+        if r["workload"] not in ("build", "churn"):
+            groups.setdefault((r["engine"], r.get("churn", 0), r.get("clients", ""), r["workload"]), []).append(r)
+    for (engine, share, clients, workload), rs in groups.items():
+        ok = [r for r in rs if r["status"] in ("ok", "failed")]
+        if not ok:
+            lines.append(f"| {engine} | {share:g} | {clients} | {workload} | {len(rs)} | {rs[0]['status']} | | | | |")
             continue
-        if r["status"] in ("ok", "failed"):
-            mark = f" (FAILED: {r['errors']} errors)" if r["status"] == "failed" else ""
-            lines.append(
-                f"| {r['engine']} | {r['clients']} | {r['workload']} | {r['qps']:.1f}{mark} | {r['p50_ms']:.2f} | "
-                f"{r['p99_ms']:.2f} | {r['correct']:.3f} |"
-            )
-        else:
-            lines.append(f"| {r['engine']} | | {r['workload']} | {r['status']} | | | |")
+        lost, qps = sum(r["errors"] for r in rs if "errors" in r), [r["qps"] for r in ok]
+        mid = {k: np.median([r[k] for r in ok]) for k in ("qps", "p50_ms", "p99_ms", "client_cpu")}
+        mark = f" (FAILED: {lost} errors)" if lost else ""
+        lines.append(
+            f"| {engine} | {share:g} | {clients} | {workload} | {len(ok)} | {mid['qps']:.1f} ({min(qps):.1f}-{max(qps):.1f}){mark} | "
+            f"{mid['p50_ms']:.2f} | {mid['p99_ms']:.2f} | {min(r['correct'] for r in ok):.3f} | {mid['client_cpu']:.2f} |"
+        )
     return "\n".join(lines)
 
 
@@ -231,7 +257,8 @@ def main():
     r.add_argument("--engines", default="tantivy,duckdb,lance")
     r.add_argument("--warmup", type=int, default=1, help="untimed passes over each workload first")
     r.add_argument("--clients", default="1", help="concurrent client threads; a list such as 1,8 runs each")
-    r.add_argument("--churn", type=float, default=0.0, help="update this share of the rows, then VACUUM, before timing (Postgres engines), e.g. 0.1")
+    r.add_argument("--churn", default="0", help="update this share of the rows, then VACUUM, before timing (Postgres engines), e.g. 0.1; 0,0.1 times the table as loaded, then after the update")
+    r.add_argument("--rounds", type=int, default=1, help="time every engine this many times in turn, over the same indexes")
     r.set_defaults(func=run)
     args = ap.parse_args()
     args.func(args)
