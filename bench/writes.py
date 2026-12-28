@@ -35,25 +35,27 @@ slowest write transaction overlapping it, the flusher's own or one held behind i
 a ninth client: its `index_info` opens the index's view once a second, so it maps every new segment
 and sweeps once a minute (and would build a cache file a publisher failed to write).
 
-    uv run python -m bench.writes --pg-search-docker --commit <ours, short> [--ours-setting NAME=VALUE ...] \\
-        [--minutes 30] [--writers 8] [--rate 200] [--readers 8] [--rows 500000] [--index-options ...] [--out PATH]
+    [BENCH_DOCKER=podman] [BENCH_LOCK_DIR=...] uv run python -m bench.writes --pg-search-docker --commit <ours, short> \\
+        [--server-setting NAME=VALUE ...] [--rounds 3] [--minutes 10] [--writers 8] [--rate 200] [--readers 8] [--rows 500000] [--out PATH]
 
-`--pg-search-docker` (lead decisions 22 and 25, for D6) runs the same benchmark on pg_search beside
-ours, as `bench.wave --pg-search-docker` runs the wave's workloads: Docker and the image (ParadeDB's,
-with ours built in at `--commit`, its label checked) are checked before the bench lock; Docker's
-start, the image's build and its base's pull are the user's. Under the lock, with the shared server
-stopped, one container (`competitors.Container`: `wave.SERVER`'s settings less its port) holds two
-databases: `ours`, our table and index (`--index-options`, `--ours-setting` as the database's
-settings), and `theirs`, a copy of it made before either runs (`CREATE DATABASE ... TEMPLATE ours`:
-the same rows and heap) with pg_bitbm25 dropped and pg_search's index built as the README's
-benchmark builds it (`engines.postgres.pg_search_index`). The same phases run on each, ours first;
-ours' database is dropped before pg_search's run, so its leftover VACUUMs don't load it. Writers run
-the same statements on both. Readers run `reader_sql`'s statement: pg_search's exact counterpart of
-ours as `competitors.translate` makes it, or none, the queries then reading "not supported: <why>".
-pg_search's sampler reads what it shows (`paradedb.index_info`: its visible segments, each one's live
-and deleted documents); it has no pending list, generation or merge threshold, so the flush and
-at-flush figures and the debt trigger read None (not observed). No answers are checked on either
-engine: the rows change under the queries.
+`--pg-search-docker` compares pg_search with ours: `SIDES`, two of each engine, `--rounds` times in
+rotating order, in one container (`competitors.Container`). The container command and the image
+(ParadeDB's, with ours built in at `--commit`, its label checked) are checked before the bench lock;
+starting Docker, building the image and pulling its base are the user's. The server runs at the
+settings ParadeDB's image picks for the machine unless `--server-setting` gives others, always with
+fsync and synchronous_commit on. The table is loaded once, without a text index, and vacuumed until
+its pages are all-visible (`_settle`); each side of each round starts from a copy of that database
+(`CREATE DATABASE ... TEMPLATE`), builds its index, vacuums again and runs `measure`'s two phases.
+Writers run the same statements on every side. Readers run `reader_sql`'s statement: pg_search's
+exact counterpart of ours as `competitors.translate` makes it. pg_search's sampler reads what it
+shows (`paradedb.index_info`: its visible segments, each one's live and deleted documents); it has
+no pending list, generation or merge threshold, so the flush and at-flush figures and the debt
+trigger read None (not observed).
+
+After the writers stop, `_finish` commits what a side had left to write, untimed, so all sides end
+with the same rows; then every query text's count by the index must equal a sequential scan's and
+the other sides' (`_counts`). `compare` holds the rules of the summary, which is written last. A
+failed statement or an unequal count ends the run there, with exit code 1.
 """
 
 import argparse
@@ -66,9 +68,11 @@ import multiprocessing
 import queue
 import random
 import re
+import statistics
 import sys
 import threading
 import time
+import traceback
 from dataclasses import dataclass
 from typing import NamedTuple
 
@@ -234,20 +238,44 @@ def bitbm25_index(table: str, index_options: str = "") -> str:
     return f"CREATE INDEX {table}_idx ON {table} USING bitbm25 (body) WITH (tokenizer = 'whitespace'{index_options})"
 
 
-def setup(dsn: str, table: str, rows: int, seed: int, index_options: str = "") -> float:
-    """A fresh table of `rows` synthetic documents (ids 0..rows-1) and its bitbm25 index
-    (`bitbm25_index`); returns the index's build seconds."""
+def _load(c, table: str, rows: int, seed: int) -> None:
+    """A fresh table of `rows` synthetic documents (ids 0..rows-1), without a text index."""
     from . import corpus
 
+    c.execute(f"DROP TABLE IF EXISTS {table}")
+    c.execute(f"CREATE TABLE {table} (id bigint PRIMARY KEY, body text)")
+    for k, at in enumerate(range(0, rows, CHUNK)):
+        docs = corpus.synthetic(min(CHUNK, rows - at), seed=seed * 1000 + k)
+        with c.cursor().copy(f"COPY {table} (id, body) FROM STDIN") as cp:
+            for i, d in enumerate(docs):
+                cp.write_row((at + i, d))
+
+
+def _settle(c, table: str, quiet_s: float = 10, patience_s: float = 900) -> None:
+    """Vacuums until at least 99% of the table's pages are all-visible, or fails. VACUUM keeps every
+    row version that another session's snapshot may see, and pg_search's background merge can hold
+    one: its searches would then be timed on a table that was never vacuumed."""
+    others = ("SELECT count(*) FROM pg_stat_activity WHERE backend_xmin IS NOT NULL AND pid <> pg_backend_pid() "
+              "AND (datname = current_database() OR datname IS NULL)")
+    visible = "SELECT relallvisible::float / greatest(relpages, 1) FROM pg_class WHERE oid = %s::regclass"
+    end = time.monotonic() + patience_s
+    c.execute(f"VACUUM ANALYZE {table}")
+    while (share := c.execute(visible, [table]).fetchone()[0]) < 0.99:
+        quiet = time.monotonic()
+        while time.monotonic() - quiet < quiet_s:
+            if time.monotonic() > end:
+                raise RuntimeError(f"{table}: only {share:.0%} of the pages are all-visible after {patience_s} s")
+            if c.execute(others).fetchone()[0]:
+                quiet = time.monotonic()
+            time.sleep(0.25)
+        c.execute(f"VACUUM ANALYZE {table}")
+
+
+def setup(dsn: str, table: str, rows: int, seed: int, index_options: str = "") -> float:
+    """`_load`'s table and its bitbm25 index (`bitbm25_index`); returns the index's build seconds."""
     with _connect(dsn) as c:
         c.execute("CREATE EXTENSION IF NOT EXISTS pg_bitbm25")
-        c.execute(f"DROP TABLE IF EXISTS {table}")
-        c.execute(f"CREATE TABLE {table} (id bigint PRIMARY KEY, body text)")
-        for k, at in enumerate(range(0, rows, CHUNK)):
-            docs = corpus.synthetic(min(CHUNK, rows - at), seed=seed * 1000 + k)
-            with c.cursor().copy(f"COPY {table} (id, body) FROM STDIN") as cp:
-                for i, d in enumerate(docs):
-                    cp.write_row((at + i, d))
+        _load(c, table, rows, seed)
         t = time.perf_counter()
         c.execute(bitbm25_index(table, index_options))
         built = time.perf_counter() - t
@@ -2143,79 +2171,192 @@ def _log_since(path: str | None, at: int) -> str:
 # ---- --pg-search-docker: pg_search beside ours in one container (lead decisions 22 and 25, D6) ----
 
 SETTING = re.compile(r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)?")
+PARADEDB = "pg_search-0.28.4"  # competitors.ENGINES'
 
 
 def _lit(v: str) -> str:
     return "'" + v.replace("'", "''") + "'"
 
 
-def _index_pg_search(c, table: str) -> float:
-    """`theirs`' index, on its copy of our table: ours dropped with pg_bitbm25, pg_search's built as
-    the README's benchmark builds it (`engines.postgres.pg_search_index`, the `paradedb` engine's).
-    Returns the build's seconds."""
-    from .engines import postgres
-
-    c.execute("DROP EXTENSION pg_bitbm25 CASCADE")
-    c.execute("CREATE EXTENSION IF NOT EXISTS pg_search")
-    t = time.perf_counter()
-    c.execute(postgres.pg_search_index(table, f"{table}_idx"))
-    built = time.perf_counter() - t
-    c.execute(f"VACUUM ANALYZE {table}")
-    return built
+def _save(path: str | None, out: dict) -> str:
+    text = json.dumps(out, indent=2, default=str)
+    if path:
+        with open(path, "w") as f:
+            f.write(text + "\n")
+    return text
 
 
-def pg_search_docker(a, settings: dict, run) -> dict:
-    """Ours, then pg_search, in one container of ParadeDB's image with ours built in (`a.commit`):
-    `ours` set up as the native run sets up (its database settings `settings`), `theirs` a TEMPLATE
-    copy of it with pg_search's index; `measure` on each, ours' database dropped before pg_search's
-    run. The container is removed whatever happens."""
+@dataclass(frozen=True)
+class Side:
+    """One of the comparison's sides: an engine, its index's options and its database's settings."""
+
+    name: str
+    engine: str
+    index_options: str = ""
+    settings: dict = dataclasses.field(default_factory=dict)
+
+    def index(self, table: str) -> str:
+        from .engines import postgres
+
+        return bitbm25_index(table, self.index_options) if self.engine == "bitbm25" else postgres.paradedb_index(table, f"{table}_idx")
+
+
+SIDES = (
+    Side("pg_bitbm25, defaults", "bitbm25"),
+    Side("pg_bitbm25, pending_analyzed and pending reuse", "bitbm25", ", pending_analyzed = on", {"bitbm25.enable_pending_reuse": "on"}),
+    Side("ParadeDB, the image's parallel workers", "pg_search"),
+    Side("ParadeDB, no parallel workers", "pg_search", settings={"max_parallel_workers_per_gather": "0"}),
+)
+ROUNDS = 3  # fewer give no verdict
+KEPT_UP = 0.95  # of the rows a second asked for
+NO_DIFFERENCE = "no measurable difference"
+# the figures compared, 1 where more is better and -1 where less is
+SEARCHES = {"reference_qps": 1, "reference_query_p50_ms": -1, "reference_query_p99_ms": -1, "query_qps": 1, "query_p50_ms": -1, "query_p99_ms": -1}
+INSERTS = {"insert_p50_ms": -1, "insert_p99_ms": -1, "insert_max_ms": -1}
+
+
+def _verdict(a: list, b: list, better: int) -> str:
+    """`a` against `b`, a value a round each: faster or slower only if every round says so."""
+    n = min(len(a), len(b))
+    if n < ROUNDS:
+        return f"not judged: {n} of {ROUNDS} rounds"
+    if None in (*a, *b):
+        return "not measured"
+    signs = {better * ((x > y) - (x < y)) for x, y in zip(a, b)}
+    return "faster" if signs == {1} else "slower" if signs == {-1} else NO_DIFFERENCE
+
+
+def _problems(rounds: list[dict]) -> list[str]:
+    """What stops the comparison: failed statements, and counts that differ from the sequential
+    scan's or from another side's (every side ends with the same rows)."""
+    out, first = [], None
+    for n, got in enumerate(rounds, 1):
+        for name, g in got.items():
+            at = f"round {n}, {name}"
+            if "failed" in g:
+                out.append(f"{at}: {g['failed']}")
+                continue
+            index, scan = g["counts"]["index"], g["counts"]["scan"]
+            first = first or (at, scan)
+            for what, want in (("a sequential scan", scan), (first[0], first[1])):
+                bad = [k for k, (x, y) in enumerate(zip(index, want, strict=True)) if x != y]
+                if bad:
+                    out.append(f"{at}: {len(bad)} of {len(index)} counts differ from {what}'s; query text {bad[0]}: {index[bad[0]]}, not {want[bad[0]]}")
+                    break
+    return out
+
+
+def compare(rounds: list[dict]) -> dict:
+    """The run's summary, by rules fixed before any result: every side's figures, one a round; and
+    the headline, our better side against pg_search's, or what stops the comparison. A side below
+    KEPT_UP in any round didn't keep up, and its searches aren't compared. An engine's better side
+    is the one with more searches a second with writers (the rounds' median) of those that kept up;
+    if none did, the one that wrote more rows a second."""
+    sides = {}
+    for side in SIDES:
+        all_runs = [got[side.name] for got in rounds if side.name in got]
+        runs = [g for g in all_runs if "failed" not in g]
+        row = {"engine": side.engine, "index_options": side.index_options, "settings": side.settings, "failed_statements": len(all_runs) - len(runs),
+               "kept_up": all(g["insert_rows_per_s"] >= KEPT_UP * g["offered_rows_per_s"] for g in runs) if runs else None,
+               **{k: [g[k] for g in runs] for k in (*SEARCHES, *INSERTS, "insert_rows_per_s", "offered_rows_per_s", "index_bytes")}}
+        row["searches with writers, against alone"] = (
+            {k: _verdict(row[f"query_{k}{u}"], row[f"reference_{q}{k}{u}"], better) for k, q, u, better in
+             (("qps", "", "", 1), ("p50", "query_", "_ms", -1), ("p99", "query_", "_ms", -1))}
+            if row["kept_up"] else "not compared: " + ("the side didn't keep up with the rows asked for" if runs else "no finished round"))
+        sides[side.name] = row
+    problems = _problems(rounds)
+    if problems:
+        return {"sides": sides, "stopped": problems}
+
+    def best(engine: str) -> str | None:
+        ran = [n for n, row in sides.items() if row["engine"] == engine and row["query_qps"]]
+        kept = [n for n in ran if sides[n]["kept_up"]]
+        return max(kept or ran, key=lambda n: statistics.median(sides[n]["query_qps" if kept else "insert_rows_per_s"]), default=None)
+
+    ours, theirs = best("bitbm25"), best("pg_search")
+    if not ours or not theirs:
+        return {"sides": sides, "headline": "not judged: an engine has not run yet"}
+    behind = [n for n in (ours, theirs) if not sides[n]["kept_up"]]
+    figures = {k: {"ours": sides[ours][k], "theirs": sides[theirs][k], "ours is": _verdict(sides[ours][k], sides[theirs][k], better)}
+               for k, better in {**({} if behind else SEARCHES), **INSERTS}.items()}
+    return {"sides": sides, "headline": {"ours": ours, "theirs": theirs, "searches": f"not compared: {', '.join(behind)} didn't keep up" if behind else "compared",
+                                         "figures": figures}}
+
+
+def _side(c, side: Side, table: str, kw: dict) -> dict:
+    """One side's run on a fresh copy of the loaded table: its index and settings, then `measure`."""
+    with _connect(c.dsn("bench")) as admin:
+        admin.execute("DROP DATABASE IF EXISTS side WITH (FORCE)")
+        admin.execute("CREATE DATABASE side TEMPLATE loaded")
+        for name, value in side.settings.items():
+            admin.execute(f"ALTER DATABASE side SET {name} = {_lit(value)}")
+    with _connect(c.dsn("side")) as con:
+        con.execute(f"CREATE EXTENSION IF NOT EXISTS {'pg_bitbm25' if side.engine == 'bitbm25' else 'pg_search'}")
+        t = time.perf_counter()
+        con.execute(side.index(table))
+        built = time.perf_counter() - t
+        _settle(con, table)
+        con.execute("CHECKPOINT")
+        held = {"extensions": dict(con.execute("SELECT extname, extversion FROM pg_extension").fetchall()),
+                "server_settings": dict(con.execute("SELECT name, current_setting(name) FROM pg_settings WHERE source <> 'default'").fetchall())}
+    reader = reader_sql(side.engine, table, queries(seed=kw["seed"]))
+    got = measure(c.dsn("side"), side.engine, reader, table, built, **kw, index_options=side.index_options)
+    return {**got, "reader": reader[0] or reader[1], "index": side.index(table), **held}
+
+
+def pg_search_docker(a, settings: list[str], run) -> dict:
+    """SIDES in one container of ParadeDB's image with ours built in (`a.commit`), `a.rounds` times,
+    each round starting one side later. The first failure or unequal count ends the run. What there
+    is goes to `a.out` after every side; the container is removed whatever happens."""
     from . import competitors
-    from .engines import postgres
 
-    table, seed = "writes_docs", 0
-    kw = {"minutes": a.minutes, "writers": a.writers, "rate": a.rate, "readers": a.readers, "rows": a.rows, "batch": a.batch, "churn": a.churn,
-          "seed": seed, "index_options": a.index_options}
-    qs = queries(seed=seed)
-    c = competitors.Container(competitors.ENGINES["pg_search"], a.commit, run)
-    out = {"mode": "--pg-search-docker: ours, then pg_search, in one container", "image": c.image, "commit": a.commit,
-           "server": " ".join(f"-c {x}" for x in competitors.settings()), "index_state": INDEX_STATE}
+    table = "writes_docs"
+    kw = {"minutes": a.minutes, "writers": a.writers, "rate": a.rate, "readers": a.readers, "rows": a.rows, "batch": a.batch, "churn": a.churn, "seed": a.seed}
+    c = competitors.Container(competitors.ENGINES[PARADEDB], a.commit, run, settings=[*settings, "fsync=on", "synchronous_commit=on"])
+    rounds: list[dict] = []
+    out = {"mode": "--pg-search-docker", "image": c.image, "commit": a.commit, "server": " ".join(f"-c {x}" for x in c.settings),
+           "index_state": INDEX_STATE, "rounds": rounds, "summary": {}}
     c.up()
     try:
         c.ready()
         with _connect(c.dsn("bench")) as admin:
-            admin.execute("DROP DATABASE IF EXISTS theirs WITH (FORCE)")
-            admin.execute("DROP DATABASE IF EXISTS ours WITH (FORCE)")
-            admin.execute("CREATE DATABASE ours TEMPLATE template0")
-            for name, value in settings.items():
-                admin.execute(f"ALTER DATABASE ours SET {name} = {_lit(value)}")
-        built = setup(c.dsn("ours"), table, a.rows, seed, a.index_options)
-        with _connect(c.dsn("bench")) as admin:  # the same rows and heap: a copy, made before either runs
-            admin.execute("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = 'ours' AND pid <> pg_backend_pid()")
-            admin.execute("CREATE DATABASE theirs TEMPLATE ours")
-        with _connect(c.dsn("theirs")) as con:
-            theirs_built = _index_pg_search(con, table)
-        for engine, db, built_s, ddl in (("bitbm25", "ours", built, bitbm25_index(table, a.index_options)),
-                                         ("pg_search", "theirs", theirs_built, postgres.pg_search_index(table, f"{table}_idx"))):
-            reader = reader_sql(engine, table, qs)
-            got = measure(c.dsn(db), engine, reader, table, built_s, **kw)
-            out["ours" if db == "ours" else engine] = {**got, "reader": reader[0] or reader[1], "index": ddl,
-                                                       **({"database_settings": settings} if db == "ours" else {})}
-            if db == "ours":  # its leftover autovacuum would run beside pg_search's phases
-                with _connect(c.dsn("bench")) as admin:
-                    admin.execute("DROP DATABASE ours WITH (FORCE)")
+            admin.execute("CREATE DATABASE loaded TEMPLATE template0")
+        with _connect(c.dsn("loaded")) as con:
+            _load(con, table, a.rows, a.seed)
+            _settle(con, table)
+        with _connect(c.dsn("bench")) as admin:  # nothing may be connected to a database that is copied
+            admin.execute("ALTER DATABASE loaded ALLOW_CONNECTIONS false")
+            admin.execute("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = 'loaded'")
+        for n in range(a.rounds):
+            rounds.append({})
+            at = n % len(SIDES)
+            for side in SIDES[at:] + SIDES[:at]:
+                print(f"round {n + 1} of {a.rounds}: {side.name}", file=sys.stderr, flush=True)
+                try:
+                    rounds[-1][side.name] = _side(c, side, table, kw)
+                except Exception as e:  # noqa: BLE001 - reported, and it stops the run
+                    traceback.print_exc()
+                    rounds[-1][side.name] = {"failed": repr(e)}
+                out["summary"] = compare(rounds)
+                _save(a.out, out)
+                if "stopped" in out["summary"]:
+                    return out
     finally:
         c.down()
     return out
 
 
-def _docker(a, settings: dict, lock, quiet) -> dict:
+def _docker(a, settings: list[str], lock, quiet) -> dict:
     """As `bench.wave`'s competitor flags: Docker and the image checked before the bench lock, the
-    shared server stopped while the container runs."""
+    shared server, where the machine has one, stopped while the container runs."""
     from . import competitors, wave
 
-    competitors.check(["pg_search"], a.commit, competitors.run_cmd)
+    competitors.check([PARADEDB], a.commit, competitors.run_cmd)
     with wave._unwinding(), wave.bench_lock(False, lock or wave.LOCK, quiet or wave.QUIET, who="bench.writes --pg-search-docker"):
-        shared = wave._running(wave.RELEASE, wave.SHARED_DATA)
+        try:
+            shared = wave._running(wave.RELEASE, wave.SHARED_DATA)
+        except FileNotFoundError:  # no such Postgres here
+            shared = False
         if shared:
             wave._cmd("sh", wave.PG_SH, "stop")
         try:
@@ -2236,7 +2377,8 @@ def parse_tuple(text: str) -> tuples.Tuple:
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--dsn", help="the server to run on: the write-path gates' equal-work run (not with --pg-search-docker)")
-    ap.add_argument("--minutes", type=float, default=30, help="--pg-search-docker: each phase's minutes (D2's duration run)")
+    ap.add_argument("--minutes", type=float, default=10, help="--pg-search-docker: each phase's minutes")
+    ap.add_argument("--rounds", type=int, default=ROUNDS, help=f"--pg-search-docker: rounds of the four sides; fewer than {ROUNDS} give no verdict")
     ap.add_argument("--writers", type=int, default=8)
     ap.add_argument("--rate", type=int, default=200, help="each writer's rows a second")
     ap.add_argument("--readers", type=int, default=8, help="top-10 readers")
@@ -2261,10 +2403,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--reference-seconds", type=float, default=60.0, help="G1's readers-alone reference")
     ap.add_argument("--smoke", action="store_true", help=f"the smoke run: {SMOKE}")
     ap.add_argument("--pg-search-docker", action="store_true",
-                    help="run on pg_search beside ours, in one container of ParadeDB's image with ours built in (Docker started by the user)")
+                    help="compare with pg_search, four sides in one container of ParadeDB's image with ours built in (Docker started by the user; "
+                         "BENCH_DOCKER=podman runs podman)")
     ap.add_argument("--commit", help="--pg-search-docker: our extension's commit (short), as the image's bitbm25.commit label carries it")
-    ap.add_argument("--ours-setting", action="append", default=[], metavar="NAME=VALUE",
-                    help="--pg-search-docker: a setting of ours' database (ALTER DATABASE ours SET), e.g. bitbm25.enable_pending_reuse=on")
+    ap.add_argument("--server-setting", action="append", default=[], metavar="NAME=VALUE",
+                    help="--pg-search-docker: a setting of the container's server, for every side; without any, those the image picks for the "
+                         "machine. fsync and synchronous_commit are always on")
     ap.add_argument("--out", help="also write the result's JSON here")
     ap.add_argument("--run-id", help="variant=goal|autovacuum|mixed_readers,repetition=<n>,build=<release digest>: the run's identity for the "
                                      "publication ceiling (tuples.CEILING_RUNS; seed and fsync come from the run)")
@@ -2273,24 +2417,23 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 def main(argv: list[str] | None = None, lock=None, quiet=None) -> int:
     a = parse_args(argv)
-    settings = {}
-    for x in a.ours_setting:
-        name, eq, value = x.partition("=")
+    for x in a.server_setting:
+        name, eq, _ = x.partition("=")
         if not eq or not SETTING.fullmatch(name):
-            raise SystemExit(f"--ours-setting {x!r}: NAME=VALUE, e.g. bitbm25.enable_pending_reuse=on")
-        settings[name] = value
+            raise SystemExit(f"--server-setting {x!r}: NAME=VALUE, e.g. shared_buffers=8GB")
     if a.pg_search_docker:
         if a.dsn:
             raise SystemExit("--dsn is the native run's: --pg-search-docker runs on a container of its own")
         if not a.commit:
             raise SystemExit("--pg-search-docker: --commit names our extension's commit, which the image's bitbm25.commit label must carry")
-        a.index_options = a.index_options or ""
-        out = _docker(a, settings, lock, quiet)
+        if a.index_options is not None:
+            raise SystemExit("--index-options is the native run's: --pg-search-docker's four sides are fixed (SIDES)")
+        out = _docker(a, a.server_setting, lock, quiet)
     else:
         if not a.dsn:
             raise SystemExit("--dsn (the server to run on) is required, or --pg-search-docker")
-        if a.commit or settings:
-            raise SystemExit("--commit and --ours-setting are --pg-search-docker's")
+        if a.commit or a.server_setting:
+            raise SystemExit("--commit and --server-setting are --pg-search-docker's")
         if a.run_id:
             ceiling_id(a.run_id, a.seed, False)  # refused before the run, not after it
         if a.smoke:
@@ -2304,12 +2447,8 @@ def main(argv: list[str] | None = None, lock=None, quiet=None) -> int:
                   reference_seconds=a.reference_seconds)
         if a.run_id:
             out["run_id"] = ceiling_id(a.run_id, a.seed, out["fsync"])
-    text = json.dumps(out, indent=2, default=str)
-    print(text)
-    if a.out:
-        with open(a.out, "w") as f:
-            f.write(text + "\n")
-    return 0
+    print(_save(a.out, out))
+    return int("stopped" in out.get("summary", {}))
 
 
 if __name__ == "__main__":

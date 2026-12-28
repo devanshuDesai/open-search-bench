@@ -289,7 +289,7 @@ def test_a_reader_query_pg_search_cant_express_reads_not_supported():
 
 
 class Recorder:
-    """A connection that records what runs on it."""
+    """A connection that records what runs on it (with no rows given, a table VACUUM has cleaned)."""
 
     def __init__(self, log, rows=(), columns=()):
         import types
@@ -305,30 +305,7 @@ class Recorder:
         return self._rows
 
     def fetchone(self):
-        return self._rows[0] if self._rows else None
-
-
-def test_pg_search_index_is_the_readme_benchmarks():
-    """pg_search's index on the write table is built as the README's benchmark builds it (the
-    `paradedb` engine: ParadeDB's benchmarker settings), in place of ours on the copied table."""
-    import threading
-
-    from bench.engines import postgres
-
-    readme = []
-    e = postgres.ParadeDB()
-    e.table, e.index = "writes_docs", "writes_docs_idx"
-    local = threading.local()
-    local.con = Recorder(readme)
-    e.__dict__["_local"] = local
-    e.create_index()
-    seen = []
-    writes._index_pg_search(Recorder(seen), "writes_docs")
-    assert seen[0] == "DROP EXTENSION pg_bitbm25 CASCADE"
-    assert seen[1:3] == readme
-    assert readme[1] == ("CREATE INDEX writes_docs_idx ON writes_docs USING bm25 (id, (body::pdb.unicode_words('pnorms=true'))) "
-                         "WITH (key_field='id', target_segment_count=8, partition_by='ctid')")
-    assert seen[3:] == ["VACUUM ANALYZE writes_docs"]
+        return self._rows[0] if self._rows else (1.0,)
 
 
 def test_pg_search_sample_reads_its_segments():
@@ -384,17 +361,24 @@ def test_pg_search_docker_checks_docker_before_the_lock(tmp_path, monkeypatch):
         writes.main([], lock=tmp_path / "l", quiet=tmp_path / "q")
 
 
-def docker_mode(tmp_path, monkeypatch, fail=None):
-    """The mode with its seams faked: Docker's check, the container, the connections, our setup and
-    each engine's measurement. Returns what each recorded."""
+OURS, ANALYZED, PARADEDB, SERIAL = (side.name for side in writes.SIDES)
+FIGURES = {"reference_qps": 100.0, "reference_query_p50_ms": 1.0, "reference_query_p99_ms": 5.0, "query_qps": 80.0, "query_p50_ms": 2.0,
+           "query_p99_ms": 9.0, "insert_p50_ms": 1.0, "insert_p99_ms": 3.0, "insert_max_ms": 50.0, "insert_rows_per_s": 1600.0,
+           "offered_rows_per_s": 1600, "index_bytes": 1000, "counts": {"index": [5, 0], "scan": [5, 0]}}
+
+
+def docker_mode(tmp_path, monkeypatch, figures=lambda n: {}, native=True):
+    """The mode with its seams faked: the container command's check, the container, the connections
+    and each side's measurement, the `n`th of which reads FIGURES with `figures(n)` in place."""
     from bench import competitors, wave
 
-    log = {"container": [], "sql": [], "setup": [], "measure": [], "shared": []}
+    log = {"container": [], "sql": [], "loaded": [], "measure": [], "shared": []}
 
     class Container:
-        def __init__(self, engine, commit, run):
-            assert engine is competitors.ENGINES["pg_search"] and commit == "ed045fb"
-            self.image = competitors.image(engine, commit)
+        def __init__(self, engine, commit, run, settings):
+            assert engine is competitors.ENGINES["pg_search-0.28.4"] and commit == "ed045fb"
+            self.image, self.settings = competitors.image(engine, commit), settings
+            log["settings"] = settings
 
         def up(self):
             log["container"].append("up")
@@ -411,16 +395,22 @@ def docker_mode(tmp_path, monkeypatch, fail=None):
     monkeypatch.setattr(competitors, "check", lambda engines, commit, run: log.setdefault("check", (engines, commit)))
     monkeypatch.setattr(competitors, "Container", Container)
     monkeypatch.setattr(writes, "_connect", lambda dsn, name="writes": contextlib.nullcontext(Recorder(Logged(log["sql"], dsn))))
-    monkeypatch.setattr(writes, "setup", lambda dsn, table, rows, seed, index_options="": log["setup"].append((dsn, table, rows, index_options)) or 1.0)
+    monkeypatch.setattr(writes, "_load", lambda c, table, rows, seed: log["loaded"].append((c.log.db, table, rows)))
 
     def measure(dsn, engine, reader, table, built, **kw):
-        log["measure"].append((dsn, engine, reader, (tmp_path / "l").exists(), kw["minutes"], kw["writers"], kw["readers"]))
-        if fail:
-            raise RuntimeError(fail)
-        return {"query_qps": 1.0, "engine": engine}
+        log["measure"].append((dsn, engine, reader[0], (tmp_path / "l").exists(), kw["minutes"], kw["writers"], kw["readers"]))
+        changed = figures(len(log["measure"]) - 1)
+        if isinstance(changed, Exception):
+            raise changed
+        return FIGURES | changed
+
+    def running(pg, data):
+        if not native:
+            raise FileNotFoundError(pg / "bin" / "pg_ctl")
+        return True
 
     monkeypatch.setattr(writes, "measure", measure)
-    monkeypatch.setattr(wave, "_running", lambda pg, data: True)
+    monkeypatch.setattr(wave, "_running", running)
     monkeypatch.setattr(wave, "_cmd", lambda *cmd: log["shared"].append(cmd[-1]) or "")
     return log
 
@@ -436,52 +426,158 @@ class Logged(list):
         self.into.append((self.db, x))
 
 
-
-def test_pg_search_docker_runs_ours_then_pg_search_in_one_container(tmp_path, monkeypatch):
-    """Under the bench lock, the shared server stopped: one container of ParadeDB's image with ours
-    built in. `ours` gets our table and index (its settings as given); `theirs` is a TEMPLATE copy
-    (the same rows and heap) with pg_search's index in place of ours; the same phases run on each,
-    ours first, then pg_search, ours' database dropped between so its leftovers don't load
-    pg_search's run. The container goes, the shared server comes back."""
-    log = docker_mode(tmp_path, monkeypatch)
+def docker_main(tmp_path, *argv):
+    """The mode's exit code and what it wrote."""
     out = tmp_path / "out.json"
-    argv = ["--pg-search-docker", "--commit", "ed045fb", "--minutes", "10", "--readers", "8", "--writers", "8", "--rows", "500000",
-            "--index-options", ", max_mutable_segment_size = 2097152", "--ours-setting", "bitbm25.enable_pending_reuse=on", "--out", str(out)]
-    assert writes.main(argv, lock=tmp_path / "l", quiet=tmp_path / "q") == 0
-    assert log["check"] == (["pg_search"], "ed045fb")
-    assert log["container"] == ["up", "ready", "down"] and log["shared"] == ["stop", "start"]
-    assert not (tmp_path / "l").exists()
-    sql = [(db, s) for db, s in log["sql"] if s != "SET statement_timeout = 0"]
-    assert sql[:4] == [("bench", "DROP DATABASE IF EXISTS theirs WITH (FORCE)"), ("bench", "DROP DATABASE IF EXISTS ours WITH (FORCE)"),
-                       ("bench", "CREATE DATABASE ours TEMPLATE template0"), ("bench", "ALTER DATABASE ours SET bitbm25.enable_pending_reuse = 'on'")]
-    assert log["setup"] == [("pg://ours", "writes_docs", 500000, ", max_mutable_segment_size = 2097152")]
-    assert sql[4:6] == [("bench", "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = 'ours' AND pid <> pg_backend_pid()"),
-                        ("bench", "CREATE DATABASE theirs TEMPLATE ours")]
-    assert [s for db, s in sql if db == "theirs"][:2] == ["DROP EXTENSION pg_bitbm25 CASCADE", "CREATE EXTENSION IF NOT EXISTS pg_search"]
-    assert sql[-1] == ("bench", "DROP DATABASE ours WITH (FORCE)")
+    code = writes.main(["--pg-search-docker", "--commit", "ed045fb", "--out", str(out), *argv], lock=tmp_path / "l", quiet=tmp_path / "q")
+    return code, json.loads(out.read_text())
+
+
+def test_pg_search_docker_runs_four_sides_in_rotating_order(tmp_path, monkeypatch):
+    """Under the bench lock, the shared server stopped, one container: the table is loaded once;
+    each side of each round starts from a copy of it, with its own index and settings, and each
+    round starts one side later. The container goes, the shared server comes back."""
+    log = docker_mode(tmp_path, monkeypatch)
+    code, got = docker_main(tmp_path, "--server-setting", "shared_buffers=8GB")
+    assert code == 0 and log["check"] == (["pg_search-0.28.4"], "ed045fb")
+    assert log["container"] == ["up", "ready", "down"] and log["shared"] == ["stop", "start"] and not (tmp_path / "l").exists()
+    assert log["settings"] == ["shared_buffers=8GB", "fsync=on", "synchronous_commit=on"]
+    assert log["loaded"] == [("loaded", "writes_docs", 500_000)]
+    assert [list(r) for r in got["rounds"]] == [[OURS, ANALYZED, PARADEDB, SERIAL], [ANALYZED, PARADEDB, SERIAL, OURS], [PARADEDB, SERIAL, OURS, ANALYZED]]
+    assert log["sql"].count(("bench", "CREATE DATABASE side TEMPLATE loaded")) == 12
+
+    ours = "CREATE INDEX writes_docs_idx ON writes_docs USING bitbm25 (body) WITH (tokenizer = 'whitespace'"
+    theirs = ("CREATE INDEX writes_docs_idx ON writes_docs USING paradedb (id, (body::pdb.unicode_words('pnorms=true'))) "
+              "WITH (target_segment_count=8, partition_by='ctid')")
+    made = [q for _, q in log["sql"] if isinstance(q, str) and q.startswith(("CREATE INDEX", "ALTER DATABASE side"))]
+    assert made[:6] == [f"{ours})",
+                        "ALTER DATABASE side SET bitbm25.enable_pending_reuse = 'on'", f"{ours}, pending_analyzed = on)",
+                        theirs,
+                        "ALTER DATABASE side SET max_parallel_workers_per_gather = '0'", theirs]
     ours_reader = "SELECT id FROM writes_docs WHERE body ==> %s ORDER BY bitbm25.score(ctid) DESC LIMIT 10"
     theirs_reader = "SELECT id FROM writes_docs WHERE body ||| replace(%s, ' OR ', ' ') ORDER BY pdb.score(id) DESC LIMIT 10"
-    assert log["measure"] == [("pg://ours", "bitbm25", (ours_reader, ""), True, 10.0, 8, 8),
-                              ("pg://theirs", "pg_search", (theirs_reader, ""), True, 10.0, 8, 8)]
-    got = json.loads(out.read_text())
-    assert got["image"] == "bench-paradedb-bitbm25:ed045fb-0.26.6-pg18" and got["commit"] == "ed045fb"
-    assert got["ours"]["engine"] == "bitbm25" and got["pg_search"]["engine"] == "pg_search"
-    assert got["ours"]["reader"] == ours_reader and got["pg_search"]["reader"] == theirs_reader
-    assert got["ours"]["database_settings"] == {"bitbm25.enable_pending_reuse": "on"}
-    assert got["ours"]["index"] == ("CREATE INDEX writes_docs_idx ON writes_docs USING bitbm25 (body) "
-                                    "WITH (tokenizer = 'whitespace', max_mutable_segment_size = 2097152)")
-    assert "CREATE INDEX writes_docs_idx ON writes_docs USING bm25" in got["pg_search"]["index"]
-    assert "paradedb.index_info" in got["index_state"]["pg_search"] and "not observed" in got["index_state"]["pg_search"]
+    assert log["measure"][1:3] == [("pg://side", "bitbm25", ours_reader, True, 10, 8, 8), ("pg://side", "pg_search", theirs_reader, True, 10, 8, 8)]
+    assert got["image"] == "bench-paradedb-bitbm25:ed045fb-0.28.4-pg18"
+    assert "stopped" not in got["summary"] and set(got["summary"]["sides"]) == {OURS, ANALYZED, PARADEDB, SERIAL}
 
 
-def test_pg_search_docker_cleans_up_when_a_run_fails(tmp_path, monkeypatch):
-    log = docker_mode(tmp_path, monkeypatch, fail="server closed the connection")
-    with pytest.raises(RuntimeError, match="server closed"):
-        writes.main(["--pg-search-docker", "--commit", "ed045fb"], lock=tmp_path / "l", quiet=tmp_path / "q")
-    assert log["container"] == ["up", "ready", "down"] and log["shared"] == ["stop", "start"]
-    assert not (tmp_path / "l").exists()
-    with pytest.raises(SystemExit, match="NAME=VALUE"):
-        writes.main(["--pg-search-docker", "--commit", "ed045fb", "--ours-setting", "work_mem"], lock=tmp_path / "l", quiet=tmp_path / "q")
+def test_the_readme_engine_keeps_its_index():
+    """bench.run and bench.wave stay on the release and syntax their published numbers ran."""
+    from bench.engines import postgres
+
+    assert postgres.pg_search_index("t", "i") == ("CREATE INDEX i ON t USING bm25 (id, (body::pdb.unicode_words('pnorms=true'))) "
+                                                  "WITH (key_field='id', target_segment_count=8, partition_by='ctid')")
+
+
+def test_a_failed_statement_or_unequal_count_stops_the_run(tmp_path, monkeypatch):
+    """The run ends there, keeps what it has, says what failed, and removes its container."""
+    log = docker_mode(tmp_path, monkeypatch, lambda n: RuntimeError("reader 3: server closed the connection") if n == 2 else {})
+    code, got = docker_main(tmp_path)
+    assert code == 1 and len(log["measure"]) == 3 and log["container"] == ["up", "ready", "down"] and log["shared"] == ["stop", "start"]
+    assert got["rounds"][0][OURS]["query_qps"] == 80.0 and "headline" not in got["summary"]
+    assert len(got["summary"]["stopped"]) == 1 and f"round 1, {PARADEDB}: " in got["summary"]["stopped"][0] and "reader 3" in got["summary"]["stopped"][0]
+    assert got["summary"]["sides"][PARADEDB]["failed_statements"] == 1
+    assert got["summary"]["sides"][SERIAL]["searches with writers, against alone"] == "not compared: no finished round"
+
+    log = docker_mode(tmp_path, monkeypatch, lambda n: {"counts": {"index": [5, 1], "scan": [5, 0]}} if n == 1 else {})
+    code, got = docker_main(tmp_path)
+    assert code == 1 and len(log["measure"]) == 2 and f"round 1, {ANALYZED}" in got["summary"]["stopped"][0]
+
+
+def test_the_mode_runs_where_there_is_no_shared_server(tmp_path, monkeypatch):
+    log = docker_mode(tmp_path, monkeypatch, native=False)
+    code, got = docker_main(tmp_path, "--rounds", "1")
+    assert code == 0 and log["shared"] == [] and len(got["rounds"]) == 1
+
+
+def test_the_modes_options_are_checked(tmp_path, monkeypatch):
+    docker_mode(tmp_path, monkeypatch)
+    for argv in (["--server-setting", "work_mem"], ["--index-options", ", positions = on"]):
+        with pytest.raises(SystemExit):
+            docker_main(tmp_path, *argv)
+
+
+def rounds(**by_side):
+    """Three rounds of the four sides: FIGURES, with a side's own values, one a round."""
+    names = dict(zip(("ours", "analyzed", "paradedb", "serial"), (OURS, ANALYZED, PARADEDB, SERIAL)))
+    return [{name: FIGURES | {k: v[n] for k, v in by_side.get(short, {}).items()} for short, name in names.items()} for n in range(3)]
+
+
+def test_faster_or_slower_only_when_all_rounds_agree():
+    got = writes.compare(rounds(ours={"query_qps": [200.0, 210.0, 190.0], "query_p99_ms": [4.0, 9.5, 4.0], "insert_p50_ms": [2.0, 2.0, 2.0]},
+                                serial={"query_qps": [90.0, 95.0, 85.0]}))["headline"]
+    assert got["ours"] == OURS and got["theirs"] == SERIAL  # each engine's better side: more searches a second with writers
+    said = {k: v["ours is"] for k, v in got["figures"].items()}
+    assert said["query_qps"] == "faster" and said["insert_p50_ms"] == "slower"
+    assert said["query_p99_ms"] == said["reference_qps"] == "no measurable difference"
+    assert got["figures"]["query_qps"] == {"ours": [200.0, 210.0, 190.0], "theirs": [90.0, 95.0, 85.0], "ours is": "faster"}
+
+
+def test_searches_with_writers_are_judged_against_the_same_side_alone():
+    sides = writes.compare(rounds(serial={"query_qps": [100.0, 101.0, 99.0]}))["sides"]
+    assert sides[OURS]["searches with writers, against alone"] == {"qps": "slower", "p50": "slower", "p99": "slower"}
+    assert sides[SERIAL]["searches with writers, against alone"]["qps"] == "no measurable difference"
+
+
+def test_a_side_that_falls_behind_is_reported_and_its_searches_not_compared():
+    """95% of the rows asked for keeps up. One round below it is enough to fall behind; such a side
+    is the better one only if its engine has no other, and then no search is compared."""
+    slow = {"insert_rows_per_s": [1600.0, 1519.0, 1600.0], "query_qps": [500.0] * 3}
+    got = writes.compare(rounds(paradedb=slow, serial={"insert_rows_per_s": [1520.0] * 3}))
+    assert got["sides"][PARADEDB]["kept_up"] is False and got["sides"][SERIAL]["kept_up"] is True and got["headline"]["theirs"] == SERIAL
+    assert got["sides"][PARADEDB]["query_qps"] == [500.0] * 3 and isinstance(got["sides"][PARADEDB]["searches with writers, against alone"], str)
+    got = writes.compare(rounds(paradedb=slow, serial={"insert_rows_per_s": [900.0] * 3}))["headline"]
+    assert got["theirs"] == PARADEDB and PARADEDB in got["searches"]
+    assert set(got["figures"]) == {"insert_p50_ms", "insert_p99_ms", "insert_max_ms"}
+
+
+def test_fewer_than_three_rounds_give_no_verdict():
+    got = writes.compare(rounds(ours={"query_qps": [200.0] * 3})[:2])["headline"]
+    assert {v["ours is"] for v in got["figures"].values()} == {"not judged: 2 of 3 rounds"}
+
+
+def test_counts_must_equal_the_scan_and_every_other_sides():
+    other = {"index": [4, 0], "scan": [4, 0]}  # agrees with itself, on other rows
+    got = writes.compare(rounds(serial={"counts": [FIGURES["counts"], other, FIGURES["counts"]]}))
+    assert "headline" not in got and len(got["stopped"]) == 1 and f"round 2, {SERIAL}" in got["stopped"][0]
+    assert "headline" in writes.compare(rounds())
+
+
+class Heap:
+    """A table's connection on a clock of its own: another session holds a snapshot until `until`,
+    and VACUUM cleans the table only without one."""
+
+    def __init__(self, monkeypatch, until):
+        import types
+
+        self.now, self.until, self.clean, self.vacuums = 0.0, until, 0.0, []
+        monkeypatch.setattr(writes, "time", types.SimpleNamespace(monotonic=lambda: self.now, sleep=self.sleep))
+
+    def sleep(self, s):
+        self.now += s
+
+    def execute(self, sql, params=None):
+        if sql.startswith("VACUUM"):
+            self.vacuums.append(self.now)
+            self.clean = float(self.now >= self.until)
+        self.row = (self.clean if "relallvisible" in sql else int(self.now < self.until),)
+        return self
+
+    def fetchone(self):
+        return self.row
+
+
+def test_a_table_is_vacuumed_until_its_pages_are_all_visible(monkeypatch):
+    """A VACUUM beside another session's snapshot (pg_search's background merge holds one) cleans
+    nothing: it runs again once none was held for ten seconds, and a table never cleaned is refused."""
+    heap = Heap(monkeypatch, until=0)
+    writes._settle(heap, "t")
+    assert heap.vacuums == [0.0]
+    heap = Heap(monkeypatch, until=30)
+    writes._settle(heap, "t")
+    assert heap.clean == 1.0 and len(heap.vacuums) == 2 and heap.vacuums[1] >= 39
+    with pytest.raises(RuntimeError, match="all-visible"):
+        writes._settle(Heap(monkeypatch, until=math.inf), "t")
 
 
 def test_a_sampler_error_stops_the_phase(monkeypatch):
