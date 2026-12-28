@@ -2,7 +2,7 @@
 # pg_bitbm25 built into the ParadeDB image, so one server runs pg_search and bitbm25 side by side.
 # The build context `engine` is a checkout of the bitbm25 repository (engine at its root, the
 # extension in pg/); docker-compose.yml names it.
-ARG PARADEDB_TAG=0.26.6-pg18
+ARG PARADEDB_TAG=0.28.4-pg18
 
 FROM paradedb/paradedb:${PARADEDB_TAG} AS build
 USER root
@@ -21,7 +21,15 @@ COPY --from=engine Cargo.toml Cargo.lock /src/
 COPY --from=engine src /src/src
 COPY --from=engine examples /src/examples
 COPY --from=engine fixtures /src/fixtures
-COPY --from=engine pg/Cargo.toml pg/Cargo.lock pg/pg_bitbm25.control /src/pg/
+# the engine's patched crate, an example that Cargo.toml names, and the x86-64 CPU level of its builds
+COPY --from=engine vendor /src/vendor
+COPY --from=engine bench /src/bench
+COPY --from=engine .cargo /src/.cargo
+COPY --from=engine pg/Cargo.toml pg/Cargo.lock pg/build.rs pg/pg_bitbm25.control /src/pg/
+COPY --from=engine pg/.cargo /src/pg/.cargo
+# the error pages that the library contains, and the update scripts
+COPY --from=engine pg/docs /src/pg/docs
+COPY --from=engine pg/sql /src/pg/sql
 COPY --from=engine pg/src /src/pg/src
 WORKDIR /src/pg
 RUN --mount=type=cache,target=/opt/cargo/registry --mount=type=cache,target=/src/pg/target \

@@ -22,6 +22,7 @@ ENGINES = {
     "paradedb": "bench.engines.postgres:ParadeDB",
     "gin": "bench.engines.postgres:Gin",
     "bitbm25-pg": "bench.engines.postgres:BitBm25Pg",
+    "bitbm25-pg-positions": "bench.engines.postgres:BitBm25PgPositions",
     "bitbm25": "bench.engines.bitbm25_:BitBM25",
 }
 

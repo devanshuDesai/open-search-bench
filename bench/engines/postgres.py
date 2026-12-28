@@ -124,16 +124,21 @@ class BitBm25Pg(_Postgres):
     """pg_bitbm25: the bitbm25 engine as a Postgres index access method, exact BM25, TIN query text."""
 
     table, index = "docs_bb", "docs_bb_idx"
+    positions = False  # the extension's default: a smaller index that answers no phrases
 
     def create_index(self):
         self.con.execute("CREATE EXTENSION IF NOT EXISTS pg_bitbm25")
         # the corpus is normalized already (lowercase words): whitespace analysis gives the oracle's terms
-        self.con.execute(f"CREATE INDEX {self.index} ON {self.table} USING bitbm25 (body) WITH (tokenizer = 'whitespace')")
+        self.con.execute(
+            f"CREATE INDEX {self.index} ON {self.table} USING bitbm25 (body) "
+            f"WITH (tokenizer = 'whitespace', positions = {str(self.positions).lower()})"
+        )
 
-    @staticmethod
-    def _text(kind, terms):
+    def _text(self, kind, terms):
         if kind == "phrase":
-            raise NotImplementedError("pg_bitbm25 has no phrases yet")
+            if not self.positions:
+                raise NotImplementedError("phrases need an index with positions: engine bitbm25-pg-positions")
+            return '"' + " ".join(terms) + '"'
         return (" OR " if kind == "or" else " ").join(terms)
 
     def top10(self, kind, terms):
@@ -152,3 +157,10 @@ class BitBm25Pg(_Postgres):
     def version(self):
         v = self.con.execute("SELECT extversion FROM pg_extension WHERE extname = 'pg_bitbm25'").fetchone()[0]
         return f"pg_bitbm25 {v}"
+
+
+class BitBm25PgPositions(BitBm25Pg):
+    """The same with word positions stored, as pg_search's index has them: answers phrases too."""
+
+    table, index = "docs_bbp", "docs_bbp_idx"
+    positions = True

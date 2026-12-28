@@ -46,6 +46,7 @@ exits non-zero: its numbers measured a different workload.
 | `paradedb` | Postgres + `pg_search` `bm25` index, `|||` / `&&&` / `###` operators | yes | yes | yes | yes |
 | `gin` | Postgres built-in `tsvector` + GIN | ranks with `ts_rank_cd`, not BM25 | yes | yes | yes |
 | `bitbm25-pg` | Postgres + `pg_bitbm25`, the bitbm25 engine as an index access method (`==>` with TIN query text), built into the same ParadeDB image from a checkout at `$BITBM25_DIR` (default `../bitbm25-pg`). Size is index pages plus its cache files. | yes | yes | no | yes |
+| `bitbm25-pg-positions` | The same with `positions = true`: a larger index that also answers phrases. | yes | yes | yes | yes |
 | `bitbm25` | Experimental kernel, separate repo, installed with `uv pip install ../bitbm25`. In-memory. | yes | yes | no | yes |
 
 Planned: ClickHouse text index (filter and count only, it does not rank), pg_textsearch, and the
