@@ -183,6 +183,87 @@ def test_pg_search_writers_read_no_flush_count():
     assert seen == ["INSERT"] and len(out) == 3 and math.isnan(out[2])
 
 
+class Table:
+    """A connection to a table held as {id: body}, for the writers' statements."""
+
+    def __init__(self, stop=None, commits=0):
+        self.rows, self.stop, self.left, self.ran = dict.fromkeys(range(20), "loaded"), stop, commits, 0
+
+    def execute(self, sql, params=None):
+        if sql.startswith("INSERT"):
+            self.rows |= dict(zip(*params))
+        elif sql.startswith("DELETE"):
+            for i in params[0]:
+                self.rows.pop(i, None)
+        elif sql.startswith("UPDATE"):
+            self.rows[params[1]] = params[0]
+        return self
+
+    @contextlib.contextmanager
+    def transaction(self):
+        yield
+        self.ran += 1
+        assert self.ran < 100, "the writer goes past its share"
+        if self.ran == self.left:
+            self.stop.set()
+
+
+def test_a_stopped_writers_work_is_finished_to_the_same_rows(monkeypatch):
+    """However far a side's writers got, it ends with the rows of a side that kept up: counts on
+    two engines can then be compared."""
+    import threading
+
+    pool = [f"w{k}" for k in range(7)]
+    cfg = {"writers": 2, "rows": 20, "batch": 4, "churn": 0.5, "seed": 0, "rate": 100_000, "engine": "pg_search", "transactions": 6}
+
+    def side(*commits):
+        t = Table()
+        ran = []
+        for w, n in enumerate(commits):
+            t.stop, t.left, t.ran = threading.Event(), n, 0
+            writes._write(t, w, "t", (cfg, pool), time.time(), t.stop)
+            ran.append(t.ran)
+        monkeypatch.setattr(writes, "_connect", lambda dsn, name="writes": contextlib.nullcontext(t))
+        writes._finish("pg://x", "t", cfg, [pool, pool], ran)
+        return ran, t.rows
+
+    ran, whole = side(-1, -1)  # never stopped: a writer ends with its share
+    assert ran == [6, 6] and len(whole) == 20 + 2 * 6 * (4 - 2)  # each adds 4 and deletes 2
+    ran, late = side(2, 5)
+    assert ran == [2, 5] and late == whole
+
+
+def test_measure_reports_a_sides_figures_and_counts(monkeypatch):
+    import numpy as np
+
+    class Conn(Recorder):
+        def execute(self, sql, params=None):
+            super().execute(sql, params)
+            if "unnest" in sql:  # the sequential scan's: a row for each text that some row matches
+                self._rows = [(k, 5) for k in range(200) if k != 3]
+            elif sql.startswith("SELECT count(*)"):
+                self._rows = [(0 if params == [QS[3]] else 5,)]
+            elif "pg_relation_size" in sql:
+                self._rows = [(4096,)]
+            elif "vacuum_count" in sql:
+                self._rows = [(1,)]
+            return self
+
+    seen, finished = [], []
+    monkeypatch.setattr(writes, "_connect", lambda dsn, name="writes": contextlib.nullcontext(Conn(seen)))
+    monkeypatch.setattr(writes, "_sample", lambda c, table, t, engine: (None, None))
+    monkeypatch.setattr(writes, "_finish", lambda dsn, table, cfg, pools, ran: finished.append((ran, cfg["transactions"])))
+    phases = iter([(np.array([[0.0, 2.0], [1.0, 4.0]]), None, []),
+                   (np.array([[0.0, 8.0]]), np.array([[0.0, 3.0, math.nan, math.nan]] * 5), [2, 3])])
+    monkeypatch.setattr(writes, "_phase", lambda *a, **kw: next(phases))
+    got = writes.measure("pg://x", "pg_search", writes.reader_sql("pg_search", "t", QS), "t", 1.0, minutes=1 / 60, writers=2, rate=30, readers=1, rows=10)
+    assert finished == [([2, 3], 3)]  # a second at 30 rows a second, 10 a transaction
+    assert got["reference_qps"] == 2 and got["reference_query_p50_ms"] == 3.0 and got["query_qps"] == 1
+    assert got["insert_rows_per_s"] == 50 and got["offered_rows_per_s"] == 60 and got["index_bytes"] == 4096
+    assert got["counts"]["index"] == got["counts"]["scan"] == [0 if k == 3 else 5 for k in range(200)]
+    assert ("SELECT count(*) FROM t WHERE body ||| replace(%s, ' OR ', ' ')", [QS[0]]) in seen
+
+
 # ---- --pg-search-docker (lead decisions 22 and 25; D6): the same benchmark on pg_search, beside
 # ours in one container ----
 

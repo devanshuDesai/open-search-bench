@@ -84,6 +84,11 @@ TOP10 = "SELECT id FROM {t} WHERE body ==> %s ORDER BY bitbm25.score(ctid) DESC 
 INFO = "SELECT i FROM bitbm25.index_info(%s::regclass) AS i"
 # the flushes this writer's backend has published (bitbm25 D3 review M11)
 FLUSHES = "SELECT bitbm25.backend_flushes()"
+# the rows that hold a word of each numbered OR text; the table is read whole, by no index
+SCAN = ("SELECT q.k, count(DISTINCT d.id) FROM {t} d CROSS JOIN LATERAL unnest(string_to_array(d.body, ' ')) AS w(word) "
+        "JOIN unnest(%s::int[], %s::text[]) AS q(k, word) ON q.word = w.word GROUP BY q.k")
+SIZE = {"bitbm25": "SELECT pg_relation_size(%(i)s::regclass) + bitbm25.cache_bytes(%(i)s::regclass)",  # its cache files too
+        "pg_search": "SELECT pg_relation_size(%(i)s::regclass)"}
 # pg_search's segments: a row a visible segment (num_docs live, num_deleted deleted); read by column
 # name, the set of columns differing between its versions
 PG_SEARCH_INFO = "SELECT * FROM paradedb.index_info(%s::regclass)"
@@ -290,6 +295,32 @@ def _read(c, k: int, table: str, work, go_wall: float, stop) -> array.array:
     return out
 
 
+def _changes(w: int, cfg: dict, pool: list[str]):
+    """Writer `w`'s transactions in order, `cfg`'s `transactions` of them (without one: no end), the
+    same on every side: the new ids and texts, the ids to delete, and the rewrites as (text, id)."""
+    writers, rows, batch = cfg["writers"], cfg["rows"], cfg["batch"]
+    rng = random.Random(cfg["seed"] * 100 + w)
+    owned = list(range(w, rows, writers))  # the base rows this writer may delete and rewrite
+    changed = round(batch * cfg["churn"])
+    for k in itertools.islice(itertools.count(), cfg.get("transactions")):
+        first = rows + w + k * writers * batch
+        ids = list(range(first, first + writers * batch, writers))
+        gone = [owned.pop(rng.randrange(len(owned))) for _ in range(min(changed, len(owned)))]
+        new = [(pool[rng.randrange(len(pool))], i) for i in rng.sample(owned, min(changed, len(owned)))]
+        yield ids, [pool[(k * batch + j) % len(pool)] for j in range(batch)], gone, new
+        owned += ids
+
+
+def _commit(c, table: str, ids: list[int], texts: list[str], gone: list[int], new: list[tuple[str, int]]) -> None:
+    """One of `_changes`' transactions."""
+    with c.transaction():
+        c.execute(f"INSERT INTO {table} (id, body) SELECT * FROM unnest(%s::bigint[], %s::text[])", [ids, texts])
+        if gone:
+            c.execute(f"DELETE FROM {table} WHERE id = ANY(%s)", [gone])
+        for rewrite in new:
+            c.execute(f"UPDATE {table} SET body = %s WHERE id = %s", rewrite)
+
+
 def _write(c, w: int, table: str, work, go_wall: float, stop) -> array.array:
     """A writer: a transaction of `batch` rows every `batch / rate` seconds on a steady schedule (a
     slow one doesn't lower the rate), with its own deletes and rewrites. Returns (t, ms, flushes)
@@ -298,34 +329,44 @@ def _write(c, w: int, table: str, work, go_wall: float, stop) -> array.array:
     cfg, pool = work
     counted = cfg.get("engine", "bitbm25") == "bitbm25"
     flushes = c.execute(FLUSHES).fetchone()[0] if counted else math.nan
-    writers, rows, batch, churn = cfg["writers"], cfg["rows"], cfg["batch"], cfg["churn"]
-    rng = random.Random(cfg["seed"] * 100 + w)
-    owned = list(range(w, rows, writers))  # the base rows this writer may delete and rewrite
-    changed = round(batch * churn)
-    interval, next_id, k, out = batch / cfg["rate"], rows + w, 0, array.array("d")
+    interval, out = cfg["batch"] / cfg["rate"], array.array("d")
     start = time.perf_counter()
-    while not stop.is_set():
-        if (wait := start + k * interval - time.perf_counter()) > 0 and stop.wait(wait):
+    for k, change in enumerate(_changes(w, cfg, pool)):
+        if stop.wait(max(0.0, start + k * interval - time.perf_counter())):
             break
-        ids = list(range(next_id, next_id + writers * batch, writers))
-        next_id += writers * batch
         wall, s = time.time(), time.perf_counter()
-        with c.transaction():
-            c.execute(f"INSERT INTO {table} (id, body) SELECT * FROM unnest(%s::bigint[], %s::text[])", [ids, [pool[(k * batch + j) % len(pool)] for j in range(batch)]])
-            if changed:
-                gone = [owned.pop(rng.randrange(len(owned))) for _ in range(min(changed, len(owned)))]
-                c.execute(f"DELETE FROM {table} WHERE id = ANY(%s)", [gone])
-                for i in rng.sample(owned, min(changed, len(owned))):
-                    c.execute(f"UPDATE {table} SET body = %s WHERE id = %s", [pool[rng.randrange(len(pool))], i])
+        _commit(c, table, *change)
         ms = (time.perf_counter() - s) * 1000
         published = math.nan
         if counted:
             now = c.execute(FLUSHES).fetchone()[0]
             published, flushes = now - flushes, now
-        owned += ids
         out.extend((wall - go_wall, ms, published))
-        k += 1
     return out
+
+
+def _finish(dsn: str, table: str, cfg: dict, pools: list[list[str]], ran: list[int]) -> None:
+    """Commits, untimed, what each writer had left of its transactions when the phase stopped (it
+    ran `ran[w]`), so every side ends with the same rows and its counts compare with another's."""
+    with _connect(dsn, "finish") as c:
+        c.execute("SET synchronous_commit = off")
+        for w, pool in enumerate(pools):
+            for change in itertools.islice(_changes(w, cfg, pool), ran[w], None):
+                _commit(c, table, *change)
+
+
+def _counts(dsn: str, engine: str, table: str, texts: list[str]) -> dict:
+    """Each query text's count, by `engine`'s index and by one sequential scan of the table that
+    splits every body into words and uses neither engine."""
+    sql, why = reader_sql(engine, table, texts, COUNT)
+    if not sql:
+        raise RuntimeError(f"the counts can't be checked: {why}")
+    words = [(k, word) for k, text in enumerate(texts) for word in text.split(" OR ")]
+    with _connect(dsn, "counts") as c:
+        scan = dict(c.execute(SCAN.format(t=table), [[k for k, _ in words], [word for _, word in words]]).fetchall())
+        c.execute("SET enable_seqscan = off")
+        index = [c.execute(sql, [text]).fetchone()[0] for text in texts]
+    return {"index": index, "scan": [scan.get(k, 0) for k in range(len(texts))]}
 
 
 def _client(role: str, k: int, dsn: str, table: str, work, ready, go, go_wall, stop, results):
@@ -375,7 +416,7 @@ def _phase(dsn: str, table: str, seconds: float, readers: int, qs: list[str], wr
     """Runs `readers` (running `sql`, by default TOP10) and `writers` client processes for
     `seconds` from the moment all are connected, and `engine`'s sampler when `samples` is given.
     Returns the readers' rows and the writers' (labelled by `label_inserts`) as arrays of their
-    columns. A client's or the sampler's error stops the phase and is raised."""
+    columns, and how many transactions each writer committed. A client's or the sampler's error stops the phase and is raised."""
     import numpy as np
 
     ctx = multiprocessing.get_context("spawn")
@@ -410,7 +451,8 @@ def _phase(dsn: str, table: str, seconds: float, readers: int, qs: list[str], wr
         parts = [np.frombuffer(out, dtype=float) for r, _, out, _ in got if r == role]
         return np.concatenate(parts or [np.empty(0)]).reshape(-1, n)
 
-    return cols("reader", 2), label_inserts(cols("writer", 3), samples or [])
+    ran = {w: len(out) // 3 for r, w, out, _ in got if r == "writer"}
+    return cols("reader", 2), label_inserts(cols("writer", 3), samples or []), [ran[w] for w in range(writers)]
 
 
 def _sampler(dsn: str, table: str, go_wall: float, stop, out: list[Sample], engine: str = "bitbm25", errors: list | None = None):
@@ -441,13 +483,15 @@ def measure(dsn: str, engine: str, reader: tuple[str | None, str], table: str, b
             readers: int, rows: int, batch: int = 10, churn: float = 0.1, seed: int = 0, index_options: str = "") -> dict:
     """On a set-up table, the reference phase (`readers` alone) and then the write phase (readers,
     writers and `engine`'s sampler), `minutes` each, summarized with the run's settings. `reader`
-    is `reader_sql`'s: with no statement, no reader runs and the query figures read why not."""
+    is `reader_sql`'s: with no statement, no reader runs and the query figures read why not. Then,
+    untimed, the writers' work is finished (`_finish`), and the index's size and `_counts` are read."""
     import numpy as np
 
     from . import corpus
 
     cfg = {"minutes": minutes, "writers": writers, "rate": rate, "readers": readers, "rows": rows, "batch": batch, "churn": churn, "seed": seed, "index_options": index_options, "engine": engine}
     seconds = minutes * 60
+    cfg["transactions"] = math.ceil(seconds * rate / batch)  # what each writer's schedule holds
     with _connect(dsn) as c:
         _, threshold = _sample(c, table, 0.0, engine)  # (the sampler reads this engine before anything runs)
     sql, why = reader
@@ -458,17 +502,22 @@ def measure(dsn: str, engine: str, reader: tuple[str | None, str], table: str, b
     vacuums = _vacuums(dsn, table)
     pools = [corpus.synthetic(POOL, seed=seed * 1000 + 500 + w) for w in range(writers)]
     samples: list[Sample] = []
-    found, inserts = _phase(dsn, table, seconds, n, qs, writers, cfg, pools, samples, engine=engine, sql=sql)
+    found, inserts, ran = _phase(dsn, table, seconds, n, qs, writers, cfg, pools, samples, engine=engine, sql=sql)
 
     out = summarize(inserts, found, reference[:, 1], samples, threshold)
     out["vacuums"] = _vacuums(dsn, table) - vacuums
     out["query_qps"] = len(found) / seconds if sql else why
+    out["reference_query_p50_ms"] = _pct(reference[:, 1], 50)
     out["reference_qps"] = len(reference) / seconds if sql else why
     out["insert_rows_per_s"] = len(inserts) * batch / seconds
     out["offered_rows_per_s"] = writers * rate
     out["samples"] = [s._asdict() for s in samples]
     out["build_s"] = built
     out["settings"] = cfg
+    _finish(dsn, table, cfg, pools, ran)
+    with _connect(dsn) as c:
+        out["index_bytes"] = c.execute(SIZE[engine], {"i": f"{table}_idx"}).fetchone()[0]
+    out["counts"] = _counts(dsn, engine, table, qs)
     return out
 
 
