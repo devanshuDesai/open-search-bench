@@ -21,9 +21,10 @@ COPY --from=engine Cargo.toml Cargo.lock /src/
 COPY --from=engine src /src/src
 COPY --from=engine examples /src/examples
 COPY --from=engine fixtures /src/fixtures
-# the engine's patched crate, an example that Cargo.toml names, and the x86-64 CPU level of its builds
+# the engine's patched crate, the example and the test that Cargo.toml names, and the x86-64 CPU level of its builds
 COPY --from=engine vendor /src/vendor
 COPY --from=engine bench /src/bench
+COPY --from=engine tests /src/tests
 COPY --from=engine .cargo /src/.cargo
 COPY --from=engine pg/Cargo.toml pg/Cargo.lock pg/build.rs pg/pg_bitbm25.control /src/pg/
 COPY --from=engine pg/.cargo /src/pg/.cargo

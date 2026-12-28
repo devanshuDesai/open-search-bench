@@ -78,9 +78,9 @@ class ParadeDB(_Postgres):
         # The index settings from ParadeDB's own benchmarker (datasets/*/paradedb/post.sql): posting-list
         # norms for faster top-k, and segments partitioned by heap position for faster counts.
         self.con.execute(
-            f"CREATE INDEX {self.index} ON {self.table} USING bm25 "
+            f"CREATE INDEX {self.index} ON {self.table} USING paradedb "
             "(id, (body::pdb.unicode_words('pnorms=true'))) "
-            "WITH (key_field='id', target_segment_count=8, partition_by='ctid')"
+            "WITH (target_segment_count=8, partition_by='ctid')"
         )
 
     def top10(self, kind, terms):
