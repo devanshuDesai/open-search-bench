@@ -19,6 +19,7 @@ TSOP = {"or": " | ", "and": " & ", "phrase": " <-> "}
 
 class _Postgres:
     table = index = ""
+    quiet_s, patience_s = 10, 900  # how long no other session may hold a snapshot, and how long to wait for that
 
     @property
     def con(self):
@@ -43,16 +44,38 @@ class _Postgres:
         self.create_index()
         c.execute(f"VACUUM ANALYZE {self.table}")
         took = time.perf_counter() - t0
+        self._settle()
         c.execute("CHECKPOINT")
         c.execute("SET statement_timeout = '60s'")
         return took
+
+    def _settle(self):
+        """Vacuums until at least 99% of the table's pages are all-visible, or fails. VACUUM keeps every row
+        version that another session's snapshot may see, and an engine's own background merge can hold one:
+        its queries would then be timed on a table that was never vacuumed."""
+        c, end = self.con, time.monotonic() + self.patience_s
+        others = (
+            "SELECT count(*) FROM pg_stat_activity WHERE backend_xmin IS NOT NULL AND pid <> pg_backend_pid() "
+            "AND (datname = current_database() OR datname IS NULL)"
+        )
+        visible = "SELECT relallvisible::float / greatest(relpages, 1) FROM pg_class WHERE oid = %s::regclass"
+        while (share := c.execute(visible, [self.table]).fetchone()[0]) < 0.99:
+            quiet = time.monotonic()
+            while time.monotonic() - quiet < self.quiet_s:
+                if time.monotonic() > end:
+                    raise RuntimeError(f"{self.table}: only {share:.0%} of the pages are all-visible after {self.patience_s} s")
+                if c.execute(others).fetchone()[0]:
+                    quiet = time.monotonic()
+                time.sleep(0.25)
+            c.execute(f"VACUUM (ANALYZE) {self.table}")
 
     def size_bytes(self):
         return self.con.execute("SELECT pg_relation_size(%s::regclass)", [self.index]).fetchone()[0]
 
     def churn(self, fraction):
         """Gives this share of the rows a new version with the same text, then vacuums: the heap and the
-        index of a table that takes writes, not of one loaded once. Answers don't change."""
+        index of a table that takes writes, not of one loaded once. Answers don't change. The time returned
+        leaves out what `_settle` waits and vacuums."""
         c = self.con
         c.execute("SET statement_timeout = 0")
         t0 = time.perf_counter()
@@ -61,6 +84,7 @@ class _Postgres:
         c.execute("SELECT pg_stat_force_next_flush()")
         c.execute(f"VACUUM ANALYZE {self.table}")
         took = time.perf_counter() - t0
+        self._settle()
         c.execute("CHECKPOINT")
         c.execute("SET statement_timeout = '60s'")
         return took

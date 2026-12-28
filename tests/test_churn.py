@@ -3,8 +3,10 @@
 Needs `docker compose up -d`; skipped when the server is not reachable."""
 
 import json
+import threading
 
 import psycopg
+import pytest
 
 from bench import corpus, engines
 from bench.engines.postgres import DSN
@@ -36,6 +38,45 @@ def test_churn_updates_and_vacuums(tmp_path):
             assert (r["status"], r["errors"]) == ("ok", 0) and r["correct"] > 0.9, (name, r)
         finally:
             e.close()
+
+
+def _snapshot():
+    """A session that holds a snapshot, as a background merge does: VACUUM keeps what it can still see."""
+    c = psycopg.connect(DSN)
+    c.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+    c.execute("SELECT count(*) FROM pg_class")
+    return c
+
+
+def _all_visible(table):
+    with psycopg.connect(DSN, autocommit=True) as c:
+        return c.execute("SELECT relallvisible::float / relpages FROM pg_class WHERE oid = %s::regclass", [table]).fetchone()[0]
+
+
+@server
+def test_churn_waits_for_snapshots(tmp_path):
+    e = engines.get("gin")
+    e.quiet_s = 1
+    try:
+        e.build([f"a w{i}" for i in range(20_000)], tmp_path)
+        holder = _snapshot()
+        threading.Timer(2, holder.close).start()
+        e.churn(0.1)
+        assert _all_visible(e.table) >= 0.99
+    finally:
+        e.close()
+
+
+@server
+def test_churn_refuses_a_table_not_vacuumed(tmp_path):
+    e = engines.get("gin")
+    e.quiet_s, e.patience_s = 1, 2
+    try:
+        e.build([f"a w{i}" for i in range(20_000)], tmp_path)
+        with _snapshot(), pytest.raises(RuntimeError, match="all-visible"):
+            e.churn(0.1)
+    finally:
+        e.close()
 
 
 def test_churn_needs_an_engine_that_can():
