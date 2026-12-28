@@ -2202,13 +2202,15 @@ class Side:
 
 
 SIDES = (
-    Side("pg_bitbm25, defaults", "bitbm25"),
-    Side("pg_bitbm25, pending_analyzed and pending reuse", "bitbm25", ", pending_analyzed = on", {"bitbm25.enable_pending_reuse": "on"}),
+    # (with positions, as pg_search's index has them, which answers phrases: without, ours would write less)
+    Side("pg_bitbm25, default settings with positions", "bitbm25", ", positions = true"),
+    Side("pg_bitbm25, pending_analyzed and pending reuse", "bitbm25", ", positions = true, pending_analyzed = on", {"bitbm25.enable_pending_reuse": "on"}),
     Side("ParadeDB, the image's parallel workers", "pg_search"),
     Side("ParadeDB, no parallel workers", "pg_search", settings={"max_parallel_workers_per_gather": "0"}),
 )
 ROUNDS = 3  # fewer give no verdict
 KEPT_UP = 0.95  # of the rows a second asked for
+LEAST_GAP = 0.05  # between the medians: three rounds of equal sides agree by chance one time in four
 NO_DIFFERENCE = "no measurable difference"
 # the figures compared, 1 where more is better and -1 where less is
 SEARCHES = {"reference_qps": 1, "reference_query_p50_ms": -1, "reference_query_p99_ms": -1, "query_qps": 1, "query_p50_ms": -1, "query_p99_ms": -1}
@@ -2216,13 +2218,16 @@ INSERTS = {"insert_p50_ms": -1, "insert_p99_ms": -1, "insert_max_ms": -1}
 
 
 def _verdict(a: list, b: list, better: int) -> str:
-    """`a` against `b`, a value a round each: faster or slower only if every round says so."""
+    """`a` against `b`, a value a round each: faster or slower only if every round says so and
+    the medians are LEAST_GAP of `b`'s apart."""
     n = min(len(a), len(b))
     if n < ROUNDS:
         return f"not judged: {n} of {ROUNDS} rounds"
     if None in (*a, *b):
         return "not measured"
     signs = {better * ((x > y) - (x < y)) for x, y in zip(a, b)}
+    if abs(statistics.median(a) - statistics.median(b)) < LEAST_GAP * statistics.median(b):
+        return NO_DIFFERENCE
     return "faster" if signs == {1} else "slower" if signs == {-1} else NO_DIFFERENCE
 
 

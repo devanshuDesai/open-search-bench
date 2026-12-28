@@ -450,8 +450,8 @@ def test_pg_search_docker_runs_four_sides_in_rotating_order(tmp_path, monkeypatc
     theirs = ("CREATE INDEX writes_docs_idx ON writes_docs USING paradedb (id, (body::pdb.unicode_words('pnorms=true'))) "
               "WITH (target_segment_count=8, partition_by='ctid')")
     made = [q for _, q in log["sql"] if isinstance(q, str) and q.startswith(("CREATE INDEX", "ALTER DATABASE side"))]
-    assert made[:6] == [f"{ours})",
-                        "ALTER DATABASE side SET bitbm25.enable_pending_reuse = 'on'", f"{ours}, pending_analyzed = on)",
+    assert made[:6] == [f"{ours}, positions = true)",
+                        "ALTER DATABASE side SET bitbm25.enable_pending_reuse = 'on'", f"{ours}, positions = true, pending_analyzed = on)",
                         theirs,
                         "ALTER DATABASE side SET max_parallel_workers_per_gather = '0'", theirs]
     ours_reader = "SELECT id FROM writes_docs WHERE body ==> %s ORDER BY bitbm25.score(ctid) DESC LIMIT 10"
@@ -511,6 +511,18 @@ def test_faster_or_slower_only_when_all_rounds_agree():
     assert said["query_qps"] == "faster" and said["insert_p50_ms"] == "slower"
     assert said["query_p99_ms"] == said["reference_qps"] == "no measurable difference"
     assert got["figures"]["query_qps"] == {"ours": [200.0, 210.0, 190.0], "theirs": [90.0, 95.0, 85.0], "ours is": "faster"}
+
+
+def test_a_gap_under_five_percent_is_no_difference():
+    """Three rounds of two equal sides agree by chance one time in four, so the medians must differ by 5% too."""
+    got = writes.compare(rounds(ours={"query_qps": [104.0, 104.0, 104.0], "insert_p50_ms": [1.06, 1.06, 1.06]},
+                                paradedb={"query_qps": [100.0] * 3, "insert_p50_ms": [1.0] * 3}, serial={"query_qps": [50.0] * 3},
+                                analyzed={"query_qps": [50.0] * 3}))["headline"]["figures"]
+    assert got["query_qps"]["ours is"] == "no measurable difference" and got["insert_p50_ms"]["ours is"] == "slower"
+
+
+def test_our_sides_keep_positions_as_pg_searchs_index_does():
+    assert all("positions = true" in side.index("t") for side in writes.SIDES if side.engine == "bitbm25")
 
 
 def test_searches_with_writers_are_judged_against_the_same_side_alone():
