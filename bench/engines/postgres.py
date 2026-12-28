@@ -81,6 +81,13 @@ def pg_search_index(table: str, index: str) -> str:
             "WITH (key_field='id', target_segment_count=8, partition_by='ctid')")
 
 
+def paradedb_index(table: str, index: str) -> str:
+    """`pg_search_index` in pg_search 0.28.4's syntax: `USING bm25` is deprecated there, and key_field has no effect."""
+    return (f"CREATE INDEX {index} ON {table} USING paradedb "
+            "(id, (body::pdb.unicode_words('pnorms=true'))) "
+            "WITH (target_segment_count=8, partition_by='ctid')")
+
+
 class ParadeDB(_Postgres):
     table, index = "docs_pdb", "docs_pdb_bm25"
 

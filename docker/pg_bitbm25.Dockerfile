@@ -21,10 +21,17 @@ COPY --from=engine Cargo.toml Cargo.lock /src/
 COPY --from=engine src /src/src
 COPY --from=engine examples /src/examples
 COPY --from=engine fixtures /src/fixtures
-COPY --from=engine pg/Cargo.toml pg/Cargo.lock pg/pg_bitbm25.control /src/pg/
-COPY --from=engine pg/src /src/pg/src
-# the error pages pg/src/inspect.rs includes (include_str!("../docs/errors/..."))
+# the engine's patched crate, the example and the test that Cargo.toml names, and the x86-64 CPU level of its builds
+COPY --from=engine vendor /src/vendor
+COPY --from=engine bench /src/bench
+COPY --from=engine tests /src/tests
+COPY --from=engine .cargo /src/.cargo
+COPY --from=engine pg/Cargo.toml pg/Cargo.lock pg/build.rs pg/pg_bitbm25.control /src/pg/
+COPY --from=engine pg/.cargo /src/pg/.cargo
+# the error pages that the library contains, and the update scripts
 COPY --from=engine pg/docs /src/pg/docs
+COPY --from=engine pg/sql /src/pg/sql
+COPY --from=engine pg/src /src/pg/src
 WORKDIR /src/pg
 RUN --mount=type=cache,target=/opt/cargo/registry --mount=type=cache,target=/src/pg/target \
     cargo pgrx package --pg-config /usr/lib/postgresql/18/bin/pg_config \
