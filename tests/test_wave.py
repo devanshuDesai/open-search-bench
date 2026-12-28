@@ -667,3 +667,53 @@ def test_markers_checked_on_resume(tmp_path, monkeypatch):
     monkeypatch.setattr(wave, "check_markers", lambda c, side: events.append(("markers", side)))
     wave.main(argv + ["--pairs", "1", "--resume", "1", "--report", str(tmp_path / "r.md")], lock=tmp_path / "l", quiet=tmp_path / "q")
     assert events == [("markers", "prev"), ("markers", "head"), ("pair", 1)]
+
+
+MEMINFO = "MemTotal:       31457280 kB\nSwapTotal:       8388608 kB\nSwapFree:        5452596 kB\n"
+
+
+def linux(monkeypatch, tmp_path, full):
+    """A Linux host with these PSI numbers and 2,867.2 MB of swap in use."""
+    psi, mem = tmp_path / "memory", tmp_path / "meminfo"
+    psi.write_text(f"some avg10=50.00 avg60=9.00 avg300=2.00 total=1\nfull avg10={full} avg60=1.00 avg300=0.10 total=1\n")
+    mem.write_text(MEMINFO)
+    monkeypatch.setattr(wave.sys, "platform", "linux")
+    monkeypatch.setattr(wave, "PSI", psi)
+    monkeypatch.setattr(wave, "MEMINFO", mem)
+    monkeypatch.setattr(gate, "_sh", lambda cmd: pytest.fail(f"a macOS command on Linux: {cmd}"))
+
+
+def test_linux_machine_check_reads_swap_and_pressure(monkeypatch, tmp_path):
+    linux(monkeypatch, tmp_path, "0.00")
+    ok, state = gate.machine_ok(None, sh=wave._native_sh)
+    assert ok and state == (2867.2, 0, "1")
+    grown = MEMINFO.replace("5452596", "4452596")  # 977 MB more in use: past SWAP_GROWTH_MB
+    wave.MEMINFO.write_text(grown)
+    assert not gate.machine_ok(state, sh=wave._native_sh)[0]
+
+
+def test_linux_critical_pressure_stops_the_gate(monkeypatch, tmp_path):
+    linux(monkeypatch, tmp_path, "10.00")
+    assert not gate.machine_ok(None, sh=wave._native_sh)[0]
+    slept = []
+    monkeypatch.setattr(wave.time, "sleep", slept.append)
+    monkeypatch.setattr(wave.shutil, "disk_usage", lambda p: type("U", (), {"free": 10**12})())
+    with pytest.raises(gate.GateStop, match="memory pressure"):
+        wave._guard("pair 0 head sparse")
+    assert len(slept) == wave.PRESSURE_WAIT
+    linux(monkeypatch, tmp_path, "9.99")
+    wave._guard("pair 0 head sparse")
+
+
+def test_linux_without_pressure_numbers_is_an_error(monkeypatch, tmp_path):
+    """A kernel without PSI must not read as a calm machine."""
+    linux(monkeypatch, tmp_path, "0.00")
+    wave.PSI.unlink()
+    with pytest.raises(FileNotFoundError):
+        gate.machine_ok(None, sh=wave._native_sh)
+
+
+def test_locks_follow_the_environment(tmp_path):
+    out = subprocess.run([sys.executable, "-c", "from bench import wave; print(wave.LOCK, wave.QUIET)"], capture_output=True, text=True,
+                         check=True, env={"BENCH_LOCK_DIR": str(tmp_path), "PATH": "/usr/bin:/bin"}, cwd=pathlib.Path(__file__).parents[1])
+    assert out.stdout.split() == [str(tmp_path / "bench.lock"), str(tmp_path / "quiet.lock")]
