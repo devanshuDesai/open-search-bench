@@ -15430,3 +15430,33 @@ recovery. The next event then took its normal p99 (4,036 ms) from the queue of t
 fell, and the standbys followed the new primary at that point. That is Postgres's own code, and pg_calipers has none in the startup process. Patroni started both standbys again within 2 s, and the later checks found no lost row.
 
 Not run: stage b at full length, stage a at 2M and 10M rows, and stage c with real files.
+
+## P168. A small rehearsal of stage b on five virtual machines: seven events, no lost row (2026-12-29)
+
+The run of 28 hours needs 24.5 GB of free memory, and the Fedora computer did not have it. `lab/cloud/rehearse.env` runs the same five machines and the same events in small: 98,000 rows, 13 GB of memory, 2.5 hours. **Its speeds are not results.**
+It is the first run with a machine and a drive for each Patroni node, and with a private network between them (0.8 ms between zones).
+
+**I ended it after 0.65 of 2.5 hours.** Another project on the computer started programs of about 11 GB beside it. Only 3.5 GB of memory stayed available and the swap was full. So there was one round of each event, not two, and no quiet part.
+
+| Event (one each) | Longest search gap | p99 normal again after | Rows lost |
+|---|---|---|---|
+| Switchover | 1.7 s | 97 s | 0 |
+| SIGKILL of the primary | 0.7 s | 77 s | 0 |
+| Full disk of the primary, 60 s | 2.3 s | 191 s | 0 |
+| REINDEX CONCURRENTLY (19 s) | 0 s | 2 s | 0 |
+| Restore to a point in time | 0 s | not measured | 0 |
+| Machine and drive of the primary lost | 17.8 s | 57 s | 0 |
+| Network of a node cut for 90 s | 25.9 s | 107 s | 0 |
+
+The writers' logs hold 278,595 row changes that the server confirmed; the table had all of them. 693 exact answers had 0 wrong ones; 6 more checks could not reach their node during an event. `report.py` gives 14 `pass`, 0 `FAIL` and 16 `not run`.
+The full disk was a gap of 57.3 s in P167, where the three nodes shared one drive. With a drive for each node, another node took over in 2.3 s, below the limit of 30 s.
+
+**Three faults of the scripts, fixed:**
+
+| Fault | Fix | Checked |
+|---|---|---|
+| The restored server asked for 3 GB of shared memory, whatever the size of its machine | A quarter of the machine's memory, 3 GB at most | Yes: the restore of this run |
+| The report said that the lost node was back after 17 s and led. Patroni's view was old: the lease of the lost primary was still valid. The checks 35 s after the loss show pg1 as the leader and pg2 as a replica with right answers. With 10 million rows the script would have gone on during the copy | The script waits until another node leads | Not yet in a run |
+| Ubuntu's logind deletes a user's semaphores when the last login of that user ends. The log had errors about them; the stage went on | `RemoveIPC=no` on each machine | Not yet in a run |
+
+Not run: a second round, the change of the pg_calipers version and back, the memory check, and every part of the run of 28 hours.

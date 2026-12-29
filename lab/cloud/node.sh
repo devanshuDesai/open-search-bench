@@ -68,6 +68,8 @@ vm.max_map_count = 1048576
 net.core.somaxconn = 4096
 E
   sysctl -q --system
+  # (logind deletes the semaphores of a user when the last login ends: the stage runs as that user, and run.sh logs in and out)
+  mkdir -p /etc/systemd/logind.conf.d; printf '[Login]\nRemoveIPC=no\n' > /etc/systemd/logind.conf.d/lab.conf; systemctl restart systemd-logind 2>/dev/null || true
   # nothing else may use the CPU or the disk during a measurement
   systemctl disable -q --now unattended-upgrades apt-daily.timer apt-daily-upgrade.timer man-db.timer 2>/dev/null || true
 }

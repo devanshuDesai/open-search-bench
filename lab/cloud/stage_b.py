@@ -748,7 +748,8 @@ def finish(kind, node):
         if kind == "lose":  # the drive came back blank: a file system on it, and Patroni copies the primary
             H[node].node("disk")
             H[node].node("patroni", "START")
-        wait(healthy, 3600 if not LOCAL else 300, f"{node} to follow again")
+        # (Patroni shows the lost primary as a healthy leader until its lease ends: the node is back when another one leads)
+        wait(lambda: healthy() and leader() != node, 3600 if not LOCAL else 300, f"{node} to follow again")
         detail = f"{node} back {time.time() - b['t0']:.0f} s after the event began ({time.time() - t:.0f} s after the machine or network did); {leader()} leads"
     except Exception as e:
         err, detail = e, ""
