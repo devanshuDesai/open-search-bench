@@ -15460,3 +15460,32 @@ The full disk was a gap of 57.3 s in P167, where the three nodes shared one driv
 | Ubuntu's logind deletes a user's semaphores when the last login of that user ends. The log had errors about them; the stage went on | `RemoveIPC=no` on each machine | Not yet in a run |
 
 Not run: a second round, the change of the pg_calipers version and back, the memory check, and every part of the run of 28 hours.
+
+## P169. pg_bitbm25 and pg_calipers in one plan, and a planner fault in pg_calipers (2026-12-29)
+
+A scratch server with 100,000 made-up photos: a caption of 8 words, 3 face vectors and 1 scene vector (64 dimensions). pg_bitbm25 0.1.1 (a build of 2026-12-24), pg_calipers 0.5.0, Postgres 18.7, one client, medians of 5. Small and made up: read
+the ratios, not the times.
+
+**The two already combine.** pg_bitbm25 can read another index's bitmap in its own scan, and pg_calipers gives one for `==>`. So `caption ==> 'beach AND NOT dog' AND faces ==> vquery('p3 AND p7', 'people', 0.1)` runs as one
+`Custom Scan (bitbm25 multi)` over both indexes. Each answer is equal to the two answers joined by hand (for the ranked query: the 10 rows are in that set).
+
+| Query | Rows | Both indexes in one scan | `bitbm25.enable_index_probe = off` |
+|---|---|---|---|
+| words AND faces | 63 | 17.5 ms | 1,684 ms |
+| words OR faces | 308 | 9.7 ms | 6,578 ms |
+| words AND faces, counted | 12,025 | 718 ms | 3,368 ms |
+| words AND faces, top 10 by score | 10 of 3,891 | 84 ms | **11.3 ms** |
+
+The last row is a wrong choice of plan: pg_calipers gives Postgres no estimate of how many rows a `==>` keeps (a known limit in its README). The counted query tests the faces of each row a second time.
+
+**A fault in pg_calipers: `id = ANY (ARRAY(SELECT ...))` can take the wrong plan.** Postgres takes an array from a subquery to hold 10 elements. pg_calipers prices its filter-only bitmap scan at 0.55 for that, and the scan reads the index
+once for each element. pg_calipers 0.6.0 (published), the same 100,000 rows, ids from a B-tree, the 10 nearest among them:
+
+| ids | as planned (bitmap) | `enable_bitmapscan = off` (one ordered index scan) |
+|---|---|---|
+| 100 | 57 ms | 4.0 ms |
+| 1,000 | 424 ms | 1.5 ms |
+| 10,000 | 3,973 ms | 6.1 ms |
+| 50,000 | over 9 s, stopped | 16.2 ms |
+
+pg_calipers's `docs/hybrid.md` recommends this form. P157 did not see the fault: on its table (200,000 rows, 768 dimensions) the form was fast. The rows are right in both plans. Until it is fixed: `SET enable_bitmapscan = off` for such a query.
