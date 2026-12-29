@@ -461,6 +461,67 @@ def test_pg_search_docker_runs_four_sides_in_rotating_order(tmp_path, monkeypatc
     assert "stopped" not in got["summary"] and set(got["summary"]["sides"]) == {OURS, ANALYZED, PARADEDB, SERIAL}
 
 
+BULKS = {"bulk_rows_per_s": 100.0, "bulk_stemmed_rows_per_s": 50.0}
+
+
+def test_defaults_runs_our_four_sides_with_bulk_loads(tmp_path, monkeypatch):
+    log = docker_mode(tmp_path, monkeypatch)
+    bulk = []
+    monkeypatch.setattr(writes, "_bulk", lambda dsn, side, table, seed: bulk.append((dsn, side.name)) or BULKS)
+    code, got = docker_main(tmp_path, "--defaults")
+    names = [s.name for s in writes.OUR_SIDES]
+    assert code == 0 and [list(r) for r in got["rounds"]] == [names, names[1:] + names[:1], names[2:] + names[:2]]
+    assert len(bulk) == 12 and bulk[0] == ("pg://side", "neither") and {m[1] for m in log["measure"]} == {"bitbm25"}
+    made = [q for _, q in log["sql"] if isinstance(q, str) and q.startswith(("CREATE INDEX", "ALTER DATABASE side"))]
+    assert [("reuse = 'on'" in s, "analyzed = on" in i) for s, i in zip(made[0:8:2], made[1:8:2])] == [(False, False), (False, True), (True, False), (True, True)]
+    assert set(got["summary"]["verdicts"]) == set(names[1:]) and "headline" not in got["summary"]
+
+
+def test_defaults_judges_every_side_against_neither():
+    base = FIGURES | BULKS
+    got = writes.compare([{"neither": base, "pending_analyzed": base | {"query_qps": 160.0, "bulk_rows_per_s": 80.0}, "pending reuse": base,
+                           "both": base | {"insert_rows_per_s": 900.0}}] * 3, writes.OUR_SIDES)
+    said = got["verdicts"]
+    assert said["pending_analyzed"]["query_qps"] == "faster" and said["pending_analyzed"]["bulk_rows_per_s"] == "slower"
+    assert set(said["pending reuse"].values()) == {"no measurable difference"}
+    assert said["both"]["query_qps"].startswith("not compared") and said["both"]["insert_p50_ms"] == "no measurable difference"
+
+
+def test_bulk_loads_new_ids_into_both_indexes(monkeypatch):
+    from bench import corpus
+
+    seen, ids = [], []
+
+    class Copy(contextlib.nullcontext):
+        def write_row(self, row):
+            ids.append(row[0])
+
+        def __enter__(self):
+            return self
+
+    class Con:
+        def execute(self, q, args=None):
+            seen.append(q)
+            return self
+
+        def fetchone(self):
+            return ["7"]
+
+        def cursor(self):
+            return self
+
+        def copy(self, q):
+            return Copy()
+
+    monkeypatch.setattr(writes, "_connect", lambda dsn: contextlib.nullcontext(Con()))
+    monkeypatch.setattr(writes, "BULK_ROWS", 4)
+    monkeypatch.setattr(corpus, "synthetic", lambda n, seed: ["w1"] * n)
+    got = writes._bulk("d", writes.OUR_SIDES[1], "t", 0)
+    assert len(ids) == len(set(ids)) == 24 and got["bulk_wal_bytes"] == [7, 7, 7] and got["bulk_stemmed_rows_per_s"] > 0
+    made = [q for q in seen if "INDEX" in q]
+    assert made == ["DROP INDEX t_idx", "CREATE INDEX t_idx ON t USING bitbm25 (body) WITH (stemmer = 'en', positions = true, pending_analyzed = on)"]
+
+
 def test_the_readme_engine_keeps_its_index():
     """bench.run and bench.wave stay on the release and syntax their published numbers ran."""
     from bench.engines import postgres

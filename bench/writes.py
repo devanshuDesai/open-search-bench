@@ -56,6 +56,10 @@ After the writers stop, `_finish` commits what a side had left to write, untimed
 with the same rows; then every query text's count by the index must equal a sequential scan's and
 the other sides' (`_counts`). `compare` holds the rules of the summary, which is written last. A
 failed statement or an unequal count ends the run there, with exit code 1.
+
+With `--defaults` the sides are `OUR_SIDES` instead: ours only, with each of the two pending-list
+settings off and on. After `measure`, `_bulk` times COPYs into each side's index, and into one whose
+analysis costs more. The summary judges every side against the one with neither setting.
 """
 
 import argparse
@@ -2208,6 +2212,13 @@ SIDES = (
     Side("ParadeDB, the image's parallel workers", "pg_search"),
     Side("ParadeDB, no parallel workers", "pg_search", settings={"max_parallel_workers_per_gather": "0"}),
 )
+_REUSE = {"bitbm25.enable_pending_reuse": "on"}
+OUR_SIDES = (  # --defaults: what each pending-list setting changes, against the first side
+    Side("neither", "bitbm25", ", positions = true, pending_analyzed = off", {"bitbm25.enable_pending_reuse": "off"}),
+    Side("pending_analyzed", "bitbm25", ", positions = true, pending_analyzed = on", {"bitbm25.enable_pending_reuse": "off"}),
+    Side("pending reuse", "bitbm25", ", positions = true, pending_analyzed = off", _REUSE),
+    Side("both", "bitbm25", ", positions = true, pending_analyzed = on", _REUSE),
+)
 ROUNDS = 3  # fewer give no verdict
 KEPT_UP = 0.95  # of the rows a second asked for
 LEAST_GAP = 0.05  # between the medians: three rounds of equal sides agree by chance one time in four
@@ -2215,6 +2226,8 @@ NO_DIFFERENCE = "no measurable difference"
 # the figures compared, 1 where more is better and -1 where less is
 SEARCHES = {"reference_qps": 1, "reference_query_p50_ms": -1, "reference_query_p99_ms": -1, "query_qps": 1, "query_p50_ms": -1, "query_p99_ms": -1}
 INSERTS = {"insert_p50_ms": -1, "insert_p99_ms": -1, "insert_max_ms": -1}
+BULK = {"bulk_rows_per_s": 1, "bulk_stemmed_rows_per_s": 1}  # --defaults only
+BULK_ROWS, BULK_LOADS = 100_000, 3
 
 
 def _verdict(a: list, b: list, better: int) -> str:
@@ -2251,19 +2264,21 @@ def _problems(rounds: list[dict]) -> list[str]:
     return out
 
 
-def compare(rounds: list[dict]) -> dict:
+def compare(rounds: list[dict], against: tuple[Side, ...] = SIDES) -> dict:
     """The run's summary, by rules fixed before any result: every side's figures, one a round; and
     the headline, our better side against pg_search's, or what stops the comparison. A side below
     KEPT_UP in any round didn't keep up, and its searches aren't compared. An engine's better side
     is the one with more searches a second with writers (the rounds' median) of those that kept up;
-    if none did, the one that wrote more rows a second."""
+    if none did, the one that wrote more rows a second. OUR_SIDES have no headline: every side is
+    judged against the first, bulk loads too."""
     sides = {}
-    for side in SIDES:
+    bulk = BULK if against is OUR_SIDES else {}
+    for side in against:
         all_runs = [got[side.name] for got in rounds if side.name in got]
         runs = [g for g in all_runs if "failed" not in g]
         row = {"engine": side.engine, "index_options": side.index_options, "settings": side.settings, "failed_statements": len(all_runs) - len(runs),
                "kept_up": all(g["insert_rows_per_s"] >= KEPT_UP * g["offered_rows_per_s"] for g in runs) if runs else None,
-               **{k: [g[k] for g in runs] for k in (*SEARCHES, *INSERTS, "insert_rows_per_s", "offered_rows_per_s", "index_bytes")}}
+               **{k: [g[k] for g in runs] for k in (*SEARCHES, *INSERTS, *bulk, "insert_rows_per_s", "offered_rows_per_s", "index_bytes")}}
         row["searches with writers, against alone"] = (
             {k: _verdict(row[f"query_{k}{u}"], row[f"reference_{q}{k}{u}"], better) for k, q, u, better in
              (("qps", "", "", 1), ("p50", "query_", "_ms", -1), ("p99", "query_", "_ms", -1))}
@@ -2272,6 +2287,12 @@ def compare(rounds: list[dict]) -> dict:
     problems = _problems(rounds)
     if problems:
         return {"sides": sides, "stopped": problems}
+
+    if against is OUR_SIDES:
+        base, *others = sides
+        return {"sides": sides, "against": base, "verdicts": {n: {
+            k: _verdict(sides[n][k], sides[base][k], better) if k not in SEARCHES or (sides[n]["kept_up"] and sides[base]["kept_up"])
+            else "not compared: a side didn't keep up" for k, better in {**SEARCHES, **INSERTS, **bulk}.items()} for n in others}}
 
     def best(engine: str) -> str | None:
         ran = [n for n, row in sides.items() if row["engine"] == engine and row["query_qps"]]
@@ -2288,7 +2309,35 @@ def compare(rounds: list[dict]) -> dict:
                                          "figures": figures}}
 
 
-def _side(c, side: Side, table: str, kw: dict) -> dict:
+def _bulk(dsn: str, side: Side, table: str, seed: int) -> dict:
+    """COPYs of BULK_ROWS rows, a transaction each, into `side`'s index, then into one with the
+    default tokenizer and the English stemmer: rows a second (the median) and the WAL written."""
+    from . import corpus
+
+    out = {}
+    first = 1 << 40  # above every id the writers used
+    for key, ddl in (("bulk", None), ("bulk_stemmed", f"CREATE INDEX {table}_idx ON {table} USING bitbm25 (body) WITH (stemmer = 'en'{side.index_options})")):
+        with _connect(dsn) as c:
+            if ddl:
+                c.execute(f"DROP INDEX {table}_idx")
+                c.execute(ddl)
+            took, wal = [], []
+            for k in range(BULK_LOADS):
+                docs = corpus.synthetic(BULK_ROWS, seed=seed * 1000 + 900 + k)
+                c.execute("CHECKPOINT")
+                at = c.execute("SELECT pg_current_wal_insert_lsn()").fetchone()[0]
+                t = time.perf_counter()
+                with c.cursor().copy(f"COPY {table} (id, body) FROM STDIN") as cp:
+                    for i, d in enumerate(docs):
+                        cp.write_row((first + i, d))
+                took.append(time.perf_counter() - t)
+                wal.append(int(c.execute("SELECT pg_wal_lsn_diff(pg_current_wal_insert_lsn(), %s::pg_lsn)", [at]).fetchone()[0]))
+                first += BULK_ROWS
+        out |= {f"{key}_rows_per_s": BULK_ROWS / statistics.median(took), f"{key}_seconds": took, f"{key}_wal_bytes": wal}
+    return out
+
+
+def _side(c, side: Side, table: str, kw: dict, bulk: bool = False) -> dict:
     """One side's run on a fresh copy of the loaded table: its index and settings, then `measure`."""
     with _connect(c.dsn("bench")) as admin:
         admin.execute("DROP DATABASE IF EXISTS side WITH (FORCE)")
@@ -2306,16 +2355,19 @@ def _side(c, side: Side, table: str, kw: dict) -> dict:
                 "server_settings": dict(con.execute("SELECT name, current_setting(name) FROM pg_settings WHERE source <> 'default'").fetchall())}
     reader = reader_sql(side.engine, table, queries(seed=kw["seed"]))
     got = measure(c.dsn("side"), side.engine, reader, table, built, **kw, index_options=side.index_options)
+    if bulk:
+        got = {**got, **_bulk(c.dsn("side"), side, table, kw["seed"])}
     return {**got, "reader": reader[0] or reader[1], "index": side.index(table), **held}
 
 
 def pg_search_docker(a, settings: list[str], run) -> dict:
-    """SIDES in one container of ParadeDB's image with ours built in (`a.commit`), `a.rounds` times,
+    """SIDES (OUR_SIDES with `a.defaults`) in one container of ParadeDB's image with ours built in (`a.commit`), `a.rounds` times,
     each round starting one side later. The first failure or unequal count ends the run. What there
     is goes to `a.out` after every side; the container is removed whatever happens."""
     from . import competitors
 
     table = "writes_docs"
+    sides = OUR_SIDES if a.defaults else SIDES
     kw = {"minutes": a.minutes, "writers": a.writers, "rate": a.rate, "readers": a.readers, "rows": a.rows, "batch": a.batch, "churn": a.churn, "seed": a.seed}
     c = competitors.Container(competitors.ENGINES[PARADEDB], a.commit, run, settings=[*settings, "fsync=on", "synchronous_commit=on"])
     rounds: list[dict] = []
@@ -2334,15 +2386,15 @@ def pg_search_docker(a, settings: list[str], run) -> dict:
             admin.execute("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = 'loaded'")
         for n in range(a.rounds):
             rounds.append({})
-            at = n % len(SIDES)
-            for side in SIDES[at:] + SIDES[:at]:
+            at = n % len(sides)
+            for side in sides[at:] + sides[:at]:
                 print(f"round {n + 1} of {a.rounds}: {side.name}", file=sys.stderr, flush=True)
                 try:
-                    rounds[-1][side.name] = _side(c, side, table, kw)
+                    rounds[-1][side.name] = _side(c, side, table, kw, bulk=a.defaults)
                 except Exception as e:  # noqa: BLE001 - reported, and it stops the run
                     traceback.print_exc()
                     rounds[-1][side.name] = {"failed": repr(e)}
-                out["summary"] = compare(rounds)
+                out["summary"] = compare(rounds, sides)
                 _save(a.out, out)
                 if "stopped" in out["summary"]:
                     return out
@@ -2410,6 +2462,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--pg-search-docker", action="store_true",
                     help="compare with pg_search, four sides in one container of ParadeDB's image with ours built in (Docker started by the user; "
                          "BENCH_DOCKER=podman runs podman)")
+    ap.add_argument("--defaults", action="store_true", help="--pg-search-docker: ours only, with each pending-list setting off and on, and bulk loads")
     ap.add_argument("--commit", help="--pg-search-docker: our extension's commit (short), as the image's bitbm25.commit label carries it")
     ap.add_argument("--server-setting", action="append", default=[], metavar="NAME=VALUE",
                     help="--pg-search-docker: a setting of the container's server, for every side; without any, those the image picks for the "
@@ -2437,8 +2490,8 @@ def main(argv: list[str] | None = None, lock=None, quiet=None) -> int:
     else:
         if not a.dsn:
             raise SystemExit("--dsn (the server to run on) is required, or --pg-search-docker")
-        if a.commit or a.server_setting:
-            raise SystemExit("--commit and --server-setting are --pg-search-docker's")
+        if a.commit or a.server_setting or a.defaults:
+            raise SystemExit("--commit, --server-setting and --defaults are --pg-search-docker's")
         if a.run_id:
             ceiling_id(a.run_id, a.seed, False)  # refused before the run, not after it
         if a.smoke:
