@@ -597,7 +597,8 @@ def pitr():
             seg = c.execute("SELECT pg_walfile_name(pg_switch_wal())").fetchone()[0]
         wait(lambda: spare.sh(f"ls {d}/wal/{seg} 2>/dev/null || true").strip(), 300, f"{seg} on the spare")
         t = time.time()
-        conf = (f"listen_addresses = '{'127.0.0.1' if LOCAL else '*'}'\nport = {port}\nunix_socket_directories = ''\nshared_buffers = {'128MB' if LOCAL else '3GB'}\nmax_connections = 300\nmax_worker_processes = 48\nmax_wal_senders = 12\n"
+        quarter = min(3072, int(spare.sh("awk '/^MemTotal/{print int($2 / 4096)}' /proc/meminfo")))  # (3 GB is the spare's own size in vm.env)
+        conf = (f"listen_addresses = '{'127.0.0.1' if LOCAL else '*'}'\nport = {port}\nunix_socket_directories = ''\nshared_buffers = {'128MB' if LOCAL else f'{quarter}MB'}\nmax_connections = 300\nmax_worker_processes = 48\nmax_wal_senders = 12\n"
                 f"shared_preload_libraries = 'pg_calipers'\ncalipers.preload = on\nhot_standby = on\njit = off\nrestore_command = 'cp {d}/wal/%f %p'\nrecovery_target_name = 'lab_{k}'\nrecovery_target_action = 'promote'\nsynchronous_standby_names = ''\nprimary_conninfo = ''\nprimary_slot_name = ''\n")
         spare.sh(f"cat > {d}/data/postgresql.conf <<'E'\n{conf}E\n: > {d}/data/postgresql.auto.conf; touch {d}/data/recovery.signal; {HERE}/node.sh hba > {d}/data/pg_hba.conf; rm -f {d}/data/standby.signal; chown {u} {d}/data/postgresql.conf {d}/data/recovery.signal {d}/data/pg_hba.conf")
         spare.sh(f"cd /; setsid runuser -u {u} -- {bindir}/pg_ctl -D {d}/data -l {d}/server.log -w -t 5000 start > /dev/null 2>&1 9>&- < /dev/null", timeout=5400)

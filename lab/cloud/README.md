@@ -408,6 +408,7 @@ Expect errors in these parts.
 |---|---|
 | `config.env`, `smoke.env` | Settings, prices, pinned versions with checksums; the small sizes of the smoke stage |
 | `vm.env`, `cheap.env` | The sizes of way 1 (`vm.sh fit` writes it) and of way 2 |
+| `rehearse.env` | Stage b of way 1 in small: five machines and every event in 2.5 hours, on 13 GB of memory. Run it before the 28 hours |
 | `criteria.json` | The pass criteria |
 | `aws.sh` | Rents, reaches and ends machines |
 | `vm.sh` | The same for virtual machines on this computer |
