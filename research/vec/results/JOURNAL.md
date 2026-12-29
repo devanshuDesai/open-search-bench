@@ -15478,8 +15478,8 @@ the ratios, not the times.
 
 The last row is a wrong choice of plan: pg_calipers gives Postgres no estimate of how many rows a `==>` keeps (a known limit in its README). The counted query tests the faces of each row a second time.
 
-**A fault in pg_calipers: `id = ANY (ARRAY(SELECT ...))` can take the wrong plan.** Postgres takes an array from a subquery to hold 10 elements. pg_calipers prices its filter-only bitmap scan at 0.55 for that, and the scan reads the index
-once for each element. pg_calipers 0.6.0 (published), the same 100,000 rows, ids from a B-tree, the 10 nearest among them:
+**A fault in pg_calipers: `id = ANY (ARRAY(SELECT ...))` can take the wrong plan.** Postgres takes an array from a subquery to hold 10 elements. Postgres then
+chose a bitmap at a price of 0.55. (Corrected on 2026-12-29: this entry first said that the scan reads the index once for each element. That was wrong. The bitmap held every page of the table, and Postgres then checked each row. See P170.) pg_calipers 0.6.0 (published), the same 100,000 rows, ids from a B-tree, the 10 nearest among them:
 
 | ids | as planned (bitmap) | `enable_bitmapscan = off` (one ordered index scan) |
 |---|---|---|
@@ -15489,3 +15489,34 @@ once for each element. pg_calipers 0.6.0 (published), the same 100,000 rows, ids
 | 50,000 | over 9 s, stopped | 16.2 ms |
 
 pg_calipers's `docs/hybrid.md` recommends this form. P157 did not see the fault: on its table (200,000 rows, 768 dimensions) the form was fast. The rows are right in both plans. Until it is fixed: `SET enable_bitmapscan = off` for such a query.
+
+## P170. The planner fault: cause, reach and fix, and an estimate for `==>` (2026-12-29)
+
+**Cause.** Postgres takes each ordered index path that keeps less than the whole table and also offers it as a bitmap, at the price of the ordered path (`get_index_paths`). An ordered search of pg_calipers is cheap, because it stops at the LIMIT. As a
+bitmap, with no `==>` condition, it can only give every page of the table. So Postgres chose a scan of the whole table at the price of ten rows.
+
+**Reach.** Every published version (measured on 0.6.0) and more than the form in P169: a small tenant, a few ids, ids from a subquery and a join all could get this plan. The rows were always right. On 100,000 rows such searches took 12 to 829 ms.
+
+**Fix, for 0.6.1.** The index now tells Postgres for each path whether it can give a real bitmap, which is only so for `==>`. The same searches take 0.2 to 0.6 ms, with the same rows. A search ordered by two distances gave an error before; now Postgres sorts it.
+
+**An estimate for `==>`.** Before, Postgres took a fixed guess. Now the planner asks a sample of the index's rows. On Cohere 100k: 100 rows were estimated at about 100, 1,000 at 830 to 1,221, 10,000 at about 10,000 and 50,000 at about 50,000. The first plan of a
+new `==>` query takes 0.5 to 1.7 ms, and took 0.13 ms before. `vquery(text, dictionary, radius)` now reads the names once for each statement. It read them again for each row, about 60 us each.
+
+The 100,000 made-up photos of P169 again, with pg_bitbm25 0.1.1. The first column is the same build with the old guess:
+
+| Query | old guess | estimate |
+|---|---|---|
+| words AND faces, top 10 by score | 87 ms | 4.6 ms |
+| words AND faces, counted | 770 ms | 238 ms |
+| the same, `bitbm25.enable_index_probe = off` | 1,779 ms | 105 ms |
+| words AND faces | 16.5 ms | 15.6 ms |
+| words OR faces | 9.3 ms | 8 to 16 ms |
+| the same, `bitbm25.enable_index_probe = off` | 6,500 ms | 625 ms |
+
+**What got slower.** A radius that keeps nearly all rows now takes a scan of the table: 660 ms, where the index took 60 to 190 ms.
+
+**Two faults of pg_bitbm25 0.1.1, not fixed here:**
+
+- **Wrong rows.** `caption ==> 'beach' AND NOT faces ==> vquery(...)` gives 0 rows, where 26,689 or 2,608 match. Its combined scan loses the `NOT` of a condition that another index answers. `SET bitbm25.enable_index_probe = off` gives the right rows. It
+  also happens with the old guess, so it is not new. Not tested on pg_bitbm25's newest source.
+- Its price leaves out the cost of the conditions that it checks row by row. So it can choose to run a costly check on thousands of rows.
