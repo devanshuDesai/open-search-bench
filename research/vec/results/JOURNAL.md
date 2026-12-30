@@ -15565,8 +15565,8 @@ ranks of the text list and the vector list (reciprocal rank fusion) and gives ea
 
 Postgres inlines the function. Literal, prepared and generic plans, and a copy that Postgres cannot inline, took 3.0 to 3.8 ms for one tenant and gave the same rows. A text of 5,000 different words took 0.43 s.
 
-**Tests.** `once.py` X92 runs the page as written, on Postgres 17 and 18. It compares the function with a fusion made outside the database, with several weights and sizes. It tries odd text, no text, no vector, rows with no vector, a generic plan, and each change that needs a different
-function or query. It fails on two copies of the function that we broke on purpose.
+**Tests.** `once.py` X92 runs the page as written, on Postgres 17 and 18. It compares the function with a fusion made outside the database, with several weights and sizes. It tries odd text, no text, no vector, rows with no vector, a generic plan, and the page's steps for a table
+without tenants and for `AT LEAST 33% OF`. It fails on two copies of the function that we broke on purpose.
 
 **Reviews.** Astra 6.3 (high effort) found one real fault in the function: a text of one comma gave an error, because pg_bitbm25 reads `[,]` as an empty list. `any_word` now splits at commas that no digit follows, so `cat,dog` is two words and `1,000` is one. After that, 75,894 strings of
 one to three symbols and 20,000 sentences made of the words of the query language gave no error. The other findings were statements on the page that were too strong: a weight of 0 does not take a list out, a tie at the end of the vector list can fall either way, and a row with no vector
