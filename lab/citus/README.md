@@ -18,4 +18,4 @@ podman --root $PWD/storage --runroot $PWD/run exec -i n0 python3 -W ignore -I - 
 | `settings.py` | The recall by `ALTER ROLE`, inserts by topic, and a worker that is filled again (after `moves.py`) |
 
 The vectors are made up (100,000 of 768 dimensions). The times on such a computer do not show what five machines would give: use
-`lab/vec/shardscale.py` for the cost of a shard. Results: JOURNAL P173.
+`lab/vec/shardscale.py` for the cost of a shard. Results: JOURNAL P173, raw outputs in `results/`.

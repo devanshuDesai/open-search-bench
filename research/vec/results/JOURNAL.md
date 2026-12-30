@@ -15571,3 +15571,88 @@ without tenants and for `AT LEAST 33% OF`. It fails on two copies of the functio
 **Reviews.** Astra 6.3 (high effort) found one real fault in the function: a text of one comma gave an error, because pg_bitbm25 reads `[,]` as an empty list. `any_word` now splits at commas that no digit follows, so `cat,dog` is two words and `1,000` is one. After that, 75,894 strings of
 one to three symbols and 20,000 sentences made of the words of the query language gave no error. The other findings were statements on the page that were too strong: a weight of 0 does not take a list out, a tie at the end of the vector list can fall either way, and a row with no vector
 comes last or not at all, as the plan has it.
+
+## P173. Shards: does the lead hold, topic shards, Citus, and Faiss again (2026-12-30)
+
+**The question.** A search costs something on each shard, also on a small one. So does the lead over HNSW hold when a table is split over many Postgres servers?
+
+**Setup.** Cohere 1M (768 dimensions, cosine, 10 nearest, 200 queries), pg_calipers 0.6.1 and pgvector's HNSW on halfvec (m = 16, ef_construction = 200), Postgres 18, one client, all in memory, prepared generic plans, no parallel plans
+(`lab/vec/shardscale.py`). This is a calculation from the time of each shard, not a test of a cluster: the shards are tables on one server, asked one after another, each shard's time the better of two passes. "Work" is the mean of the times of the asked shards,
+added up. "Slowest" is the median time of the slowest asked shard. The network, the merge, Citus itself and the search for the nearest centers are not in it. Recall is against the exact answer on float4 vectors; exact searches on halfvec reach 0.9995 of it.
+
+For each engine, the cheapest setting we tried with a recall of 0.99 or more:
+
+| Shards | calipers: recall, work, slowest | HNSW: recall, work, slowest | HNSW's work |
+|---|---|---|---:|
+| 1 | 0.9955, 1.21 ms, 1.15 ms | 0.9925, 7.49 ms, 7.59 ms | 6.2 times |
+| 4, by id | 0.9915, 3.30 ms, 0.85 ms | 0.9930, 30.72 ms, 8.26 ms | 9.3 times |
+| 16, by id | 0.9935, 12.80 ms, 0.90 ms | 0.9900, 63.87 ms, 4.39 ms | 5.0 times |
+| 16, by topic | 0.9910, 6.06 ms, 1.20 ms (6.2 asked) | 0.9910, 35.19 ms, 4.39 ms (9.1 asked) | 5.8 times |
+
+- **The lead holds in these layouts.** With 0.975 or more, by the same rule, HNSW did 3.3 to 5.4 times the work. The settings are steps, so these ratios are not exact.
+- The work of both grows with the number of shards. 16 shards by id cost calipers 10.6 times one table.
+- Build and VACUUM ANALYZE of 16 shards by id: 67 s (calipers) and 265 s (HNSW).
+
+**By topic.** `lab/vec/topicshards.py` cuts a sample into 1,024 groups with k-means and packs near groups into shards of about equal size. A search asks only the shards of its nearest 16 to 64 centers. calipers:
+
+| Layout | Shards asked | Recall | Work | Slowest |
+|---|---:|---:|---:|---:|
+| 4 shards, nearest 16 | 2.4 | 0.9855 | 2.44 ms | 1.17 ms |
+| 16, nearest 16 | 4.1 | 0.9770 | 3.87 ms | 1.09 ms |
+| 16, nearest 32 | 6.2 | 0.9910 | 6.06 ms | 1.20 ms |
+| 16, nearest 64 | 9.1 | 0.9950 | 9.27 ms | 1.37 ms |
+| 64, nearest 32 | 12.6 | 0.9805 | 11.55 ms | 1.17 ms |
+| 64, nearest 64 | 21.6 | 0.9930 | 20.21 ms | 1.46 ms |
+| 64, all | 64 | 0.9930 | 53.8 ms | 1.61 ms |
+
+- **What it saves is work, not waiting.** At about 0.99: 2.1 times less than 16 shards by id, and 2.7 times less than asking all of the 64 topic shards. The slowest shard takes a little longer than by id.
+- **It is approximate** even when each shard answers exactly: a near row can be on a shard not asked. 64 shards, nearest 32, exact shards: 0.9820.
+- **Hot shards.** Of 1,000 queries, the busiest shard got up to 1.8 times the mean number with 16 shards (nearest 16), and up to 2.3 times with 64.
+- **The center search** in Postgres (1,024 rows, no index) takes 0.48 ms more (median, on one connection), and it is one more round trip. An application can keep the centers itself.
+- **No use:** giving the later shards the tenth distance of the first (`WHERE distance < bound`) changed the work by a few percent and made the slowest shard slower, because the first shard must answer before the others start.
+- Two parts of the 16-shard topic run (recall targets 0.99 and 1) had jumps in p95 that no other part had. The tables here do not use them.
+
+**Citus.** `lab/citus` runs Citus 15.0.0 with pgvector 1.0.0 and the published pg_calipers 0.6.0 on Postgres 18: a coordinator and four workers on one Fedora computer, 16 shards, 100,000 made-up vectors. Another job used that computer, so we compare no speeds.
+
+- Each shard gets its index and answers through it. Citus sends ORDER BY and LIMIT to the shards. Exact searches gave the right rows. A search for one tenant asks one shard (0 of 200 answers differed).
+- Moving 4 shards (7 to 10 s each) and emptying a worker (76.5 s), while two clients repeated 150 exact searches with a known answer and one added rows far from them: about 15,000 searches, 0 wrong, 0 errors, and the 4,030 confirmed rows were there. The p99 went
+  from 14 ms to about 80 ms. Updates and deletes during a move were not tested.
+- `citus_rebalance_start` filled an empty worker again: 8 moves of small shards, 16 valid indexes, the same answers.
+- With a worker killed, a search that needs it ends with an error. The other tenants that we tried were served. After a restart all was back.
+- `SET calipers.recall` on the coordinator does not reach the workers; `ALTER ROLE ... SET` does, for new sessions. Topic shards work with two plain statements. A row whose topic changes must be deleted and inserted in one transaction.
+
+**Faiss 1.16.1 again,** within an hour of our kernel (b37bc09). One thread, no Postgres in either, each query's best of 7, medians, Cohere 1M. Faiss HNSW has M = 32 and efConstruction = 200 and was built in 541 s, our index in 32 to 35 s. Ours ran five times; the
+table has the four runs on a quiet machine.
+
+| Recall | calipers | Recall | Faiss HNSW |
+|---|---:|---|---:|
+| 0.9450 | 0.32 to 0.33 ms | 0.9450 | 0.35 ms |
+| 0.9895 | 0.47 to 0.51 ms | 0.9765, 0.9930 | 0.61 ms, 1.14 ms |
+| 0.9980 | 0.66 to 0.70 ms | 0.9980 | 3.88 ms |
+| 0.9995 | 1.01 to 1.05 ms | not reached | |
+| exact | 17.6 to 18.0 ms | exact, Panorama | 53.0 ms |
+
+- At 0.945 the two are nearly equal. Near 0.99 calipers is about twice as fast, and at 0.998 more than 5 times.
+- Faiss's plain exact search took 261 ms in this session, against 66 ms before, so something else had the machine then. The Panorama time of the same minutes can be too high for the same reason. IVF with RaBitQ was not run again: its training took more than 14 minutes and we stopped it. The older
+  figure is 0.9755 in 1.25 ms.
+
+**Are we slower than in P70?** Our times above are higher than there (0.37 ms at 0.99). We ran the old program (f7f9786) and today's in turn, two times each, medians in ms:
+
+| Lists read | Old | Today | Today, without the read checks |
+|---|---:|---:|---:|
+| 128 | 0.30, 0.30 | 0.33, 0.32 | 0.29, 0.29 |
+| 512 | 0.43, 0.44 | 0.51, 0.50 | 0.42, 0.43 |
+| 1,024 | 0.57, 0.57 | 0.66, 0.67 | 0.59, 0.58 |
+| 2,048 | 0.85, 0.85 | 1.05, 1.01 | 0.90, 0.90 |
+| all (exact) | 24.8, 24.9 | 18.0, 17.6 | 17.2, 16.3 |
+
+The search did not get slower. The checks of P84, which read each cache unit's sum so that a damaged disk cannot give wrong rows, cost 12 to 22% on approximate searches and 5 to 8% on exact ones. Exact search is 27 to 29% faster than the old program even with
+them. The rest of the difference to P70 is the machine: the old program is 9 to 25% slower today too.
+
+**What Faiss has and we do not:** GPU search, many more kinds of index, and codes far smaller than ours for billions of vectors. **What we have and Faiss does not:** SQL, filters, transactions, crash recovery, replicas, writes beside searches. Faiss is a library, and
+its paper says that it leaves these to the database around it (arXiv 2401.08281).
+
+**Review.** Astra 6.3 (high effort) checked every number in the shard tables against the raw results and found them right. It found the guide too short on limits and steps: a topic change that could lose a row, new centers without new topics, standbys that take no
+searches by themselves, and a comparison with HNSW without a stated rule. All are corrected in `docs/shards.md` and above.
+
+**Not done.** Real machines, more than 1 million rows over shards, a network between shards, a whole search over topic shards under load, Faiss on a GPU, and Faiss's product quantization.
