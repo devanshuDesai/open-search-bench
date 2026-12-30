@@ -150,3 +150,44 @@ after|6004|8
 items|{77,3109,6141,6405,3373,341,5877,2440,605,1525}
 valid|2|16
 citus
+
+## 2026-12-30T10:08:02.096Z Kill my worker container and check the searches
+before, all shards: 10 rows in 40.1 ms
+before, tenant 1 on 6001: 10 rows in 3.3 ms
+before, tenant 3 on 6002: 10 rows in 2.5 ms
+worker 2 killed, all shards: ERROR after 8 ms: 'connection to the remote node postgres@127.0.0.1:6002 failed with the following error: Connection refused\n\tIs '
+worker 2 killed, tenant 1 on 6001: 10 rows in 11.9 ms
+worker 2 killed, tenant 3 on 6002: ERROR after 1 ms: 'connection to the remote node postgres@127.0.0.1:6002 failed with the following error: Connection refused\n\tIs '
+worker 2 back, all shards: 10 rows in 46.1 ms
+worker 2 back, tenant 1 on 6001: 10 rows in 3.2 ms
+worker 2 back, tenant 3 on 6002: 10 rows in 3.5 ms
+
+## 2026-12-30T11:56:35.011Z Test move_doc with eight clients on the Citus cluster
+move 1|
+move again, must be an error:
+ERROR:  row 7 is not in topic 7 any more
+CONTEXT:  PL/pgSQL function move_doc(bigint,integer,integer,halfvec) line 5 at RAISE
+row|8|7
+eight clients move the same row at once:
+ERROR:  row 8 is not in topic 8 any more
+ERROR:  row 8 is not in topic 8 any more
+ERROR:  row 8 is not in topic 8 any more
+ERROR:  row 8 is not in topic 8 any more
+ERROR:  row 8 is not in topic 8 any more
+ERROR:  row 8 is not in topic 8 any more
+moved to 15|
+ERROR:  row 8 is not in topic 8 any more
+row|15|8
+a failed insert keeps the row:
+ERROR:  null value in column "embedding" of relation "docs_102120" violates not-null constraint
+DETAIL:  Failing row contains (9, 7, null).
+CONTEXT:  while executing command on 127.0.0.1:6004
+SQL statement "INSERT INTO docs VALUES (new_topic, doc, new_embedding)"
+PL/pgSQL function move_doc(bigint,integer,integer,halfvec) line 7 at SQL statement
+row|8|7
+all|8000|8000
+127.0.0.1|6001|t|0.97
+127.0.0.1|6002|t|0.97
+127.0.0.1|6003|t|0.97
+127.0.0.1|6004|t|0.97
+citus
