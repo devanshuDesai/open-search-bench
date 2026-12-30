@@ -60,6 +60,10 @@ failed statement or an unequal count ends the run there, with exit code 1.
 With `--defaults` the sides are `OUR_SIDES` instead: ours only, with each of the two pending-list
 settings off and on. After `measure`, `_bulk` times COPYs into each side's index, and into one whose
 analysis costs more. The summary judges every side against the one with neither setting.
+
+With `--fair` pg_search is tuned for this load first (`_tune`: each of `CANDIDATES` once, briefly, then
+those that helped together), and the sides are ours at its present default, pg_search's best
+candidate, and the partitioned index `SIDES` gives it. Every reader prepares its statement.
 """
 
 import argparse
@@ -316,9 +320,11 @@ def reader_sql(engine: str, table: str, texts: list[str], sql: str = TOP10) -> t
 
 
 def _read(c, k: int, table: str, work, go_wall: float, stop) -> array.array:
-    """A reader: its statement (`work`: the statement and the queries) back to back, walking the
-    list from its own place. Returns (t, ms) pairs, flat."""
-    (sql, qs), out, i = work, array.array("d"), k
+    """A reader: its statement (`work`: the statement, the queries, and whether to prepare it) back
+    to back, walking the list from its own place. Returns (t, ms) pairs, flat."""
+    (sql, qs, prepared), out, i = work, array.array("d"), k
+    if prepared:
+        c.prepare_threshold = 0
     while not stop.is_set():
         wall, s = time.time(), time.perf_counter()
         c.execute(sql, [qs[i % len(qs)]]).fetchall()
@@ -444,7 +450,7 @@ def _sample_pg_search(c, table: str, t: float) -> Sample:
 
 
 def _phase(dsn: str, table: str, seconds: float, readers: int, qs: list[str], writers: int = 0, cfg: dict | None = None, pools=None,
-           samples: list | None = None, *, engine: str = "bitbm25", sql: str | None = None):
+           samples: list | None = None, *, engine: str = "bitbm25", sql: str | None = None, prepared: bool = False):
     """Runs `readers` (running `sql`, by default TOP10) and `writers` client processes for
     `seconds` from the moment all are connected, and `engine`'s sampler when `samples` is given.
     Returns the readers' rows and the writers' (labelled by `label_inserts`) as arrays of their
@@ -455,7 +461,7 @@ def _phase(dsn: str, table: str, seconds: float, readers: int, qs: list[str], wr
     ready, results = ctx.Queue(), ctx.Queue()
     go, stop, go_wall = ctx.Event(), ctx.Event(), ctx.Value("d", 0.0)
     sql = sql or TOP10.format(t=table)
-    roles = [("reader", k, (sql, qs)) for k in range(readers)] + [("writer", w, (cfg, pools[w])) for w in range(writers)]
+    roles = [("reader", k, (sql, qs, prepared)) for k in range(readers)] + [("writer", w, (cfg, pools[w])) for w in range(writers)]
     procs = [ctx.Process(target=_client, args=(role, k, dsn, table, work, ready, go, go_wall, stop, results), daemon=True) for role, k, work in roles]
     for p in procs:
         p.start()
@@ -512,7 +518,7 @@ def _vacuums(dsn: str, table: str) -> int:
 
 
 def measure(dsn: str, engine: str, reader: tuple[str | None, str], table: str, built: float, *, minutes: float, writers: int, rate: int,
-            readers: int, rows: int, batch: int = 10, churn: float = 0.1, seed: int = 0, index_options: str = "") -> dict:
+            readers: int, rows: int, batch: int = 10, churn: float = 0.1, seed: int = 0, index_options: str = "", prepared: bool = False) -> dict:
     """On a set-up table, the reference phase (`readers` alone) and then the write phase (readers,
     writers and `engine`'s sampler), `minutes` each, summarized with the run's settings. `reader`
     is `reader_sql`'s: with no statement, no reader runs and the query figures read why not. Then,
@@ -521,7 +527,8 @@ def measure(dsn: str, engine: str, reader: tuple[str | None, str], table: str, b
 
     from . import corpus
 
-    cfg = {"minutes": minutes, "writers": writers, "rate": rate, "readers": readers, "rows": rows, "batch": batch, "churn": churn, "seed": seed, "index_options": index_options, "engine": engine}
+    cfg = {"minutes": minutes, "writers": writers, "rate": rate, "readers": readers, "rows": rows, "batch": batch, "churn": churn, "seed": seed, "index_options": index_options, "engine": engine,
+           "prepared": prepared}
     seconds = minutes * 60
     cfg["transactions"] = math.ceil(seconds * rate / batch)  # what each writer's schedule holds
     with _connect(dsn) as c:
@@ -529,12 +536,12 @@ def measure(dsn: str, engine: str, reader: tuple[str | None, str], table: str, b
     sql, why = reader
     n = readers if sql else 0
     qs = queries(seed=seed)
-    reference = _phase(dsn, table, seconds, n, qs, engine=engine, sql=sql)[0] if n else np.empty((0, 2))
+    reference = _phase(dsn, table, seconds, n, qs, engine=engine, sql=sql, prepared=prepared)[0] if n else np.empty((0, 2))
 
     vacuums = _vacuums(dsn, table)
     pools = [corpus.synthetic(POOL, seed=seed * 1000 + 500 + w) for w in range(writers)]
     samples: list[Sample] = []
-    found, inserts, ran = _phase(dsn, table, seconds, n, qs, writers, cfg, pools, samples, engine=engine, sql=sql)
+    found, inserts, ran = _phase(dsn, table, seconds, n, qs, writers, cfg, pools, samples, engine=engine, sql=sql, prepared=prepared)
 
     out = summarize(inserts, found, reference[:, 1], samples, threshold)
     out["vacuums"] = _vacuums(dsn, table) - vacuums
@@ -2198,11 +2205,13 @@ class Side:
     engine: str
     index_options: str = ""
     settings: dict = dataclasses.field(default_factory=dict)
+    theirs: str | None = None  # pg_search's index options; None: paradedb_index's own
 
     def index(self, table: str) -> str:
         from .engines import postgres
 
-        return bitbm25_index(table, self.index_options) if self.engine == "bitbm25" else postgres.paradedb_index(table, f"{table}_idx")
+        return bitbm25_index(table, self.index_options) if self.engine == "bitbm25" else (
+            postgres.paradedb_index(table, f"{table}_idx", *([] if self.theirs is None else [self.theirs])))
 
 
 SIDES = (
@@ -2219,6 +2228,21 @@ OUR_SIDES = (  # --defaults: what each pending-list setting changes, against the
     Side("pending reuse", "bitbm25", ", positions = true, pending_analyzed = off", _REUSE),
     Side("both", "bitbm25", ", positions = true, pending_analyzed = on", _REUSE),
 )
+FRESH = Side("pg_bitbm25, present default with positions", "bitbm25", ", positions = true, pending_analyzed = off", _REUSE)  # --fair
+EARLIER = Side("pg_search, partitioned, no parallel workers", "pg_search", settings=SIDES[3].settings)
+WORKERS = "the image's workers"
+# --fair: what ParadeDB's docs offer for writes, or for searches beside them, each an index option (without a
+# recommended value: they name the trade-off); none of them with parallel workers but WORKERS
+CANDIDATES = {
+    "base": {},
+    "partitioned": {"partition_by": "'ctid'", "target_segment_count": "8"},
+    "one segment": {"target_segment_count": "1"},
+    "smaller write buffer": {"mutable_segment_rows": "100"},
+    "larger write buffer": {"mutable_segment_rows": "10000"},
+    "larger merge layers": {"background_layer_sizes": "'100MB, 1GB'"},
+    WORKERS: {WORKERS: "on"},
+}
+TUNE_MINUTES = 3  # a candidate's phases, at most
 ROUNDS = 3  # fewer give no verdict
 KEPT_UP = 0.95  # of the rows a second asked for
 LEAST_GAP = 0.05  # between the medians: three rounds of equal sides agree by chance one time in four
@@ -2360,15 +2384,64 @@ def _side(c, side: Side, table: str, kw: dict, bulk: bool = False) -> dict:
     return {**got, "reader": reader[0] or reader[1], "index": side.index(table), **held}
 
 
+def _theirs(name: str, options: dict) -> Side:
+    return Side(name, "pg_search", settings={} if WORKERS in options else EARLIER.settings,
+                theirs=", ".join(f"{k}={v}" for k, v in options.items() if k != WORKERS))
+
+
+def _tune(measured, out: dict, save) -> Side | None:
+    """pg_search's best setup for this load, by searches a second with writers among the candidates
+    that kept up: each of CANDIDATES once (`measured` runs a side), then together those at least
+    LEAST_GAP over base, of two that set the same option the better. One that fails is left out;
+    a wrong count, or no candidate left, ends the run (`out["summary"]["stopped"]`, None)."""
+    runs: dict[str, dict] = {}
+    tuning = out["tuning"] = {"runs": runs, "behind": []}
+    qps: dict[str, float] = {}
+
+    def one(name: str, options: dict) -> bool:
+        try:
+            got = runs[name] = measured(_theirs(name, options))
+        except Exception as e:  # noqa: BLE001 - reported, and the candidate is left out
+            traceback.print_exc()
+            runs[name] = {"failed": repr(e)}
+        else:
+            problems = _problems([{name: got}])
+            if problems:
+                out["summary"] = {"stopped": [f"tuning, {p}" for p in problems]}
+            elif got["insert_rows_per_s"] >= KEPT_UP * got["offered_rows_per_s"]:
+                qps[name] = got["query_qps"]
+            else:
+                tuning["behind"].append(name)
+        save()
+        return "stopped" not in out["summary"]
+
+    if not all(one(name, options) for name, options in CANDIDATES.items()):
+        return None
+    options, used = {}, []
+    for name in sorted(qps, key=qps.get, reverse=True) if "base" in qps else []:
+        if name != "base" and qps[name] >= (1 + LEAST_GAP) * qps["base"] and not options.keys() & CANDIDATES[name].keys():
+            options |= CANDIDATES[name]
+            used.append(name)
+    if len(used) > 1:
+        tuning["combined"] = used
+        if not one("combined", options):
+            return None
+    if not qps:
+        out["summary"] = {"stopped": ["tuning: no candidate kept up with the rows asked for"]}
+        return None
+    best = tuning["best"] = max(qps, key=qps.get)
+    return _theirs(f"pg_search, tuned ({best})", options if best == "combined" else CANDIDATES[best])
+
+
 def pg_search_docker(a, settings: list[str], run) -> dict:
-    """SIDES (OUR_SIDES with `a.defaults`) in one container of ParadeDB's image with ours built in (`a.commit`), `a.rounds` times,
+    """SIDES (OUR_SIDES with `a.defaults`; with `a.fair`, after `_tune`, FRESH, the tuned pg_search and EARLIER) in one container of ParadeDB's image with ours built in (`a.commit`), `a.rounds` times,
     each round starting one side later. The first failure or unequal count ends the run. What there
     is goes to `a.out` after every side; the container is removed whatever happens."""
     from . import competitors
 
     table = "writes_docs"
     sides = OUR_SIDES if a.defaults else SIDES
-    kw = {"minutes": a.minutes, "writers": a.writers, "rate": a.rate, "readers": a.readers, "rows": a.rows, "batch": a.batch, "churn": a.churn, "seed": a.seed}
+    kw = {"minutes": a.minutes, "writers": a.writers, "rate": a.rate, "readers": a.readers, "rows": a.rows, "batch": a.batch, "churn": a.churn, "seed": a.seed} | ({"prepared": True} if a.fair else {})
     c = competitors.Container(competitors.ENGINES[PARADEDB], a.commit, run, settings=[*settings, "fsync=on", "synchronous_commit=on"])
     rounds: list[dict] = []
     out = {"mode": "--pg-search-docker", "image": c.image, "commit": a.commit, "server": " ".join(f"-c {x}" for x in c.settings),
@@ -2384,6 +2457,16 @@ def pg_search_docker(a, settings: list[str], run) -> dict:
         with _connect(c.dsn("bench")) as admin:  # nothing may be connected to a database that is copied
             admin.execute("ALTER DATABASE loaded ALLOW_CONNECTIONS false")
             admin.execute("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = 'loaded'")
+        if a.fair:
+            def measured(side: Side) -> dict:
+                print(f"tuning: {side.name}", file=sys.stderr, flush=True)
+                return _side(c, side, table, kw | {"minutes": min(a.minutes, TUNE_MINUTES)})
+
+            tuned = _tune(measured, out, lambda: _save(a.out, out))
+            if tuned is None:
+                _save(a.out, out)
+                return out
+            sides = (FRESH, tuned) if out["tuning"]["best"] == "partitioned" else (FRESH, tuned, EARLIER)
         for n in range(a.rounds):
             rounds.append({})
             at = n % len(sides)
@@ -2463,6 +2546,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                     help="compare with pg_search, four sides in one container of ParadeDB's image with ours built in (Docker started by the user; "
                          "BENCH_DOCKER=podman runs podman)")
     ap.add_argument("--defaults", action="store_true", help="--pg-search-docker: ours only, with each pending-list setting off and on, and bulk loads")
+    ap.add_argument("--fair", action="store_true",
+                    help="--pg-search-docker: tune pg_search for this load first, then its best setup against ours at its present default, all prepared")
     ap.add_argument("--commit", help="--pg-search-docker: our extension's commit (short), as the image's bitbm25.commit label carries it")
     ap.add_argument("--server-setting", action="append", default=[], metavar="NAME=VALUE",
                     help="--pg-search-docker: a setting of the container's server, for every side; without any, those the image picks for the "
@@ -2486,12 +2571,14 @@ def main(argv: list[str] | None = None, lock=None, quiet=None) -> int:
             raise SystemExit("--pg-search-docker: --commit names our extension's commit, which the image's bitbm25.commit label must carry")
         if a.index_options is not None:
             raise SystemExit("--index-options is the native run's: --pg-search-docker's four sides are fixed (SIDES)")
+        if a.fair and a.defaults:
+            raise SystemExit("--fair and --defaults are two different comparisons: give one")
         out = _docker(a, a.server_setting, lock, quiet)
     else:
         if not a.dsn:
             raise SystemExit("--dsn (the server to run on) is required, or --pg-search-docker")
-        if a.commit or a.server_setting or a.defaults:
-            raise SystemExit("--commit, --server-setting and --defaults are --pg-search-docker's")
+        if a.commit or a.server_setting or a.defaults or a.fair:
+            raise SystemExit("--commit, --server-setting, --defaults and --fair are --pg-search-docker's")
         if a.run_id:
             ceiling_id(a.run_id, a.seed, False)  # refused before the run, not after it
         if a.smoke:

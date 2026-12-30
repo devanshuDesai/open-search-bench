@@ -461,6 +461,100 @@ def test_pg_search_docker_runs_four_sides_in_rotating_order(tmp_path, monkeypatc
     assert "stopped" not in got["summary"] and set(got["summary"]["sides"]) == {OURS, ANALYZED, PARADEDB, SERIAL}
 
 
+def fair(tmp_path, monkeypatch, qps, **more):
+    """`--fair` with each measurement's searches a second with writers from `qps`, in order (1000 after them)."""
+    log = docker_mode(tmp_path, monkeypatch, lambda n: {"query_qps": qps[n] if n < len(qps) else 1000.0} | more.get(f"at{n}", {}))
+    return log, *docker_main(tmp_path, "--fair")
+
+
+def made_indexes(log):
+    return [q.partition(" USING ")[2] for _, q in log["sql"] if isinstance(q, str) and q.startswith("CREATE INDEX")]
+
+
+def test_fair_combines_what_helped_and_races_the_best(tmp_path, monkeypatch):
+    """Each candidate runs once, briefly; those 5% over base are combined, the better of two that
+    set the same option; the best of all meets our present default and the earlier run's index."""
+    #           base  partitioned one-seg small  large layers workers combined
+    log, code, got = fair(tmp_path, monkeypatch, [100, 90, 120, 110, 130, 104, 80, 150])
+    assert code == 0
+    tuning = got["tuning"]
+    assert list(tuning["runs"]) == ["base", "partitioned", "one segment", "smaller write buffer", "larger write buffer", "larger merge layers",
+                                    "the image's workers", "combined"]
+    assert tuning["best"] == "combined" and tuning["combined"] == ["larger write buffer", "one segment"]
+    text = "paradedb (id, (body::pdb.unicode_words('pnorms=true')))"
+    made = made_indexes(log)
+    assert made[:4] == [text, f"{text} WITH (partition_by='ctid', target_segment_count=8)", f"{text} WITH (target_segment_count=1)",
+                        f"{text} WITH (mutable_segment_rows=100)"]
+    assert made[5] == f"{text} WITH (background_layer_sizes='100MB, 1GB')"
+    assert made[7] == f"{text} WITH (mutable_segment_rows=10000, target_segment_count=1)"
+    assert [m[4] for m in log["measure"]] == [3] * 8 + [10] * 9
+    ours, tuned, earlier = got["rounds"][0]
+    assert tuned == "pg_search, tuned (combined)" and [list(r)[0] for r in got["rounds"]] == [ours, tuned, earlier]
+    assert made[8] == "bitbm25 (body) WITH (tokenizer = 'whitespace', positions = true, pending_analyzed = off)"
+    assert made[9] == made[7] and made[10] == f"{text} WITH (target_segment_count=8, partition_by='ctid')"
+    assert ("bench", "ALTER DATABASE side SET bitbm25.enable_pending_reuse = 'on'") in log["sql"]
+    assert got["summary"]["headline"]["ours"] == ours
+
+
+def test_fair_runs_the_image_workers_without_the_setting(tmp_path, monkeypatch):
+    log, code, got = fair(tmp_path, monkeypatch, [100, 90, 90, 90, 90, 90, 200])
+    assert code == 0 and got["tuning"]["best"] == "the image's workers" and "combined" not in got["tuning"]["runs"], "one that helped: nothing to combine"
+    alters = [q for _, q in log["sql"] if isinstance(q, str) and q.startswith("ALTER DATABASE side SET max_parallel")]
+    assert len(alters) == 6 + 3, "every candidate but the workers', and the earlier run's side each round"
+
+
+def test_fair_leaves_out_what_failed_or_fell_behind(tmp_path, monkeypatch):
+    slow = {"insert_rows_per_s": 100.0}
+    log, code, got = fair(tmp_path, monkeypatch, [100, 300, 90, 90, 90, 90, 90], at1=slow)
+    assert code == 0 and got["tuning"]["best"] == "base" and got["tuning"]["behind"] == ["partitioned"]
+    log = docker_mode(tmp_path, monkeypatch, lambda n: RuntimeError("no such option") if n == 2 else {})
+    code, got = docker_main(tmp_path, "--fair")
+    assert code == 0 and "no such option" in got["tuning"]["runs"]["one segment"]["failed"] and len(got["rounds"]) == 3
+
+
+def test_fair_runs_the_earlier_index_once_when_it_is_the_best(tmp_path, monkeypatch):
+    log, code, got = fair(tmp_path, monkeypatch, [100, 200, 90, 90, 90, 90, 90])
+    assert got["tuning"]["best"] == "partitioned" and [len(r) for r in got["rounds"]] == [2, 2, 2]
+
+
+def test_fair_stops_on_a_wrong_count_while_tuning(tmp_path, monkeypatch):
+    log, code, got = fair(tmp_path, monkeypatch, [], at3={"counts": {"index": [4, 0], "scan": [5, 0]}})
+    assert code == 1 and got["rounds"] == [] and "smaller write buffer" in got["summary"]["stopped"][0] and len(log["measure"]) == 4
+
+
+def test_fair_and_defaults_exclude_each_other(tmp_path):
+    with pytest.raises(SystemExit, match="--fair"):
+        writes.main(["--pg-search-docker", "--commit", "ed045fb", "--fair", "--defaults"], lock=tmp_path / "l", quiet=tmp_path / "q")
+    with pytest.raises(SystemExit, match="--fair"):
+        writes.main(["--dsn", "postgresql://x", "--fair"], lock=tmp_path / "l", quiet=tmp_path / "q")
+
+
+def test_a_reader_prepares_only_when_asked():
+    """psycopg prepares nothing while prepare_threshold is None, whatever execute's `prepare` says; 0 prepares at once."""
+    class Conn:
+        prepare_threshold = None
+
+        def execute(self, sql, params):
+            seen.append(self.prepare_threshold)
+            stop.on = True
+            return self
+
+        def fetchall(self):
+            return []
+
+    class Stop:
+        on = False
+
+        def is_set(self):
+            return self.on
+
+    seen = []
+    for prepared in (False, True):
+        stop = Stop()
+        writes._read(Conn(), 0, "t", ("SELECT %s", ["q"], prepared), 0.0, stop)
+    assert seen == [None, 0]
+
+
 BULKS = {"bulk_rows_per_s": 100.0, "bulk_stemmed_rows_per_s": 50.0}
 
 
