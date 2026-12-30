@@ -15520,3 +15520,32 @@ The 100,000 made-up photos of P169 again, with pg_bitbm25 0.1.1. The first colum
 - **Wrong rows.** `caption ==> 'beach' AND NOT faces ==> vquery(...)` gives 0 rows, where 26,689 or 2,608 match. Its combined scan loses the `NOT` of a condition that another index answers. `SET bitbm25.enable_index_probe = off` gives the right rows. It
   also happens with the old guess, so it is not new. Not tested on pg_bitbm25's newest source.
 - Its price leaves out the cost of the conditions that it checks row by row. So it can choose to run a costly check on thousands of rows.
+
+## P171. CI for pg_calipers, and a search of sets that repeated a thousand times (2026-12-29)
+
+**CI.** Each pull request to pg_calipers now runs the whole suite on GitHub's machines, on Postgres 17 and 18: `once.py` in six parts, `check.sql`, ten minutes of the fuzzer, the scripts of the guides, and the Rust tests. pg_bitbm25 is built beside it for the
+tests of both.
+
+**The fuzzer found a real fault in its first run there.** An approximate search looks for more rows when some of those it found are deleted. In an index of sets (an array column, or MaxSim) it counted vectors against rows. Near the end of the table it therefore
+asked for a few more each time, and began again. The rows were right. The published 0.6.0 has the fault too. On 2,000 rows with 21 deleted:
+
+| Search | 0.6.0 | 0.6.1 |
+|---|---|---|
+| MaxSim with 4 query vectors, 10 rows | 1,166 searches, 7 to 10 s | 20 searches, 0.1 s |
+| one vector, 10 rows | 198 searches, 0.7 to 0.9 s | 5 searches, 0.04 s |
+
+The fuzzer's own case ran for more than a minute and now takes less than 0.3 s. It needs `calipers.probes` or `calipers.recall`, deleted rows that VACUUM has not removed yet, and a search for about as many rows as the table has. From the second time on, the search
+now asks for at least twice as many. `once.py` X99 tests it.
+
+**A cancelled fold went on.** W2 failed on GitHub's slower disk. A fold whose `statement_timeout` came while the last of its cache file went to the disk went on to its end, made the new cache live, and then gave the error. The rows were right. Now the fold looks
+for a cancel between the pieces of 8 MB, and once more before the file gets its name. W2 makes the disk slow on purpose: it fails without the two checks (fold 0 to 1) and passes with them (fold stays 0, no file left).
+
+**A zero query by cosine gave no rows.** pgvector's HNSW and IVFFlat give rows with NaN as their distance. pg_calipers now does the same (X100).
+
+**Faults in the tests, not in the product.** GitHub's `/opt` is writable by everyone, and pg_calipers refuses such a cache directory, as it should. Three tests relied on the timing or the addresses of our own machine (X7, X84, X96). X12 asked an approximate
+search for exact rows.
+
+**Reviews.** Astra 6.3 (high effort) reviewed the CI and these corrections eleven times. It found no major fault in the corrections, and its last answer is "merge". Most of the findings were ways in which the fuzzer could pass although an answer was wrong: it judged a check by its first failure alone, excused short answers of exact searches, and did not look at ties among
+NaN distances. All are corrected. The corrected fuzzer: 147,000 comparisons here and 47,000 on GitHub, no wrong answer. Short answers can only come from approximate searches, and the README states them.
+
+**The whole suite on GitHub** (commit 26b00b8): 379 checks of `once.py` passed on Postgres 18 and 378 on 17 with pgvector 1.0.0, none failed. `check.sql` and the scripts of the guides passed too. pg_bitbm25's newest source (7ddabb9) still loses the `NOT` of P170: 0 rows of 1,138.
