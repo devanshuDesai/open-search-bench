@@ -58,7 +58,10 @@ from . import gate
 PG_BENCH = pathlib.Path(os.environ.get("VECBENCH_PG", "/Volumes/ExternalData/XDG/pg-bench"))  # lab/vec/pg.sh's
 RELEASE, SHARED_DATA = PG_BENCH / "18.7", PG_BENCH / "data-18"
 PG_SH = pathlib.Path(__file__).resolve().parents[1] / "lab" / "vec" / "pg.sh"
-LOCK, QUIET = pathlib.Path("/Volumes/ExternalData/bench.lock"), pathlib.Path("/Volumes/ExternalData/quiet.lock")
+LOCKS = pathlib.Path(os.environ.get("BENCH_LOCK_DIR", "/Volumes/ExternalData"))
+LOCK, QUIET = LOCKS / "bench.lock", LOCKS / "quiet.lock"
+PSI, MEMINFO = pathlib.Path("/proc/pressure/memory"), pathlib.Path("/proc/meminfo")  # Linux
+PSI_CRITICAL = 10.0  # % of the last 10 s in which every task waited for memory: read as macOS's level 4
 PORT = 28900
 # the docker gate's container settings (shared_buffers, work memories), fsync off, and Postgres's
 # default two maintenance workers, which the size and build check is judged at
@@ -342,9 +345,22 @@ def bench_lock(judged: bool, lock: pathlib.Path = LOCK, quiet: pathlib.Path = QU
         os.rmdir(lock)
 
 
+PRESSURE, SWAP = "sysctl -n kern.memorystatus_vm_pressure_level", "sysctl vm.swapusage"  # gate.machine_ok's
+
+
 def _native_sh(cmd: str) -> str:
-    """gate.machine_ok's commands, natively: there is no Docker VM, so its swap reads zero."""
-    return "SwapTotal: 0 kB\nSwapFree: 0 kB\n" if cmd == gate.VM_MEMINFO else gate._sh(cmd)
+    """gate.machine_ok's commands, natively: there is no Docker VM, so its swap reads zero. On Linux
+    the two sysctls are answered from /proc, in macOS's form; a kernel without PSI is an error."""
+    if cmd == gate.VM_MEMINFO:
+        return "SwapTotal: 0 kB\nSwapFree: 0 kB\n"
+    if sys.platform == "darwin":
+        return gate._sh(cmd)
+    if cmd == PRESSURE:
+        return "4" if float(re.search(r"^full avg10=([\d.]+)", PSI.read_text(), re.M).group(1)) >= PSI_CRITICAL else "1"
+    if cmd == SWAP:
+        mem = dict(re.findall(r"(\w+):\s+(\d+)", MEMINFO.read_text()))
+        return f"used = {(int(mem['SwapTotal']) - int(mem['SwapFree'])) / 1024:.1f}M"
+    raise ValueError(f"no Linux answer for {cmd!r}")
 
 
 PRESSURE_WAIT = 10  # minutes memory pressure level 4 may last before a workload before the gate stops
@@ -354,12 +370,11 @@ def _guard(step: str) -> None:
     """Before every workload: under 10 GB free on the system disk the gate stops (each side's server
     stops with it); at memory pressure level 4 it waits up to PRESSURE_WAIT minutes for the pressure
     to ease, then stops. Session swap growth still keeps the gate from extending (`machine_check`)."""
-    # ponytail: macOS's sysctl only; a Linux host (bench/cloud/setup.sh) needs PSI here and in _native_sh
     free = shutil.disk_usage("/System/Volumes/Data" if sys.platform == "darwin" else "/").free
     if free < gate.MIN_FREE_DISK:
         raise gate.GateStop(f"stop: disk: {free / 2**30:.1f} GB free before {step}")
     for minute in range(PRESSURE_WAIT + 1):
-        if gate._sh("sysctl -n kern.memorystatus_vm_pressure_level").strip() != "4":
+        if _native_sh(PRESSURE).strip() != "4":
             if minute:
                 print(f"waited {minute} min at memory pressure level 4 before {step}", file=sys.stderr, flush=True)
             return

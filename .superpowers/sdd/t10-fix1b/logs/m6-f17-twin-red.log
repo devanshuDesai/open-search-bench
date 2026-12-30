@@ -1,0 +1,55 @@
+FFF                                                                      [100%]
+=================================== FAILURES ===================================
+_ test_vacuum_recycle_tells_recycled_pages_from_spare_ones_and_from_a_reclaim __
+
+monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x107506ae0>
+
+    def test_vacuum_recycle_tells_recycled_pages_from_spare_ones_and_from_a_reclaim(monkeypatch):
+        """Finding 17 (review M6): a flush that doesn't grow the file can reuse spare or already free pages. Release shows the reuse
+        came from the VACUUM's recycling: a control flush before it grew the file by its pages (nothing was free), and the VACUUM
+        left every claim (no reclaim). The measure twin reads the free runs on both sides of the VACUUM."""
+        _, _, rec = run(monkeypatch, "vacuum_recycle")
+        assert rec["invalid"] is None, rec["problems"]
+        r = rec["evidence"]["reps"][0]
+>       assert r["control_growth"] >= r["control_pages"] and r["claims_before"] == r["claims_after"] and r["free_runs_before"] is None
+               ^^^^^^^^^^^^^^^^^^^
+E       KeyError: 'control_growth'
+
+tests/test_releasepaths.py:371: KeyError
+_ test_the_fragmented_twin_reads_free_runs_where_the_timed_flushes_start_and_end _
+
+monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x10751d790>
+
+    def test_the_fragmented_twin_reads_free_runs_where_the_timed_flushes_start_and_end(monkeypatch):
+        """Finding 17: release can't read the free list, so the fragmented paths' twin (the same case and schedule on HEAD's measure
+        build) shows the free runs at least min_free_runs when the timed flushes start and when they end, read on the observer."""
+        _, sim, twin = run(monkeypatch, "flush_fragmented", binary="head-m@T11")
+        e = twin["evidence"]
+>       assert e["free_runs"] is not None and e["free_runs_end"] is not None
+                                              ^^^^^^^^^^^^^^^^^^
+E       KeyError: 'free_runs_end'
+
+tests/test_releasepaths.py:388: KeyError
+_______________ test_a_path_with_a_measure_twin_needs_its_record _______________
+
+tmp_path = PosixPath('/private/var/folders/d7/15gpvl094v58xtpz_jnpc8dm0000gn/T/pytest-of-ddesai/pytest-46/test_a_path_with_a_measure_twi0')
+
+    def test_a_path_with_a_measure_twin_needs_its_record(tmp_path):
+        """Finding 17 (review M6): the twin pertask names is run and judged. A path whose evidence release can't read (the free runs)
+        is missing without its twin's record, invalid when the twin's evidence fails or its schedule isn't HEAD's, and judged otherwise."""
+        twin = lambda **kw: recycle_rec(100.0, **{"pair": 1, "role": "head", "set_": "twin", "started": 99.0, "binary": "head-m@T11", **kw})
+        recycle_campaign(tmp_path)
+        x = run(tmp_path, "vacuum_recycle")[0]
+>       assert (x.verdict, x.cost) == ("missing", "missing") and "measure twin" in x.note, x
+E       AssertionError: Line(path='vacuum_recycle/vacuum', stat='p50', n=5, m=0.99, U=0.99, Lo=0.99, verdict='pass', cost='no cost', noise=0.0, judged_as='n/c', note='')
+E       assert (('pass', 'no cost') == ('missing', 'missing')
+E         
+E         At index 0 diff: 'pass' != 'missing'
+E         Use -v to get more diff)
+
+tests/test_pertask.py:407: AssertionError
+=========================== short test summary info ============================
+FAILED tests/test_releasepaths.py::test_vacuum_recycle_tells_recycled_pages_from_spare_ones_and_from_a_reclaim
+FAILED tests/test_releasepaths.py::test_the_fragmented_twin_reads_free_runs_where_the_timed_flushes_start_and_end
+FAILED tests/test_pertask.py::test_a_path_with_a_measure_twin_needs_its_record
+3 failed, 52 deselected in 0.25s

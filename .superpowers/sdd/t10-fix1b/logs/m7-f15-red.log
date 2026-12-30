@@ -1,0 +1,35 @@
+F                                                                        [100%]
+=================================== FAILURES ===================================
+_______ test_a_matched_paths_aa_reads_the_ordinals_its_comparison_reads ________
+
+tmp_path = PosixPath('/private/var/folders/d7/15gpvl094v58xtpz_jnpc8dm0000gn/T/pytest-of-ddesai/pytest-19/test_a_matched_paths_aa_reads_0')
+
+    def test_a_matched_paths_aa_reads_the_ordinals_its_comparison_reads(tmp_path):
+        """Finding 15 (review M7): a matched path compares HEAD's class with the baseline's statements at that class's ordinals (here
+        1,000 of 4,000), so its A/A check reads the same ordinals of both A/A runs, not every flushing statement: A/A runs 10% apart
+        at exactly those ordinals are over tau, though every statement's p50 reads them equal."""
+        pos = {"merged": list(range(2, 2001, 2)), "not_merged": list(range(1, 2000, 2))}
+        at, recs, t = set(pos["merged"]), [], 0.0
+        for set_ in ("aa", "head"):
+            for k in range(1, 6):
+                for role in pertask.roles(k):
+                    t += 1
+                    head = role == "head" and set_ == "head"
+                    r = merge_on_rec("head@T11" if head else "w0", role, k, set_, t, 100.0, "off,on,on,4" if head else "off,on,off,4", pos if head else None)
+                    if set_ == "aa" and role == "head":
+                        r["splits"]["flush"] = [110.0 if i in at else 100.0 for i in range(1, 4001)]  # the merged class's ordinals 10% slower
+                    recs.append(r)
+        write(tmp_path, recs)
+        got = line(run(tmp_path, "merge_on"), "merge_on/merged", "p50")
+>       assert got.noise == pytest.approx(0.1) and "A/A noise 0.100 over tau" in got.note, got
+E       AssertionError: Line(path='merge_on/merged', stat='p50', n=5, m=1.0, U=1.0, Lo=1.0, verdict='pass', cost='no cost', noise=0.0, judged_as='n/c', note='')
+E       assert (0.0 == 0.1 ± 1.0e-07
+E         
+E         comparison failed
+E         Obtained: 0.0
+E         Expected: 0.1 ± 1.0e-07)
+
+tests/test_pertask.py:284: AssertionError
+=========================== short test summary info ============================
+FAILED tests/test_pertask.py::test_a_matched_paths_aa_reads_the_ordinals_its_comparison_reads
+1 failed, 20 deselected in 0.17s

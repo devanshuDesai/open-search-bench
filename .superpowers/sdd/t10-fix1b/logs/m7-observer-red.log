@@ -1,0 +1,207 @@
+FFFFFFF                                                                  [100%]
+=================================== FAILURES ===================================
+_ test_index_info_is_read_apart_from_every_timed_session[insert-t9-off,off,off,4] _
+
+monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x106c15d60>
+tmp_path = PosixPath('/private/var/folders/d7/15gpvl094v58xtpz_jnpc8dm0000gn/T/pytest-of-ddesai/pytest-28/test_index_info_is_read_apart_0')
+case = 'insert', binary = 't9', tuple_ = 'off,off,off,4'
+
+    @pytest.mark.parametrize("case,binary,tuple_", [("insert", "t9", "off,off,off,4"), ("flush_small", "t9", "off,off,off,4"), ("merge_on", "head@T11", "off,off,on,4"),
+                                                    ("vacuum_merge", "t9", "off,off,off,4"), ("flush_fragmented", "t9", "off,off,off,4"),
+                                                    ("pending_flush_overflow", "t9", "off,off,off,4"), ("vacuum_noop", "t9", "off,off,off,4")])
+    def test_index_info_is_read_apart_from_every_timed_session(monkeypatch, tmp_path, case, binary, tuple_):
+        """Review M7: index_info opens every segment's cache file, so read in the session that runs the timed statements it maps the
+        inputs a timed merge then finds warm. Every case reads it on the run's observer session, which runs no work, and snap refuses
+        a connection that isn't the observer."""
+        _, sim, rec = run(monkeypatch, case, Sim(data_dir=str(tmp_path)), binary=binary, tuple_=tuple_)
+        assert rec["invalid"] is None, rec["problems"]
+        readers = {who for who, _, sql in sim.events if "index_info" in sql}
+        workers = {who for who, verb, _ in sim.events if verb in WORK}
+>       assert readers == {"rp-observer"} and not readers & workers, (readers, workers)
+E       AssertionError: ({'rp-insert'}, {'rp-insert'})
+E       assert ({'rp-insert'} == {'rp-observer'}
+E         
+E         Extra items in the left set:
+E         'rp-insert'
+E         Extra items in the right set:
+E         'rp-observer'
+E         Use -v to get more diff)
+
+tests/test_releasepaths.py:255: AssertionError
+_ test_index_info_is_read_apart_from_every_timed_session[flush_small-t9-off,off,off,4] _
+
+monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x106c09ca0>
+tmp_path = PosixPath('/private/var/folders/d7/15gpvl094v58xtpz_jnpc8dm0000gn/T/pytest-of-ddesai/pytest-28/test_index_info_is_read_apart_1')
+case = 'flush_small', binary = 't9', tuple_ = 'off,off,off,4'
+
+    @pytest.mark.parametrize("case,binary,tuple_", [("insert", "t9", "off,off,off,4"), ("flush_small", "t9", "off,off,off,4"), ("merge_on", "head@T11", "off,off,on,4"),
+                                                    ("vacuum_merge", "t9", "off,off,off,4"), ("flush_fragmented", "t9", "off,off,off,4"),
+                                                    ("pending_flush_overflow", "t9", "off,off,off,4"), ("vacuum_noop", "t9", "off,off,off,4")])
+    def test_index_info_is_read_apart_from_every_timed_session(monkeypatch, tmp_path, case, binary, tuple_):
+        """Review M7: index_info opens every segment's cache file, so read in the session that runs the timed statements it maps the
+        inputs a timed merge then finds warm. Every case reads it on the run's observer session, which runs no work, and snap refuses
+        a connection that isn't the observer."""
+        _, sim, rec = run(monkeypatch, case, Sim(data_dir=str(tmp_path)), binary=binary, tuple_=tuple_)
+        assert rec["invalid"] is None, rec["problems"]
+        readers = {who for who, _, sql in sim.events if "index_info" in sql}
+        workers = {who for who, verb, _ in sim.events if verb in WORK}
+>       assert readers == {"rp-observer"} and not readers & workers, (readers, workers)
+E       AssertionError: ({'rp-flush_small'}, {'rp-flush_small'})
+E       assert ({'rp-flush_small'} == {'rp-observer'}
+E         
+E         Extra items in the left set:
+E         'rp-flush_small'
+E         Extra items in the right set:
+E         'rp-observer'
+E         Use -v to get more diff)
+
+tests/test_releasepaths.py:255: AssertionError
+_ test_index_info_is_read_apart_from_every_timed_session[merge_on-head@T11-off,off,on,4] _
+
+monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x106c04f50>
+tmp_path = PosixPath('/private/var/folders/d7/15gpvl094v58xtpz_jnpc8dm0000gn/T/pytest-of-ddesai/pytest-28/test_index_info_is_read_apart_2')
+case = 'merge_on', binary = 'head@T11', tuple_ = 'off,off,on,4'
+
+    @pytest.mark.parametrize("case,binary,tuple_", [("insert", "t9", "off,off,off,4"), ("flush_small", "t9", "off,off,off,4"), ("merge_on", "head@T11", "off,off,on,4"),
+                                                    ("vacuum_merge", "t9", "off,off,off,4"), ("flush_fragmented", "t9", "off,off,off,4"),
+                                                    ("pending_flush_overflow", "t9", "off,off,off,4"), ("vacuum_noop", "t9", "off,off,off,4")])
+    def test_index_info_is_read_apart_from_every_timed_session(monkeypatch, tmp_path, case, binary, tuple_):
+        """Review M7: index_info opens every segment's cache file, so read in the session that runs the timed statements it maps the
+        inputs a timed merge then finds warm. Every case reads it on the run's observer session, which runs no work, and snap refuses
+        a connection that isn't the observer."""
+        _, sim, rec = run(monkeypatch, case, Sim(data_dir=str(tmp_path)), binary=binary, tuple_=tuple_)
+        assert rec["invalid"] is None, rec["problems"]
+        readers = {who for who, _, sql in sim.events if "index_info" in sql}
+        workers = {who for who, verb, _ in sim.events if verb in WORK}
+>       assert readers == {"rp-observer"} and not readers & workers, (readers, workers)
+E       AssertionError: ({'rp-merge_on'}, {'rp-merge_on'})
+E       assert ({'rp-merge_on'} == {'rp-observer'}
+E         
+E         Extra items in the left set:
+E         'rp-merge_on'
+E         Extra items in the right set:
+E         'rp-observer'
+E         Use -v to get more diff)
+
+tests/test_releasepaths.py:255: AssertionError
+_ test_index_info_is_read_apart_from_every_timed_session[vacuum_merge-t9-off,off,off,4] _
+
+monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x106c37350>
+tmp_path = PosixPath('/private/var/folders/d7/15gpvl094v58xtpz_jnpc8dm0000gn/T/pytest-of-ddesai/pytest-28/test_index_info_is_read_apart_3')
+case = 'vacuum_merge', binary = 't9', tuple_ = 'off,off,off,4'
+
+    @pytest.mark.parametrize("case,binary,tuple_", [("insert", "t9", "off,off,off,4"), ("flush_small", "t9", "off,off,off,4"), ("merge_on", "head@T11", "off,off,on,4"),
+                                                    ("vacuum_merge", "t9", "off,off,off,4"), ("flush_fragmented", "t9", "off,off,off,4"),
+                                                    ("pending_flush_overflow", "t9", "off,off,off,4"), ("vacuum_noop", "t9", "off,off,off,4")])
+    def test_index_info_is_read_apart_from_every_timed_session(monkeypatch, tmp_path, case, binary, tuple_):
+        """Review M7: index_info opens every segment's cache file, so read in the session that runs the timed statements it maps the
+        inputs a timed merge then finds warm. Every case reads it on the run's observer session, which runs no work, and snap refuses
+        a connection that isn't the observer."""
+        _, sim, rec = run(monkeypatch, case, Sim(data_dir=str(tmp_path)), binary=binary, tuple_=tuple_)
+        assert rec["invalid"] is None, rec["problems"]
+        readers = {who for who, _, sql in sim.events if "index_info" in sql}
+        workers = {who for who, verb, _ in sim.events if verb in WORK}
+>       assert readers == {"rp-observer"} and not readers & workers, (readers, workers)
+E       AssertionError: ({'rp-vacuum_merge'}, {'rp-vacuum_merge'})
+E       assert ({'rp-vacuum_merge'} == {'rp-observer'}
+E         
+E         Extra items in the left set:
+E         'rp-vacuum_merge'
+E         Extra items in the right set:
+E         'rp-observer'
+E         Use -v to get more diff)
+
+tests/test_releasepaths.py:255: AssertionError
+_ test_index_info_is_read_apart_from_every_timed_session[flush_fragmented-t9-off,off,off,4] _
+
+monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x106dc6a20>
+tmp_path = PosixPath('/private/var/folders/d7/15gpvl094v58xtpz_jnpc8dm0000gn/T/pytest-of-ddesai/pytest-28/test_index_info_is_read_apart_4')
+case = 'flush_fragmented', binary = 't9', tuple_ = 'off,off,off,4'
+
+    @pytest.mark.parametrize("case,binary,tuple_", [("insert", "t9", "off,off,off,4"), ("flush_small", "t9", "off,off,off,4"), ("merge_on", "head@T11", "off,off,on,4"),
+                                                    ("vacuum_merge", "t9", "off,off,off,4"), ("flush_fragmented", "t9", "off,off,off,4"),
+                                                    ("pending_flush_overflow", "t9", "off,off,off,4"), ("vacuum_noop", "t9", "off,off,off,4")])
+    def test_index_info_is_read_apart_from_every_timed_session(monkeypatch, tmp_path, case, binary, tuple_):
+        """Review M7: index_info opens every segment's cache file, so read in the session that runs the timed statements it maps the
+        inputs a timed merge then finds warm. Every case reads it on the run's observer session, which runs no work, and snap refuses
+        a connection that isn't the observer."""
+        _, sim, rec = run(monkeypatch, case, Sim(data_dir=str(tmp_path)), binary=binary, tuple_=tuple_)
+        assert rec["invalid"] is None, rec["problems"]
+        readers = {who for who, _, sql in sim.events if "index_info" in sql}
+        workers = {who for who, verb, _ in sim.events if verb in WORK}
+>       assert readers == {"rp-observer"} and not readers & workers, (readers, workers)
+E       AssertionError: ({'rp-flush_fragmented'}, {'rp-flush_fragmented'})
+E       assert ({'rp-flush_fragmented'} == {'rp-observer'}
+E         
+E         Extra items in the left set:
+E         'rp-flush_fragmented'
+E         Extra items in the right set:
+E         'rp-observer'
+E         Use -v to get more diff)
+
+tests/test_releasepaths.py:255: AssertionError
+_ test_index_info_is_read_apart_from_every_timed_session[pending_flush_overflow-t9-off,off,off,4] _
+
+monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x106d18e30>
+tmp_path = PosixPath('/private/var/folders/d7/15gpvl094v58xtpz_jnpc8dm0000gn/T/pytest-of-ddesai/pytest-28/test_index_info_is_read_apart_5')
+case = 'pending_flush_overflow', binary = 't9', tuple_ = 'off,off,off,4'
+
+    @pytest.mark.parametrize("case,binary,tuple_", [("insert", "t9", "off,off,off,4"), ("flush_small", "t9", "off,off,off,4"), ("merge_on", "head@T11", "off,off,on,4"),
+                                                    ("vacuum_merge", "t9", "off,off,off,4"), ("flush_fragmented", "t9", "off,off,off,4"),
+                                                    ("pending_flush_overflow", "t9", "off,off,off,4"), ("vacuum_noop", "t9", "off,off,off,4")])
+    def test_index_info_is_read_apart_from_every_timed_session(monkeypatch, tmp_path, case, binary, tuple_):
+        """Review M7: index_info opens every segment's cache file, so read in the session that runs the timed statements it maps the
+        inputs a timed merge then finds warm. Every case reads it on the run's observer session, which runs no work, and snap refuses
+        a connection that isn't the observer."""
+        _, sim, rec = run(monkeypatch, case, Sim(data_dir=str(tmp_path)), binary=binary, tuple_=tuple_)
+        assert rec["invalid"] is None, rec["problems"]
+        readers = {who for who, _, sql in sim.events if "index_info" in sql}
+        workers = {who for who, verb, _ in sim.events if verb in WORK}
+>       assert readers == {"rp-observer"} and not readers & workers, (readers, workers)
+E       AssertionError: ({'rp-pending_flush_overflow'}, {'rp-pending_flush_overflow'})
+E       assert ({'rp-pending_flush_overflow'} == {'rp-observer'}
+E         
+E         Extra items in the left set:
+E         'rp-pending_flush_overflow'
+E         Extra items in the right set:
+E         'rp-observer'
+E         Use -v to get more diff)
+
+tests/test_releasepaths.py:255: AssertionError
+_ test_index_info_is_read_apart_from_every_timed_session[vacuum_noop-t9-off,off,off,4] _
+
+monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x106c3ec30>
+tmp_path = PosixPath('/private/var/folders/d7/15gpvl094v58xtpz_jnpc8dm0000gn/T/pytest-of-ddesai/pytest-28/test_index_info_is_read_apart_6')
+case = 'vacuum_noop', binary = 't9', tuple_ = 'off,off,off,4'
+
+    @pytest.mark.parametrize("case,binary,tuple_", [("insert", "t9", "off,off,off,4"), ("flush_small", "t9", "off,off,off,4"), ("merge_on", "head@T11", "off,off,on,4"),
+                                                    ("vacuum_merge", "t9", "off,off,off,4"), ("flush_fragmented", "t9", "off,off,off,4"),
+                                                    ("pending_flush_overflow", "t9", "off,off,off,4"), ("vacuum_noop", "t9", "off,off,off,4")])
+    def test_index_info_is_read_apart_from_every_timed_session(monkeypatch, tmp_path, case, binary, tuple_):
+        """Review M7: index_info opens every segment's cache file, so read in the session that runs the timed statements it maps the
+        inputs a timed merge then finds warm. Every case reads it on the run's observer session, which runs no work, and snap refuses
+        a connection that isn't the observer."""
+        _, sim, rec = run(monkeypatch, case, Sim(data_dir=str(tmp_path)), binary=binary, tuple_=tuple_)
+        assert rec["invalid"] is None, rec["problems"]
+        readers = {who for who, _, sql in sim.events if "index_info" in sql}
+        workers = {who for who, verb, _ in sim.events if verb in WORK}
+>       assert readers == {"rp-observer"} and not readers & workers, (readers, workers)
+E       AssertionError: ({'rp-vacuum_noop'}, {'rp-vacuum_noop'})
+E       assert ({'rp-vacuum_noop'} == {'rp-observer'}
+E         
+E         Extra items in the left set:
+E         'rp-vacuum_noop'
+E         Extra items in the right set:
+E         'rp-observer'
+E         Use -v to get more diff)
+
+tests/test_releasepaths.py:255: AssertionError
+=========================== short test summary info ============================
+FAILED tests/test_releasepaths.py::test_index_info_is_read_apart_from_every_timed_session[insert-t9-off,off,off,4]
+FAILED tests/test_releasepaths.py::test_index_info_is_read_apart_from_every_timed_session[flush_small-t9-off,off,off,4]
+FAILED tests/test_releasepaths.py::test_index_info_is_read_apart_from_every_timed_session[merge_on-head@T11-off,off,on,4]
+FAILED tests/test_releasepaths.py::test_index_info_is_read_apart_from_every_timed_session[vacuum_merge-t9-off,off,off,4]
+FAILED tests/test_releasepaths.py::test_index_info_is_read_apart_from_every_timed_session[flush_fragmented-t9-off,off,off,4]
+FAILED tests/test_releasepaths.py::test_index_info_is_read_apart_from_every_timed_session[pending_flush_overflow-t9-off,off,off,4]
+FAILED tests/test_releasepaths.py::test_index_info_is_read_apart_from_every_timed_session[vacuum_noop-t9-off,off,off,4]
+7 failed, 21 deselected in 0.54s

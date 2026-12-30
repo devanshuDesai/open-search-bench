@@ -1,0 +1,19 @@
+..............F.                                                         [100%]
+=================================== FAILURES ===================================
+_______ test_claims_are_identified_and_counted_only_on_their_paths_shape _______
+
+    def test_claims_are_identified_and_counted_only_on_their_paths_shape():
+        """Finding 12 (review M6): alloc.rs extends a claim of at most 64 pages inside its one hold and a larger one outside its holds (the
+        first extending nothing), so each claim is recorded by identity (the writer, and the statement after which it drained the windows)
+        and size (its holds' pages), and a query counts only over windows of claims with the path's shape: a merge-off run whose flush claims
+        exceed 64 pages measured the other path, and windows without a claim identity are refused."""
+        qs, ws, growth = synthetic(sites=("hold", "swap", "publish"), per_site=140)
+        assert check(qs, ws, growth) == []
+>       cl = readerpaths.claims(ws, "flush")
+             ^^^^^^^^^^^^^^^^^^
+E       AttributeError: module 'bench.readerpaths' has no attribute 'claims'
+
+tests/test_readerpaths.py:213: AttributeError
+=========================== short test summary info ============================
+FAILED tests/test_readerpaths.py::test_claims_are_identified_and_counted_only_on_their_paths_shape
+1 failed, 15 passed in 0.92s

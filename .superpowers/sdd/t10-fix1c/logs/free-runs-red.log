@@ -1,0 +1,18 @@
+E       KeyError: 'free_runs_source'
+tests/test_releasepaths.py:146: KeyError
+E       KeyError: 'meta_free_runs'
+tests/test_releasepaths.py:425: KeyError
+E       KeyError: 'free_runs_source'
+tests/test_releasepaths.py:444: KeyError
+E       KeyError: 'meta_free_runs'
+tests/test_releasepaths.py:468: KeyError
+=========================== short test summary info ============================
+FAILED tests/test_releasepaths.py::test_flush_fragmented_keeps_the_live_segments_apart_and_reuses_free_runs
+FAILED tests/test_releasepaths.py::test_release_reads_free_runs_from_index_info_and_refuses_a_head_build_without_them
+FAILED tests/test_releasepaths.py::test_a_head_release_record_judges_its_own_free_runs
+FAILED tests/test_releasepaths.py::test_the_twin_agrees_with_the_release_reading
+4 failed, 33 passed in 2.60s
+tests/test_pertask.py:434: AssertionError
+=========================== short test summary info ============================
+FAILED tests/test_pertask.py::test_a_head_release_records_own_free_runs_reach_the_verdict
+1 failed, 1 passed, 21 deselected in 0.12s

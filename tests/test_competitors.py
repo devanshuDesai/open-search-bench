@@ -341,6 +341,37 @@ def test_both_sides_of_a_column_in_one_container_with_the_gates_settings():
         ("bench-paradedb-bitbm25:ed045fb-0.26.6-pg18", "bench-lead-bitbm25:ed045fb-1.0.6-pg18")]
 
 
+def test_a_container_takes_the_settings_it_is_given():
+    """The writes run passes its own server settings; without any, the image's own hold."""
+    e = cx.ENGINES["pg_search-0.28.4"]
+    given = cx.Container(e, "ed045fb", docker(), settings=["shared_buffers=8GB", "fsync=on"]).command()
+    assert given[given.index("bench-paradedb-bitbm25:ed045fb-0.28.4-pg18") + 1:] == ["postgres", "-c", "shared_buffers=8GB", "-c", "fsync=on"]
+    assert cx.Container(e, "ed045fb", docker(), settings=[]).command()[-1] == "postgres"
+
+
+def test_podman_runs_every_command_when_it_is_named(monkeypatch):
+    """Podman's `info` has no ServerVersion field (it fails on the template), and its image
+    inspect prints the labels and size as Docker's does."""
+    monkeypatch.setattr(cx, "DOCKER", "podman")
+    seen, image = [], "bench-paradedb-bitbm25:ed045fb-0.28.4-pg18"
+
+    def podman(cmd, input=None):
+        seen.append(cmd)
+        if cmd[1] == "info" and "ServerVersion" in cmd[-1]:
+            return subprocess.CompletedProcess(cmd, 125, "", "can't evaluate field ServerVersion in type *define.Info")
+        return subprocess.CompletedProcess(cmd, 0, f'{{"bitbm25.commit":"{SHA}"}} 2000000000\n' if cmd[1] == "image" else "", "")
+
+    cx.check(["pg_search-0.28.4"], "ed045fb", podman)
+    c = cx.Container(cx.ENGINES["pg_search-0.28.4"], "ed045fb", podman)
+    c.up()
+    c.down()
+    assert {cmd[0] for cmd in seen} == {"podman"} and image in seen[-3]
+    with pytest.raises(SystemExit, match="Podman isn't running .*podman: not found"):
+        cx.check(["pg_search-0.28.4"], "ed045fb", lambda cmd, input=None: subprocess.CompletedProcess(cmd, 127, "", "podman: not found"))
+    with pytest.raises(SystemExit, match="PARADEDB_TAG=0.28.4-pg18 podman compose build paradedb"):
+        cx.check(["pg_search-0.28.4"], "ed045fb", lambda cmd, input=None: subprocess.CompletedProcess(cmd, cmd[1] == "image", "", "no such image"))
+
+
 def test_container_up_and_down_are_fresh_and_clean():
     seen = []
     c = cx.Container(cx.ENGINES["tin"], "ed045fb", docker(record=seen))

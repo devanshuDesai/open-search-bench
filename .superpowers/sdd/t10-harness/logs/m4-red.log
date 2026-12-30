@@ -1,0 +1,10 @@
+# M4 RED at bbc4f42 + the tests and pgsim's cancellations (releasepaths unfixed)
+        """Codex M4: a cancellation counts only when the statement failed with the cancel's SQLSTATE (57014) after the monitor's own
+>       with pytest.raises(psycopg.errors.DiskFull):
+E       Failed: DID NOT RAISE DiskFull
+>       assert e["claims_before"] == 8, e
+E       AssertionError: {'segments_before_vacuum': 401, 'segments_after_vacuum': 401, 'merged_away': 0, 'min_segments': 400, ...}
+E       assert 9 == 8
+FAILED tests/test_releasepaths.py::test_only_the_monitors_own_cancel_counts
+FAILED tests/test_releasepaths.py::test_fragmented_in_flight_counts_the_dead_writers_claims_where_timing_starts
+2 failed, 44 deselected in 0.48s

@@ -1,0 +1,6 @@
+E        +    where Obs(value=(0, 100), invalid=None, base=None, budget=0.0, settings=frozenset({('pending_analyzed', 'false'), ('max_muta...'4194304'), ('merge_on_insert', 'false'), ('bitbm25.enable_pending_reuse', 'off')}), exposure='statement', smoke=False) = <function test_invalid_conditions_reach_rows.<locals>.one at 0x10b7bf4c0>([{'rows': 40, 'incomplete': False, 'backlog_rows': 0, 'achieved_rows_s': 200.0, ...}], 'count_retries')
+
+tests/test_summary.py:117: AssertionError
+=========================== short test summary info ============================
+FAILED tests/test_summary.py::test_invalid_conditions_reach_rows - AssertionE...
+1 failed in 0.12s

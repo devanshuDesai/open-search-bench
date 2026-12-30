@@ -33,17 +33,20 @@ publishing benchmarks and the user decides (decision 22).
 import dataclasses
 import importlib
 import json
+import os
 import pathlib
 import re
 import statistics
 import subprocess
 import time
+from collections.abc import Sequence
 
 from . import gate, tinql, wave
 from .engines.postgres import BitBm25Pg
 
 MODULES = ("bench.functions", "bench.ql", "bench.analysis", "bench.covering", "bench.qs_det", "bench.scale")
 LABEL = "bitbm25.commit"  # the image label docker/*.Dockerfile set from BITBM25_COMMIT
+DOCKER = os.environ.get("BENCH_DOCKER", "docker")  # the container command: docker, or podman
 PORT = 5434  # the container's, on loopback: 5432 and 5433 (compose's) are others'
 
 
@@ -60,6 +63,9 @@ class Engine:
 ENGINES = {
     "pg_search": Engine("pg_search", "pg_search", "paradedb/paradedb:0.26.6-pg18", "bench-paradedb-bitbm25:{commit}-0.26.6-pg18",
                         "docker compose build paradedb", "pg_search"),
+    # bench.writes' (the wave's column keeps the release its published numbers ran)
+    "pg_search-0.28.4": Engine("pg_search", "pg_search", "paradedb/paradedb:0.28.4-pg18", "bench-paradedb-bitbm25:{commit}-0.28.4-pg18",
+                               "PARADEDB_TAG=0.28.4-pg18 docker compose build paradedb", "pg_search"),
     "tin": Engine("tin", "TIN", "planetscale/lead:1.0.6-pg18", "bench-lead-bitbm25:{commit}-1.0.6-pg18",
                   "docker compose --profile lead build lead", "tin"),
 }
@@ -74,7 +80,7 @@ def image(engine: Engine, commit: str) -> str:
 
 def build_hint(engine: Engine, commit: str) -> str:
     return (f"`BITBM25_REF={commit} BITBM25_COMMIT=$(git -C <pg_bitbm25 repo> rev-parse {commit}) "
-            f"BITBM25_DIR=<a checkout of pg_bitbm25 at {commit}> {engine.build}`")
+            f"BITBM25_DIR=<a checkout of pg_bitbm25 at {commit}> {engine.build.replace('docker', DOCKER)}`")
 
 
 # ---- Docker, through an injectable runner: run(cmd, input=None) -> CompletedProcess ----
@@ -97,7 +103,7 @@ run_cmd = runner(lambda cmd, input=None: subprocess.run(cmd, capture_output=True
 
 def _inspect(run, name: str):
     """(labels, bytes) of a local image, or None."""
-    r = run(["docker", "image", "inspect", "--format", "{{json .Config.Labels}} {{.Size}}", name])
+    r = run([DOCKER, "image", "inspect", "--format", "{{json .Config.Labels}} {{.Size}}", name])
     if r.returncode:
         return None
     labels, size = r.stdout.strip().rsplit(" ", 1)
@@ -108,9 +114,10 @@ def check(engines: list[str], commit: str, run) -> None:
     """Before anything runs: Docker answers, and each engine's image is local, holding pg_bitbm25 at
     `commit` (its label). Otherwise the run stops naming the user's step: starting Docker; building
     the image; pulling its base, asked first with the base's name and size."""
-    r = run(["docker", "info", "--format", "{{.ServerVersion}}"])
+    tool = pathlib.Path(DOCKER).name.capitalize()
+    r = run([DOCKER, "info", "--format", "{{.Version.Version}}" if tool == "Podman" else "{{.ServerVersion}}"])
     if r.returncode:
-        raise SystemExit(f"Docker isn't running ({' '.join((r.stderr or r.stdout).split())[:300]}): starting Docker is the user's; "
+        raise SystemExit(f"{tool} isn't running ({' '.join((r.stderr or r.stdout).split())[:300]}): starting {tool} is the user's; "
                          "start it, then rerun")
     problems = []
     for name in engines:
@@ -138,17 +145,19 @@ def settings() -> list[str]:
 
 
 class Container:
-    """One engine's container: our extension and the competitor in one server, a fresh volume."""
+    """One engine's container: our extension and the competitor in one server, a fresh volume, at
+    the server settings given (by default the wave's, `settings`)."""
 
-    def __init__(self, engine: Engine, commit: str, run, port: int = PORT):
+    def __init__(self, engine: Engine, commit: str, run, port: int = PORT, settings: Sequence[str] = tuple(settings())):
+        self.settings = list(settings)
         self.engine, self.image, self.run, self.port = engine, image(engine, commit), run, port
         self.name = f"bench-wave-{engine.name}"
 
     def command(self) -> list[str]:
         """The same for every engine but its name, volume and image: the same resources and settings."""
-        return ["docker", "run", "-d", "--name", self.name, "-p", f"127.0.0.1:{self.port}:5432", "--shm-size", "2g",
+        return [DOCKER, "run", "-d", "--name", self.name, "-p", f"127.0.0.1:{self.port}:5432", "--shm-size", "2g",
                 "-v", f"{self.name}:/var/lib/postgresql", "-e", "POSTGRES_USER=bench", "-e", "POSTGRES_PASSWORD=bench",
-                "-e", "POSTGRES_DB=bench", self.image, "postgres", *[x for s in settings() for x in ("-c", s)]]
+                "-e", "POSTGRES_DB=bench", self.image, "postgres", *[x for s in self.settings for x in ("-c", s)]]
 
     def dsn(self, db: str) -> str:
         return f"postgresql://bench:bench@localhost:{self.port}/{db}"
@@ -164,8 +173,8 @@ class Container:
         self._do(*self.command())
 
     def down(self) -> None:
-        self.run(["docker", "rm", "-f", self.name])
-        self.run(["docker", "volume", "rm", "-f", self.name])
+        self.run([DOCKER, "rm", "-f", self.name])
+        self.run([DOCKER, "volume", "rm", "-f", self.name])
 
     def ready(self) -> None:
         import psycopg
@@ -179,7 +188,7 @@ class Container:
         raise wave.ServerStop(f"{self.name} never accepted connections")
 
     def restart(self) -> None:
-        self._do("docker", "restart", self.name)
+        self._do(DOCKER, "restart", self.name)
         self.ready()
 
 

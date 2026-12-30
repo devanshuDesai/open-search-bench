@@ -1,0 +1,16 @@
+# M3 RED at cb20f48 + the tests (contract and judge unfixed)
+>       assert any("writers [2]" in p and "publication" in p for p in readerpaths.check({"evidence": dict(ev, writers=threshold_only)}))
+E       assert False
+E        +  where False = any(<generator object test_a_publication_wait_counts_only_after_a_conditional_miss.<locals>.<genexpr> at 0x107361630>)
+>       (twin,) = [r for r in recs if r["binary"] == "head-m@T11"]  # Codex M3: the measured writers' own publication waits
+E       ValueError: not enough values to unpack (expected 1, got 0)
+>       assert (x.verdict, x.cost) == ("missing", "missing") and "measure twin" in x.note, x
+E       AssertionError: Line(path='rr_on_empty/writer_flush', stat='p99', n=5, m=1.0, U=1.0, Lo=1.0, verdict='pass', cost='no cost', noise=0.0, judged_as='n/c', note='')
+E       assert (('pass', 'no cost') == ('missing', 'missing')
+E         
+E         At index 0 diff: 'pass' != 'missing'
+E         Use -v to get more diff)
+FAILED tests/test_readerpaths.py::test_a_publication_wait_counts_only_after_a_conditional_miss
+FAILED tests/test_pertask.py::test_the_writers_flush_p99_compares_real_w0_and_head_records
+FAILED tests/test_pertask.py::test_the_writers_flush_path_needs_its_measured_writers_publication_waits
+3 failed, 40 deselected in 7.10s

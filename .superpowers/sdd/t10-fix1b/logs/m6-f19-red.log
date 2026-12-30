@@ -1,0 +1,20 @@
+F                                                                        [100%]
+=================================== FAILURES ===================================
+______ test_cold_race_needs_vacuum_and_a_query_building_one_file_at_once _______
+
+monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x1073f1df0>
+tmp_path = PosixPath('/private/var/folders/d7/15gpvl094v58xtpz_jnpc8dm0000gn/T/pytest-of-ddesai/pytest-42/test_cold_race_needs_vacuum_an0')
+
+    def test_cold_race_needs_vacuum_and_a_query_building_one_file_at_once(monkeypatch, tmp_path):
+        """Finding 19 (review M6): overlap alone isn't the race (a query can finish building the file before VACUUM opens it). Its own
+        marker is two backends building one cache file at once, VACUUM among them: two temporary names of one file
+        (`<file>.tmp.<pid>.<start>.<random>`, cache.rs, on HEAD and t9 alike) in one listing of the cache directory."""
+        (tmp_path / "bitbm25_cache" / "x").mkdir(parents=True)
+>       sim = Sim(data_dir=str(tmp_path), merge_at=2, delay=0.03, cold_builds=True)
+              ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+E       TypeError: Sim.__init__() got an unexpected keyword argument 'cold_builds'
+
+tests/test_releasepaths.py:355: TypeError
+=========================== short test summary info ============================
+FAILED tests/test_releasepaths.py::test_cold_race_needs_vacuum_and_a_query_building_one_file_at_once
+1 failed, 30 deselected in 0.09s
