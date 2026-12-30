@@ -15661,3 +15661,18 @@ happen, 6 of 10 rows were missing. The function now reads the list once (`once.p
 take no searches by themselves, and a comparison with HNSW without a stated rule. All are corrected in `docs/shards.md` and above.
 
 **Not done.** Real machines, more than 1 million rows over shards, a network between shards, a whole search over topic shards under load, Faiss on a GPU, and Faiss's product quantization.
+
+## P174. What the read checks cost inside Postgres (2026-12-30)
+
+P173 found that the read checks take 12 to 19% of an approximate search in the bare engine. In Postgres a search has other costs too, and an index without the checks also has no int16 copy of the basis. So: three indexes on one table (Cohere 1M, pg_calipers 0.6.1, Postgres 18, one
+client, 200 queries, each asked of the three in turn, best of the passes after the first; `lab/vec/readchecks.py`). Medians, ms:
+
+| `calipers.recall` | Recall | Read checks (default) | Read checks, no int16 | `read_checks = false` | Saved |
+|---|---:|---:|---:|---:|---:|
+| 0.9 | 0.9430 | 0.674 | 0.686 | 0.669 | 1% |
+| 0.98 | 0.9955 | 1.143 | 1.153 | 1.086 | 5% |
+| 0.99 | 0.9990 | 1.719 | 1.721 | 1.581 | 8% |
+| 1 (exact) | 0.9995 | 21.12 | 20.88 | 19.57 | 7% |
+
+The three give the same recall. The checks stay on by default: P83 and P84 damaged 1 MiB of the cache below the file system, and without the checks 43 of 220 exact searches gave wrong rows with no error, with them none. The README says "the same time" for exact searches and for
+`calipers.recall = 0.95` (P86); at 0.98 and above, and for exact searches, this run shows 5 to 8%.
