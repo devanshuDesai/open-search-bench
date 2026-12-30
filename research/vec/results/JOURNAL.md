@@ -15614,12 +15614,12 @@ For each engine, the cheapest setting we tried with a recall of 0.99 or more (ea
 
 **Citus.** `lab/citus` runs Citus 15.0.0 with pgvector 1.0.0 and the published pg_calipers 0.6.0 on Postgres 18: a coordinator and four workers on one Fedora computer, 16 shards, 100,000 made-up vectors. Another job used that computer, so we compare no speeds.
 
-- Each shard gets its index and answers through it. Citus sends ORDER BY and LIMIT to the shards. Exact searches gave the right rows. A search for one tenant asks one shard (0 of 200 answers differed).
-- Moving 4 shards (7 to 10 s each) and emptying a worker (76.5 s), while two clients repeated 150 exact searches with a known answer and one added rows far from them: 12,403 searches during the moves (15,065 with the quiet time before), 0 wrong, 0 errors, and the 4,030
+- Each shard gets its index. With 60,000 rows of 50 tenants, 15 of 16 shards answered through it, and the planner read one directly. With shards of a few hundred rows by topic, 3 of 6 did. Citus sends ORDER BY and LIMIT to the shards. Exact searches gave the right rows. A search for one tenant asks one shard (0 of 200 answers differed).
+- Moving 4 shards (7 to 10 s each) and emptying a worker (76.5 s), while two clients repeated 150 exact searches with a known answer and one added rows far from them: 12,403 searches during the moves (15,065 with the time before and after), 0 wrong, 0 errors, and the 4,030
   confirmed rows (3,258 during the moves) were there. The p99 went
   from 14 ms to about 80 ms. Updates and deletes during a move were not tested.
 - `citus_rebalance_start` filled an empty worker again: 8 moves of small shards, 16 valid indexes, the same answers.
-- With a worker killed, a search that needs it ends with an error. The one other tenant that we tried was served. After a restart all was back.
+- With a worker killed, a search that needs it ends with an error. The one other tenant that we tried was served. After a restart all three searches gave ten rows again.
 - `SET calipers.recall` on the coordinator does not reach the workers; `ALTER ROLE ... SET` does, for new sessions. Topic shards work with two plain statements. A row whose topic changes must be deleted and inserted in one transaction that stops if there was nothing to delete: of eight clients that moved one row at once, one did and seven got an error.
 
 **Faiss 1.16.1 again,** within an hour of our kernel (b37bc09). One thread, no Postgres in either, each query's best of 7, medians, Cohere 1M. Faiss HNSW has M = 32 and efConstruction = 200 and was built in 541 s, our index in 32 to 35 s. Ours ran five times; the
@@ -15647,8 +15647,8 @@ table has the four runs on a quiet machine.
 | 2,048 | 0.85, 0.85 | 1.05, 1.01 | 0.90, 0.90 |
 | all (exact) | 24.8, 24.9 | 18.0, 17.6 | 17.2, 16.3 |
 
-Approximate searches are slower than with the old program: by 8 to 24%. Without the read checks they are within 7% of it, faster at some settings and slower at others, so the checks of P84 are most of the loss. The checks compare each cache unit with its checksum
-on every read, to find damage below the file system. They cost 12 to 22% on approximate searches and 5 to 8% on exact ones. Exact search is 27 to 29% faster than with the old program, with the checks. The old program is itself 9 to 25% slower today than in P70, on the
+Approximate searches are slower than with the old program: by 8 to 21% (the means of the two runs). Without the read checks they are within 7% of it, faster at some settings and slower at others, so the checks of P84 are most of the loss. The checks compare each cache unit with its checksum
+on every read, to find damage below the file system. They cost 12 to 19% on approximate searches and about 6% on exact ones. Exact search is 27 to 29% faster than with the old program, with the checks. The old program is itself 9 to 25% slower today than in P70, on the
 same kind of machine; we do not know why.
 
 **What Faiss has and we do not:** GPU search, many more kinds of index, and codes far smaller than ours for billions of vectors. **What we have and Faiss does not:** SQL with its filters and joins, transactions, crash recovery, replicas, writes beside searches. (Faiss can filter too, by a set of ids that the program makes.) Faiss is a library, and
