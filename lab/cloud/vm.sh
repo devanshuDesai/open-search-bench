@@ -54,7 +54,8 @@ need() {  # COMMAND PACKAGE ...: names what is missing, and the command that ins
   local miss=""; while [ $# -gt 0 ]; do command -v "$1" >/dev/null || miss="$miss $2"; shift 2; done
   [ -z "$miss" ] || { echo "missing. Install with:  sudo dnf install$miss" >&2; return 1; }
 }
-tools() { need qemu-system-x86_64 qemu-system-x86-core qemu-img qemu-img slirp4netns slirp4netns xorriso xorriso nft nftables ip iproute rsync rsync ssh openssh-clients curl curl nsenter util-linux python3 python3; }
+iso() { if command -v xorriso >/dev/null; then xorriso -as mkisofs "$@"; else genisoimage "$@"; fi; }   # (Fedora's desktop has the second)
+tools() { local x=xorriso; ! command -v genisoimage >/dev/null || x=genisoimage; need qemu-system-x86_64 qemu-system-x86-core qemu-img qemu-img slirp4netns slirp4netns "$x" xorriso nft nftables ip iproute rsync rsync ssh openssh-clients curl curl nsenter util-linux python3 python3; }
 
 # ---------------------------------------------------------------- fit: what this computer can do. It changes nothing but vm.env
 fit() {
@@ -207,7 +208,7 @@ make() {  # GROUP NAME TYPE ZONE DISK NUMBER THREADS
 version: 2
 ethernets: {lab: {match: {macaddress: "$mac"}, set-name: lab, addresses: [$NET.$k/24], routes: [{to: default, via: $NET.1}], nameservers: {addresses: [10.0.2.3]}}}
 E
-  xorriso -as mkisofs -quiet -V cidata -J -r -o "$d/seed.iso" "$d/seed" 2>/dev/null
+  iso -quiet -V cidata -J -r -o "$d/seed.iso" "$d/seed" 2>/dev/null
   smp=$(part "$t" 1); [ $((smp % 2)) = 1 ] || smp="$smp,cores=$((smp / 2)),threads=2"
   local vhost=off; [ -w /dev/vhost-net ] && vhost=on
   # The data drive says "Instance Storage", as the NVMe drive of an AWS machine does: node.sh finds it by that name

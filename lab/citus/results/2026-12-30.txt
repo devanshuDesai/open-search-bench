@@ -1,0 +1,193 @@
+## 2026-12-30T10:04:28.966Z Run the Citus test through standard input
+total 16
+drwxr-xr-x. 1 dbdesai dbdesai unconfined_u:object_r:user_home_t:s0    66 Dec 30 02:03 .
+drwxr-xr-x. 1 dbdesai dbdesai unconfined_u:object_r:user_home_t:s0   210 Dec 30 01:51 ..
+-rw-r--r--. 1 dbdesai dbdesai system_u:object_r:container_file_t:s0  435 Dec 30 01:55 Containerfile
+drwxr-xr-x. 1 dbdesai dbdesai system_u:object_r:container_file_t:s0  120 Dec 30 01:53 run
+drwxr-xr-x. 1 dbdesai dbdesai system_u:object_r:container_file_t:s0  220 Dec 30 02:03 storage
+-rw-r--r--. 1 dbdesai dbdesai unconfined_u:object_r:user_home_t:s0  4861 Dec 30 02:03 t1.py
+-rw-r--r--. 1 dbdesai dbdesai unconfined_u:object_r:user_home_t:s0  1454 Dec 30 02:02 up.sh
+load 2 s
+two calipers indexes on 16 shards each: 22 s
+PLAN Limit
+  Output: remote_scan.id, remote_scan.worker_column_2
+  ->  Custom Scan (Citus Sorted Merge Adaptive)
+        Output: remote_scan.id, remote_scan.worker_column_2
+        Task Count: 16
+        Tasks Shown: One of 16
+        ->  Task
+              Node: host=127.0.0.1 port=6001 dbname=postgres
+              ->  Limit
+                    Output: id, ((embedding <=> '[-0.23547363,0.08728027,0.086364746,-0.13134766,-0.1652832,-0.06262207,0.081604004,0.16418457,-0.0024
+                    ->  Index Scan using items_v_102008 on public.items_102008 items
+                          Output: id, (embedding <=> '[-0.23547363,0.08728027,0.086364746,-0.13134766,-0.1652832,-0.06262207,0.081604004,0.16418457,-0
+                          Order By: (items.embedding <=> '[-0.23547363,0.08728027,0.086364746,-0.13134766,-0.1652832,-0.06262207,0.081604004,0.1641845
+                  Query Identifier: 5919660641669442058
+Query Identifier: 5823988352934197060
+exact, default: recall 1.0000, median 5.60 ms, p95 7.35
+SET calipers.recall = 0.95 on the coordinator only: recall 1.0000, median 5.47 ms, p95 6.96
+on a worker the setting is 1
+SET LOCAL with propagation: recall 0.9975, median 5.36 ms
+TENANT PLAN Custom Scan (Citus Adaptive)
+  Task Count: 1
+  Tasks Shown: All
+  ->  Task
+        Node: host=127.0.0.1 port=6001 dbname=postgres
+        ->  Limit
+              ->  Index Scan using tenants_v_102028 on tenants_items_102028 tenants_items
+                    Index Cond: (tenant = 7)
+                    Order By: (embedding <=> '[-0.23547363,0.08728027,0.086364746,-0.13134766,-0.1652832,-0.06262207,0.081604004,0.16418457,-0.0024986
+one tenant of 2,000 rows, exact: 0 of 200 differ, median 1.19 ms, p95 1.90
+
+## 2026-12-30T10:07:30.422Z Move shards and drain a worker under searches and writes
+rows read 100000
+shard 102008: 6001 to 6002 in 8.6 s
+shard 102009: 6002 to 6003 in 8.8 s
+shard 102010: 6003 to 6004 in 10.5 s
+shard 102011: 6004 to 6001 in 7.3 s
+drained worker 4 in 76.5 s
+before          search: 1865 done, median 8.3 ms, p99 13.6, longest 85; wrong 0; errors 0 []
+before          write : 590 done, median 3.0 ms, p99 8.0, longest 40; wrong 0; errors 0 []
+move 4 shards   search: 4518 done, median 9.3 ms, p99 71.8, longest 93; wrong 0; errors 0 []
+move 4 shards   write : 1275 done, median 5.4 ms, p99 35.7, longest 84; wrong 0; errors 0 []
+drain a worker  search: 7885 done, median 9.8 ms, p99 82.3, longest 92; wrong 0; errors 0 []
+drain a worker  write : 1983 done, median 6.9 ms, p99 60.3, longest 124; wrong 0; errors 0 []
+after           search: 797 done, median 9.5 ms, p99 64.8, longest 75; wrong 0; errors 0 []
+after           write : 182 done, median 6.5 ms, p99 15.2, longest 102; wrong 0; errors 0 []
+acknowledged rows 4030 lost 0
+shards by worker [(6001, 5), (6002, 5), (6003, 6)]
+valid indexes [('true calipers', 16)]
+plan ['->  Index Scan using items_v_102008 on items_102008 items  (cost=0.34.']
+after all: wrong 0 of 150
+
+## 2026-12-30T10:10:58.329Z Test topic shards with plain SQL under Citus
+topics 16 rows a shard 3321 to 7181
+PLAN ['Task Count: 5', '->  Index Scan using docs_v_102044 on docs_102044 docs', "Filter: (topic = ANY ('{4,5,10,16,52}'::integer[]))"]
+nearest all centers: 16.0 shards asked, recall 1.0000, median 6.12 ms, p95 8.28
+nearest 1 centers: 1.0 shards asked, recall 0.7580, median 1.64 ms, p95 2.37
+nearest 4 centers: 2.7 shards asked, recall 0.9340, median 2.61 ms, p95 4.11
+nearest 8 centers: 4.2 shards asked, recall 0.9755, median 3.36 ms, p95 5.30
+nearest 16 centers: 6.5 shards asked, recall 0.9925, median 4.11 ms, p95 5.44
+nearest 32 centers: 9.1 shards asked, recall 0.9970, median 4.92 ms, p95 6.71
+nearest 64 centers: 12.4 shards asked, recall 0.9990, median 6.03 ms, p95 8.06
+ 02:10:58 up 3 days, 35 min,  1 user,  load average: 12.69, 10.94, 9.59
+
+## 2026-12-30T10:11:47.123Z Test the role setting, inserts by topic, and adding a worker
+role setting: coordinator 0.9 workers ['0.9', '0.9', '0.9', '0.9'] shard sessions [('0.9',)]
+what a search used: ['Calipers Lists Read: 16', 'Calipers Lists: 99']
+inserted by topic 0 [(0,)]
+array form: ['Task Count: 8'] topics 8 [(5,), (900001,), (70620,)]
+in one statement: ERROR cannot execute a distributed query from a query on a shard
+DETAIL:  Executing a distributed query in a function call that may be pushed to a remote node can lead to incorrect results.
+HINT:  Avoid nes
+a topic cannot change in place: modifying the partition value of rows is not allowed
+before [(6001, 5), (6002, 5), (6003, 6)]
+balanced again in 14 s [(6001, 4), (6002, 4), (6003, 4), (6004, 4)]
+
+## 2026-12-30T11:06:47.678Z Check how the recall setting reaches the shards
+ERROR:  duplicate key value violates unique constraint "pg_dist_transaction_unique_constraint"
+DETAIL:  Key (groupid, gid)=(3, citus_0_32_1_0) already exists.
+#|app|0.98
+        Task Count: 16
+# now SET calipers.recall = 1 on the coordinator only
+        Task Count: 16
+# now SET LOCAL calipers.recall = 1, propagated
+        Task Count: 16
+# one tenant
+  Task Count: 1
+citus
+
+## 2026-12-30T11:33:43.341Z Run the corrected guide SQL on the Citus cluster
+items|{77,3109,6141,6405,3373,341,5877,2440,605,1525}
+truth|{77,3109,6141,6405,3373,341,5877,2440,605,1525}
+tenant|{557,4707,7857,6357,7757,5357,6457,3707,2307,1957}
+truth |{557,4707,7857,6357,7757,5357,6457,3707,2307,1957}
+topics {1,6,25,30,35,36,38,39}
+docs|{"(6,77)","(6,3109)","(6,6141)"}
+16
+        Task Count: 6
+        Task Count: 16
+update of the splitting column:
+ERROR:  modifying the partition value of rows is not allowed
+BEGIN
+DELETE 1
+INSERT 0 1
+COMMIT
+BEGIN
+DELETE 0
+ROLLBACK
+rows|8000|8000
+NOTICE:  No moves available for rebalancing
+
+write across shards||never
+citus
+
+## 2026-12-30T11:39:24.212Z Test the background rebalance with an empty worker
+NOTICE:  Moving shard 102105 from 127.0.0.1:6004 to 127.0.0.1:6001 ...
+NOTICE:  Moving shard 102097 from 127.0.0.1:6004 to 127.0.0.1:6002 ...
+NOTICE:  Moving shard 102101 from 127.0.0.1:6004 to 127.0.0.1:6003 ...
+NOTICE:  Moving shard 102093 from 127.0.0.1:6004 to 127.0.0.1:6002 ...
+NOTICE:  Moving shard 102113 from 127.0.0.1:6004 to 127.0.0.1:6001 ...
+NOTICE:  Moving shard 102121 from 127.0.0.1:6004 to 127.0.0.1:6002 ...
+NOTICE:  Moving shard 102117 from 127.0.0.1:6004 to 127.0.0.1:6003 ...
+NOTICE:  Moving shard 102109 from 127.0.0.1:6004 to 127.0.0.1:6003 ...
+
+
+before|6001|10
+before|6002|11
+before|6003|11
+NOTICE:  Scheduled 8 moves as job 1
+DETAIL:  Rebalance scheduled as background job
+HINT:  To monitor progress, run: SELECT * FROM citus_rebalance_status();
+1
+job|scheduled
+
+job|finished
+after|6001|8
+after|6002|8
+after|6003|8
+after|6004|8
+items|{77,3109,6141,6405,3373,341,5877,2440,605,1525}
+valid|2|16
+citus
+
+## 2026-12-30T10:08:02.096Z Kill my worker container and check the searches
+before, all shards: 10 rows in 40.1 ms
+before, tenant 1 on 6001: 10 rows in 3.3 ms
+before, tenant 3 on 6002: 10 rows in 2.5 ms
+worker 2 killed, all shards: ERROR after 8 ms: 'connection to the remote node postgres@127.0.0.1:6002 failed with the following error: Connection refused\n\tIs '
+worker 2 killed, tenant 1 on 6001: 10 rows in 11.9 ms
+worker 2 killed, tenant 3 on 6002: ERROR after 1 ms: 'connection to the remote node postgres@127.0.0.1:6002 failed with the following error: Connection refused\n\tIs '
+worker 2 back, all shards: 10 rows in 46.1 ms
+worker 2 back, tenant 1 on 6001: 10 rows in 3.2 ms
+worker 2 back, tenant 3 on 6002: 10 rows in 3.5 ms
+
+## 2026-12-30T11:56:35.011Z Test move_doc with eight clients on the Citus cluster
+move 1|
+move again, must be an error:
+ERROR:  row 7 is not in topic 7 any more
+CONTEXT:  PL/pgSQL function move_doc(bigint,integer,integer,halfvec) line 5 at RAISE
+row|8|7
+eight clients move the same row at once:
+ERROR:  row 8 is not in topic 8 any more
+ERROR:  row 8 is not in topic 8 any more
+ERROR:  row 8 is not in topic 8 any more
+ERROR:  row 8 is not in topic 8 any more
+ERROR:  row 8 is not in topic 8 any more
+ERROR:  row 8 is not in topic 8 any more
+moved to 15|
+ERROR:  row 8 is not in topic 8 any more
+row|15|8
+a failed insert keeps the row:
+ERROR:  null value in column "embedding" of relation "docs_102120" violates not-null constraint
+DETAIL:  Failing row contains (9, 7, null).
+CONTEXT:  while executing command on 127.0.0.1:6004
+SQL statement "INSERT INTO docs VALUES (new_topic, doc, new_embedding)"
+PL/pgSQL function move_doc(bigint,integer,integer,halfvec) line 7 at SQL statement
+row|8|7
+all|8000|8000
+127.0.0.1|6001|t|0.97
+127.0.0.1|6002|t|0.97
+127.0.0.1|6003|t|0.97
+127.0.0.1|6004|t|0.97
+citus

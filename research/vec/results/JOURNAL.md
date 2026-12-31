@@ -15395,3 +15395,284 @@ The nine sums in the release's `SHA256SUMS` match the files. The library in each
 checks the sums of its packages.
 
 Not done here: the ARM packages did not run on this machine (the release's own job installed them on ARM, on Debian 12 and 13). The speed was not measured again, for the reason in P165.
+
+## P167. The cluster test's smoke stage passes on a real Fedora computer (2026-12-27)
+
+This is the first run of `lab/cloud/vm.sh` with KVM, on Fedora 41 with SELinux and btrfs (Ryzen 5 7600, 31 GB). One virtual machine had 8 threads and 12 GB; the software was pg_calipers 0.6.0 from the published package and Postgres 18.7
+from apt.postgresql.org. The stage is small: 98,000 rows or fewer, and times of seconds. It shows that the scripts work. **Its speeds are not results.**
+
+**The first try hung.** It found three faults in our scripts, none in pg_calipers:
+
+| Fault | Effect | Now |
+|---|---|---|
+| Ubuntu's package started its own server on 127.0.0.1:5432. The setting that forbids it was in a directory that the package does not read | Stage a could not connect | The right directory; a server that is there is removed |
+| When the lost node came back, `node.sh disk` mounted the drive a second time, over the directory of all three nodes | No node saw its data; Patroni waited without end | A local cluster leaves the drive alone |
+| A writer that could not settle its last commit stopped with a Python error, and the soak went on | The run said nothing | The soak fails and says why |
+
+**The second try passed:** 730 result lines, 0 with an error, a lost row or a wrong answer. 564 exact checks in stage b, 0 wrong.
+
+| Event (one each) | Longest search gap | Rows lost |
+|---|---|---|
+| Switchover | 1.4 s | 0 |
+| SIGKILL of the primary | 1.3 s | 0 |
+| REINDEX CONCURRENTLY | 0 s | 0 |
+| Restore to a point in time | 0 s | 0 |
+| Patroni and Postgres of the primary killed together | 18.5 s (the leader key lives 20 s) | 0 |
+| Full disk, 60 s | 57.3 s | 0 |
+
+`report.py` gives one `FAIL`: the gap at the full disk (the limit is 30 s). The three nodes of this stage share one drive, so all of them were full and none could take over. The event was not meant to run in this stage; the settings did
+not leave it out, and now they do. Stage b tests it with a drive for each node. In the first try the same event gave no gap, as the primary stayed up.
+
+**Two faults of the measure, seen in that event.** The report gave 1.5 s until the p99 was normal again. The true time is 73.5 s: the searches were still normal for 5 s after the drive was full, and the script took those for the
+recovery. The next event then took its normal p99 (4,036 ms) from the queue of the outage. The script now counts from the end of the last gap or error, and waits for the queue to drain before the next event.
+
+**A PANIC in Postgres, not in pg_calipers.** After the full disk, the startup process of both standbys stopped: `could not open file "pg_wal/00000004000000000000000F"`. A WAL record was cut in two at the end of a segment when the primary
+fell, and the standbys followed the new primary at that point. That is Postgres's own code, and pg_calipers has none in the startup process. Patroni started both standbys again within 2 s, and the later checks found no lost row.
+
+Not run: stage b at full length, stage a at 2M and 10M rows, and stage c with real files.
+
+## P168. A small rehearsal of stage b on five virtual machines: seven events, no lost row (2026-12-29)
+
+The run of 28 hours needs 24.5 GB of free memory, and the Fedora computer did not have it. `lab/cloud/rehearse.env` runs the same five machines and the same events in small: 98,000 rows, 13 GB of memory, 2.5 hours. **Its speeds are not results.**
+It is the first run with a machine and a drive for each Patroni node, and with a private network between them (0.8 ms between zones).
+
+**I ended it after 0.65 of 2.5 hours.** Another project on the computer started programs of about 11 GB beside it. Only 3.5 GB of memory stayed available and the swap was full. So there was one round of each event, not two, and no quiet part.
+
+| Event (one each) | Longest search gap | p99 normal again after | Rows lost |
+|---|---|---|---|
+| Switchover | 1.7 s | 97 s | 0 |
+| SIGKILL of the primary | 0.7 s | 77 s | 0 |
+| Full disk of the primary, 60 s | 2.3 s | 191 s | 0 |
+| REINDEX CONCURRENTLY (19 s) | 0 s | 2 s | 0 |
+| Restore to a point in time | 0 s | not measured | 0 |
+| Machine and drive of the primary lost | 17.8 s | 57 s | 0 |
+| Network of a node cut for 90 s | 25.9 s | 107 s | 0 |
+
+The writers' logs hold 278,595 row changes that the server confirmed; the table had all of them. 693 exact answers had 0 wrong ones; 6 more checks could not reach their node during an event. `report.py` gives 14 `pass`, 0 `FAIL` and 16 `not run`.
+The full disk was a gap of 57.3 s in P167, where the three nodes shared one drive. With a drive for each node, another node took over in 2.3 s, below the limit of 30 s.
+
+**Three faults of the scripts, fixed:**
+
+| Fault | Fix | Checked |
+|---|---|---|
+| The restored server asked for 3 GB of shared memory, whatever the size of its machine | A quarter of the machine's memory, 3 GB at most | Yes: the restore of this run |
+| The report said that the lost node was back after 17 s and led. Patroni's view was old: the lease of the lost primary was still valid. The checks 35 s after the loss show pg1 as the leader and pg2 as a replica with right answers. With 10 million rows the script would have gone on during the copy | The script waits until another node leads | Not yet in a run |
+| Ubuntu's logind deletes a user's semaphores when the last login of that user ends. The log had errors about them; the stage went on | `RemoveIPC=no` on each machine | Not yet in a run |
+
+Not run: a second round, the change of the pg_calipers version and back, the memory check, and every part of the run of 28 hours.
+
+## P169. pg_bitbm25 and pg_calipers in one plan, and a planner fault in pg_calipers (2026-12-29)
+
+A scratch server with 100,000 made-up photos: a caption of 8 words, 3 face vectors and 1 scene vector (64 dimensions). pg_bitbm25 0.1.1 (a build of 2026-12-24), pg_calipers 0.5.0, Postgres 18.7, one client, medians of 5. Small and made up: read
+the ratios, not the times.
+
+**The two already combine.** pg_bitbm25 can read another index's bitmap in its own scan, and pg_calipers gives one for `==>`. So `caption ==> 'beach AND NOT dog' AND faces ==> vquery('p3 AND p7', 'people', 0.1)` runs as one
+`Custom Scan (bitbm25 multi)` over both indexes. Each answer is equal to the two answers joined by hand (for the ranked query: the 10 rows are in that set).
+
+| Query | Rows | Both indexes in one scan | `bitbm25.enable_index_probe = off` |
+|---|---|---|---|
+| words AND faces | 63 | 17.5 ms | 1,684 ms |
+| words OR faces | 308 | 9.7 ms | 6,578 ms |
+| words AND faces, counted | 12,025 | 718 ms | 3,368 ms |
+| words AND faces, top 10 by score | 10 of 3,891 | 84 ms | **11.3 ms** |
+
+The last row is a wrong choice of plan: pg_calipers gives Postgres no estimate of how many rows a `==>` keeps (a known limit in its README). The counted query tests the faces of each row a second time.
+
+**A fault in pg_calipers: `id = ANY (ARRAY(SELECT ...))` can take the wrong plan.** Postgres takes an array from a subquery to hold 10 elements. Postgres then
+chose a bitmap at a price of 0.55. (Corrected on 2026-12-29: this entry first said that the scan reads the index once for each element. That was wrong. The bitmap held every page of the table, and Postgres then checked each row. See P170.) pg_calipers 0.6.0 (published), the same 100,000 rows, ids from a B-tree, the 10 nearest among them:
+
+| ids | as planned (bitmap) | `enable_bitmapscan = off` (one ordered index scan) |
+|---|---|---|
+| 100 | 57 ms | 4.0 ms |
+| 1,000 | 424 ms | 1.5 ms |
+| 10,000 | 3,973 ms | 6.1 ms |
+| 50,000 | over 9 s, stopped | 16.2 ms |
+
+pg_calipers's `docs/hybrid.md` recommends this form. P157 did not see the fault: on its table (200,000 rows, 768 dimensions) the form was fast. The rows are right in both plans. Until it is fixed: `SET enable_bitmapscan = off` for such a query.
+
+## P170. The planner fault: cause, reach and fix, and an estimate for `==>` (2026-12-29)
+
+**Cause.** Postgres takes each ordered index path that keeps less than the whole table and also offers it as a bitmap, at the price of the ordered path (`get_index_paths`). An ordered search of pg_calipers is cheap, because it stops at the LIMIT. As a
+bitmap, with no `==>` condition, it can only give every page of the table. So Postgres chose a scan of the whole table at the price of ten rows.
+
+**Reach.** Every published version (measured on 0.6.0) and more than the form in P169: a small tenant, a few ids, ids from a subquery and a join all could get this plan. The rows were always right. On 100,000 rows such searches took 12 to 829 ms.
+
+**Fix, for 0.6.1.** The index now tells Postgres for each path whether it can give a real bitmap, which is only so for `==>`. The same searches take 0.2 to 0.6 ms, with the same rows. A search ordered by two distances gave an error before; now Postgres sorts it.
+
+**An estimate for `==>`.** Before, Postgres took a fixed guess. Now the planner asks a sample of the index's rows. On Cohere 100k: 100 rows were estimated at about 100, 1,000 at 830 to 1,221, 10,000 at about 10,000 and 50,000 at about 50,000. The first plan of a
+new `==>` query takes 0.5 to 1.7 ms, and took 0.13 ms before. `vquery(text, dictionary, radius)` now reads the names once for each statement. It read them again for each row, about 60 us each.
+
+The 100,000 made-up photos of P169 again, with pg_bitbm25 0.1.1. The first column is the same build with the old guess:
+
+| Query | old guess | estimate |
+|---|---|---|
+| words AND faces, top 10 by score | 87 ms | 4.6 ms |
+| words AND faces, counted | 770 ms | 238 ms |
+| the same, `bitbm25.enable_index_probe = off` | 1,779 ms | 105 ms |
+| words AND faces | 16.5 ms | 15.6 ms |
+| words OR faces | 9.3 ms | 8 to 16 ms |
+| the same, `bitbm25.enable_index_probe = off` | 6,500 ms | 625 ms |
+
+**What got slower.** A radius that keeps nearly all rows now takes a scan of the table: 660 ms, where the index took 60 to 190 ms.
+
+**Two faults of pg_bitbm25 0.1.1, not fixed here:**
+
+- **Wrong rows.** `caption ==> 'beach' AND NOT faces ==> vquery(...)` gives 0 rows, where 26,689 or 2,608 match. Its combined scan loses the `NOT` of a condition that another index answers. `SET bitbm25.enable_index_probe = off` gives the right rows. It
+  also happens with the old guess, so it is not new. Not tested on pg_bitbm25's newest source.
+- Its price leaves out the cost of the conditions that it checks row by row. So it can choose to run a costly check on thousands of rows.
+
+## P171. CI for pg_calipers, and a search of sets that repeated a thousand times (2026-12-29)
+
+**CI.** Each pull request to pg_calipers now runs the whole suite on GitHub's machines, on Postgres 17 and 18: `once.py` in six parts, `check.sql`, ten minutes of the fuzzer, the scripts of the guides, and the Rust tests. pg_bitbm25 is built beside it for the
+tests of both.
+
+**The fuzzer found a real fault in its first run there.** An approximate search looks for more rows when some of those it found are deleted. In an index of sets (an array column, or MaxSim) it counted vectors against rows. Near the end of the table it therefore
+asked for a few more each time, and began again. The rows were right. The published 0.6.0 has the fault too. On 2,000 rows with 21 deleted:
+
+| Search | 0.6.0 | 0.6.1 |
+|---|---|---|
+| MaxSim with 4 query vectors, 10 rows | 1,166 searches, 7 to 10 s | 20 searches, 0.1 s |
+| one vector, 10 rows | 198 searches, 0.7 to 0.9 s | 5 searches, 0.04 s |
+
+The fuzzer's own case ran for more than a minute and now takes less than 0.3 s. It needs `calipers.probes` or `calipers.recall`, deleted rows that VACUUM has not removed yet, and a search for about as many rows as the table has. From the second time on, the search
+now asks for at least twice as many. `once.py` X99 tests it.
+
+**A cancelled fold went on.** W2 failed on GitHub's slower disk. A fold whose `statement_timeout` came while the last of its cache file went to the disk went on to its end, made the new cache live, and then gave the error. The rows were right. Now the fold looks
+for a cancel between the pieces of 8 MB, and once more before the file gets its name. W2 makes the disk slow on purpose: it fails without the two checks (fold 0 to 1) and passes with them (fold stays 0, no file left).
+
+**A zero query by cosine gave no rows.** pgvector's HNSW and IVFFlat give rows with NaN as their distance. pg_calipers now does the same (X100).
+
+**Faults in the tests, not in the product.** GitHub's `/opt` is writable by everyone, and pg_calipers refuses such a cache directory, as it should. Three tests relied on the timing or the addresses of our own machine (X7, X84, X96). X12 asked an approximate
+search for exact rows.
+
+**Reviews.** Astra 6.3 (high effort) reviewed the CI and these corrections eleven times. It found no major fault in the corrections, and its last answer is "merge". Most of the findings were ways in which the fuzzer could pass although an answer was wrong: it judged a check by its first failure alone, excused short answers of exact searches, and did not look at ties among
+NaN distances. All are corrected. The corrected fuzzer: 147,000 comparisons here and 47,000 on GitHub, no wrong answer. Short answers can only come from approximate searches, and the README states them.
+
+**The whole suite on GitHub** (commit 26b00b8): 379 checks of `once.py` passed on Postgres 18 and 378 on 17 with pgvector 1.0.0, none failed. `check.sql` and the scripts of the guides passed too. pg_bitbm25's newest source (7ddabb9) still loses the `NOT` of P170: 0 rows of 1,138.
+
+## P172. One guide for both extensions, with a ready `hybrid_search` function (2026-12-30)
+
+**What.** `docs/hybrid.md` in pg_calipers is now one guide for pg_bitbm25 (exact BM25) and pg_calipers on one table. It has two SQL functions to copy. `any_word(text)` makes a query for any of the user's words. `hybrid_search(tenant, words, vector)` adds up the
+ranks of the text list and the vector list (reciprocal rank fusion) and gives each row's place in both. No code of the extension changed.
+
+**Speed.** 100,000 rows of 768 dimensions, 50 tenants of 2,000 rows, one client, medians in ms:
+
+| Search | Postgres 18 | Postgres 17 |
+|---|---|---|
+| one tenant, exact | 3.4 | 3.4 |
+| all rows, exact | 7.5 | 7.3 |
+| all rows, `calipers.recall = 0.98` | 3.6 | 3.1 |
+
+Postgres inlines the function. Literal, prepared and generic plans, and a copy that Postgres cannot inline, took 3.0 to 3.8 ms for one tenant and gave the same rows. A text of 5,000 different words took 0.43 s.
+
+**Tests.** `once.py` X92 runs the page as written, on Postgres 17 and 18. It compares the function with a fusion made outside the database, with several weights and sizes. It tries odd text, no text, no vector, rows with no vector, a generic plan, and the page's steps for a table
+without tenants and for `AT LEAST 33% OF`. It fails on two copies of the function that we broke on purpose.
+
+**Reviews.** Astra 6.3 (high effort) found one real fault in the function: a text of one comma gave an error, because pg_bitbm25 reads `[,]` as an empty list. `any_word` now splits at commas that no digit follows, so `cat,dog` is two words and `1,000` is one. After that, 75,894 strings of
+one to three symbols and 20,000 sentences made of the words of the query language gave no error. The other findings were statements on the page that were too strong: a weight of 0 does not take a list out, a tie at the end of the vector list can fall either way, and a row with no vector
+comes last or not at all, as the plan has it.
+
+## P173. Shards: does the lead hold, topic shards, Citus, and Faiss again (2026-12-30)
+
+**The question.** A search costs something on each shard, also on a small one. So does the lead over HNSW hold when a table is split over many Postgres servers?
+
+**Setup.** Cohere 1M (768 dimensions, cosine, 10 nearest, 200 queries), pg_calipers 0.6.1 and pgvector's HNSW on halfvec (m = 16, ef_construction = 200), Postgres 18, one client, all in memory, prepared generic plans, no parallel plans
+(`lab/vec/shardscale.py`). This is a calculation from the time of each shard, not a test of a cluster: the shards are tables on one server, asked one after another, each shard's time the better of two passes. "Work" is the mean of the times of the asked shards,
+added up. "Slowest" is the median time of the slowest asked shard. The network, the merge, Citus itself and the search for the nearest centers are not in it. Recall is against the exact answer on float4 vectors; exact searches on halfvec reach 0.9995 of it.
+
+For each engine, the cheapest setting we tried with a recall of 0.99 or more (each shard asked once):
+
+| Shards | calipers: recall, work, slowest | HNSW: recall, work, slowest | HNSW's work |
+|---|---|---|---:|
+| 1 | 0.9955, 1.21 ms, 1.15 ms | 0.9925, 7.49 ms, 7.59 ms | 6.2 times |
+| 4, by id | 0.9915, 3.30 ms, 0.85 ms | 0.9930, 30.72 ms, 8.26 ms | 9.3 times |
+| 16, by id | 0.9935, 12.80 ms, 0.90 ms | 0.9900, 63.87 ms, 4.39 ms | 5.0 times |
+| 16, by topic | 0.9910, 6.06 ms, 1.20 ms (6.2 asked) | 0.9910, 35.19 ms, 4.39 ms (9.1 asked) | 5.8 times |
+
+- **The lead holds in these layouts.** With 0.975 or more, by the same rule, HNSW did 3.3 to 5.4 times the work. The settings are steps, so these ratios are not exact.
+- The work of both grows with the number of shards. 16 shards by id cost calipers 10.6 times one table at 0.99, but only 2.0 times for exact searches (42.5 ms against 21.2 ms), where the rows cost more than the shards.
+- Build and VACUUM ANALYZE of 16 shards by id: 67 s (calipers) and 265 s (HNSW).
+
+**By topic.** `lab/vec/topicshards.py` cuts a sample into 1,024 groups with k-means and packs near groups into shards of about equal size. A search asks only the shards of its nearest 16 to 64 centers. calipers:
+
+| Layout | Shards asked | Recall | Work | Slowest |
+|---|---:|---:|---:|---:|
+| 4 shards, nearest 16 | 2.4 | 0.9855 | 2.44 ms | 1.17 ms |
+| 16, nearest 16 | 4.1 | 0.9770 | 3.87 ms | 1.09 ms |
+| 16, nearest 32 | 6.2 | 0.9910 | 6.06 ms | 1.20 ms |
+| 16, nearest 64 | 9.1 | 0.9950 | 9.27 ms | 1.37 ms |
+| 64, nearest 32 | 12.6 | 0.9805 | 11.55 ms | 1.17 ms |
+| 64, nearest 64 | 21.6 | 0.9930 | 20.21 ms | 1.46 ms |
+| 64, all | 64 | 0.9930 | 53.8 ms | 1.61 ms |
+
+- **What it saves is work.** At about 0.99: 2.1 times less than 16 shards by id, and 2.7 times less than asking all of the 64 topic shards. The waiting time of a whole search was not measured. With 16 shards the slowest one took a little longer than by id.
+- **It is approximate** even when each shard answers exactly: a near row can be on a shard not asked. 64 shards, nearest 32, exact shards: 0.9820.
+- **Hot shards.** Of 1,000 queries, the busiest shard got up to 1.8 times the mean number with 16 shards (nearest 16), and up to 2.3 times with 64.
+- **The center search** in Postgres (1,024 rows, no index) takes 0.48 ms more (median, on one connection), and it is one more round trip. An application can keep the centers itself.
+- **No use:** giving the later shards the tenth distance of the first (`WHERE distance < bound`) changed the work by a few percent and made the slowest shard slower, because the first shard must answer before the others start.
+- Two parts of the 16-shard topic run (recall targets 0.99 and 1) had jumps in p95 that no other part had. The tables here do not use them.
+
+**Citus.** `lab/citus` runs Citus 15.0.0 with pgvector 1.0.0 and the published pg_calipers 0.6.0 on Postgres 18: a coordinator and four workers on one Fedora computer, 16 shards, 100,000 made-up vectors. Another job used that computer, so we compare no speeds.
+
+- Each shard gets its index. With 60,000 rows of 50 tenants, 15 of 16 shards answered through it, and the planner read one directly. With shards of a few hundred rows by topic, 3 of 6 did. Citus sends ORDER BY and LIMIT to the shards. Exact searches gave the right rows. A search for one tenant asks one shard (0 of 200 answers differed).
+- Moving 4 shards (7 to 10 s each) and emptying a worker (76.5 s), while two clients repeated 150 exact searches with a known answer and one added rows far from them: 12,403 searches during the moves (15,065 with the time before and after), 0 wrong, 0 errors, and the 4,030
+  confirmed rows (3,258 during the moves) were there. The p99 went
+  from 14 ms to about 80 ms. Updates and deletes during a move were not tested.
+- `citus_rebalance_start` filled an empty worker again: 8 moves of small shards, 16 valid indexes, the same answers.
+- With a worker killed, a search that needs it ends with an error. The one other tenant that we tried was served. After a restart all three searches gave ten rows again.
+- `SET calipers.recall` on the coordinator does not reach the workers; `ALTER ROLE ... SET` does, for new sessions. Topic shards work with two plain statements. A row whose topic changes must be deleted and inserted in one transaction that stops if there was nothing to delete: of eight clients that moved one row at once, one did and seven got an error.
+
+**Faiss 1.16.1 again,** within an hour of our kernel (b37bc09). One thread, no Postgres in either, each query's best of 7, medians, Cohere 1M. Faiss HNSW has M = 32 and efConstruction = 200 and was built in 541 s, our index in 32 to 35 s. Ours ran five times; the
+table has the four runs on a quiet machine.
+
+| Recall | calipers | Recall | Faiss HNSW |
+|---|---:|---|---:|
+| 0.9450 | 0.32 to 0.33 ms | 0.9450 | 0.35 ms |
+| 0.9895 | 0.47 to 0.51 ms | 0.9765, 0.9930 | 0.61 ms, 1.14 ms |
+| 0.9980 | 0.66 to 0.70 ms | 0.9980 | 3.88 ms |
+| 0.9995 | 1.01 to 1.05 ms | not reached | |
+| exact | 17.6 to 18.0 ms | exact, Panorama | 53.0 ms |
+
+- At 0.945 the two are nearly equal. Near 0.99 the settings do not meet: 0.47 to 0.51 ms for 0.9895 against 1.14 ms for 0.9930 (and 0.61 ms for 0.9765). At 0.998 calipers is more than 5 times as fast.
+- Faiss's plain exact search took 261 ms in this session, against 66 ms before, so something else had the machine then. The Panorama time of the same minutes can be too high for the same reason. IVF with RaBitQ was not run again: its training took more than 14 minutes and we stopped it. The older
+  figure is 0.9755 in 1.25 ms.
+
+**Are we slower than in P70?** Our times above are higher than there (0.37 ms at 0.99). We ran the old program (f7f9786) and today's in turn, two times each, medians in ms:
+
+| Lists read | Old | Today | Today, without the read checks |
+|---|---:|---:|---:|
+| 128 | 0.30, 0.30 | 0.33, 0.32 | 0.29, 0.29 |
+| 512 | 0.43, 0.44 | 0.51, 0.50 | 0.42, 0.43 |
+| 1,024 | 0.57, 0.57 | 0.66, 0.67 | 0.59, 0.58 |
+| 2,048 | 0.85, 0.85 | 1.05, 1.01 | 0.90, 0.90 |
+| all (exact) | 24.8, 24.9 | 18.0, 17.6 | 17.2, 16.3 |
+
+Approximate searches are slower than with the old program: by 8 to 21% (the means of the two runs). Without the read checks they are within 7% of it, faster at some settings and slower at others, so the checks of P84 are most of the loss. The checks compare each cache unit with its checksum
+on every read, to find damage below the file system. They cost 12 to 19% on approximate searches and about 6% on exact ones. Exact search is 27 to 29% faster than with the old program, with the checks. The old program is itself 9 to 25% slower today than in P70, on the
+same kind of machine; we do not know why.
+
+**What Faiss has and we do not:** GPU search, many more kinds of index, and codes far smaller than ours for billions of vectors. **What we have and Faiss does not:** SQL with its filters and joins, transactions, crash recovery, replicas, writes beside searches. (Faiss can filter too, by a set of ids that the program makes.) Faiss is a library, and
+its paper says that it leaves these to the database around it (arXiv 2401.08281).
+
+**A fault in the guide's `nearest` function (dblink), found by the review.** It read the list of shards twice: to send the search, and to collect the answers. A shard taken off the list between the two lost its rows, with no error. In a test that makes this
+happen, 6 of 10 rows were missing. The function now reads the list once (`once.py` X91 (d): fails on the old page, passes on the new one, Postgres 17 and 18).
+
+**Reviews.** Astra 6.3 (high effort) checked every number in the shard tables against the raw results and found them right. It found the guide too short on limits and steps: a topic change that could lose or double a row, new centers without new topics, standbys that
+take no searches by themselves, and a comparison with HNSW without a stated rule. All are corrected in `docs/shards.md` and above.
+
+**Not done.** Real machines, more than 1 million rows over shards, a network between shards, a whole search over topic shards under load, Faiss on a GPU, and Faiss's product quantization.
+
+## P174. What the read checks cost inside Postgres (2026-12-30)
+
+P173 found that the read checks take 12 to 19% of an approximate search in the bare engine. In Postgres a search has other costs too, and an index without the checks also has no int16 copy of the basis. So: three indexes on one table (Cohere 1M, pg_calipers 0.6.1, Postgres 18, one
+client, 200 queries, each asked of the three in turn, best of the passes after the first; `lab/vec/readchecks.py`). Medians, ms:
+
+| `calipers.recall` | Recall | Read checks (default) | Read checks, no int16 | `read_checks = false` | Saved |
+|---|---:|---:|---:|---:|---:|
+| 0.9 | 0.9430 | 0.674 | 0.686 | 0.669 | 1% |
+| 0.98 | 0.9955 | 1.143 | 1.153 | 1.086 | 5% |
+| 0.99 | 0.9990 | 1.719 | 1.721 | 1.581 | 8% |
+| 1 (exact) | 0.9995 | 21.12 | 20.88 | 19.57 | 7% |
+
+The three give the same recall. The checks stay on by default: P83 and P84 damaged 1 MiB of the cache below the file system, and without the checks 43 of 220 exact searches gave wrong rows with no error, with them none. The README says "the same time" for exact searches and for
+`calipers.recall = 0.95` (P86); at 0.98 and above, and for exact searches, this run shows 5 to 8%.

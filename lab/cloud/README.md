@@ -6,7 +6,7 @@ judge the results against criteria that were fixed before the run.
 The subject is [pg_calipers](https://github.com/devanshuDesai/pg_calipers) 0.6.0, a vector index for Postgres 17 and 18 (named pg_proven up
 to 0.4.0). The tests use Postgres 18 and the released packages, with checksums.
 
-**State on 2026-12-24: no way has run in full, and nothing here has run on real AWS or on Fedora.** See "What has run, and what has not".
+**State on 2026-12-27: the smoke stage of way 1 has passed on a Fedora computer. No way has run in full, and nothing here has run on real AWS.** See "What has run, and what has not".
 
 ## Three ways
 
@@ -377,7 +377,10 @@ cannot read, and it fails the run for them.
 
 ## What has run, and what has not
 
-All of this ran on 2026-12-24 on one shared 4-core x86 machine that other jobs kept busy. The speeds below are not results.
+**On 2026-12-27 the whole smoke stage passed on Fedora 41** (KVM, SELinux, btrfs, Ryzen 5 7600) with pg_calipers 0.6.0: all four parts, all engines as services, the 16 GB limit, and Postgres from apt.postgresql.org. 730 result
+lines, no lost row, no wrong answer. The first try found three faults in the scripts, and the second two in the measure (P167 in `research/vec/results/JOURNAL.md`). Way 1 needs no `sudo` there: `genisoimage` serves in place of `xorriso`.
+
+The rest of this section is from 2026-12-24, on one shared 4-core x86 machine that other jobs kept busy. The speeds below are not results.
 
 | Part | How it was tried | Result |
 |---|---|---|
@@ -390,15 +393,14 @@ All of this ran on 2026-12-24 on one shared 4-core x86 machine that other jobs k
 | stage c | 8,000 rows on one server and on four shards; the real LAION queries and neighbors were read | Runs from end to end. No LAION row file was loaded |
 | stage d | 4,000 rows between two local servers, off for 12 s | Runs from end to end, 0 rows differ |
 | `report.py` | The real lines of stage a, and 22 made-up sets; then 11 more sets for small runs | Each made-up failure gives a `FAIL` and exit 1. A missing event, a run that is too short or too small, and shards on one computer give `not run` with the reason, and exit 2 |
-| `smoke.sh` | Parts b, c and d | c and d passed. b ran to the end but did not pass: the local disk had no room for a new table, so it reused one that was loaded with another number of tenants, and the row check reported that difference. Part a has not run |
+| `smoke.sh` | Parts b, c and d | c and d passed. b ran to the end but did not pass: the local disk had no room for a new table, so it reused one that was loaded with another number of tenants, and the row check reported that difference. Part a had not run then |
 
 The unpacking of Qdrant's image ran here for both architectures; its x86 binary starts on Ubuntu 24.04.
 
-**Never run anywhere:** `vm.sh` with KVM, on Fedora, with SELinux, on btrfs, with cores given to machines, or with more than two machines;
-Postgres from apt.postgresql.org; stage a with 2 or 10 million rows, and stage c with 4 of its 100 files (only the exact search behind their truth was tested, on 5,000
-rows); the engines of stage a as services and their memory limit; Patroni on three machines; any Arm machine; the IAM
-policy; a real forced stop on AWS and the packet filter of `cut` there; the full-disk event; the update events; a real RDS; any run at full size.
-Expect the smoke stage to find errors in these parts.
+**Never run anywhere:** `vm.sh` with more than two machines; stage a with 2 or 10 million rows, and stage c with 4 of its 100 files (only the exact search behind their truth was tested, on 5,000
+rows); Patroni on three machines; any Arm machine; the IAM
+policy; a real forced stop on AWS and the packet filter of `cut` there; the full-disk event with a drive for each node; the update events; a real RDS; any run at full size.
+Expect errors in these parts.
 
 ## Files
 
@@ -406,6 +408,7 @@ Expect the smoke stage to find errors in these parts.
 |---|---|
 | `config.env`, `smoke.env` | Settings, prices, pinned versions with checksums; the small sizes of the smoke stage |
 | `vm.env`, `cheap.env` | The sizes of way 1 (`vm.sh fit` writes it) and of way 2 |
+| `rehearse.env` | Stage b of way 1 in small: five machines and every event in 2.5 hours, on 13 GB of memory. Run it before the 28 hours |
 | `criteria.json` | The pass criteria |
 | `aws.sh` | Rents, reaches and ends machines |
 | `vm.sh` | The same for virtual machines on this computer |

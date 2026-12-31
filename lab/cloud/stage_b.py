@@ -154,7 +154,8 @@ def setup():
     if not R.done("load_rate"):
         w = Writers(60)  # (the capacity is measured with the writes running)
         best = max((lab.loadgen(["-d", RW, *search_args(), "-n", n, "-t", 10 if not LOCAL else 3, "-w", 3])["qps"], n) for n in ([16, 32, 64, 128] if not LOCAL else [4]))
-        w.stop()
+        if bad := w.stop():
+            raise RuntimeError("; ".join(bad))
         R.emit("load_rate", capacity=best[0], clients=best[1], searches_s=round(best[0] * float(CFG["B_LOAD"]), 1), writes_s=float(CFG["B_WRITES_S"]))
 
 
@@ -252,15 +253,19 @@ def writer(w, until, rate):
             c, ok = None, False
             if sent:  # the answer to the COMMIT was lost: read the rows back; all of the transaction is there, or none
                 unsure += 1
-                while time.time() < until + 120 and os.getppid() == parent:
+                got = None
+                while got is None and time.time() < until + 120 and os.getppid() == parent:
                     try:
                         c = psycopg.connect(RW, autocommit=False, prepare_threshold=None)
                         got = dict(c.execute("SELECT id, ver FROM items WHERE id = ANY(%s)", ([o[2] for o in ops],)).fetchall())
                         c.rollback()
-                        break
                     except psycopg.Error:
                         c = None
                         time.sleep(0.2)
+                if got is None:  # (no row check can be right after this: the run fails)
+                    log.write(f"{time.time():.3f} UNSETTLED {ops}\n"), log.flush()
+                    save("ended")
+                    sys.exit(f"writer {w}: no primary for 120 s after the end, so the last commit is not settled")
                 there = [(i not in got) if k == "d" else got.get(i) == v for k, _, i, v in ops]
                 if any(there) and not all(there):
                     log.write(f"{time.time():.3f} TORN {ops} {got}\n"), log.flush()
@@ -291,6 +296,7 @@ class Writers:
         (RUNDIR / "stop").touch()
         for p in self.p:
             p.join(180)
+        return [f"writer {w}: {'still runs' if p.exitcode is None else f'exit {p.exitcode}'}" for w, p in enumerate(self.p) if p.exitcode != 0]
 
 
 def frozen(then):
@@ -463,6 +469,18 @@ def round_of(kind):
     return 1 + sum(r["kind"] == "event" and r["event"] == kind for r in Results("b").rows)
 
 
+def recovered(rows, t0, start, limit):
+    """Seconds from start to the first half minute at or under the limit, with answers and no errors, or None. An outage can begin some
+    seconds after its cause (a full drive): what was normal before the event's last gap or error is not a recovery."""
+    w = [r for r in rows if r["what"] == "window"]
+    after = max([start] + [r["to"] for r in rows if r["what"] == "gap" and r["from"] >= t0 - 1] + [r["t"] for r in w if r["errors"] and r["t"] >= t0])
+    tail, need = [r for r in w if r["t"] > after], round((30 if not LOCAL else 4) / WINDOW)
+    for i in range(len(tail) - need + 1):
+        if all(r["queries"] and r["p99_ms"] <= limit for r in tail[i:i + need]):
+            return max(0.0, tail[i]["t"] - tail[i]["seconds"] - start)
+    return None
+
+
 def judge(kind, before, t0, t1, detail, error=None, watch=True):
     """The event's line: started at t0, the last act ended at t1. The gap counts from t0; the time to a normal p99 from t0 for a failure, from t1 for work."""
     limit, start = lab.CRITERIA["b"]["p99_within"] * before, t0 if kind in lab.CRITERIA["b"]["unplanned"] else t1
@@ -472,14 +490,13 @@ def judge(kind, before, t0, t1, detail, error=None, watch=True):
             wait(healthy, 1800, "a healthy cluster after the event")
         except RuntimeError as e:
             error = error or str(e)
+        # (the queue of an outage takes time to drain: the next event must not start in it. No new window: the soak is over)
+        while recovered(windows(t0 - 0.5), t0, start, limit) is None and time.time() < start + lab.CRITERIA["b"]["p99_within_s"] and windows(time.time() - 4 * WINDOW - 5):
+            time.sleep(WINDOW)
     all_ = windows(t0 - 0.5)
     gap = max([g["gap_s"] for g in all_ if g["what"] == "gap" and g["from"] >= t0 - 1] or [0.0])
     w = [r for r in all_ if r["what"] == "window"]
-    tail, need, back = [r for r in w if r["t"] >= start], round((30 if not LOCAL else 4) / WINDOW), None
-    for i in range(len(tail) - need + 1):  # (half a minute at or under the limit, with answers and no errors)
-        if all(r["queries"] and r["p99_ms"] <= limit for r in tail[i:i + need]):
-            back = max(0.0, tail[i]["t"] - tail[i]["seconds"] - start)
-            break
+    back = recovered(all_, t0, start, limit)
     rows = rows_check(kind)
     ex = [r for r in Results("b").rows if r["kind"] == "exact" and r["at"] >= t0]
     R.emit("event", event=kind, round=round_of(kind), started=round(t0, 1), seconds=round(t1 - t0, 1), gap_s=round(gap, 2), p99_before_ms=round(before, 2), p99_worst_ms=max([r["p99_ms"] for r in w] or [0]),
@@ -580,7 +597,8 @@ def pitr():
             seg = c.execute("SELECT pg_walfile_name(pg_switch_wal())").fetchone()[0]
         wait(lambda: spare.sh(f"ls {d}/wal/{seg} 2>/dev/null || true").strip(), 300, f"{seg} on the spare")
         t = time.time()
-        conf = (f"listen_addresses = '{'127.0.0.1' if LOCAL else '*'}'\nport = {port}\nunix_socket_directories = ''\nshared_buffers = {'128MB' if LOCAL else '3GB'}\nmax_connections = 300\nmax_worker_processes = 48\nmax_wal_senders = 12\n"
+        quarter = min(3072, int(spare.sh("awk '/^MemTotal/{print int($2 / 4096)}' /proc/meminfo")))  # (3 GB is the spare's own size in vm.env)
+        conf = (f"listen_addresses = '{'127.0.0.1' if LOCAL else '*'}'\nport = {port}\nunix_socket_directories = ''\nshared_buffers = {'128MB' if LOCAL else f'{quarter}MB'}\nmax_connections = 300\nmax_worker_processes = 48\nmax_wal_senders = 12\n"
                 f"shared_preload_libraries = 'pg_calipers'\ncalipers.preload = on\nhot_standby = on\njit = off\nrestore_command = 'cp {d}/wal/%f %p'\nrecovery_target_name = 'lab_{k}'\nrecovery_target_action = 'promote'\nsynchronous_standby_names = ''\nprimary_conninfo = ''\nprimary_slot_name = ''\n")
         spare.sh(f"cat > {d}/data/postgresql.conf <<'E'\n{conf}E\n: > {d}/data/postgresql.auto.conf; touch {d}/data/recovery.signal; {HERE}/node.sh hba > {d}/data/pg_hba.conf; rm -f {d}/data/standby.signal; chown {u} {d}/data/postgresql.conf {d}/data/recovery.signal {d}/data/pg_hba.conf")
         spare.sh(f"cd /; setsid runuser -u {u} -- {bindir}/pg_ctl -D {d}/data -l {d}/server.log -w -t 5000 start > /dev/null 2>&1 9>&- < /dev/null", timeout=5400)
@@ -687,7 +705,7 @@ def soak():
                     do(name, *EVENTS[name])
         time.sleep(max(0, until - time.time()))
     finally:
-        ws.stop()
+        bad = ws.stop()
         for p in searches:
             p.wait(120)
         ck.join(300)
@@ -698,7 +716,9 @@ def soak():
     for name in ("primary", "standby"):
         last = (RUNDIR / f"search-{name}.out").read_text().strip().splitlines()
         R.emit("search", where=name, **(json.loads(last[-1]) if last and last[-1].startswith("{") else {"error": " ".join(last)[-300:]}))
-    wait(healthy, 1800, "a healthy cluster")
+    if bad:
+        raise RuntimeError("; ".join(bad))
+    wait(healthy, 1800 if not LOCAL else 120, "a healthy cluster")
     with connect(RW) as c:
         R.emit("rows", why="end", **compare(c, held, 20_000 if not LOCAL else 4000))
     R.emit("exact", node="end", **exact_once(RW, np.fromfile(DATA / DS / "tune.f32", np.float32).reshape(-1, meta()["dim"])[:20], 99))
@@ -728,7 +748,8 @@ def finish(kind, node):
         if kind == "lose":  # the drive came back blank: a file system on it, and Patroni copies the primary
             H[node].node("disk")
             H[node].node("patroni", "START")
-        wait(healthy, 3600, f"{node} to follow again")
+        # (Patroni shows the lost primary as a healthy leader until its lease ends: the node is back when another one leads)
+        wait(lambda: healthy() and leader() != node, 3600 if not LOCAL else 300, f"{node} to follow again")
         detail = f"{node} back {time.time() - b['t0']:.0f} s after the event began ({time.time() - t:.0f} s after the machine or network did); {leader()} leads"
     except Exception as e:
         err, detail = e, ""
