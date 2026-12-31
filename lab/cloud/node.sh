@@ -359,7 +359,6 @@ postgresql:
     log_filename: postgresql.log
     shared_preload_libraries: pg_calipers
     calipers.preload: 'on'
-    calipers.rebuild_wait: 30s    # the README's advice for standbys that serve many queries
   pg_hba:
 $(hba | sed 's/^/  - /')
 E

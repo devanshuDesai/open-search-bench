@@ -1100,7 +1100,7 @@ That run found three faults in calipers, and each is fixed:
    table a second time under a filter of its own that keeps 1 row in 100
    (`calipers_filtered_recall`, about 9 s of an 88 s build at 1M), and a scan under quals that keep a
    share s of the rows reads p (1/s)^a lists, with a from the two tables (pg_calipers 6eee391; the
-   pg_calipers README, "Recall"). On the final build every target held at every filter:
+   pg_calipers, `docs/internals.md`). On the final build every target held at every filter:
 
    | target | no filter | 1 in 10 | 1 in 100 | 1 in 1,000 | 1 in 10,000 |
    |---|---|---|---|---|---|
